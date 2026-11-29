@@ -671,7 +671,10 @@ class WorktreeTest(unittest.TestCase):
                        "https://git.example.com/github.com/example-org/example-repo.git",
                        "https://notgithub.com/example-org/example-repo.git",
                        "https://github.com.example.net/example-org/example-repo.git",
-                       "example.net:github.com/example-org/example-repo.git"):
+                       "example.net:github.com/example-org/example-repo.git",
+                       "https://example.net?@github.com/example-org/example-repo.git",  # host example.net
+                       "https://example.net#@github.com/example-org/example-repo.git",
+                       "https://example.net\\@github.com/example-org/example-repo.git"):
             git("remote", "set-url", "origin", origin, cwd=self.repo)
             self.assertEqual(self.sweep(), 0)
             self.assertTrue(os.path.exists(wt), origin)
