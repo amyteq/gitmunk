@@ -665,10 +665,21 @@ class WorktreeTest(unittest.TestCase):
             self.assertTrue(os.path.exists(wt), f"PR lookup {merged!r}")
             self.assertIn(f"kept worktree {wt}: {reason}", self.out)
         self.merged = "1"
-        git("remote", "set-url", "origin", "https://git.example.com/example-org/example-repo.git", cwd=self.repo)
-        self.assertEqual(self.sweep(), 0)
-        self.assertTrue(os.path.exists(wt))
-        self.assertIn(f"kept worktree {wt}: origin not on GitHub", self.out)
+        for origin in ("https://git.example.com/example-org/example-repo.git",
+                       "/srv/mirror/github.com/example-org/example-repo.git",  # a local mirror, ghq-style path
+                       "file:///srv/mirror/github.com/example-org/example-repo.git",
+                       "https://git.example.com/github.com/example-org/example-repo.git",
+                       "https://notgithub.com/example-org/example-repo.git",
+                       "https://github.com.example.net/example-org/example-repo.git",
+                       "example.net:github.com/example-org/example-repo.git"):
+            git("remote", "set-url", "origin", origin, cwd=self.repo)
+            self.assertEqual(self.sweep(), 0)
+            self.assertTrue(os.path.exists(wt), origin)
+            self.assertIn(f"kept worktree {wt}: origin not on GitHub", self.out)
+        for origin in ("https://github.com/example-org/example-repo", "https://token@github.com/example-org/example-repo.git",
+                       "ssh://git@github.com/example-org/example-repo.git", "ssh://git@github.com:22/example-org/example-repo",
+                       "git@github.com:example-org/example-repo.git", "github.com:example-org/example-repo/"):
+            self.assertEqual(dev_clean.GITHUB.fullmatch(origin)[1], "example-org/example-repo", origin)
 
     def test_recent_activity_or_use_keeps_the_worktree(self):  # AC-3 (a), (e)
         wt = self.add(os.path.join(self.scratch, "run", "wt"))

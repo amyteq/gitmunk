@@ -57,7 +57,10 @@ MARK = ""  # main() sets it to " [process-check-unavailable]" for a dry run that
 # Claude Code's per-user TMPDIRs, where review/fix runs keep worktrees and scratch.
 SCRATCH_ROOTS = (f"/tmp/claude-{UID}", os.path.expanduser(f"~/.local/temp/claude-{UID}"))
 WORKTREE_GLOBS = ("*/.claude/worktrees/*", "*/*/.claude/worktrees/*")  # under $HOME
-GITHUB = re.compile(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?/?$")
+# Whole URL, host github.com: https, ssh or git URLs (optional user and port) and scp-style user@github.com:o/r.
+# A local or file: mirror whose path merely contains github.com/o/r is not on GitHub.
+GITHUB = re.compile(r"(?:(?:https?|ssh|git)://(?:[^@/]+@)?github\.com(?::\d+)?/|(?:[^@/:]+@)?github\.com:)"
+                    r"([\w.-]+/[\w.-]+?)(?:\.git)?/?")
 
 
 class Keep(OSError):
@@ -352,7 +355,7 @@ def worktree_state(path, cutoff):
             return None, "holds another checkout"
     except OSError:
         return None, "holds an unreadable dir"
-    repo = GITHUB.search(git("remote", "get-url", "origin") or "")
+    repo = GITHUB.fullmatch(git("remote", "get-url", "origin") or "")
     if not repo:
         return None, "origin not on GitHub"
     # A commit GitHub links to a merged PR has been pushed, so removal loses no commit.
