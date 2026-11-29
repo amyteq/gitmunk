@@ -15,11 +15,11 @@
 
 `<skill>` is a name of letters, digits, `.`, `_` and `-`, optionally prefixed by `<plugin>:`. `since=` keeps the records whose `endedAt` is on or after that UTC day, as `/dev-export since=` does.
 
-Exit `2` is a usage error and exit `1` an archive guard (below), a local record that `/dev-export` refuses, or an unexpected failure; either prints one stderr line and no result.
+Exit `2` is a usage error and exit `1` an archive guard (below), a local record that `/dev-export` or the archive reader refuses, or an unexpected failure; either prints one stderr line and no result.
 
 ### Local records
 
-A local source goes through `dev-export`'s own extractor ([archive.md](../../dev-export/references/archive.md)): its transcript listing, line reader, `sessionFacts` and label parser, and `dev-batch`'s `summarizeTranscript`, read one transcript at a time. The records are the `metrics.jsonl` lines that `/dev-export all` (or `since=`) would write for that dir, `DEV_EXPORT_LABELS` included. `export.mjs` ends by running its command line, which writes an archive, so `dev-eval` loads its functions from its source without that last statement; nothing of the export runs. As `/dev-export` does, a local record that fails archive.md's string shapes (`checkShape`), such as a branch name with a `+`, stops the run with exit `1`, so both sources always hold the same records.
+A local source goes through `dev-export`'s own extractor ([archive.md](../../dev-export/references/archive.md)): its transcript listing, line reader, `sessionFacts` and label parser, and `dev-batch`'s `summarizeTranscript`, read one transcript at a time. The records are the `metrics.jsonl` lines that `/dev-export all` (or `since=`) would write for that dir, `DEV_EXPORT_LABELS` included. `export.mjs` ends by running its command line, which writes an archive, so `dev-eval` loads its functions from its source without that last statement; nothing of the export runs. Each record is taken as its `metrics.jsonl` line reads back, so a value the extractor leaves out, such as a compaction's `post`, is absent as it is in the archive. As `/dev-export` does, a local record that fails archive.md's string shapes (`checkShape`), such as a branch name with a `+`, stops the run with exit `1`; so does one the archive reader below would refuse, such as a compaction trigger other than `auto` or `manual`, which `/dev-export` writes but its archive then fails. Both sources therefore always hold the same records.
 
 ### Archive records
 
@@ -28,10 +28,10 @@ Only `manifest.json` and `metrics.jsonl` are inflated, in memory; no entry is ex
 - the file is not a zip;
 - `format` is not `"dev-export"`, or `version` is not a positive integer or is above `1`;
 - an entry name is outside the version 1 layout (`manifest.json`, `metrics.jsonl`, `report.md`, `transcripts/<uuid>.jsonl`, `transcripts/<uuid>/subagents/<file>.jsonl`) or appears twice;
-- an entry is compressed with a method other than stored (0) or deflate (8), or its local header names another file or method than the central directory;
+- an entry is compressed with a method other than stored (0) or deflate (8), or its local header names another file or method than the central directory, or its data would run into the next entry or the central directory;
 - `manifest.json` is above 1 MiB or `metrics.jsonl` above 256 MiB uncompressed, by its header or while inflating;
 - `metrics.jsonl` differs from the `bytes` or `sha256` that `manifest.json` `files` lists, or its line count differs from `sessions`;
-- a record lacks archive.md's exact keys in order, has a value of another type, or fails its shapes: `sessionId` a UUID; `startedAt` and `endedAt` an ISO 8601 time or null; `tokens` exactly `{ input, output, cacheWrite, cacheRead }` and `goal` exactly `{ met, notMet }`, numbers; each compaction `{ at, trigger, pre }` (a time, a string, a number) plus `post` (a number) when Claude Code recorded it, which it does only on some compactions; each permission exactly `{ decision, source, reasonCode, count }`; and every string `dev-export`'s `checkShape` allows.
+- a record lacks archive.md's exact keys in order, has a value of another type, or fails its shapes: `sessionId` a UUID; `startedAt` and `endedAt` an ISO 8601 time or null; `tokens` exactly `{ input, output, cacheWrite, cacheRead }` and `goal` exactly `{ met, notMet }`, numbers; each compaction `{ at, trigger, pre }` (a time, `auto` or `manual`, a number) plus `post` (a number) when Claude Code recorded it, which it does only on some compactions; each permission exactly `{ decision, source, reasonCode, count }`; and every string `dev-export`'s `checkShape` allows.
 
 An archive source starts no process and opens no connection.
 

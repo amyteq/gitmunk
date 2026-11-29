@@ -32,7 +32,7 @@ const sha = (b) => createHash('sha256').update(b).digest('hex');
 const usage = (i, o, w, r) => ({ input_tokens: i, output_tokens: o, cache_creation_input_tokens: w, cache_read_input_tokens: r });
 
 // One main transcript. `requests`: [second, input, output, cacheWrite, cacheRead]; the first request makes the tool calls.
-function transcript(sessionId, { day = 1, skills = [], slash = null, requests = [[10, 1, 1, 1, 10]], cost = null, end = 50, compactions = 0,
+function transcript(sessionId, { day = 1, skills = [], slash = null, requests = [[10, 1, 1, 1, 10]], cost = null, end = 50, compactions = 0, noPost = 0,
   goal = [0, 0], rateLimits = 0, apiErrors = 0, failed = 0, denied = 0, accepted = 0 }) {
   const t = (sec) => new Date(Date.UTC(2026, 0, day, 9) + sec * 1000).toISOString();
   const b = { sessionId, cwd: CWD, gitBranch: 'feature/example', version: '2.1.0', entrypoint: 'cli' };
@@ -51,7 +51,8 @@ function transcript(sessionId, { day = 1, skills = [], slash = null, requests = 
     ...tools.filter((x) => x.result).map((x) => ({ ...b, type: 'user', timestamp: t(requests[0][0] + 1),
       ...(x.decision ? { permissionDecision: { decision: x.decision, source: 'rule', reasonCode: 'rule' } } : {}),
       message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: x.id, content: x.result, ...(x.error ? { is_error: true } : {}) }] } })),
-    ...n(compactions).map(() => ({ type: 'system', subtype: 'compact_boundary', timestamp: t(end - 2), compactMetadata: { trigger: 'auto', preTokens: 100000, postTokens: 10000 } })),
+    ...n(compactions).map((i) => ({ type: 'system', subtype: 'compact_boundary', timestamp: t(end - 2), // the first `noPost` lack postTokens, as Claude Code writes some
+      compactMetadata: { trigger: 'auto', preTokens: 100000, ...(i < noPost ? {} : { postTokens: 10000 }) } })),
     ...[...n(goal[0]).map(() => true), ...n(goal[1]).map(() => false)].map((met) => ({ type: 'attachment', timestamp: t(end - 2), attachment: { type: 'goal_status', met } })),
     ...n(rateLimits).map(() => synthetic('rate_limit', 'Rate limit reached')),
     ...n(apiErrors).map(() => synthetic('server_error', 'API Error: 529 Overloaded')),
@@ -64,7 +65,7 @@ const REVIEW_SESSIONS = {
   [id(1)]: { day: 1, skills: ['dev-skills:dev-review-pr'], requests: [[10, 50, 20, 30, 1000]], cost: 1, end: 80, goal: [1, 0], accepted: 1 },
   [id(2)]: { day: 2, slash: 'dev-review-pr', requests: [[10, 100, 50, 50, 2000], [70, 0, 0, 0, 2000]], end: 100, compactions: 1, goal: [0, 2], rateLimits: 1, failed: 1 },
   [id(3)]: { day: 3, skills: ['dev-skills:dev-review-pr', 'dev-merge'], requests: [[10, 200, 100, 100, 3000], [400, 0, 0, 0, 3000], [460, 0, 0, 0, 3000]], cost: 2, end: 500,
-    compactions: 2, goal: [1, 3], apiErrors: 1, denied: 1, accepted: 2 },
+    compactions: 2, noPost: 1, goal: [1, 3], apiErrors: 1, denied: 1, accepted: 2 },
   [id(4)]: { day: 4, skills: ['dev-skills:dev-review-pr'], requests: [[10, 800, 400, 400, 5000]], cost: 6, end: 1000, failed: 2, denied: 1, rateLimits: 2 },
   [id(5)]: { day: 5, skills: ['dev-merge'], cost: 0.1 },
   [id(6)]: { day: 6 },
@@ -332,9 +333,11 @@ test('AC-2 (b): archive guards exit 1 with one stderr line naming the reason', (
     ['tokens key', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, tokens: { ...r.tokens, extra: 1 } } : r))))],
     ['empty compaction', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, compactions: [{}] } : r))))],
     ['compaction types', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, compactions: [{ at: 12, trigger: [], pre: 'text', post: false }] } : r))))],
+    ['compaction trigger', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, compactions: [{ at: r.startedAt, trigger: 'example', pre: 5 }] } : r))))],
     ['permission key', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, permissions: [{ decision: null, source: null, reasonCode: null, count: 1, note: 'x' }] } : r))))],
     ['local method', /local header differs/, ((z) => { z.writeUInt16LE(0, 8); return z; })(zipOf(list(base)))], // the first entry's local header says stored, its central entry deflate
     ['local name', /local header differs/, ((z) => { z.write('../secret.txt', 30); return z; })(zipOf(list(base)))], // as long as "metrics.jsonl"
+    ['local extra', /runs into the next entry/, ((z) => { z.writeUInt16LE(4, 28); return z; })(zipOf(list(base)))], // the first entry's data would end 4 bytes into the second
     ['entry name', /outside the dev-export version 1 layout/, [...list(base), { name: 'notes/extra.txt', data: Buffer.from('x') }]],
     ['entry path', /outside the dev-export version 1 layout/, [...list(base), { name: 'transcripts/../x.jsonl', data: Buffer.from('x') }]],
     ['method', /compression method 12/, list(base, { 'report.md': { method: 12, raw: Buffer.from('xx') } })],
@@ -395,6 +398,17 @@ test('AC-3: a local source gives the records and the view of /dev-export', (t) =
   const r = cli(fx, `dev-review-pr ${c3}`);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /field branches .*, which \/dev-export refuses too$/m);
+  // A record /dev-export writes but the archive reader refuses (a compaction trigger other than auto or manual) stops both sources.
+  const c4 = join(fx.home, '.claude-four'), odd = join(fx.root, 'odd-trigger.zip');
+  write(join(c4, 'projects', CWD.replace(/[^A-Za-z0-9]/g, '-'), `${id(302)}.jsonl`), jsonl(transcript(id(302), { skills: ['dev-skills:dev-review-pr'], compactions: 1 })
+    .map((l) => (l.compactMetadata ? { ...l, compactMetadata: { ...l.compactMetadata, trigger: 'example' } } : l))));
+  const written = spawnSync(process.execPath, [EXPORT, '', argsFile], { encoding: 'utf8', env: { ...env, CLAUDE_CONFIG_DIR: c4, DEV_EXPORT_OUT: odd } });
+  assert.equal(written.status, 0, written.stderr);
+  for (const source of [odd, c4]) {
+    const x = cli(fx, `dev-review-pr ${source}`);
+    assert.equal(x.status, 1, source);
+    assert.match(x.stderr, /record shape/, source);
+  }
 });
 
 test('AC-4: the session view of a skill', (t) => {

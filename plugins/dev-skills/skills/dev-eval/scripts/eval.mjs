@@ -68,12 +68,13 @@ const SHAPES = {
   tokens: shaped({ input: num, output: num, cacheWrite: num, cacheRead: num }),
   costUsd: (v) => v === null || num(v), peakContext: num,
   // Claude Code records postTokens only on some compactions, and JSON drops the missing value, so `post` may be absent.
-  compactions: (v) => Array.isArray(v) && v.every(shaped({ at: time, trigger: str, pre: num }, { post: num })),
+  compactions: (v) => Array.isArray(v) && v.every(shaped({ at: time, trigger: (t) => t === 'auto' || t === 'manual', pre: num }, { post: num })),
   goal: shaped({ met: num, notMet: num }), rateLimits: num, apiErrors: num, denials: num, subagents: num,
   skills: counts, tools: counts, toolErrors: counts,
   permissions: (v) => Array.isArray(v) && v.every(shaped({ decision: strOrNull, source: strOrNull, reasonCode: strOrNull, count: num })),
 };
 const FIELDS = Object.keys(SHAPES).join();
+const recordShaped = (r) => obj(r) && Object.keys(r).join() === FIELDS && Object.entries(SHAPES).every(([k, ok]) => ok(r[k]));
 
 function parseArgs(text) {
   const tokens = (text.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((t) => t.replace(/"([^"]*)"|'([^']*)'/g, '$1$2'));
@@ -149,10 +150,12 @@ export function localRecords(configDir, sinceMs, env = process.env) {
     costUsd: s.costUsd, peakContext: s.peakContext, compactions: s.compactions, goal: s.goal, rateLimits: s.rateLimits, apiErrors: s.apiErrors, denials: s.denials,
     subagents: t.subs.length, skills: f.skills, tools: f.tools, toolErrors: f.toolErrors, permissions: f.permissions,
   }));
-  for (const r of recs) { // a record /dev-export refuses stops this source too, so both sources hold the same records
+  return recs.map((r) => { // a record /dev-export or the archive reader refuses stops this source too, so both sources hold the same records
     try { X.checkShape(r); } catch (e) { throw guard(`${firstLine(e?.message).replace(/; no archive written$/, '')}, which /dev-export refuses too`); }
-  }
-  return recs;
+    const line = JSON.parse(JSON.stringify(r)); // as its metrics.jsonl line reads back: JSON drops a missing value, such as a compaction's `post`
+    if (!recordShaped(line)) throw guard(`session ${r.sessionId}: its record does not have archive.md's record shape, which an archive of it fails too`);
+    return line;
+  });
 }
 
 // D8: read only manifest.json and metrics.jsonl, in memory, through the central directory; nothing is extracted.
@@ -184,6 +187,7 @@ export function readArchive(file, limits = LIMITS) {
       entries.set(name, { method, csize: cd.readUInt32LE(p + 20), usize: cd.readUInt32LE(p + 24), at: cd.readUInt32LE(p + 42) });
       p += 46 + n + cd.readUInt16LE(p + 30) + cd.readUInt16LE(p + 32);
     }
+    const starts = [...[...entries.values()].map((x) => x.at), cdAt].sort((a, b) => a - b); // where each entry's bytes must end
     const inflate = (name, cap) => {
       const en = entries.get(name);
       if (!en) throw guard(`the archive has no ${name}`);
@@ -194,7 +198,9 @@ export function readArchive(file, limits = LIMITS) {
       if (h.length < 30 || h.readUInt32LE(0) !== 0x04034b50) throw notZip();
       const n = h.readUInt16LE(26);
       if (h.readUInt16LE(8) !== en.method || read(en.at + 30, n).toString('utf8') !== name) throw guard(`entry ${one(name)}: its local header differs from the central directory`);
-      const data = read(en.at + 30 + n + h.readUInt16LE(28), en.csize);
+      const from = en.at + 30 + n + h.readUInt16LE(28), end = starts.find((s) => s > en.at);
+      if (end === undefined || from + en.csize > end) throw guard(`entry ${one(name)}: its data runs into the next entry or the central directory`);
+      const data = read(from, en.csize);
       if (data.length < en.csize) throw notZip();
       if (en.method === 0) { if (data.length > cap) throw tooBig(); return data; }
       try { return inflateRawSync(data, { maxOutputLength: cap }); } catch (err) { // the cap holds while inflating, whatever the header says
@@ -218,7 +224,7 @@ export function readArchive(file, limits = LIMITS) {
       const bad = () => guard(`metrics.jsonl line ${i + 1} does not have archive.md's record shape`);
       let r;
       try { r = JSON.parse(l); } catch { throw bad(); }
-      if (!obj(r) || Object.keys(r).join() !== FIELDS || !Object.entries(SHAPES).every(([k, ok]) => ok(r[k]))) throw bad();
+      if (!recordShaped(r)) throw bad();
       try { X.checkShape(r); } catch { throw bad(); }
       return r;
     });
