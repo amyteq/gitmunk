@@ -1,0 +1,31 @@
+{
+  "note": "Anonymised baselines from two earlier audits (issue #91, owner decision OD-2 A): methods and values only, no project, repository, session or person is named. Values are as the audits stated them; method.md maps each to its dev-eval measure and lists the caveats.",
+  "sources": {
+    "S1": {
+      "name": "coordinator audit",
+      "from": "2026-11-07T07:40Z",
+      "to": "2026-11-13T04:00Z",
+      "description": "One private project's roadmap, run by a coordinator that preceded dev-batch: 230 Claude sessions on two accounts, 27 issues and 36 merged PRs. Tokens are deduplicated by message id, with subagents counted in their parent session."
+    },
+    "S2": {
+      "name": "token audit",
+      "from": "2026-11-23T07:00Z",
+      "to": "2026-11-25T08:30Z",
+      "description": "One account across several projects. Usage was attributed to a skill from its load to the next user input or skill load."
+    }
+  },
+  "baselines": [
+    { "id": "BL-1", "source": "S1", "measure": "Implement sessions with goal.met > 0, rate", "unit": "share of implement sessions", "values": { "rate": 0.452, "count": 19, "n": 42 } },
+    { "id": "BL-2", "source": "S1", "measure": "Unmet /goal checks per implement session, mean", "unit": "checks per session", "values": { "mean": 8.0, "sum": 336, "n": 42 } },
+    { "id": "BL-3", "source": "S1", "measure": "Compactions per implement session, mean", "unit": "compactions per session", "values": { "mean": 1.21, "sum": 51, "n": 42 } },
+    { "id": "BL-4", "source": "S1", "measure": "Goal-met rate of implement sessions with and without a compaction", "unit": "share of implement sessions", "values": { "withCompaction": { "rate": 0.536, "count": 15, "n": 28 }, "withoutCompaction": { "rate": 0.333, "count": 4, "n": 12 } } },
+    { "id": "BL-5", "source": "S1", "measure": "totalTokens per session, mean / median (n)", "unit": "million tokens", "values": { "implement": { "mean": 37.8, "median": 36.0, "n": 42 }, "review": { "mean": 39.2, "median": 35.5, "n": 39 }, "refine": { "mean": 14.3, "median": 11.4, "n": 39 }, "merge": { "mean": 10.0, "median": 9.5, "n": 34 }, "coordinator": { "mean": 232.3, "median": 206.7, "n": 4 } } },
+    { "id": "BL-6", "source": "S1", "measure": "costUsd per session, mean / median (n)", "unit": "USD", "values": { "implement": { "mean": 17.0, "median": 15.6, "n": 42 }, "review": { "mean": 15.8, "median": 14.0, "n": 39 }, "refine": { "mean": 8.9, "median": 6.8, "n": 39 }, "merge": { "mean": 3.9, "median": 3.8, "n": 34 }, "coordinator": { "mean": 50.6, "median": 47.7, "n": 3 } } },
+    { "id": "BL-7", "source": "S1", "measure": "Per merged PR, all sessions: totalTokens; costUsd", "unit": "million tokens; USD", "values": { "totalTokensMillions": 152.7, "costUsd": 63.0, "n": 36 } },
+    { "id": "BL-8", "source": "S1", "measure": "Refine launch to first merge, and to last merge, mean / median", "unit": "hours", "values": { "firstMerge": { "mean": 13.3, "median": 6.2 }, "lastMerge": { "mean": 17.3, "median": 10.8 }, "n": 27 } },
+    { "id": "BL-9", "source": "S1", "measure": "Per merged PR: review rounds, mean; share with exactly one round; writer phases, mean", "unit": "rounds; share of merged PRs; writer phases", "values": { "reviewRoundsMean": 2.3, "oneRoundShare": 0.194, "oneRoundCount": 7, "writerPhasesMean": 1.33, "writerPhasesSum": 48, "n": 36 } },
+    { "id": "BL-10", "source": "S1", "measure": "PR open to merged, mean / median", "unit": "hours", "values": { "mean": 3.7, "median": 1.9, "n": 36 } },
+    { "id": "BL-11", "source": "S2", "measure": "primaryTokens per target, mean / median (n); cacheRead per target, mean", "unit": "tokens", "values": { "review": { "target": "PR", "mean": 563987, "median": 478085, "n": 28, "cacheReadMean": 30044738 }, "refine": { "target": "issue", "mean": 206904, "median": 181050, "n": 20, "cacheReadMean": 5697866 }, "merge": { "target": "PR", "mean": 139018, "median": 134103, "n": 23, "cacheReadMean": 6088230 } } },
+    { "id": "BL-12", "source": "S2", "measure": "Review primaryTokens per published review round", "unit": "tokens per round", "values": { "value": 181513, "rounds": 87, "prs": 28 } }
+  ]
+}
