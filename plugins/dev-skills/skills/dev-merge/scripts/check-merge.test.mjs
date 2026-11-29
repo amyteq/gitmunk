@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -7,7 +7,10 @@ import {
   applyEdits, cleanupOutcome, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, discussionRunner, gate, lintSquashBody, parseArgs, planCleanup,
   renderCi, renderCloseout, renderReport, resolvePr, runGuardedEdit, t, verifyMerge, warningText,
 } from './check-merge.mjs';
-import { apply, commandFor, deniedResults, execute, ignoredOf, mergeResults, parseWorktrees } from './apply-cleanup.mjs';
+import {
+  PROTECTED, REBUILDABLE, SCRATCH, apply, commandFor, deniedResults, dirtyOf, execute, ignoredEntries, ignoredOf, listsFrom, matches, mergeResults, parseWorktrees,
+} from './apply-cleanup.mjs';
+import { IGNORED_FIXTURES, clear, git, populate, tempRepo } from './ignored-fixtures.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -979,4 +982,230 @@ test('AC-3 the gate exits 0 on every verdict the procedure continues on and 1 on
   const stopped = cli('gate', { pr: pr({ isDraft: true }), main: B, headTree: T1 });
   assert.deepEqual([stopped.json.verdict, stopped.json.reason, stopped.status], ['stop', 'draft', 1]);
   assert.equal(cli('nonsense', {}).status, 2, 'a check that did not run exits 2');
+});
+
+// ---------- #87: rebuildable output, repository patterns and scratch moves ----------
+
+const MOVED = '/tmp/s/cleanup/moved';
+const REVIEW = '/tmp/claude-1000/pr134/review-r1';
+const quiet = () => {};
+/** The own-mode plan once the review worktree's ignored entries were classified as `found`. */
+const planFor = (found) => planCleanup(inventory({ mode: 'own', moveRoot: MOVED,
+  worktrees: inventory().worktrees.map((wt) => (wt.path === REVIEW ? { ...wt, hasIgnored: found && found.keep, scratchEntries: found?.scratch ?? [] } : wt)) }));
+
+test('#87 AC-1a-e AC-6a AC-6b AC-6e-g every fixture is classified and planned as removable, kept or moved-then-removed', () => {
+  const { root, repo, head } = tempRepo('dev-merge-87-');
+  try {
+    for (const fixture of IGNORED_FIXTURES) {
+      populate(repo, repo, fixture);
+      const found = ignoredEntries(repo, undefined, listsFrom(fixture.env ?? {}, quiet));
+      git(repo, 'reset', '-q', '--hard', head); // drops a fixture's committed links
+      clear(repo);
+      const plan = planFor(found);
+      if (fixture.expect === 'kept') {
+        assert.equal(found.keep, true, fixture.name);
+        assert.equal(reasons(plan)[REVIEW], 'ignored-files', fixture.name);
+        continue;
+      }
+      assert.deepEqual(found, { keep: false, scratch: fixture.scratch ?? [] }, fixture.name);
+      assert.ok(targets(plan, 'worktree').includes(REVIEW), fixture.name);
+      const moves = (fixture.scratch ?? []).map((entry) => entry.replace(/\/$/, ''));
+      assert.deepEqual(plan.remove.filter((item) => item.kind === 'move').map((item) => [item.target, item.destination, item.worktree]),
+        moves.map((path) => [`${REVIEW}/${path}`, `${MOVED}/review-r1/${path}`, REVIEW]), fixture.name);
+    }
+    assert.equal(ignoredEntries(repo, () => ({ status: 128, stdout: '' })), null, 'AC-1e git status failed');
+    populate(repo, repo, { exclude: ['dist/'], files: ['dist/x.js'] });
+    const noIndex = (cmd, args) => (args.includes('ls-files') ? { status: 128, stdout: '' } : spawnSync(cmd, args, { encoding: 'utf8' }));
+    assert.equal(ignoredEntries(repo, noIndex, listsFrom({}, quiet)), null, 'D2 an unreadable index leaves committed links unknown');
+    clear(repo);
+    assert.equal(reasons(planFor(null))[REVIEW], 'state-unknown', 'AC-1e');
+    // Without the plan directory a move has nowhere to go, so the worktree stays as before.
+    assert.equal(reasons(planCleanup(inventory({ mode: 'own', worktrees: inventory().worktrees.map((wt) => (wt.path === REVIEW ? { ...wt, scratchEntries: ['.local/'] } : wt)) })))[REVIEW], 'ignored-files');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#87 AC-1f AC-6h SKILL.md step 5 names every built-in entry, both variables and the protected names', () => {
+  const skill = readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8');
+  const [from, to] = [skill.indexOf('5. **Merge, verify, clean up.**'), skill.indexOf('6. **Closeout comment')];
+  assert.ok(from > 0 && to > from);
+  for (const entry of [...REBUILDABLE, ...SCRATCH, ...PROTECTED, 'DEV_MERGE_REBUILDABLE', 'DEV_MERGE_SCRATCH']) assert.ok(skill.slice(from, to).includes(`\`${entry}\``), entry);
+});
+
+test('#87 AC-6c entries are comma-separated and trimmed, match whole segments at any depth; `/` names a directory, `*` stays in one segment', () => {
+  const lists = listsFrom({ DEV_MERGE_REBUILDABLE: ' out/ ,gen/out/,  cache-*,*.log ' }, quiet);
+  const [out, genOut, cache, log] = lists.rebuildable;
+  assert.deepEqual(lists.rebuildable.map((p) => p.text), ['out/', 'gen/out/', 'cache-*', '*.log']);
+  const cases = [
+    [out, 'out/', true], [out, 'pkg/out/', true], [out, 'out/x.js', true], [out, 'out', false], [out, 'output/', false], [out, 'my.out/', false],
+    [genOut, 'a/gen/out/', true], [genOut, 'gen/out/x', true], [genOut, 'gen/x/out/', false], [genOut, 'out/', false],
+    [cache, 'cache-v1/', true], [cache, 'x/cache-', true], [cache, 'mycache-1', false],
+    [log, 'logs/run.log', true], [log, 'run.log.gz', false],
+  ];
+  for (const [p, entry, expected] of cases) assert.equal(matches(p, entry), expected, `${p.text} ~ ${entry}`);
+});
+
+test('#87 AC-6d a refused entry is skipped with one warning naming the variable and the entry; the others still apply', () => {
+  const warnings = [];
+  const refused = ['', '/x', 'a/../b', '**/x', '!x', 'a\\b', '*', '*/', 'a/*/'];
+  const lists = listsFrom({ DEV_MERGE_SCRATCH: ['notes/', ...refused, '*.tmp'].join(',') }, (line) => warnings.push(line));
+  assert.deepEqual(lists.scratch.map((p) => p.text), ['notes/', '*.tmp']);
+  assert.equal(warnings.length, refused.length);
+  refused.forEach((entry, i) => assert.ok(warnings[i].includes('DEV_MERGE_SCRATCH') && warnings[i].includes(JSON.stringify(entry)), warnings[i]));
+  assert.deepEqual(listsFrom({ DEV_MERGE_REBUILDABLE: '  ' }, (line) => warnings.push(line)), { rebuildable: [], scratch: [] });
+  assert.equal(warnings.length, refused.length, 'AC-6g an unset or empty variable warns nothing');
+});
+
+const APPLY = fileURLToPath(new URL('./apply-cleanup.mjs', import.meta.url));
+/** A merged review worktree of PR 134 under a temporary scratch root, classified from its real files, with its plan. */
+function scratchRun({ files = ['.local/notes.md', 'dist/x.js'], exclude = ['.local/', 'dist/'], session = false } = {}) {
+  const { root, repo, head } = tempRepo('dev-merge-87-move-');
+  const wt = join(root, 'pr134', 'review-r1');
+  git(repo, 'worktree', 'add', '-q', '--detach', wt, head);
+  populate(repo, wt, { exclude, files });
+  const found = ignoredEntries(wt, undefined, listsFrom({}, quiet));
+  const inv = { mode: 'own', repo: REPO, commonDir: join(repo, '.git'), defaultBranch: 'main', mainCheckout: repo, sessionWorktree: session ? wt : null,
+    scratchRoot: root, processCheck: 'ok', remoteHead: null, prsByName: {}, prsByHead: {}, branches: [], scratch: [], moveRoot: join(root, 's', 'cleanup', 'moved'),
+    pr: { number: 134, state: 'MERGED', headRefName: 'claude/x', headRefOid: head, sameRepo: true },
+    worktrees: [{ path: repo, branch: 'main', head, dirty: false },
+      { path: wt, branch: null, head, dirty: dirtyOf(wt), hasIgnored: found.keep, scratchEntries: found.scratch, containedInPr: true }] };
+  // Every Git command runs in the temporary repository, never in this checkout.
+  const sh = (cmd, args) => spawnSync(cmd, args, { cwd: repo, encoding: 'utf8' });
+  return { root, repo, wt, inv, sh, plan: planCleanup(inv), source: join(wt, '.local'), destination: join(inv.moveRoot, 'review-r1', '.local') };
+}
+const byKind = (results, kind) => results.find((item) => item.kind === kind);
+
+test('#87 AC-7a .local/ is renamed into the plan directory before the worktree is removed without --force', () => {
+  const run = scratchRun();
+  try {
+    assert.deepEqual(run.plan.remove.map((item) => item.kind), ['move', 'worktree']);
+    const results = apply(run.plan, run.plan, run.inv, (item, inv) => execute(item, inv, run.sh));
+    assert.deepEqual(results.slice(0, 2).map((item) => [item.kind, item.exit]), [['move', 0], ['worktree', 0]], 'results list the move before the removal');
+    assert.deepEqual([results[0].target, results[0].destination], [run.source, run.destination]);
+    assert.equal(results[1].command, `git worktree remove ${run.wt}`);
+    assert.deepEqual(readdirSync(run.destination), ['notes.md']);
+    assert.equal(readFileSync(join(run.destination, 'notes.md'), 'utf8'), '.local/notes.md\n');
+    assert.equal(existsSync(run.wt), false, 'dist/ went with the worktree');
+    assert.ok(!git(run.repo, 'worktree', 'list', '--porcelain').includes(run.wt));
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
+});
+
+test('#87 AC-7b AC-7c an existing destination or a failed rename moves and deletes nothing and keeps the worktree', () => {
+  const run = scratchRun();
+  try {
+    mkdirSync(run.destination, { recursive: true });
+    const taken = apply(run.plan, run.plan, run.inv, (item, inv) => execute(item, inv, run.sh));
+    assert.deepEqual([byKind(taken, 'move').exit, byKind(taken, 'move').reason], [null, 'scratch-destination-exists']);
+    assert.deepEqual([byKind(taken, 'worktree').exit, byKind(taken, 'worktree').reason], [null, 'scratch-destination-exists']);
+    assert.deepEqual(readdirSync(run.destination), [], 'an empty destination is not replaced');
+    rmSync(join(run.inv.moveRoot), { recursive: true });
+    const exdev = () => { throw Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' }); };
+    const failed = apply(run.plan, run.plan, run.inv, (item, inv) => execute(item, inv, run.sh, exdev));
+    assert.deepEqual([byKind(failed, 'move').exit, byKind(failed, 'move').reason, byKind(failed, 'move').command],
+      ['EXDEV', 'scratch-move-failed', `mv ${run.source} ${run.destination}`]);
+    assert.deepEqual([byKind(failed, 'worktree').exit, byKind(failed, 'worktree').reason], [null, 'scratch-move-failed']);
+    assert.ok(renderCloseout(closeoutInput({ cleanup: failed })).includes(`\`\`\`bash\nmv ${run.source} ${run.destination}\n\`\`\``), 'the owner gets the mv');
+    assert.equal(readFileSync(join(run.source, 'notes.md'), 'utf8'), '.local/notes.md\n');
+    assert.ok(existsSync(join(run.wt, 'dist/x.js')) && git(run.repo, 'worktree', 'list', '--porcelain').includes(run.wt));
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
+});
+
+test('#87 AC-7d after a successful move a failed removal keeps the scratch at its destination, and the closeout names both', () => {
+  const run = scratchRun();
+  try {
+    const refuse = (cmd, args) => (args[0] === 'worktree' ? { status: 1, stdout: '', stderr: 'refused by the sandbox' } : run.sh(cmd, args));
+    const results = apply(run.plan, run.plan, run.inv, (item, inv) => execute(item, inv, refuse));
+    assert.deepEqual([byKind(results, 'move').exit, byKind(results, 'worktree').exit], [0, 1]);
+    assert.deepEqual(readdirSync(run.destination), ['notes.md']);
+    const text = renderCloseout(closeoutInput({ cleanup: results }));
+    assert.ok(text.includes(`| 🧹 scratch move | \`${run.source}\` to \`${run.destination}\` | ✅ done |`));
+    assert.ok(text.includes(`| 🧹 worktree | \`${run.wt}\` | ⛔ failed (exit 1) |`) && text.includes(`git worktree remove ${run.wt}`));
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
+});
+
+test('#87 AC-7e a dry-run plans the move and moves, removes and creates nothing', () => {
+  const run = scratchRun();
+  try {
+    assert.equal(byKind(run.plan.remove, 'move').destination, run.destination);
+    const file = join(run.root, 's', 'dry', 'plan.json');
+    mkdirSync(join(run.root, 's', 'dry'), { recursive: true });
+    writeFileSync(file, JSON.stringify({ pr: 134, mode: 'own', dryRun: true, ...run.plan }));
+    const result = spawnSync(process.execPath, [APPLY, 'apply', '--plan', file], { cwd: run.repo, encoding: 'utf8' });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /a dry-run plan is never applied/);
+    assert.equal(existsSync(run.inv.moveRoot), false);
+    assert.ok(existsSync(join(run.source, 'notes.md')) && existsSync(join(run.wt, 'dist/x.js')));
+    const draft = renderCloseout(closeoutInput({ dryRun: true, cleanup: run.plan.remove.map((item) => ({ ...item, exit: null, reason: 'dry-run-planned' })) }));
+    assert.ok(draft.includes(`\`${run.source}\` to \`${run.destination}\` | ⏭️ skipped: dry-run: planned removal |`));
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
+});
+
+test('#87 AC-7f the session worktree\'s scratch moves in apply, before the ExitWorktree step; .env still keeps it', () => {
+  const run = scratchRun({ session: true });
+  const env = scratchRun({ session: true, files: ['.env'], exclude: ['.env'] });
+  try {
+    assert.deepEqual(run.plan.remove.map((item) => item.kind), ['move', 'exit-worktree']);
+    const results = apply(run.plan, run.plan, run.inv, (item, inv) => execute(item, inv, run.sh));
+    assert.deepEqual(results.slice(0, 2).map((item) => [item.kind, item.exit, item.reason]), [['move', 0, undefined], ['exit-worktree', null, 'exit-worktree']]);
+    assert.deepEqual(readdirSync(run.destination), ['notes.md']);
+    assert.equal(reasons(env.plan)[env.wt], 'ignored-files');
+    assert.deepEqual(env.plan.remove, []);
+  } finally { for (const each of [run, env]) rmSync(each.root, { recursive: true, force: true }); }
+});
+
+test('#87 AC-7g the closeout lists each move with its source and destination in English and Chinese', () => {
+  const move = { kind: 'move', target: '/w/pr134/review-r1/.local', destination: '/s/cleanup/moved/review-r1/.local', worktree: '/w/pr134/review-r1' };
+  const cleanup = [{ ...move, exit: 0, command: 'mv …' }, { ...move, target: '/w/pr134/check/.local', exit: null, reason: 'scratch-destination-exists' }];
+  const en = renderCloseout(closeoutInput({ cleanup }));
+  assert.ok(en.includes('| 🧹 scratch move | `/w/pr134/review-r1/.local` to `/s/cleanup/moved/review-r1/.local` | ✅ done |'));
+  assert.ok(en.includes('⏭️ skipped: the move destination already exists'));
+  const zh = renderCloseout(closeoutInput({ lang: 'zh', cleanup }));
+  assert.ok(zh.includes(`| 🧹 ${ZH['kind.move']} | \`/w/pr134/review-r1/.local\` 移至 \`/s/cleanup/moved/review-r1/.local\` | ${ZH['outcome.done']} |`));
+  assert.ok(zh.includes(ZH['reason.scratch-destination-exists']) && ZH['reason.scratch-move-failed'] && LOCALES.en['reason.scratch-move-failed']);
+});
+
+test('#87 AC-7h a move only one plan lists is not run, and neither is its worktree\'s removal', () => {
+  const run = scratchRun();
+  try {
+    const ran = [];
+    const exec = (item) => { ran.push(`${item.kind} ${item.target}`); return { kind: item.kind, target: item.target, exit: 0 }; };
+    const noMove = { ...run.plan, remove: run.plan.remove.filter((item) => item.kind !== 'move') };
+    const freshOnly = apply(noMove, run.plan, run.inv, exec);
+    assert.equal(byKind(freshOnly, 'move').reason, 'not-in-saved-plan');
+    assert.deepEqual([byKind(freshOnly, 'worktree').exit, byKind(freshOnly, 'worktree').reason], [null, 'not-in-saved-plan']);
+    const savedOnly = apply(run.plan, noMove, run.inv, exec);
+    assert.equal(savedOnly.find((item) => item.kind === 'move' && item.reason === 'replanned-away').target, run.source);
+    const noWorktree = { ...run.plan, remove: run.plan.remove.filter((item) => item.kind !== 'worktree') };
+    assert.equal(byKind(apply(noWorktree, run.plan, run.inv, exec), 'move').reason, 'not-in-saved-plan', 'a move runs only for a worktree both plans remove');
+    assert.ok(!ran.some((line) => line.startsWith('move ')));
+    assert.ok(existsSync(join(run.source, 'notes.md')));
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
+});
+
+test('#87 D3 scratch below a rebuildable directory is moved out before the worktree and the directory go', () => {
+  const run = scratchRun({ files: ['dist/x.js', 'dist/.local/notes.md'], exclude: ['dist/'] });
+  try {
+    const [source, destination] = [join(run.wt, 'dist', '.local'), join(run.inv.moveRoot, 'review-r1', 'dist', '.local')];
+    assert.deepEqual(run.plan.remove.map((item) => [item.kind, item.target, item.destination]), [['move', source, destination], ['worktree', run.wt, undefined]]);
+    const results = apply(run.plan, run.plan, run.inv, (item, inv) => execute(item, inv, run.sh));
+    assert.deepEqual(results.slice(0, 2).map((item) => [item.kind, item.exit]), [['move', 0], ['worktree', 0]]);
+    assert.equal(readFileSync(join(destination, 'notes.md'), 'utf8'), 'dist/.local/notes.md\n');
+    assert.equal(existsSync(run.wt), false);
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
+});
+
+test('#87 a move that did not run keeps its destination in the results and in both closeout languages', () => {
+  const run = scratchRun();
+  try {
+    const exec = (item) => ({ kind: item.kind, target: item.target, exit: 0 });
+    const noWorktree = { ...run.plan, remove: run.plan.remove.filter((item) => item.kind !== 'worktree') };
+    const noMove = { ...run.plan, remove: run.plan.remove.filter((item) => item.kind !== 'move') };
+    const unrun = [...deniedResults(run.plan, '/tmp/s/cleanup/plan.json'), ...apply(noWorktree, run.plan, run.inv, exec), ...apply(run.plan, noMove, run.inv, exec)]
+      .filter((item) => item.kind === 'move');
+    assert.deepEqual(unrun.map((item) => [item.exit, item.reason, item.destination]),
+      [['denied', undefined, run.destination], [null, 'not-in-saved-plan', run.destination], [null, 'replanned-away', run.destination]]);
+    for (const lang of ['en', 'zh']) {
+      const text = renderCloseout(closeoutInput({ lang, cleanup: unrun }));
+      assert.ok(!text.includes('{destination}') && text.includes(run.destination), lang);
+    }
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
 });

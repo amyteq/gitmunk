@@ -6,13 +6,87 @@
 //   node "${CLAUDE_SKILL_DIR}/scripts/apply-cleanup.mjs" plan  --pr N --mode stale|own|none --out DIR
 //   node "${CLAUDE_SKILL_DIR}/scripts/apply-cleanup.mjs" apply --plan DIR/plan.json
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { planCleanup } from './check-merge.mjs';
 
-// Rebuildable caches from .gitignore; any other ignored file (temp/, outputs/, private/, .env …) keeps its worktree.
-const CACHE = /(^|\/)(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|node_modules|\.venv|venv)(\/|$)|\.py[cod]$|(^|\/)\.DS_Store$/;
+// Ignored output that is deleted with its worktree, and scratch that is moved out first. SKILL.md step 5 names every entry.
+// Any other ignored file (temp/, outputs/, private/, .env …) keeps its worktree.
+export const REBUILDABLE = ['__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', 'node_modules', '.venv', 'venv', '*.pyc', '*.pyo', '*.pyd',
+  '.DS_Store', 'dist/', 'build/', '.next/', '.astro/', '.turbo/', '.cache/', 'coverage/', 'test-results/', 'playwright-report/', '*.tsbuildinfo',
+  '.claude/.cc-writes/'];
+export const SCRATCH = ['.local/'];
+// Never rebuildable or scratch, whatever DEV_MERGE_REBUILDABLE and DEV_MERGE_SCRATCH name, at any depth and in any letter case.
+export const PROTECTED = ['.env', '.env.*', '.claude/settings.local.json'];
+
+const segment = (glob, flags) => new RegExp(`^${glob.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, flags);
+const pattern = (text, flags = '') => ({ text, dir: text.endsWith('/'), segments: text.replace(/\/$/, '').split('/').map((part) => segment(part, flags)) });
+
+/** Whether a pattern names a Git status entry or a directory above it; a directory entry ends in `/`. */
+export function matches(p, entry) {
+  const parts = entry.replace(/\/$/, '').split('/');
+  for (let at = 0; at + p.segments.length <= parts.length; at += 1) {
+    const end = at + p.segments.length;
+    if (p.segments.every((re, j) => re.test(parts[at + j])) && (!p.dir || end < parts.length || entry.endsWith('/'))) return true;
+  }
+  return false;
+}
+
+/** The repository's patterns from DEV_MERGE_REBUILDABLE and DEV_MERGE_SCRATCH; a refused entry is skipped with one warning. */
+export function listsFrom(env = process.env, warn = (line) => console.error(line)) {
+  const read = (name) => {
+    if (!(env[name] ?? '').trim()) return [];
+    return env[name].split(',').map((entry) => entry.trim()).filter((entry) => {
+      const why = !entry ? 'empty'
+        : entry.startsWith('/') ? 'absolute'
+        : /\.\.|\*\*|!|\\/.test(entry) ? 'contains .., **, ! or \\'
+        : entry.replace(/\/$/, '').split('/').some((part) => part === '' || part === '*') ? 'a segment is empty or only *'
+        : '';
+      if (why) warn(`dev-merge: ${name} entry ${JSON.stringify(entry)} skipped (${why})`);
+      return !why;
+    }).map((entry) => pattern(entry));
+  };
+  return { rebuildable: read('DEV_MERGE_REBUILDABLE'), scratch: read('DEV_MERGE_SCRATCH') };
+}
+
+const BUILT_IN = {
+  rebuildable: REBUILDABLE.map((text) => pattern(text)),
+  scratch: SCRATCH.map((text) => pattern(text)),
+  // A case-insensitive filesystem opens `.ENV` as `.env`.
+  protected: PROTECTED.map((text) => pattern(text, 'i')),
+  // A link with such a name may lead to a protected file: `out/.claude -> config` makes out/config/settings.local.json one.
+  protectedParents: PROTECTED.filter((text) => text.includes('/')).map((text) => pattern(text.slice(0, text.lastIndexOf('/') + 1), 'i')),
+};
+let fromEnv;
+const repositoryLists = () => (fromEnv ??= listsFrom());
+const named = (patterns, entry) => patterns.some((p) => matches(p, entry));
+const guarded = (path, link) => named(BUILT_IN.protected, path) || (link && named(BUILT_IN.protectedParents, `${path}/`));
+// A scratch entry is moved even when a rebuildable list names it too, so a doubly named path is never deleted.
+const isScratch = (entry, lists) => named(BUILT_IN.scratch, entry) || named(lists.scratch, entry);
+const kindOf = (entry, lists) => (isScratch(entry, lists) ? 'scratch'
+  : named(BUILT_IN.rebuildable, entry) || named(lists.rebuildable, entry) ? 'rebuildable' : 'other');
+
+/**
+ * Searches a directory entry at any depth without following links: null when unreadable, `keep` when it holds a protected
+ * name, else the scratch below it that moves out before the directory goes (none inside a directory that moves whole).
+ */
+function scan(root, dir, lists, moving) {
+  let items;
+  try { items = readdirSync(join(root, dir), { withFileTypes: true }); } catch { return null; }
+  const scratch = [];
+  for (const item of items) {
+    const child = `${dir}${item.name}${item.isDirectory() ? '/' : ''}`;
+    if (guarded(child, item.isSymbolicLink())) return { keep: true, scratch };
+    const moves = !moving && isScratch(child, lists);
+    if (moves) scratch.push(child);
+    if (!item.isDirectory()) continue;
+    const found = scan(root, child, lists, moving || moves);
+    if (found === null || found.keep) return found;
+    scratch.push(...found.scratch);
+  }
+  return { keep: false, scratch };
+}
 
 const run = (cmd, args, options = {}) => spawnSync(cmd, args, { encoding: 'utf8', ...options });
 function read(cmd, args) {
@@ -44,15 +118,42 @@ export function dirtyOf(path, git = run) {
   return false;
 }
 
-/** Ignored files other than caches and placeholders: removing the worktree would delete them with it. */
-export function ignoredOf(path, git = run) {
+/**
+ * A worktree's ignored entries: null when unknown, else `keep` (an entry that is neither rebuildable nor scratch, or a
+ * protected name, also anywhere inside a rebuildable or scratch directory, or any ignored entry beside a committed link
+ * named like a protected path) and the `scratch` paths to move out before removing it, scratch below a rebuildable directory included.
+ */
+export function ignoredEntries(path, git = run, lists = repositoryLists()) {
   const result = git('git', ['-C', path, 'status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=all']);
   if (result.status !== 0) return null;
-  for (const entry of result.stdout.split('\0').filter((line) => line.startsWith('!! '))) {
-    if (CACHE.test(entry.slice(3))) continue;
-    try { if (!placeholder(path, entry)) return true; } catch { return null; }
+  const scratch = [];
+  let removing = false;
+  for (const line of result.stdout.split('\0').filter((item) => item.startsWith('!! '))) {
+    const entry = line.slice(3);
+    let stat;
+    try { stat = lstatSync(join(path, entry)); } catch { return null; }
+    if (stat.isCharacterDevice()) continue; // a sandbox placeholder
+    removing = true;
+    const kind = kindOf(entry, lists);
+    if (kind === 'other' || guarded(entry, stat.isSymbolicLink())) return { keep: true, scratch };
+    const inside = entry.endsWith('/') ? scan(path, entry, lists, kind === 'scratch') : { keep: false, scratch: [] };
+    if (inside === null) return null;
+    if (inside.keep) return { keep: true, scratch };
+    if (kind === 'scratch') scratch.push(entry);
+    scratch.push(...inside.scratch);
   }
-  return false;
+  if (!removing) return { keep: false, scratch };
+  // Links are not followed, and Git lists a committed `.claude -> dist/config` only in the index, not beside `!! dist/`;
+  // the listing of an index of some 10,000 files outgrows the default 1 MiB output buffer.
+  const index = git('git', ['-C', path, 'ls-files', '-s', '-z'], { maxBuffer: Infinity });
+  if (index.status !== 0) return null;
+  return { keep: index.stdout.split('\0').some((line) => line.startsWith('120000 ') && guarded(line.slice(line.indexOf('\t') + 1), true)), scratch };
+}
+
+/** Ignored files that removing the worktree as it is would delete: anything but rebuildable output and placeholders. */
+export function ignoredOf(path, git = run, lists = repositoryLists()) {
+  const found = ignoredEntries(path, git, lists);
+  return found && (found.keep || found.scratch.length > 0);
 }
 
 const isAncestor = (sha, main) => Boolean(sha) && run('git', ['merge-base', '--is-ancestor', sha, main]).status === 0;
@@ -96,6 +197,7 @@ export function collect({ pr, mode }) {
   const branches = read('git', ['for-each-ref', 'refs/heads', '--format=%(refname:short) %(objectname)']).split('\n').filter(Boolean)
     .map((line) => { const [name, head] = line.split(' '); return { name, head, ancestorOfMain: isAncestor(head, main), containedInPr: isAncestor(head, info.headRefOid) }; });
   const remote = run('gh', ['api', `repos/${repo}/branches/${encodeURIComponent(info.headRefName)}`, '--jq', '.commit.sha']);
+  const ignored = Object.fromEntries(worktrees.map((wt) => [wt.path, existsSync(wt.path) ? ignoredEntries(wt.path) : null]));
   return {
     repo, commonDir, mode, main, mainMissing: run('git', ['cat-file', '-e', `${main}^{commit}`]).status !== 0, defaultBranch, mainCheckout, sessionWorktree, scratchRoot, processCheck: check,
     pr: { number: info.number, state: info.state, headRefName: info.headRefName, headRefOid: info.headRefOid, sameRepo: !info.isCrossRepository },
@@ -103,7 +205,8 @@ export function collect({ pr, mode }) {
     worktrees: worktrees.map((wt) => ({
       ...wt,
       dirty: existsSync(wt.path) ? dirtyOf(wt.path) : null,
-      hasIgnored: existsSync(wt.path) ? ignoredOf(wt.path) : null,
+      hasIgnored: ignored[wt.path] && ignored[wt.path].keep,
+      scratchEntries: ignored[wt.path]?.scratch ?? [],
       busy: cwds.some((cwd) => cwd === wt.path || cwd.startsWith(`${wt.path}/`)),
       ancestorOfMain: isAncestor(wt.head, main),
       containedInPr: isAncestor(wt.head, info.headRefOid), // needs pull/<n>/head fetched; false when absent
@@ -112,9 +215,10 @@ export function collect({ pr, mode }) {
   };
 }
 
-/** The exact command each removal runs; scratch runs in-process. */
+/** The exact command each removal runs; scratch and move run in-process. */
 export function commandFor(item, inv) {
   switch (item.kind) {
+    case 'move': return ['mv', item.target, item.destination];
     case 'worktree': return ['git', 'worktree', 'remove', item.target];
     case 'local-branch': return ['git', 'branch', '-D', item.target];
     // The lease makes the push refuse when the branch moved past the inventoried head.
@@ -130,9 +234,21 @@ export function ownerCommand(item, inv) {
   return argv ? commandText(argv) : null;
 }
 
-export function execute(item, inv, sh = run) {
+// Anything but a definite ENOENT, a dangling link included, counts as taken.
+const taken = (path) => { try { lstatSync(path); return true; } catch (error) { return error.code !== 'ENOENT'; } };
+
+export function execute(item, inv, sh = run, rename = renameSync) {
   const argv = commandFor(item, inv);
   const record = { kind: item.kind, target: item.target, command: ownerCommand(item, inv) };
+  if (item.kind === 'move') {
+    const moved = { ...record, destination: item.destination, worktree: item.worktree };
+    // rename(2) would replace an empty directory or a file at the destination, so an existing one keeps the scratch where it is.
+    if (taken(item.destination)) return { ...moved, exit: null, reason: 'scratch-destination-exists' };
+    // One rename and no copy fallback: when it fails, as across filesystems (EXDEV), nothing has been deleted.
+    try { mkdirSync(dirname(item.destination), { recursive: true }); rename(item.target, item.destination); }
+    catch (error) { return { ...moved, exit: error.code ?? 'error', reason: 'scratch-move-failed', detail: error.message }; }
+    return { ...moved, exit: 0 };
+  }
   try {
     if (item.kind === 'scratch') {
       // Never recursive: a file created after the inventory keeps the directory instead of being deleted with it.
@@ -154,10 +270,12 @@ export function execute(item, inv, sh = run) {
 /** The results to record when the whole `apply` is refused: the owner reruns it, so the re-validation stays in the helper. */
 export function deniedResults(plan, planPath) {
   const rerun = commandText(['node', fileURLToPath(import.meta.url), 'apply', '--plan', planPath]);
-  return [...plan.remove.map((item) => ({ kind: item.kind, target: item.target, exit: 'denied' })), { kind: 'all', target: planPath, exit: 'denied', command: rerun }];
+  return [...plan.remove.map((item) => unrun(item, { exit: 'denied' })), { kind: 'all', target: planPath, exit: 'denied', command: rerun }];
 }
 
 const key = (item) => `${item.kind}\0${item.target}`;
+// A move that did not run keeps its destination, so the closeout still names where the scratch was to go.
+const unrun = ({ kind, target, destination }, fields) => ({ kind, target, ...(destination && { destination }), ...fields });
 
 export function apply(saved, fresh, inv, exec = execute) {
   // A plan copied to another checkout must not delete that repository's same-named branches or worktrees.
@@ -170,18 +288,24 @@ export function apply(saved, fresh, inv, exec = execute) {
   const now = new Set(fresh.remove.map(key));
   const results = [];
   const removed = (path) => results.some((done) => done.kind === 'worktree' && done.target === path && done.exit === 0);
+  const removing = (path) => planned.has(key({ kind: 'worktree', target: path })) || planned.has(key({ kind: 'exit-worktree', target: path }));
+  // Moves run first, so each worktree's moves already have a result here; one that did not succeed keeps the worktree.
+  const unmoved = (path) => fresh.remove.filter((move) => move.kind === 'move' && move.worktree === path)
+    .map((move) => results.find((done) => done.kind === 'move' && done.target === move.target) ?? { exit: null }).find((done) => done.exit !== 0);
   for (const item of fresh.remove) {
-    if (!planned.has(key(item))) {
-      results.push({ kind: item.kind, target: item.target, exit: null, reason: 'not-in-saved-plan' });
+    if (!planned.has(key(item)) || (item.kind === 'move' && !removing(item.worktree))) {
+      results.push(unrun(item, { exit: null, reason: 'not-in-saved-plan' }));
       continue;
     }
+    const kept = item.kind === 'worktree' || item.kind === 'exit-worktree' ? unmoved(item.target) : null;
+    if (kept) { results.push({ kind: item.kind, target: item.target, exit: null, reason: kept.reason ?? 'scratch-move-failed' }); continue; }
     if (item.kind === 'exit-worktree') { results.push({ kind: item.kind, target: item.target, exit: null, reason: 'exit-worktree' }); continue; }
     // A scratch directory goes only when every worktree inside it, the session one included, was removed in this run.
     const keptInside = inv.worktrees.some((wt) => (wt.path === item.target || wt.path.startsWith(`${item.target.replace(/\/$/, '')}/`)) && !removed(wt.path));
     if (item.kind === 'scratch' && keptInside) { results.push({ kind: item.kind, target: item.target, exit: null, reason: 'holds-kept-worktree' }); continue; }
     results.push(exec(item, inv));
   }
-  for (const item of saved.remove) if (!now.has(key(item))) results.push({ kind: item.kind, target: item.target, exit: null, reason: 'replanned-away' });
+  for (const item of saved.remove) if (!now.has(key(item))) results.push(unrun(item, { exit: null, reason: 'replanned-away' }));
   return [...results, ...saved.skip.map((item) => ({ ...item, exit: null }))];
 }
 
@@ -209,7 +333,8 @@ if (invoked()) {
   try {
     if (command === 'plan' && /^[1-9]\d*$/.test(flags.pr ?? '') && ['stale', 'own', 'none'].includes(flags.mode) && flags.out) {
       const dryRun = rest.includes('--dry-run');
-      const inv = collect({ pr: Number(flags.pr), mode: flags.mode });
+      // Scratch moves into the plan directory, so plan and apply derive the same destinations.
+      const inv = { ...collect({ pr: Number(flags.pr), mode: flags.mode }), moveRoot: join(resolve(flags.out), 'moved') };
       if (inv.pr.state !== 'MERGED' && !dryRun) { console.error(`PR #${flags.pr} is ${inv.pr.state}; cleanup runs only after the merge`); process.exitCode = 1; }
       else {
         const plan = planCleanup(inv);
@@ -226,7 +351,7 @@ if (invoked()) {
       }
       const prior = flags.previous ? JSON.parse(readFileSync(flags.previous, 'utf8')) : null; // read before anything is removed
       if (prior && !Array.isArray(prior)) throw new Error('--previous is not a results file');
-      const inv = collect({ pr: saved.pr, mode: saved.mode });
+      const inv = { ...collect({ pr: saved.pr, mode: saved.mode }), moveRoot: join(dirname(resolve(flags.plan)), 'moved') };
       if (inv.pr.state !== 'MERGED') throw new Error(`PR #${saved.pr} is ${inv.pr.state}`);
       const latest = apply(saved, planCleanup(inv), inv);
       const results = prior ? mergeResults(prior, latest, inv) : latest;
