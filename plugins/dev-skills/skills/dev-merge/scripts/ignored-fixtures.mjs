@@ -2,7 +2,7 @@
 // Each names the patterns written to the repository's info/exclude, the files created, the variables set and what
 // dev-merge decides: removable, kept (ignored-files) or scratch (removable once its `scratch` entries are moved).
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -31,6 +31,21 @@ export const IGNORED_FIXTURES = [
     expect: 'scratch', scratch: ['notes/'] },
   { name: 'AC-6g out/ with both variables empty', exclude: ['out/'], files: ['out/x'], env: { DEV_MERGE_REBUILDABLE: '', DEV_MERGE_SCRATCH: ' ' }, expect: 'kept' },
   { name: 'AC-7a .local/ with dist/', exclude: ['.local/', 'dist/'], files: ['.local/notes.md', 'dist/x.js'], expect: 'scratch', scratch: ['.local/'] },
+  // D2 at any depth: inside built-in directories too, in any letter case, and through a link named like a protected directory.
+  ...[['dist/', 'dist/.env'], ['.cache/', '.cache/.env.local'], ['build/', 'build/sub/.claude/settings.local.json'], ['node_modules/', 'node_modules/p/.env.example'],
+    ['.local/', '.local/.ENV']]
+    .map(([exclude, file]) => ({ name: `D2 ${file}`, exclude: [exclude], files: [file], expect: 'kept' })),
+  { name: 'D2 .ENV with DEV_MERGE_REBUILDABLE=.ENV', exclude: ['.ENV'], files: ['.ENV'], env: { DEV_MERGE_REBUILDABLE: '.ENV' }, expect: 'kept' },
+  { name: 'D2 .Env.local with DEV_MERGE_REBUILDABLE=*.local', exclude: ['.Env.local'], files: ['.Env.local'], env: { DEV_MERGE_REBUILDABLE: '*.local' }, expect: 'kept' },
+  { name: 'D2 .claude/Settings.local.json', exclude: ['.claude/'], files: ['.claude/Settings.local.json'], env: { DEV_MERGE_REBUILDABLE: '.claude/' }, expect: 'kept' },
+  { name: 'D2 out/.claude linked to out/config/', exclude: ['out/'], files: ['out/config/settings.local.json'], links: [['out/.claude', 'config']],
+    env: { DEV_MERGE_REBUILDABLE: 'out/' }, expect: 'kept' },
+  // Scratch below a rebuildable directory moves out before the directory goes (D3).
+  { name: 'D3 out/notes/ below rebuildable out/', exclude: ['out/'], files: ['out/x', 'out/notes/a.md'],
+    env: { DEV_MERGE_REBUILDABLE: 'out/', DEV_MERGE_SCRATCH: 'out/notes/' }, expect: 'scratch', scratch: ['out/notes/'] },
+  { name: 'D3 dist/notes/ below built-in dist/', exclude: ['dist/'], files: ['dist/x.js', 'dist/notes/a.md'], env: { DEV_MERGE_SCRATCH: 'dist/notes/' },
+    expect: 'scratch', scratch: ['dist/notes/'] },
+  { name: 'D3 dist/.local/ below built-in dist/', exclude: ['dist/'], files: ['dist/.local/a.md'], expect: 'scratch', scratch: ['dist/.local/'] },
 ];
 
 export const git = (cwd, ...args) => {
@@ -51,7 +66,7 @@ export function tempRepo(prefix) {
   return { root, repo, head: git(repo, 'rev-parse', 'HEAD') };
 }
 
-/** Writes the fixture's ignore patterns into the repository's shared info/exclude and its files into the worktree. */
+/** Writes the fixture's ignore patterns into the repository's shared info/exclude and its files and links into the worktree. */
 export function populate(repo, worktree, fixture) {
   mkdirSync(join(repo, '.git', 'info'), { recursive: true });
   writeFileSync(join(repo, '.git', 'info', 'exclude'), `${fixture.exclude.join('\n')}\n`);
@@ -59,6 +74,7 @@ export function populate(repo, worktree, fixture) {
     mkdirSync(dirname(join(worktree, file)), { recursive: true });
     writeFileSync(join(worktree, file), `${file}\n`);
   }
+  for (const [link, target] of fixture.links ?? []) symlinkSync(target, join(worktree, link));
 }
 
 /** Removes everything but Git's own entry and the committed README from a checkout. */

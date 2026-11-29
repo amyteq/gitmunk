@@ -1175,3 +1175,32 @@ test('#87 AC-7h a move only one plan lists is not run, and neither is its worktr
     assert.ok(existsSync(join(run.source, 'notes.md')));
   } finally { rmSync(run.root, { recursive: true, force: true }); }
 });
+
+test('#87 D3 scratch below a rebuildable directory is moved out before the worktree and the directory go', () => {
+  const run = scratchRun({ files: ['dist/x.js', 'dist/.local/notes.md'], exclude: ['dist/'] });
+  try {
+    const [source, destination] = [join(run.wt, 'dist', '.local'), join(run.inv.moveRoot, 'review-r1', 'dist', '.local')];
+    assert.deepEqual(run.plan.remove.map((item) => [item.kind, item.target, item.destination]), [['move', source, destination], ['worktree', run.wt, undefined]]);
+    const results = apply(run.plan, run.plan, run.inv, (item, inv) => execute(item, inv, run.sh));
+    assert.deepEqual(results.slice(0, 2).map((item) => [item.kind, item.exit]), [['move', 0], ['worktree', 0]]);
+    assert.equal(readFileSync(join(destination, 'notes.md'), 'utf8'), 'dist/.local/notes.md\n');
+    assert.equal(existsSync(run.wt), false);
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
+});
+
+test('#87 a move that did not run keeps its destination in the results and in both closeout languages', () => {
+  const run = scratchRun();
+  try {
+    const exec = (item) => ({ kind: item.kind, target: item.target, exit: 0 });
+    const noWorktree = { ...run.plan, remove: run.plan.remove.filter((item) => item.kind !== 'worktree') };
+    const noMove = { ...run.plan, remove: run.plan.remove.filter((item) => item.kind !== 'move') };
+    const unrun = [...deniedResults(run.plan, '/tmp/s/cleanup/plan.json'), ...apply(noWorktree, run.plan, run.inv, exec), ...apply(run.plan, noMove, run.inv, exec)]
+      .filter((item) => item.kind === 'move');
+    assert.deepEqual(unrun.map((item) => [item.exit, item.reason, item.destination]),
+      [['denied', undefined, run.destination], [null, 'not-in-saved-plan', run.destination], [null, 'replanned-away', run.destination]]);
+    for (const lang of ['en', 'zh']) {
+      const text = renderCloseout(closeoutInput({ lang, cleanup: unrun }));
+      assert.ok(!text.includes('{destination}') && text.includes(run.destination), lang);
+    }
+  } finally { rmSync(run.root, { recursive: true, force: true }); }
+});

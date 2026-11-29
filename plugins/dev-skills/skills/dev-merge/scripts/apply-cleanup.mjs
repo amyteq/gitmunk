@@ -17,11 +17,11 @@ export const REBUILDABLE = ['__pycache__', '.pytest_cache', '.mypy_cache', '.ruf
   '.DS_Store', 'dist/', 'build/', '.next/', '.astro/', '.turbo/', '.cache/', 'coverage/', 'test-results/', 'playwright-report/', '*.tsbuildinfo',
   '.claude/.cc-writes/'];
 export const SCRATCH = ['.local/'];
-// Never rebuildable or scratch, whatever DEV_MERGE_REBUILDABLE and DEV_MERGE_SCRATCH name.
+// Never rebuildable or scratch, whatever DEV_MERGE_REBUILDABLE and DEV_MERGE_SCRATCH name, at any depth and in any letter case.
 export const PROTECTED = ['.env', '.env.*', '.claude/settings.local.json'];
 
-const segment = (glob) => new RegExp(`^${glob.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
-const pattern = (text) => ({ text, dir: text.endsWith('/'), segments: text.replace(/\/$/, '').split('/').map(segment) });
+const segment = (glob, flags) => new RegExp(`^${glob.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, flags);
+const pattern = (text, flags = '') => ({ text, dir: text.endsWith('/'), segments: text.replace(/\/$/, '').split('/').map((part) => segment(part, flags)) });
 
 /** Whether a pattern names a Git status entry or a directory above it; a directory entry ends in `/`. */
 export function matches(p, entry) {
@@ -45,35 +45,47 @@ export function listsFrom(env = process.env, warn = (line) => console.error(line
         : '';
       if (why) warn(`dev-merge: ${name} entry ${JSON.stringify(entry)} skipped (${why})`);
       return !why;
-    }).map(pattern);
+    }).map((entry) => pattern(entry));
   };
   return { rebuildable: read('DEV_MERGE_REBUILDABLE'), scratch: read('DEV_MERGE_SCRATCH') };
 }
 
-const BUILT_IN = { rebuildable: REBUILDABLE.map(pattern), scratch: SCRATCH.map(pattern), protected: PROTECTED.map(pattern) };
+const BUILT_IN = {
+  rebuildable: REBUILDABLE.map((text) => pattern(text)),
+  scratch: SCRATCH.map((text) => pattern(text)),
+  // A case-insensitive filesystem opens `.ENV` as `.env`.
+  protected: PROTECTED.map((text) => pattern(text, 'i')),
+  // A link with such a name may lead to a protected file: `out/.claude -> config` makes out/config/settings.local.json one.
+  protectedParents: PROTECTED.filter((text) => text.includes('/')).map((text) => pattern(text.slice(0, text.lastIndexOf('/') + 1), 'i')),
+};
 let fromEnv;
 const repositoryLists = () => (fromEnv ??= listsFrom());
 const named = (patterns, entry) => patterns.some((p) => matches(p, entry));
-
+const guarded = (path, link) => named(BUILT_IN.protected, path) || (link && named(BUILT_IN.protectedParents, `${path}/`));
 // A scratch entry is moved even when a rebuildable list names it too, so a doubly named path is never deleted.
-function kindOf(entry, lists) {
-  if (named(BUILT_IN.protected, entry)) return 'protected';
-  if (named(BUILT_IN.scratch, entry) || named(lists.scratch, entry)) return 'scratch';
-  if (named(BUILT_IN.rebuildable, entry)) return 'built-in';
-  return named(lists.rebuildable, entry) ? 'rebuildable' : 'other';
-}
+const isScratch = (entry, lists) => named(BUILT_IN.scratch, entry) || named(lists.scratch, entry);
+const kindOf = (entry, lists) => (isScratch(entry, lists) ? 'scratch'
+  : named(BUILT_IN.rebuildable, entry) || named(lists.rebuildable, entry) ? 'rebuildable' : 'other');
 
-/** Whether a directory entry holds a protected name at any depth, without following links; null when unreadable. */
-function protectedInside(root, dir) {
+/**
+ * Searches a directory entry at any depth without following links: null when unreadable, `keep` when it holds a protected
+ * name, else the scratch below it that moves out before the directory goes (none inside a directory that moves whole).
+ */
+function scan(root, dir, lists, moving) {
   let items;
   try { items = readdirSync(join(root, dir), { withFileTypes: true }); } catch { return null; }
+  const scratch = [];
   for (const item of items) {
     const child = `${dir}${item.name}${item.isDirectory() ? '/' : ''}`;
-    if (named(BUILT_IN.protected, child)) return true;
-    const found = item.isDirectory() ? protectedInside(root, child) : false;
-    if (found !== false) return found;
+    if (guarded(child, item.isSymbolicLink())) return { keep: true, scratch };
+    const moves = !moving && isScratch(child, lists);
+    if (moves) scratch.push(child);
+    if (!item.isDirectory()) continue;
+    const found = scan(root, child, lists, moving || moves);
+    if (found === null || found.keep) return found;
+    scratch.push(...found.scratch);
   }
-  return false;
+  return { keep: false, scratch };
 }
 
 const run = (cmd, args, options = {}) => spawnSync(cmd, args, { encoding: 'utf8', ...options });
@@ -108,8 +120,8 @@ export function dirtyOf(path, git = run) {
 
 /**
  * A worktree's ignored entries: null when unknown, else `keep` (an entry that is neither rebuildable nor scratch, or a
- * protected name) and the `scratch` entries to move out before removing it. A protected name inside a scratch
- * directory or one only the repository's patterns name keeps it too; built-in directories such as node_modules are not searched.
+ * protected name, also anywhere inside a rebuildable or scratch directory) and the `scratch` paths to move out before
+ * removing it, scratch below a rebuildable directory included.
  */
 export function ignoredEntries(path, git = run, lists = repositoryLists()) {
   const result = git('git', ['-C', path, 'status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=all']);
@@ -117,14 +129,16 @@ export function ignoredEntries(path, git = run, lists = repositoryLists()) {
   const scratch = [];
   for (const line of result.stdout.split('\0').filter((item) => item.startsWith('!! '))) {
     const entry = line.slice(3);
+    let stat;
+    try { stat = lstatSync(join(path, entry)); } catch { return null; }
+    if (stat.isCharacterDevice()) continue; // a sandbox placeholder
     const kind = kindOf(entry, lists);
-    if (kind === 'built-in') continue;
-    try { if (placeholder(path, line)) continue; } catch { return null; }
-    if (kind === 'protected' || kind === 'other') return { keep: true, scratch };
-    const inside = entry.endsWith('/') ? protectedInside(path, entry) : false;
+    if (kind === 'other' || guarded(entry, stat.isSymbolicLink())) return { keep: true, scratch };
+    const inside = entry.endsWith('/') ? scan(path, entry, lists, kind === 'scratch') : { keep: false, scratch: [] };
     if (inside === null) return null;
-    if (inside) return { keep: true, scratch };
+    if (inside.keep) return { keep: true, scratch };
     if (kind === 'scratch') scratch.push(entry);
+    scratch.push(...inside.scratch);
   }
   return { keep: false, scratch };
 }
@@ -249,10 +263,12 @@ export function execute(item, inv, sh = run, rename = renameSync) {
 /** The results to record when the whole `apply` is refused: the owner reruns it, so the re-validation stays in the helper. */
 export function deniedResults(plan, planPath) {
   const rerun = commandText(['node', fileURLToPath(import.meta.url), 'apply', '--plan', planPath]);
-  return [...plan.remove.map((item) => ({ kind: item.kind, target: item.target, exit: 'denied' })), { kind: 'all', target: planPath, exit: 'denied', command: rerun }];
+  return [...plan.remove.map((item) => unrun(item, { exit: 'denied' })), { kind: 'all', target: planPath, exit: 'denied', command: rerun }];
 }
 
 const key = (item) => `${item.kind}\0${item.target}`;
+// A move that did not run keeps its destination, so the closeout still names where the scratch was to go.
+const unrun = ({ kind, target, destination }, fields) => ({ kind, target, ...(destination && { destination }), ...fields });
 
 export function apply(saved, fresh, inv, exec = execute) {
   // A plan copied to another checkout must not delete that repository's same-named branches or worktrees.
@@ -271,7 +287,7 @@ export function apply(saved, fresh, inv, exec = execute) {
     .map((move) => results.find((done) => done.kind === 'move' && done.target === move.target) ?? { exit: null }).find((done) => done.exit !== 0);
   for (const item of fresh.remove) {
     if (!planned.has(key(item)) || (item.kind === 'move' && !removing(item.worktree))) {
-      results.push({ kind: item.kind, target: item.target, exit: null, reason: 'not-in-saved-plan' });
+      results.push(unrun(item, { exit: null, reason: 'not-in-saved-plan' }));
       continue;
     }
     const kept = item.kind === 'worktree' || item.kind === 'exit-worktree' ? unmoved(item.target) : null;
@@ -282,7 +298,7 @@ export function apply(saved, fresh, inv, exec = execute) {
     if (item.kind === 'scratch' && keptInside) { results.push({ kind: item.kind, target: item.target, exit: null, reason: 'holds-kept-worktree' }); continue; }
     results.push(exec(item, inv));
   }
-  for (const item of saved.remove) if (!now.has(key(item))) results.push({ kind: item.kind, target: item.target, exit: null, reason: 'replanned-away' });
+  for (const item of saved.remove) if (!now.has(key(item))) results.push(unrun(item, { exit: null, reason: 'replanned-away' }));
   return [...results, ...saved.skip.map((item) => ({ ...item, exit: null }))];
 }
 
