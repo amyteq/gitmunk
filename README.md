@@ -10,7 +10,7 @@ A pocket-sized toolkit of agent skills, guardrail hooks and GitHub workflows for
 
 | Plugin | What it adds |
 | --- | --- |
-| [`dev-skills`](plugins/dev-skills) | Thirteen agent skills for GitHub work: refine issues into work orders, review and merge PRs, explain pending decisions and interview the owner on them, reply to mentions, compact long threads, track discussion series, plan features and stories, export session records for team review, and evaluate skills from those records. See [Skills](#skills). |
+| [`dev-skills`](plugins/dev-skills) | Fourteen agent skills for GitHub work: refine issues into work orders, review and merge PRs, clean up stale worktrees and `/tmp` leftovers, explain pending decisions and interview the owner on them, reply to mentions, compact long threads, track discussion series, plan features and stories, export session records for team review, and evaluate skills from those records. See [Skills](#skills). |
 | [`dev-hooks`](plugins/dev-hooks) | Guardrail and audit hooks for Claude Code |
 
 GitHub Actions: a reusable "Ask agent" workflow ([`.github/workflows/ask-agent.yml`](.github/workflows/ask-agent.yml)) lets Claude Code or Codex answer mentions in issues, PRs and discussions. Copy the thin callers from [`templates/github/`](templates/github).
@@ -41,6 +41,7 @@ GitHub Actions: a reusable "Ask agent" workflow ([`.github/workflows/ask-agent.y
 | [`dev-refine-issue`](plugins/dev-skills/skills/dev-refine-issue/SKILL.md) | Refines an existing issue into a bounded work order with observable acceptance criteria, a standalone task comment and copyable launch prompts. It never implements the issue. |
 | [`dev-review-pr`](plugins/dev-skills/skills/dev-review-pr/SKILL.md) | Runs bounded PR review and fix rounds with independent Codex or Claude Code sessions, evidence-linked dispositions and a final full review before approval. |
 | [`dev-merge`](plugins/dev-skills/skills/dev-merge/SKILL.md) | Squash merges one reviewed PR when the owner explicitly asks, verifies the merged tree, cleans up, posts a closeout and updates linked issues and trackers. It never merges on its own initiative. |
+| [`dev-clean`](plugins/dev-skills/skills/dev-clean/SKILL.md) | Removes stale `/tmp` leftovers and the worktrees of merged PRs once idle for 3 days, and old Docker containers or orphaned servers when configured. It plans inside the sandbox, runs once outside it on request, and installs as a daily systemd user timer. |
 | [`dev-explain`](plugins/dev-skills/skills/dev-explain/SKILL.md) | Explains pending human decisions on one issue, PR or discussion, with background, examples, a recommendation and the options compared, then appends one result comment. It decides nothing. |
 | [`dev-interview`](plugins/dev-skills/skills/dev-interview/SKILL.md) | Asks the owner's pending decisions on one issue, PR or discussion, and optionally its sub-issues and linked threads, in rounds of popups with the recommended option first, and records each answer where its item sits before asking the next round. It never acts on a decision. |
 | [`dev-reply`](plugins/dev-skills/skills/dev-reply/SKILL.md) | Finds the unanswered comments that mention you in this repository's open issues, PRs and discussions, summarizes each topic, asks its questions and requests in popups with the recommended option first, then posts one reply per sender in the sender's language, in the comment's thread where GitHub has one. Every post waits for your confirm. |
@@ -139,7 +140,7 @@ To pin a commit, use the full 40-character SHA where each tool accepts one:
 | [Install guide](docs/install.md) | Installing, updating and removing gitmunk in Claude Code and Codex: the installer, scopes, channels, templates and troubleshooting |
 | [CHANGELOG.md](CHANGELOG.md) | Changes in each release, with migration notes |
 | [AGENTS.md](AGENTS.md) | Rules for working in this repository |
-| [`dev-skills`](plugins/dev-skills/README.md) | The thirteen skills, their authority and their setup |
+| [`dev-skills`](plugins/dev-skills/README.md) | The fourteen skills, their authority and their setup |
 | [Work model](plugins/dev-skills/references/work-model.md) | The `ft-sty` feat and story model that `dev-analyse-rp` and `dev-refine-story` follow |
 | [`dev-hooks`](plugins/dev-hooks/README.md) | Each hook, what it denies or asks about, and its failure policy |
 | [Ask agent](scripts/github-agent/README.md) | Setting up the Ask workflow in a repository |
@@ -153,6 +154,7 @@ node scripts/sync-shared.mjs            # copy shared/ helpers into each plugin
 node scripts/sync-shared.mjs --check    # CI: fail on drift
 (cd plugins/dev-skills && npm ci && npm test)
 python3 -m unittest discover -s plugins/dev-hooks/tests
+python3 -m unittest discover -s plugins/dev-skills/skills/dev-clean/tests
 python3 -m unittest discover -s scripts/github-agent/tests
 python3 -m unittest discover -s scripts/release/tests
 ```
