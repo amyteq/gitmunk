@@ -29,7 +29,7 @@ The file name is the writer's default, the UTC time of the run; the owner may ha
 |---|---|
 | `manifest.json` | One JSON object, the fields below |
 | `metrics.jsonl` | One JSON object per line, one line per selected session, as many lines as `sessions`, ordered by `startedAt` (sessions without one last) |
-| `report.md` | Markdown for the owner: the scope, the number of sessions, the first and last timestamps, every distinct project label, session title, branch, PR link, model, skill and tool the archive holds (with transcripts, also those of the redacted transcripts, such as earlier custom titles, and every label the redaction wrote), and, with transcripts, the replacements per session and rule. Not a machine contract |
+| `report.md` | Markdown for the owner: the scope, the number of sessions, the first and last timestamps, every distinct project label, session title, branch, PR link, model, skill and tool the archive holds (with transcripts, also those of the redacted transcripts, such as earlier custom titles and every `message.model`, `<synthetic>` included, and every label the redaction wrote), and, with transcripts, the replacements per session and rule. Not a machine contract |
 | `transcripts/<sessionId>.jsonl` | The session's main transcript, redacted (below) |
 | `transcripts/<sessionId>/subagents/<file>.jsonl` | Each of the session's subagent transcripts, redacted, under its file name in Claude Code's `subagents/` folder: letters, digits, `_`, `.` and `-`, starting with a letter or digit. Files with other names are not read |
 

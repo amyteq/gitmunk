@@ -306,9 +306,13 @@ test('#90 AC-4: report.md lists every name and says the archive stays local', (t
   assert.ok(!report.includes('First title')); // an earlier title is not in a metrics-only archive, so not in its report
   assert.match(report, /written on this machine .* and was not uploaded\. Read this report before you share the archive/); // (b)
   assert.ok(!report.includes('Redactions per session'));
-  const withTranscripts = run(fx, 'all transcripts=yes', { session: '', env: { DEV_EXPORT_LABELS: 'example-org/example-repo=P2' } }).entries.get('report.md'); // (c)
-  // (a) with transcripts: also the names only the transcripts hold, an earlier title and a label used only there
-  for (const v of [...values, 'First title', 'P2', 'https://github.com/P2/pull/7']) assert.ok(withTranscripts.includes(`- ${v}\n`), v);
+  const archived = run(fx, 'all transcripts=yes', { session: '', env: { DEV_EXPORT_LABELS: 'example-org/example-repo=P2' } });
+  const withTranscripts = archived.entries.get('report.md'); // (c)
+  // (a) with transcripts: also the names only the transcripts hold, an earlier title, a label used only there and every archived model
+  const models = new Set([...archived.entries].filter(([k]) => k.startsWith('transcripts/'))
+    .flatMap(([, v]) => v.trimEnd().split('\n').map((l) => JSON.parse(l).message?.model)).filter((m) => typeof m === 'string'));
+  assert.ok(models.has('<synthetic>')); // the fixture's API-error records, which the metrics leave out
+  for (const v of [...values, ...models, 'First title', 'P2', 'https://github.com/P2/pull/7']) assert.ok(withTranscripts.includes(`- ${v}\n`), v);
   assert.ok(withTranscripts.includes('| Session | token | env | email | home | label |'));
   const row = withTranscripts.split('\n').find((l) => l.startsWith(`| ${S1} |`)).split('|').slice(2, -1).map((x) => Number(x));
   assert.equal(row.length, 5);

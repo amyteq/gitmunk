@@ -95,7 +95,7 @@ function mainTranscripts(configDir) {
 
 // The record fields that summarizeTranscript does not give: names as Claude Code records them, and counts.
 function sessionFacts(main, subs) {
-  const f = { cwd: null, title: null, titles: [], branches: [], prLinks: [], claudeCodeVersion: null, entrypoint: null, skills: {}, tools: {}, toolErrors: {}, permissions: [] };
+  const f = { cwd: null, title: null, titles: [], models: [], branches: [], prLinks: [], claudeCodeVersion: null, entrypoint: null, skills: {}, tools: {}, toolErrors: {}, permissions: [] };
   const toolNames = new Map(), perms = new Map();
   for (const [n, lines] of [main, ...subs].entries()) for (const o of records(lines)) {
     if (n === 0) {
@@ -107,6 +107,8 @@ function sessionFacts(main, subs) {
       if (typeof o.version === 'string') f.claudeCodeVersion = o.version;
       if (typeof o.entrypoint === 'string') f.entrypoint = o.entrypoint;
     }
+    const m = o.message?.model; // every model a record names, `<synthetic>` included; the record's `models` stays summarizeTranscript's
+    if (typeof m === 'string' && m && !f.models.includes(m)) f.models.push(m);
     if (typeof o.gitBranch === 'string' && o.gitBranch && !f.branches.includes(o.gitBranch)) f.branches.push(o.gitBranch);
     if (o.type === 'pr-link' && typeof o.prUrl === 'string' && !f.prLinks.includes(o.prUrl)) f.prLinks.push(o.prUrl);
     const p = o.permissionDecision;
@@ -238,7 +240,7 @@ function zipWriter(fd, date) {
   };
 }
 
-// `seen` adds the names the redacted transcripts hold (every custom title, not only the last) and the labels the redaction wrote.
+// `seen` adds the names the redacted transcripts hold (every custom title and model, not only the last title or the models with usage) and the labels the redaction wrote.
 function report({ createdAt, plugin, scope, scopeText, recs, seen, contents, redactions }) {
   const all = [...recs.map((r) => ({ ...r, projects: [r.project], titles: r.title === null ? [] : [r.title] })), ...seen];
   const distinct = (f) => [...new Set(all.flatMap((r) => f(r) ?? []))];
@@ -346,7 +348,7 @@ function main(sessionId, argsText) {
       put(`transcripts/${t.id}.jsonl`, jsonl(mainLines));
       t.subs.forEach((s, i) => put(`transcripts/${t.id}/subagents/${s.name}`, jsonl(subLines[i])));
       redactions.push({ sessionId: t.id, counts });
-      seen.push({ ...sessionFacts(mainLines, subLines), models: summarizeTranscript(mainLines, subLines).models });
+      seen.push(sessionFacts(mainLines, subLines));
     }
     seen.push({ projects: [...used] });
     put('metrics.jsonl', Buffer.from(recs.map((r) => `${JSON.stringify(r)}\n`).join('')));
