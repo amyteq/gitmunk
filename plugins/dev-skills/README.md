@@ -1,6 +1,6 @@
 # dev-skills
 
-Eleven agent skills for GitHub-centred work in Claude Code and Codex.
+Twelve agent skills for GitHub-centred work in Claude Code and Codex.
 
 | Skill | Use it to |
 | --- | --- |
@@ -11,6 +11,7 @@ Eleven agent skills for GitHub-centred work in Claude Code and Codex.
 | `dev-reply` | Find the unanswered comments that mention you in open issues, PRs and discussions, settle each question or request with you in popups, and post one confirmed reply per sender in the sender's language, with optional copies elsewhere. |
 | `dev-compact` | Compress a long issue, PR or discussion thread into a summary and archive parts, after an explicit request. |
 | `dev-merge` | Squash merge one reviewed PR when the owner explicitly asks: gate on the reviewed head, verify the merged tree, clean up branches and worktrees, post a closeout in the PR's language and update linked issues and trackers. Otherwise it runs as a dry run. |
+| `dev-clean` | Remove stale `/tmp` leftovers and the worktrees of merged PRs once idle for 3 days, and old Docker containers or orphaned servers when configured. It plans inside the sandbox, runs once outside it on request, and installs as a daily systemd user timer; its script needs Python 3, not Node.js. |
 | `dev-track` | Register every unprocessed discussion of one category (such as meeting notes) in that category's tracker discussion: digest it in place, merge its TODOs, mark it done and close it. Drafts by default; writes only with `--apply`. |
 | `dev-analyse-rp` | Analyse a requirements programme into a reviewed proposal of feats and stories, then, on explicit authorization, materialize the docs, labels and tracking issues in one docs PR. |
 | `dev-refine-story` | Create the issue for one `STY_<n>` story from its doc, then hand it to `dev-refine-issue`. |
