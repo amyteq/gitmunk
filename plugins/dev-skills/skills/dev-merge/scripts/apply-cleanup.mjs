@@ -120,18 +120,20 @@ export function dirtyOf(path, git = run) {
 
 /**
  * A worktree's ignored entries: null when unknown, else `keep` (an entry that is neither rebuildable nor scratch, or a
- * protected name, also anywhere inside a rebuildable or scratch directory) and the `scratch` paths to move out before
- * removing it, scratch below a rebuildable directory included.
+ * protected name, also anywhere inside a rebuildable or scratch directory, or any ignored entry beside a committed link
+ * named like a protected path) and the `scratch` paths to move out before removing it, scratch below a rebuildable directory included.
  */
 export function ignoredEntries(path, git = run, lists = repositoryLists()) {
   const result = git('git', ['-C', path, 'status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=all']);
   if (result.status !== 0) return null;
   const scratch = [];
+  let removing = false;
   for (const line of result.stdout.split('\0').filter((item) => item.startsWith('!! '))) {
     const entry = line.slice(3);
     let stat;
     try { stat = lstatSync(join(path, entry)); } catch { return null; }
     if (stat.isCharacterDevice()) continue; // a sandbox placeholder
+    removing = true;
     const kind = kindOf(entry, lists);
     if (kind === 'other' || guarded(entry, stat.isSymbolicLink())) return { keep: true, scratch };
     const inside = entry.endsWith('/') ? scan(path, entry, lists, kind === 'scratch') : { keep: false, scratch: [] };
@@ -140,7 +142,11 @@ export function ignoredEntries(path, git = run, lists = repositoryLists()) {
     if (kind === 'scratch') scratch.push(entry);
     scratch.push(...inside.scratch);
   }
-  return { keep: false, scratch };
+  if (!removing) return { keep: false, scratch };
+  // Links are not followed, and Git lists a committed `.claude -> dist/config` only in the index, not beside `!! dist/`.
+  const index = git('git', ['-C', path, 'ls-files', '-s', '-z']);
+  if (index.status !== 0) return null;
+  return { keep: index.stdout.split('\0').some((line) => line.startsWith('120000 ') && guarded(line.slice(line.indexOf('\t') + 1), true)), scratch };
 }
 
 /** Ignored files that removing the worktree as it is would delete: anything but rebuildable output and placeholders. */

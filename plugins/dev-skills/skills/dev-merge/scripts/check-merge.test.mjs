@@ -994,11 +994,12 @@ const planFor = (found) => planCleanup(inventory({ mode: 'own', moveRoot: MOVED,
   worktrees: inventory().worktrees.map((wt) => (wt.path === REVIEW ? { ...wt, hasIgnored: found && found.keep, scratchEntries: found?.scratch ?? [] } : wt)) }));
 
 test('#87 AC-1a-e AC-6a AC-6b AC-6e-g every fixture is classified and planned as removable, kept or moved-then-removed', () => {
-  const { root, repo } = tempRepo('dev-merge-87-');
+  const { root, repo, head } = tempRepo('dev-merge-87-');
   try {
     for (const fixture of IGNORED_FIXTURES) {
       populate(repo, repo, fixture);
       const found = ignoredEntries(repo, undefined, listsFrom(fixture.env ?? {}, quiet));
+      git(repo, 'reset', '-q', '--hard', head); // drops a fixture's committed links
       clear(repo);
       const plan = planFor(found);
       if (fixture.expect === 'kept') {
@@ -1013,6 +1014,10 @@ test('#87 AC-1a-e AC-6a AC-6b AC-6e-g every fixture is classified and planned as
         moves.map((path) => [`${REVIEW}/${path}`, `${MOVED}/review-r1/${path}`, REVIEW]), fixture.name);
     }
     assert.equal(ignoredEntries(repo, () => ({ status: 128, stdout: '' })), null, 'AC-1e git status failed');
+    populate(repo, repo, { exclude: ['dist/'], files: ['dist/x.js'] });
+    const noIndex = (cmd, args) => (args.includes('ls-files') ? { status: 128, stdout: '' } : spawnSync(cmd, args, { encoding: 'utf8' }));
+    assert.equal(ignoredEntries(repo, noIndex, listsFrom({}, quiet)), null, 'D2 an unreadable index leaves committed links unknown');
+    clear(repo);
     assert.equal(reasons(planFor(null))[REVIEW], 'state-unknown', 'AC-1e');
     // Without the plan directory a move has nowhere to go, so the worktree stays as before.
     assert.equal(reasons(planCleanup(inventory({ mode: 'own', worktrees: inventory().worktrees.map((wt) => (wt.path === REVIEW ? { ...wt, scratchEntries: ['.local/'] } : wt)) })))[REVIEW], 'ignored-files');

@@ -40,6 +40,11 @@ export const IGNORED_FIXTURES = [
   { name: 'D2 .claude/Settings.local.json', exclude: ['.claude/'], files: ['.claude/Settings.local.json'], env: { DEV_MERGE_REBUILDABLE: '.claude/' }, expect: 'kept' },
   { name: 'D2 out/.claude linked to out/config/', exclude: ['out/'], files: ['out/config/settings.local.json'], links: [['out/.claude', 'config']],
     env: { DEV_MERGE_REBUILDABLE: 'out/' }, expect: 'kept' },
+  // A committed link named like a protected path keeps any worktree holding ignored files; one with an ordinary name does not.
+  ...[['.claude', 'dist/config', 'dist/config/settings.local.json', 'dist/'], ['dist/.claude', 'config', 'dist/config/settings.local.json', 'dist/config/'],
+    ['.env', 'dist/runtime.conf', 'dist/runtime.conf', 'dist/']]
+    .map(([link, target, file, exclude]) => ({ name: `D2 committed ${link} -> ${target}`, exclude: [exclude], files: [file], tracked: [[link, target]], expect: 'kept' })),
+  { name: 'D2 committed docs -> dist', exclude: ['dist/'], files: ['dist/x.js'], tracked: [['docs', 'dist']], expect: 'removable' },
   // Scratch below a rebuildable directory moves out before the directory goes (D3).
   { name: 'D3 out/notes/ below rebuildable out/', exclude: ['out/'], files: ['out/x', 'out/notes/a.md'],
     env: { DEV_MERGE_REBUILDABLE: 'out/', DEV_MERGE_SCRATCH: 'out/notes/' }, expect: 'scratch', scratch: ['out/notes/'] },
@@ -66,7 +71,7 @@ export function tempRepo(prefix) {
   return { root, repo, head: git(repo, 'rev-parse', 'HEAD') };
 }
 
-/** Writes the fixture's ignore patterns into the repository's shared info/exclude and its files and links into the worktree. */
+/** Writes the fixture's ignore patterns into the repository's shared info/exclude and its files and links into the worktree, committing `tracked` links. */
 export function populate(repo, worktree, fixture) {
   mkdirSync(join(repo, '.git', 'info'), { recursive: true });
   writeFileSync(join(repo, '.git', 'info', 'exclude'), `${fixture.exclude.join('\n')}\n`);
@@ -75,6 +80,8 @@ export function populate(repo, worktree, fixture) {
     writeFileSync(join(worktree, file), `${file}\n`);
   }
   for (const [link, target] of fixture.links ?? []) symlinkSync(target, join(worktree, link));
+  for (const [link, target] of fixture.tracked ?? []) { symlinkSync(target, join(worktree, link)); git(worktree, 'add', '-f', link); }
+  if (fixture.tracked) git(worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'committed links');
 }
 
 /** Removes everything but Git's own entry and the committed README from a checkout. */

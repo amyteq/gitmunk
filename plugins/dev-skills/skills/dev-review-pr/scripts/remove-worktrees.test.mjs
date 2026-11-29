@@ -13,7 +13,7 @@ const lists = (env = {}) => listsFrom(env, quiet);
 function setup() {
   const { root, repo, head } = tempRepo('review-pr-87-');
   const add = (name, ...args) => { const path = join(root, 'pr7', name); git(repo, 'worktree', 'add', '-q', ...args, path, head); return path; };
-  const remove = (path, env, runner) => removeWorktrees({ paths: [path], prHead: head, cwd: repo }, runner, lists(env))[0];
+  const remove = (path, env, runner, prHead = head) => removeWorktrees({ paths: [path], prHead, cwd: repo }, runner, lists(env))[0];
   const listed = (path) => git(repo, 'worktree', 'list', '--porcelain').split('\n').includes(`worktree ${path}`);
   return { root, repo, head, add, remove, listed };
 }
@@ -78,11 +78,13 @@ test('#87 AC-2i for every AC-1 and AC-6 fixture the helper removes exactly what 
       const path = s.add(`fixture-${index}`, '--detach');
       populate(s.repo, path, fixture);
       const found = ignoredEntries(path, undefined, lists(fixture.env));
-      const result = s.remove(path, fixture.env);
+      // A fixture's committed links are part of the PR head.
+      const result = s.remove(path, fixture.env, undefined, git(path, 'rev-parse', 'HEAD'));
       // dev-merge removes a scratch fixture only after moving it; this helper moves nothing, so it keeps that one.
       assert.equal(result.outcome, found.keep || found.scratch.length ? 'kept' : 'removed', fixture.name);
       assert.equal(result.outcome, fixture.expect === 'removable' ? 'removed' : 'kept', fixture.name);
       if (result.outcome === 'kept') assert.equal(result.reason, 'ignored-files', fixture.name);
+      for (const file of result.outcome === 'kept' ? fixture.files : []) assert.equal(readFileSync(join(path, file), 'utf8'), `${file}\n`, fixture.name);
     });
   } finally { rmSync(s.root, { recursive: true, force: true }); }
 });
