@@ -1,0 +1,10 @@
+[Unit]
+Description=Remove stale /tmp leftovers and worktrees of merged PRs (dev-clean)
+
+[Service]
+Type=oneshot
+# Optional DEV_CLEAN_* settings, one KEY=value per line.
+EnvironmentFile=-%h/.config/dev-clean.env
+ExecStart=%h/.local/bin/dev-clean
+Nice=19
+IOSchedulingClass=idle

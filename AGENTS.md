@@ -20,6 +20,7 @@ node scripts/sync-shared.mjs --check
 node --test bin/gitmunk.test.mjs
 (cd plugins/dev-skills && npm ci && npm test)
 python3 -m unittest discover -s plugins/dev-hooks/tests
+python3 -m unittest discover -s plugins/dev-skills/skills/dev-clean/tests
 python3 -m unittest discover -s scripts/github-agent/tests
 python3 -m unittest discover -s scripts/release/tests
 claude plugin validate .        # when the Claude CLI is available
