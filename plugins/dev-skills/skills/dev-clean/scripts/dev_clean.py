@@ -460,6 +460,7 @@ def sweep_worktrees(home, cutoff, dry_run, roots=SCRATCH_ROOTS):
                 run_dirs.discard(d)  # changed by someone else while git ran, or it could not be watched
             if r.returncode:
                 failed += 1
+                run_dirs.discard(d)  # git may have deleted the worktree before it failed
                 msg = (r.stderr.strip().splitlines() or ["failed"])[0]
                 print(f"dev-clean: kept worktree {wt}: {msg}", file=sys.stderr)
                 continue

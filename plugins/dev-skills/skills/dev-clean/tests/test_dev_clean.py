@@ -819,7 +819,7 @@ class WorktreeTest(unittest.TestCase):
 
     def test_change_during_earlier_removals_keeps_the_scratch_dir(self):  # AC-3 (i)
         real_run = dev_clean.run
-        for change in ("file", "use", "checkout", "unlink", "chmod", "lock", "unwatched"):
+        for change in ("file", "use", "checkout", "unlink", "chmod", "lock", "unwatched", "failed"):
             run_dir = os.path.join(self.scratch, change)
             self.add(os.path.join(run_dir, "wt"))
             for note in ("keep.md", "gone.md"):
@@ -843,6 +843,8 @@ class WorktreeTest(unittest.TestCase):
                         os.unlink(os.path.join(run_dir, "lock"))
                     elif change == "unwatched":  # no change, but nothing shows git's removal was the only one
                         pass
+                    elif change == "failed":  # git deleted the worktree, then failed on its admin dir
+                        r = subprocess.CompletedProcess(cmd, 255, "", "error: Permission denied")
                     else:
                         os.makedirs(os.path.join(run_dir, "clone"))
                         git("init", "-q", cwd=os.path.join(run_dir, "clone"))
