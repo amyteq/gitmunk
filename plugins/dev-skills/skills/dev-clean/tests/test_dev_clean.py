@@ -674,7 +674,14 @@ class WorktreeTest(unittest.TestCase):
                        "example.net:github.com/example-org/example-repo.git",
                        "https://example.net?@github.com/example-org/example-repo.git",  # host example.net
                        "https://example.net#@github.com/example-org/example-repo.git",
-                       "https://example.net\\@github.com/example-org/example-repo.git"):
+                       "https://example.net\\@github.com/example-org/example-repo.git",
+                       "ssh://example.net%2F@github.com/example-org/example-repo.git",  # git decodes %2F: host example.net
+                       "https://example.net%2f@github.com/example-org/example-repo.git",
+                       "ssh://%5Bexample.net%5D@github.com/example-org/example-repo.git",
+                       "ssh://[example.net]@github.com/example-org/example-repo.git",
+                       "git://[example.net]@github.com/example-org/example-repo.git",
+                       "[example.net]@github.com:example-org/example-repo.git",
+                       "https://usér@github.com/example-org/example-repo.git"):
             git("remote", "set-url", "origin", origin, cwd=self.repo)
             self.assertEqual(self.sweep(), 0)
             self.assertTrue(os.path.exists(wt), origin)

@@ -58,10 +58,11 @@ MARK = ""  # main() sets it to " [process-check-unavailable]" for a dry run that
 SCRATCH_ROOTS = (f"/tmp/claude-{UID}", os.path.expanduser(f"~/.local/temp/claude-{UID}"))
 WORKTREE_GLOBS = ("*/.claude/worktrees/*", "*/*/.claude/worktrees/*")  # under $HOME
 # Whole URL, host github.com: https, ssh or git URLs (optional user and port) and scp-style user@github.com:o/r.
-# A local or file: mirror whose path merely contains github.com/o/r is not on GitHub. The user part takes no
-# ? # or \, so https://example.net?@github.com/o/r (host example.net) does not pass.
-GITHUB = re.compile(r"(?:(?:https?|ssh|git)://(?:[^@/?#\\]+@)?github\.com(?::\d+)?/|(?:[^@/:?#\\]+@)?github\.com:)"
-                    r"([\w.-]+/[\w.-]+?)(?:\.git)?/?")
+# A local or file: mirror whose path merely contains github.com/o/r is not on GitHub. The user part takes only
+# ASCII letters, digits, . _ and -: git decodes %XX and reads [...] in some transports, so other characters
+# (https://example.net?@github.com/o/r, ssh://example.net%2F@github.com/o/r) can make the host another one.
+GITHUB = re.compile(r"(?:(?:https?|ssh|git)://(?:[\w.-]+@)?github\.com(?::\d+)?/|(?:[\w.-]+@)?github\.com:)"
+                    r"([\w.-]+/[\w.-]+?)(?:\.git)?/?", re.ASCII)
 
 
 class Keep(OSError):
