@@ -28,7 +28,7 @@ Only `manifest.json` and `metrics.jsonl` are inflated, in memory; no entry is ex
 - the file is not a zip;
 - `format` is not `"dev-export"`, or `version` is not a positive integer or is above `1`;
 - an entry name is outside the version 1 layout (`manifest.json`, `metrics.jsonl`, `report.md`, `transcripts/<uuid>.jsonl`, `transcripts/<uuid>/subagents/<file>.jsonl`) or appears twice;
-- an entry is compressed with a method other than stored (0) or deflate (8), or its local header names another file or method than the central directory, or its data would run into the next entry or the central directory;
+- an entry is compressed with a method other than stored (0) or deflate (8), or its local header names another file or method than the central directory, or its data does not end before the next entry and the central directory;
 - `manifest.json` is above 1 MiB or `metrics.jsonl` above 256 MiB uncompressed, by its header or while inflating;
 - `metrics.jsonl` differs from the `bytes` or `sha256` that `manifest.json` `files` lists, or its line count differs from `sessions`;
 - a record lacks archive.md's exact keys in order, has a value of another type, or fails its shapes: `sessionId` a UUID; `startedAt` and `endedAt` an ISO 8601 time or null; `tokens` exactly `{ input, output, cacheWrite, cacheRead }` and `goal` exactly `{ met, notMet }`, numbers; each compaction `{ at, trigger, pre }` (a time, `auto` or `manual`, a number) plus `post` (a number) when Claude Code recorded it, which it does only on some compactions; each permission exactly `{ decision, source, reasonCode, count }`; and every string `dev-export`'s `checkShape` allows.

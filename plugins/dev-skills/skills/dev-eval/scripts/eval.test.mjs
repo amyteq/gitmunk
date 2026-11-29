@@ -245,6 +245,15 @@ function zipOf(entries) { // [{ name, data, method, raw (compressed bytes as giv
   z.writeUInt32LE(0x06054b50, 0); z.writeUInt16LE(entries.length, 8); z.writeUInt16LE(entries.length, 10); z.writeUInt32LE(cd.length, 12); z.writeUInt32LE(at, 16);
   return Buffer.concat([...parts, cd, z]);
 }
+// A copy of `name`'s local entry as the end comment, its central offset pointing there and `other`'s at the end of the file.
+function inComment(z, name, other) {
+  const e = z.length - 22, central = new Map();
+  for (let p = z.readUInt32LE(e + 16); p < e; p += 46 + z.readUInt16LE(p + 28)) central.set(z.toString('utf8', p + 46, p + 46 + z.readUInt16LE(p + 28)), p);
+  const c = central.get(name), at = z.readUInt32LE(c + 42), copy = z.subarray(at, at + 30 + z.readUInt16LE(c + 28) + z.readUInt32LE(c + 20));
+  const out = Buffer.concat([z, copy]);
+  out.writeUInt16LE(copy.length, e + 20); out.writeUInt32LE(z.length, c + 42); out.writeUInt32LE(out.length, central.get(other) + 42);
+  return out;
+}
 const list = (m, extra = {}) => [...m].map(([name, data]) => ({ name, data, ...extra[name] }));
 const withManifest = (m, f) => { const x = JSON.parse(m.get('manifest.json')); f(x); return new Map(m).set('manifest.json', Buffer.from(JSON.stringify(x))); };
 const withMetrics = (m, recs) => { // a consistent copy: bytes, sha256 and sessions match the new metrics.jsonl
@@ -337,7 +346,8 @@ test('AC-2 (b): archive guards exit 1 with one stderr line naming the reason', (
     ['permission key', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, permissions: [{ decision: null, source: null, reasonCode: null, count: 1, note: 'x' }] } : r))))],
     ['local method', /local header differs/, ((z) => { z.writeUInt16LE(0, 8); return z; })(zipOf(list(base)))], // the first entry's local header says stored, its central entry deflate
     ['local name', /local header differs/, ((z) => { z.write('../secret.txt', 30); return z; })(zipOf(list(base)))], // as long as "metrics.jsonl"
-    ['local extra', /runs into the next entry/, ((z) => { z.writeUInt16LE(4, 28); return z; })(zipOf(list(base)))], // the first entry's data would end 4 bytes into the second
+    ['local extra', /does not end before the next entry/, ((z) => { z.writeUInt16LE(4, 28); return z; })(zipOf(list(base)))], // the first entry's data would end 4 bytes into the second
+    ['after the central directory', /does not end before the next entry/, inComment(zipOf(list(base)), 'metrics.jsonl', 'report.md')],
     ['entry name', /outside the dev-export version 1 layout/, [...list(base), { name: 'notes/extra.txt', data: Buffer.from('x') }]],
     ['entry path', /outside the dev-export version 1 layout/, [...list(base), { name: 'transcripts/../x.jsonl', data: Buffer.from('x') }]],
     ['method', /compression method 12/, list(base, { 'report.md': { method: 12, raw: Buffer.from('xx') } })],

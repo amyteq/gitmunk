@@ -198,8 +198,8 @@ export function readArchive(file, limits = LIMITS) {
       if (h.length < 30 || h.readUInt32LE(0) !== 0x04034b50) throw notZip();
       const n = h.readUInt16LE(26);
       if (h.readUInt16LE(8) !== en.method || read(en.at + 30, n).toString('utf8') !== name) throw guard(`entry ${one(name)}: its local header differs from the central directory`);
-      const from = en.at + 30 + n + h.readUInt16LE(28), end = starts.find((s) => s > en.at);
-      if (end === undefined || from + en.csize > end) throw guard(`entry ${one(name)}: its data runs into the next entry or the central directory`);
+      const from = en.at + 30 + n + h.readUInt16LE(28), end = starts.find((s) => s > en.at); // cdAt is in `starts`: an entry before it ends by it
+      if (en.at >= cdAt || from + en.csize > end) throw guard(`entry ${one(name)}: its data does not end before the next entry and the central directory`);
       const data = read(from, en.csize);
       if (data.length < en.csize) throw notZip();
       if (en.method === 0) { if (data.length > cap) throw tooBig(); return data; }
