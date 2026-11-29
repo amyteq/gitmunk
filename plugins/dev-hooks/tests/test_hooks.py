@@ -496,7 +496,7 @@ class StructuralAskTest(unittest.TestCase):
         for label, command in corpus.CATEGORY_C:  # scripts shlex cannot split, with only read programs
             with self.subTest(label):
                 with self.assertRaises(ValueError):
-                    guard_tool.simple_commands(guard_tool.normalize_command(command, keep_lines=True))
+                    guard_tool.simple_commands(guard_tool.normalize_command(command))
                 self.assertLessEqual(set(guard_tool.STRUCTURAL_WORDS.findall(command.lower())), guard_tool.READ_PROGRAMS)
         sys.stderr.write("\n#61 corpus allowed: " + "; ".join(report) + "\n")
 
