@@ -143,8 +143,9 @@ export function ignoredEntries(path, git = run, lists = repositoryLists()) {
     scratch.push(...inside.scratch);
   }
   if (!removing) return { keep: false, scratch };
-  // Links are not followed, and Git lists a committed `.claude -> dist/config` only in the index, not beside `!! dist/`.
-  const index = git('git', ['-C', path, 'ls-files', '-s', '-z']);
+  // Links are not followed, and Git lists a committed `.claude -> dist/config` only in the index, not beside `!! dist/`;
+  // the listing of an index of some 10,000 files outgrows the default 1 MiB output buffer.
+  const index = git('git', ['-C', path, 'ls-files', '-s', '-z'], { maxBuffer: Infinity });
   if (index.status !== 0) return null;
   return { keep: index.stdout.split('\0').some((line) => line.startsWith('120000 ') && guarded(line.slice(line.indexOf('\t') + 1), true)), scratch };
 }

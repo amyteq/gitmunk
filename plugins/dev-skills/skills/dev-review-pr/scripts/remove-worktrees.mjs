@@ -12,7 +12,7 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { commandText, dirtyOf, ignoredOf, parseWorktrees } from '../../dev-merge/scripts/apply-cleanup.mjs';
 
-const run = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8' });
+const run = (cmd, args, options) => spawnSync(cmd, args, { encoding: 'utf8', ...options });
 const real = (path) => { try { return realpathSync(path); } catch { return null; } };
 
 /** Each path's outcome: `removed`, `kept` or `refused` with a reason, or `failed` with the exit code and the owner's command. */

@@ -89,6 +89,24 @@ test('#87 AC-2i for every AC-1 and AC-6 fixture the helper removes exactly what 
   } finally { rmSync(s.root, { recursive: true, force: true }); }
 });
 
+test('#87 AC-1a AC-2a an index listing over 1 MiB still lets a worktree holding only dist/ go, in both helpers', () => {
+  const s = setup();
+  try {
+    const blob = git(s.repo, 'hash-object', '-w', 'README.md');
+    const input = Array.from({ length: 8000 }, (_, i) => `100644 ${blob} 0\tsrc/${'d'.repeat(120)}/${i}.js\n`).join('');
+    assert.equal(spawnSync('git', ['-C', s.repo, 'update-index', '--index-info'], { input }).status, 0);
+    git(s.repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'many files');
+    const head = git(s.repo, 'rev-parse', 'HEAD');
+    const big = join(s.root, 'pr7', 'big');
+    git(s.repo, 'worktree', 'add', '-q', '--detach', big, head);
+    populate(s.repo, big, { exclude: ['dist/'], files: ['dist/x.js'] });
+    assert.ok(spawnSync('git', ['-C', big, 'ls-files', '-s', '-z'], { maxBuffer: Infinity }).stdout.length > 1024 * 1024);
+    assert.deepEqual(ignoredEntries(big, undefined, lists()), { keep: false, scratch: [] }, 'dev-merge classifies it');
+    assert.deepEqual(s.remove(big, {}, undefined, head), { path: big, outcome: 'removed' });
+    assert.equal(existsSync(big), false);
+  } finally { rmSync(s.root, { recursive: true, force: true }); }
+});
+
 test('#87 AC-2k a refused removal is reported failed with its exit code and exact command, once and never with --force', () => {
   const s = setup();
   try {
