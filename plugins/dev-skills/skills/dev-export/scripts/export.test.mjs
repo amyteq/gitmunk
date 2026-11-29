@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { test } from 'node:test';
@@ -100,7 +100,7 @@ function snapshot(dir, out = new Map()) {
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     const p = join(dir, e.name);
     if (e.isDirectory()) snapshot(p, out);
-    else out.set(p, createHash('sha256').update(readFileSync(p)).digest('hex'));
+    else if (e.isFile()) out.set(p, createHash('sha256').update(readFileSync(p)).digest('hex')); // a symlink's target is checked where it lives
   }
   return out;
 }
@@ -303,9 +303,12 @@ test('#90 AC-4: report.md lists every name and says the archive stays local', (t
   for (const s of ['all sessions of this account', '| Sessions | 3 |', `| First timestamp | ${at(1, 0)} |`, `| Last timestamp | ${at(5, 10)} |`]) assert.ok(report.includes(s), s);
   const values = new Set(r.recs.flatMap((x) => [x.project, x.title, ...x.branches, ...x.prLinks, ...x.models, ...Object.keys(x.skills), ...Object.keys(x.tools)]).filter(Boolean));
   for (const v of values) assert.ok(report.includes(`- ${v}\n`), v); // (a)
+  assert.ok(!report.includes('First title')); // an earlier title is not in a metrics-only archive, so not in its report
   assert.match(report, /written on this machine .* and was not uploaded\. Read this report before you share the archive/); // (b)
   assert.ok(!report.includes('Redactions per session'));
-  const withTranscripts = run(fx, 'all transcripts=yes', { session: '' }).entries.get('report.md'); // (c)
+  const withTranscripts = run(fx, 'all transcripts=yes', { session: '', env: { DEV_EXPORT_LABELS: 'example-org/example-repo=P2' } }).entries.get('report.md'); // (c)
+  // (a) with transcripts: also the names only the transcripts hold, an earlier title and a label used only there
+  for (const v of [...values, 'First title', 'P2', 'https://github.com/P2/pull/7']) assert.ok(withTranscripts.includes(`- ${v}\n`), v);
   assert.ok(withTranscripts.includes('| Session | token | env | email | home | label |'));
   const row = withTranscripts.split('\n').find((l) => l.startsWith(`| ${S1} |`)).split('|').slice(2, -1).map((x) => Number(x));
   assert.equal(row.length, 5);
@@ -345,6 +348,15 @@ test('#90 AC-5: transcripts only with transcripts=yes, redacted', (t) => {
   assert.deepEqual(r.recs[0].prLinks, [PR]);
 });
 
+test('#90 AC-5 (c): a labelled path below home is also replaced in its ~/ spelling', (t) => {
+  const fx = fixture(t, { s1Extra: [{ type: 'user', timestamp: at(1, 30), message: { role: 'user', content: 'see ~/work/example-repo/notes.md' } }] });
+  for (const label of ['~/work/example-repo=P1', `${fx.A}=P1`]) {
+    const text = run(fx, 'transcripts=yes', { env: { DEV_EXPORT_LABELS: label } }).entries.get(`transcripts/${S1}.jsonl`);
+    assert.ok(text.includes('see P1/notes.md'), label);
+    assert.ok(!text.includes('work/example-repo'), label);
+  }
+});
+
 test('#90 AC-5 (e): a match left after redaction stops the export with exit 1', (t) => {
   // The label turns `<path>=on` into `MYTOKEN=on`, which the token rule matches when the redacted text is scanned again.
   const fx = fixture(t, { s1Extra: [{ type: 'user', timestamp: at(1, 30), message: { role: 'user', content: '/srv/example/planted=on' } }] });
@@ -353,6 +365,24 @@ test('#90 AC-5 (e): a match left after redaction stops the export with exit 1', 
   const r = run(fx, 'transcripts=yes', { env });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /still match the token rule/);
+});
+
+test('#90 AC-6: no transcript is read through a symlink, and subagent names are safe zip entries', (t) => {
+  const fx = fixture(t);
+  const outside = join(fx.root, 'outside'), subs = join(dirname(fx.s1File), S1, 'subagents');
+  mkdirSync(join(outside, 'subagents'), { recursive: true });
+  writeFileSync(join(outside, 'session.jsonl'), readFileSync(fx.subFile));
+  writeFileSync(join(outside, 'subagents', 'agent-out.jsonl'), readFileSync(fx.subFile));
+  mkdirSync(join(fx.config, 'projects', 'linked'));
+  symlinkSync(join(outside, 'session.jsonl'), join(fx.config, 'projects', 'linked', '0a1b2c3d-0000-4000-8000-000000000004.jsonl')); // a main transcript
+  symlinkSync(join(outside, 'session.jsonl'), join(subs, 'agent-linked.jsonl')); // a subagent transcript
+  symlinkSync(outside, join(fx.config, 'projects', fx.B.replace(/[^A-Za-z0-9]/g, '-'), S3)); // a session folder
+  writeFileSync(join(subs, 'agent-x\\..\\..\\escape.jsonl'), readFileSync(fx.subFile)); // backslashes: a path on Windows
+  const r = run(fx, 'all transcripts=yes', { session: '' });
+  assert.deepEqual(ids(r), [S1, S2, S3]);
+  assert.deepEqual(r.recs.map((x) => x.subagents), [1, 0, 0]);
+  const names = [`transcripts/${S1}.jsonl`, `transcripts/${S1}/subagents/agent-a1b2c3d4.jsonl`, `transcripts/${S2}.jsonl`, `transcripts/${S3}.jsonl`];
+  assert.deepEqual([...r.entries.keys()].sort(), [...ENTRIES, ...names].sort());
 });
 
 test('#90 AC-6 (b): the scripts open no connection and start no process', () => {

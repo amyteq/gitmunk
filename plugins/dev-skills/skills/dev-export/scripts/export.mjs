@@ -3,7 +3,7 @@
 // Claude Code session records. It only reads transcripts and settings files and opens no connection.
 // Usage: export.mjs <session id> [arguments file]. Prints the archive path, a blank line and the report's summary.
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -15,6 +15,7 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const BRANCH = /^[A-Za-z0-9_./-]{1,255}$/;
 const PR_LINK = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const SUBAGENT = /^[A-Za-z0-9][A-Za-z0-9_.-]*\.jsonl$/; // also a safe zip entry name: no `/`, `\` or leading `.`
 // The SECRET_VALUE_RE families of plugins/dev-hooks/hooks/audit_event.py: JWT-like, sk-, and KEY/SECRET/TOKEN/PASSWORD assignments.
 // The JWT-like family also takes the token's dot-separated parts, so a whole JWT becomes one replacement.
 const TOKEN_RE = /(eyJ[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)*)|(sk-[A-Za-z0-9]{8,})|([A-Za-z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*\s*=\s*\S+)/gi;
@@ -78,25 +79,31 @@ function* records(lines) {
 }
 
 // Main transcripts are `projects/<slug>/<session id>.jsonl`; subagent transcripts sit in `<session id>/subagents/`.
+// Only regular files and real folders count, so a symlink never leads the export outside `projects/`.
+const isDir = (p) => { try { return lstatSync(p).isDirectory(); } catch { return false; } };
+const listFiles = (dir, ok) => readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && ok(e.name)).map((e) => e.name).sort();
 function mainTranscripts(configDir) {
   const root = join(configDir, 'projects');
   if (!existsSync(root)) return [];
   return readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name)).flatMap((d) =>
-    readdirSync(join(root, d.name)).filter((f) => f.endsWith('.jsonl') && UUID.test(f.slice(0, -6))).sort().map((f) => {
+    listFiles(join(root, d.name), (f) => f.endsWith('.jsonl') && UUID.test(f.slice(0, -6))).map((f) => {
       const id = f.slice(0, -6), subDir = join(root, d.name, id, 'subagents');
-      const subs = existsSync(subDir) ? readdirSync(subDir).filter((s) => s.endsWith('.jsonl')).sort() : [];
+      const subs = isDir(join(root, d.name, id)) && isDir(subDir) ? listFiles(subDir, (s) => SUBAGENT.test(s)) : [];
       return { id, file: join(root, d.name, f), subs: subs.map((s) => ({ name: s, file: join(subDir, s) })) };
     }));
 }
 
 // The record fields that summarizeTranscript does not give: names as Claude Code records them, and counts.
 function sessionFacts(main, subs) {
-  const f = { cwd: null, title: null, branches: [], prLinks: [], claudeCodeVersion: null, entrypoint: null, skills: {}, tools: {}, toolErrors: {}, permissions: [] };
+  const f = { cwd: null, title: null, titles: [], branches: [], prLinks: [], claudeCodeVersion: null, entrypoint: null, skills: {}, tools: {}, toolErrors: {}, permissions: [] };
   const toolNames = new Map(), perms = new Map();
   for (const [n, lines] of [main, ...subs].entries()) for (const o of records(lines)) {
     if (n === 0) {
       f.cwd ??= typeof o.cwd === 'string' ? o.cwd : null;
-      if (o.type === 'custom-title' && typeof o.customTitle === 'string') f.title = o.customTitle;
+      if (o.type === 'custom-title' && typeof o.customTitle === 'string') {
+        f.title = o.customTitle;
+        if (!f.titles.includes(f.title)) f.titles.push(f.title);
+      }
       if (typeof o.version === 'string') f.claudeCodeVersion = o.version;
       if (typeof o.entrypoint === 'string') f.entrypoint = o.entrypoint;
     }
@@ -144,14 +151,18 @@ function checkShape(r) {
 }
 
 // OD-3 A, in this order: env values, tokens, email addresses, DEV_EXPORT_LABELS names, the home directory.
-function redactor(envValues, labels) {
-  const byKey = new Map(labels.map((l) => [l.key.toLowerCase(), l.label]));
+// `used` collects the labels the redaction wrote, for report.md.
+function redactor(envValues, labels, used) {
+  const homeRe = home && home !== sep;
+  // A labelled path below the home directory is also written `~/…` in transcripts.
+  const keys = labels.flatMap((l) => [[l.key, l.label], ...(l.path && homeRe && l.key !== home && within(home, l.key) ? [[`~${l.key.slice(home.length)}`, l.label]] : [])]);
+  const byKey = new Map(keys.map(([k, label]) => [k.toLowerCase(), label]));
   const rules = [
     ['env', alt(envValues, 'g'), () => '[REDACTED:env]'],
     ['token', TOKEN_RE, () => '[REDACTED:token]'],
     ['email', EMAIL_RE, () => '[REDACTED:email]'],
-    ['label', alt(labels.map((l) => l.key), 'gi'), (m) => byKey.get(m.toLowerCase())],
-    ['home', home && home !== sep ? new RegExp(`${esc(home)}(?![A-Za-z0-9_.-])`, 'g') : null, () => '~'],
+    ['label', alt(keys.map(([k]) => k), 'gi'), (m) => { const label = byKey.get(m.toLowerCase()); used.add(label); return label; }],
+    ['home', homeRe ? new RegExp(`${esc(home)}(?![A-Za-z0-9_.-])`, 'g') : null, () => '~'],
   ].filter(([, re]) => re);
   const deep = (v, f) => (typeof v === 'string' ? f(v) : Array.isArray(v) ? v.map((x) => deep(x, f))
     : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [f(k), deep(x, f)])) : v);
@@ -168,9 +179,10 @@ function redactor(envValues, labels) {
       });
       out.push(JSON.stringify(red));
     }
-    return Buffer.from(out.length ? `${out.join('\n')}\n` : '');
+    return out;
   };
 }
+const jsonl = (lines) => Buffer.from(lines.length ? `${lines.join('\n')}\n` : '');
 
 function envValues(files) {
   const values = new Set();
@@ -226,16 +238,18 @@ function zipWriter(fd, date) {
   };
 }
 
-function report({ createdAt, plugin, scope, scopeText, recs, contents, redactions }) {
-  const distinct = (f) => [...new Set(recs.flatMap(f))];
+// `seen` adds the names the redacted transcripts hold (every custom title, not only the last) and the labels the redaction wrote.
+function report({ createdAt, plugin, scope, scopeText, recs, seen, contents, redactions }) {
+  const all = [...recs.map((r) => ({ ...r, projects: [r.project], titles: r.title === null ? [] : [r.title] })), ...seen];
+  const distinct = (f) => [...new Set(all.flatMap((r) => f(r) ?? []))];
   const names = [
-    ['Project labels', distinct((r) => [r.project])],
-    ['Session titles', distinct((r) => (r.title === null ? [] : [r.title]))],
+    ['Project labels', distinct((r) => r.projects)],
+    ['Session titles', distinct((r) => r.titles)],
     ['Branches', distinct((r) => r.branches)],
     ['PR links', distinct((r) => r.prLinks)],
     ['Models', distinct((r) => r.models)],
-    ['Skills', distinct((r) => Object.keys(r.skills))],
-    ['Tools', distinct((r) => Object.keys(r.tools))],
+    ['Skills', distinct((r) => r.skills && Object.keys(r.skills))],
+    ['Tools', distinct((r) => r.tools && Object.keys(r.tools))],
   ];
   const times = recs.flatMap((r) => [r.startedAt, r.endedAt]).filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b));
   const totals = Object.fromEntries(RULES.map((k) => [k, redactions.reduce((a, r) => a + r.counts[k], 0)]));
@@ -314,8 +328,9 @@ function main(sessionId, argsText) {
   const scopeText = kind === 'session' ? `this session (${recs[0].sessionId})` : kind === 'all' ? 'all sessions of this account'
     : `filter: ${[scope.project && `project ${scope.project}`, scope.since && `since ${scope.since}`].filter(Boolean).join(', ')}`;
   const contents = a.transcripts ? ['metrics', 'transcripts'] : ['metrics'];
+  const used = new Set();
   const redact = a.transcripts && redactor(envValues([join(configDir, 'settings.json'),
-    ...new Set(sessions.flatMap(({ f }) => (f.cwd ? [join(f.cwd, '.claude', 'settings.json'), join(f.cwd, '.claude', 'settings.local.json')] : [])))]), labels);
+    ...new Set(sessions.flatMap(({ f }) => (f.cwd ? [join(f.cwd, '.claude', 'settings.json'), join(f.cwd, '.claude', 'settings.local.json')] : [])))]), labels, used);
   const plugin = `dev-skills ${JSON.parse(readFileSync(new URL('../../../.claude-plugin/plugin.json', import.meta.url), 'utf8')).version}`;
 
   mkdirSync(dirname(out), { recursive: true });
@@ -324,15 +339,18 @@ function main(sessionId, argsText) {
   try {
     const zip = zipWriter(fd, now), files = [];
     const put = (path, data) => { zip.add(path, data); files.push({ path, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex') }); };
-    const redactions = [];
+    const redactions = [], seen = [];
     if (redact) for (const { t } of sessions) {
       const counts = Object.fromEntries(RULES.map((k) => [k, 0]));
-      put(`transcripts/${t.id}.jsonl`, redact(readLines(t.file), counts));
-      for (const s of t.subs) put(`transcripts/${t.id}/subagents/${s.name}`, redact(readLines(s.file), counts));
+      const mainLines = redact(readLines(t.file), counts), subLines = t.subs.map((s) => redact(readLines(s.file), counts));
+      put(`transcripts/${t.id}.jsonl`, jsonl(mainLines));
+      t.subs.forEach((s, i) => put(`transcripts/${t.id}/subagents/${s.name}`, jsonl(subLines[i])));
       redactions.push({ sessionId: t.id, counts });
+      seen.push({ ...sessionFacts(mainLines, subLines), models: summarizeTranscript(mainLines, subLines).models });
     }
+    seen.push({ projects: [...used] });
     put('metrics.jsonl', Buffer.from(recs.map((r) => `${JSON.stringify(r)}\n`).join('')));
-    const { text, summary } = report({ createdAt, plugin, scope: { ...scope, transcripts: a.transcripts }, scopeText, recs, contents, redactions });
+    const { text, summary } = report({ createdAt, plugin, scope: { ...scope, transcripts: a.transcripts }, scopeText, recs, seen, contents, redactions });
     put('report.md', Buffer.from(text));
     zip.add('manifest.json', Buffer.from(`${JSON.stringify({ format: 'dev-export', version: 1, createdAt, plugin, scope, contents, sessions: recs.length, files }, null, 2)}\n`));
     zip.end();

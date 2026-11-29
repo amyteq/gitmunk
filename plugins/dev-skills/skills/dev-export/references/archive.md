@@ -29,9 +29,9 @@ The file name is the writer's default, the UTC time of the run; the owner may ha
 |---|---|
 | `manifest.json` | One JSON object, the fields below |
 | `metrics.jsonl` | One JSON object per line, one line per selected session, as many lines as `sessions`, ordered by `startedAt` (sessions without one last) |
-| `report.md` | Markdown for the owner: the scope, the number of sessions, the first and last timestamps, every distinct project label, session title, branch, PR link, model, skill and tool, and, with transcripts, the replacements per session and rule. Not a machine contract |
+| `report.md` | Markdown for the owner: the scope, the number of sessions, the first and last timestamps, every distinct project label, session title, branch, PR link, model, skill and tool the archive holds (with transcripts, also those of the redacted transcripts, such as earlier custom titles, and every label the redaction wrote), and, with transcripts, the replacements per session and rule. Not a machine contract |
 | `transcripts/<sessionId>.jsonl` | The session's main transcript, redacted (below) |
-| `transcripts/<sessionId>/subagents/<file>.jsonl` | Each of the session's subagent transcripts, redacted, under its file name in Claude Code's `subagents/` folder |
+| `transcripts/<sessionId>/subagents/<file>.jsonl` | Each of the session's subagent transcripts, redacted, under its file name in Claude Code's `subagents/` folder: letters, digits, `_`, `.` and `-`, starting with a letter or digit. Files with other names are not read |
 
 ## manifest.json
 
@@ -49,7 +49,7 @@ The file name is the writer's default, the UTC time of the run; the owner may ha
 | `sessions` | number | The number of records in `metrics.jsonl` |
 | `files` | array | `{ path, bytes, sha256 }` for every entry except `manifest.json`: its path in the zip, its uncompressed size in bytes, and the lowercase hex SHA-256 of its uncompressed content |
 
-A session is a main transcript, `<config dir>/projects/<slug>/<session id>.jsonl` with a UUID as its name. `"filter"` selects the sessions whose recorded working directory is the `project=` path or a folder below it, and whose last timestamp is on or after the `since=` day; a given filter must hold.
+A session is a main transcript, `<config dir>/projects/<slug>/<session id>.jsonl` with a UUID as its name. Only regular files and folders count: a transcript, session folder or `subagents/` folder that is a symlink is not read. `"filter"` selects the sessions whose recorded working directory is the `project=` path or a folder below it, and whose last timestamp is on or after the `since=` day; a given filter must hold.
 
 ## metrics.jsonl
 
@@ -94,7 +94,7 @@ Present only when the run said `transcripts=yes`. Each line is a JSON object of 
 | `env` | Every `env` value of 8 or more characters from the user settings (`<config dir>/settings.json`) and from each selected session's project settings (`<cwd>/.claude/settings.json` and `settings.local.json`) | `[REDACTED:env]` |
 | `token` | Values of the token families of `dev-hooks`' `audit_event.py`: a JWT-like `eyJ…` token with its dot-separated parts, an `sk-` key, and a `…KEY…`, `…SECRET…`, `…TOKEN…` or `…PASSWORD…` assignment (`NAME=value`, any letter case) up to the next space | `[REDACTED:token]` |
 | `email` | Email addresses | `[REDACTED:email]` |
-| `label` | Each path and `owner/repo` named in `DEV_EXPORT_LABELS`, any letter case | Its label |
+| `label` | Each path and `owner/repo` named in `DEV_EXPORT_LABELS`, any letter case; a path below the home directory also in its `~/…` spelling | Its label |
 | `home` | The home directory | `~` |
 
 The writer then scans the redacted strings with every rule again and writes no archive when one still matches. A line that is not valid JSON, such as a truncated last line, is left out. Nothing else is removed: tool results, file contents and command output are kept, redacted by the same rules. Pattern redaction cannot prove that free text holds nothing private, which is why the owner reads `report.md` before sharing.

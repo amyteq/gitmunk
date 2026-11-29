@@ -28,7 +28,7 @@ Usage: `/dev-export [project=<path>] [since=YYYY-MM-DD] [all] [transcripts=yes] 
 | `transcripts=yes` | Add the redacted transcripts of the selected sessions | metrics only |
 | `out=<path>` | The archive's path; a path ending in `/` or naming a folder gets the default file name inside it. An existing file is never overwritten | `DEV_EXPORT_OUT`, else `<config dir>/exports/dev-export-<YYYYMMDDTHHMMSSZ>.zip` |
 
-Environment: `DEV_EXPORT_OUT`, the output path when `out=` is absent, and `DEV_EXPORT_LABELS`, comma-separated `<absolute path or owner/repo>=<label>` pairs such as `~/work/repo=P1,example-org/example-repo=P2`. A labelled path names the sessions in it by that label instead of `project-<n>`; with transcripts, every labelled path and `owner/repo` is also replaced by its label.
+Environment: `DEV_EXPORT_OUT`, the output path when `out=` is absent, and `DEV_EXPORT_LABELS`, comma-separated `<absolute path or owner/repo>=<label>` pairs such as `~/work/repo=P1,example-org/example-repo=P2`. A labelled path names the sessions in it by that label instead of `project-<n>`; with transcripts, every labelled path (below the home directory also in its `~/` spelling) and `owner/repo` is also replaced by its label.
 
 **Opt-in only by the invocation.** Transcripts are included only when this invocation says `transcripts=yes`, and the scope widens beyond this session only through this invocation's `project=`, `since=` or `all`. No environment variable turns transcripts on or widens the scope. Never add `transcripts=yes`, `project=`, `since=` or `all` that the invocation did not give.
 
