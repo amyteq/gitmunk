@@ -61,8 +61,9 @@ WORKTREE_GLOBS = ("*/.claude/worktrees/*", "*/*/.claude/worktrees/*")  # under $
 # A local or file: mirror whose path merely contains github.com/o/r is not on GitHub. The user part takes only
 # ASCII letters, digits, . _ and -: git decodes %XX and reads [...] in some transports, so other characters
 # (https://example.net?@github.com/o/r, ssh://example.net%2F@github.com/o/r) can make the host another one.
-GITHUB = re.compile(r"(?:(?:https?|ssh|git)://(?:[\w.-]+@)?github\.com(?::\d+)?/|(?:[\w.-]+@)?github\.com:)"
-                    r"([\w.-]+/[\w.-]+?)(?:\.git)?/?", re.ASCII)
+# git:// takes no user part: native git keeps it in the host name (git://git@github.com/o/r).
+GITHUB = re.compile(r"(?:(?:https?|ssh)://(?:[\w.-]+@)?github\.com(?::\d+)?/|git://github\.com(?::\d+)?/"
+                    r"|(?:[\w.-]+@)?github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?", re.ASCII)
 
 
 class Keep(OSError):
