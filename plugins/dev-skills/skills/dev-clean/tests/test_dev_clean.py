@@ -657,6 +657,20 @@ class WorktreeTest(unittest.TestCase):
         for path in ("run1/wt/draft.md", "run2/wt/a", "run3/wt/a", "run4/wt/draft.md", "run5/wt/A"):
             self.assertTrue(os.path.exists(os.path.join(self.scratch, path)), path)
 
+    def test_a_gh_host_for_another_server_does_not_answer_for_a_github_origin(self):  # AC-3 (d)
+        wt = self.add(os.path.join(self.scratch, "run", "wt"))
+        real_out = dev_clean.out
+
+        def gh(*cmd):  # the commit is in a merged PR only on the server GH_HOST names
+            if cmd[0] != "gh":
+                return real_out(*cmd)
+            host = cmd[cmd.index("--hostname") + 1] if "--hostname" in cmd else os.environ["GH_HOST"]
+            return "1" if host == "ghe.example.com" else "0"
+        with mock.patch.dict(os.environ, {"GH_HOST": "ghe.example.com"}), mock.patch.object(dev_clean, "out", gh):
+            self.assertEqual(self.sweep(), 0)
+        self.assertTrue(os.path.exists(wt))
+        self.assertIn(f"kept worktree {wt}: not in a merged PR", self.out)
+
     def test_unmerged_unknown_or_non_github_worktrees_are_kept_with_the_reason(self):  # AC-3 (d)
         wt = self.add(os.path.join(self.scratch, "run", "wt"))
         for merged, reason in (("0", "not in a merged PR"), ("", "not in a merged PR"), (None, "PR lookup failed")):

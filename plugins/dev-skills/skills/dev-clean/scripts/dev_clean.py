@@ -362,8 +362,10 @@ def worktree_state(path, cutoff):
     repo = GITHUB.fullmatch(git("remote", "get-url", "origin") or "")
     if not repo:
         return None, "origin not on GitHub"
-    # A commit GitHub links to a merged PR has been pushed, so removal loses no commit.
-    merged = out("gh", "api", f"repos/{repo[1]}/commits/{head}/pulls", "--jq", "map(select(.merged_at)) | length")
+    # A commit GitHub links to a merged PR has been pushed, so removal loses no commit. --hostname: a GH_HOST
+    # set for another server must not answer for a github.com origin.
+    merged = out("gh", "api", "--hostname", "github.com", f"repos/{repo[1]}/commits/{head}/pulls",
+                 "--jq", "map(select(.merged_at)) | length")
     if merged is None:
         return None, "PR lookup failed"
     if merged in ("", "0"):
