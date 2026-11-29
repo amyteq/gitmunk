@@ -226,69 +226,36 @@ One account was measured for 48 hours: 183 Claude Code sessions in `auto` mode, 
 
 User-level hooks that pointed at project files also failed 13,051 times in the same window.
 
-`dev-hooks` 0.2.2 handles the first three rows itself. It reads each simple command on its own, resolves a variable assigned a literal earlier in the same command (`S=$TMPDIR/run; cat $S/a.log`), and skips the ask for read programs when the settings show that the call runs sandboxed. For the rest:
+Since `dev-hooks` 1.0.0 the hook makes no Bash asks unless `GITMUNK_GUARD_BASH` is on ([Bash checks](#bash-checks)), so by default the first four rows are left to Claude Code's own permissions; the hook's denies stay. For the rest:
 
 - **Keep `auto` mode.** It ran 98% of the measured calls without a prompt; the other modes prompt more, deny instead of asking, or drop the classifier.
 - **Remove user-level hooks that point at project files.** A hook in `~/.claude/settings.json` that runs `"$CLAUDE_PROJECT_DIR"/.claude/hooks/check.py` fails with exit 127 or 126 in every project without that file. Declare it in that project's `.claude/settings.json`, or ship it in a plugin.
 - **Narrow broad `ask` rules.** `Bash(gh release*)` also stops `gh release list` and `gh release view`. Ask for the writes only: `Bash(gh release create *)`, `Bash(gh release delete *)`, `Bash(gh release upload *)` and `Bash(gh release edit *)`. A rule for a paid run should match the command that starts it, not every `grep` for its name.
-- **Leave `rm` asks to the hook.** With `dev-hooks` installed, drop a `Bash(rm *)` ask rule. The hook asks before deletion outside `/tmp` and `$TMPDIR` and allows temp paths, also through a variable assigned one earlier in the same command.
+- **Choose who asks before `rm`.** With `GITMUNK_GUARD_BASH` off, the default, the hook makes no `rm` ask. To have the hook ask before deletion outside `/tmp` and `$TMPDIR` and let literal temp paths through, set it to `on` and drop a `Bash(rm *)` ask rule.
 
-### Guard levels
+### Bash checks
 
-On Linux and macOS, `GITMUNK_GUARD_LEVEL` selects how the hook handles a few specific Bash asks. Other commands follow the existing rules. A recognized operation returns no hook decision, so Claude continues its normal permission checks. The hook then writes one line to stderr that names the level and the case, without the command, for example `dev-hooks: med level leaves scratchpad file removal to Claude's permissions`. The other cases are `quoted Markdown assembly`, `scratchpad fixed-string lookup` and `plain-data text`.
+`GITMUNK_GUARD_BASH` decides whether `dev-hooks` asks before the Bash commands it treats as irreversible: `rm` outside `/tmp` and `$TMPDIR`, `rmdir`, `find -delete`, `git clean`, `supabase db push` and `reset`, destructive SQL, `docker compose down -v`, a push with `git -c`, and quoting the hook cannot read around such a command.
 
-| Level | Additional cases |
-|---|---|
-| `low` | Uses the 0.2.2 decisions. |
-| `med` (default) | A brace group that writes Markdown using `cat` with quoted heredocs and local Markdown files can mention a database push or reset. The hook rechecks the shell outside the literal bodies. In the session scratchpad, a nonrecursive `rm -f -- result.md` can remove one explicitly named, existing regular file. Plain data no longer asks (#81): `rm` or `git clean` inside an operand of `cat`, `head`, `tail` or `grep`; backticks and `$` in single-quoted `echo` text or `printf` text whose format has no conversion but `%s`, in a one-command `sed s/…/…/` script without the `e` or `w` flag, or in an `awk` program without `system`, `getline`, a pipe or `>`, when every other word of that `sed` or `awk` call is a literal path; a program spelt with a literal `/` (`$S/tool.sh`); and a literal relative target, with no glob, brace, `~` or `=`, of a direct `rm` right after a leading `cd $TMPDIR/… &&`, when the hook has its own `TMPDIR`. A heredoc next to an interpreter keeps its ask. Words that expand keep their checks, and the operands and scripts count as data only in a line whose every command is a direct call of `cat`, `head`, `tail`, `grep`, `echo`, `printf`, `sed`, `awk` or `tee` (no wrapper, assignment prefix, program path, `.`, `source`, group or substitution, no `$` or backtick outside single quotes, no comment, heredoc, glob, brace, `~` or `=` outside quotes, and no redirection to `/dev/` other than `/dev/null`), each `printf`, `sed` or `awk` call in a plain form above, when each such word is quoted or plain text the shell does not expand, and when their output reaches a file or the terminal, not another program. |
-| `high` | Also handles several such files in one `rm`, and `grep -nF -- "$(cat -- needle.txt)" report.md`, optionally piped into `head -n N`. Both search files must pass the same scratchpad checks. |
+| Value | Bash asks |
+| --- | --- |
+| `on`, `true` or `1` | Made. |
+| `off`, `false` or `0`, empty or unset (the default) | Dropped: the call gets no hook decision, and Claude Code's own permission rules, sandbox and auto-mode classifier decide. |
+| Anything else | Made, and the hook writes one line to stderr that names the variable. |
 
-The ceiling defaults to `med`. A host administrator can set it to `low`, `med` or `high` in the one-line file `/etc/gitmunk-guard-level`. The hook accepts a root-owned regular file without group or other write permission. The effective level is the lower of the requested level and the ceiling. An invalid level or unreadable ceiling selects `low` and writes a diagnostic to stderr. A command's own environment assignments cannot select its hook level.
+Letter case and surrounding spaces do not matter. The hook's denies apply with either value: `sudo`, recursive deletion of `/`, `~` or absolute paths, force push and remote branch deletion, secret reads and transfers through Bash and the rest of the list in the [`dev-hooks` README](../plugins/dev-hooks/README.md), and the protected-path deny for `Read`, `Edit` and `Write`. The hook never answers `allow`, so it never skips a prompt that Claude Code would show. `guard_pr_merge.py` does not depend on the variable.
 
-For the new file cases, the hook uses Claude's session-specific `scratchpad_dir` and current `cwd`. A literal `cd /absolute/path &&` can select the directory instead. It must be the private scratchpad or a directory below it. This works under system or user-configured temp roots. Missing scratchpad evidence, unknown paths, linked files, shared writable directories and additional commands keep the original decision. These checks inspect the filesystem before Bash runs. They do not serialize other processes running as the same user. A request to disable the sandbox keeps the original decision at every level. Older Claude versions continue to use the existing temp rules when the scratchpad field is absent. [Claude hook input fields](https://code.claude.com/docs/en/hooks#common-input-fields)
-
-### When the read skip applies
-
-The hook input does not say whether a call runs sandboxed, so `dev-hooks` reads the settings files the hook can see: the user file (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`), the project's `.claude/settings.json` and `.claude/settings.local.json`, and the managed `managed-settings.json` and `managed-settings.d/*.json` in `/etc/claude-code` (Linux) or `/Library/Application Support/ClaudeCode` (macOS). It skips the substitution ask for `cat`, `head`, `grep` and the other read programs only when all of these hold, and asks as before otherwise:
-
-- The platform is Linux or macOS, the session is not a hosted one (`CLAUDE_CODE_REMOTE` is unset), and the call does not set `dangerouslyDisableSandbox`.
-- `HOME` and `CLAUDE_PROJECT_DIR` are absolute paths, and so is `CLAUDE_CONFIG_DIR` when it is set.
-- Every settings file that exists is valid JSON with an object where the settings expect one.
-- After precedence (managed over local over project over user, and the last `managed-settings.d` file over the earlier managed ones), `sandbox.enabled` and `sandbox.failIfUnavailable` are `true`. No file sets `sandbox.filesystem.disabled` or `sandbox.enableWeakerNestedSandbox` to `true`, since Claude Code ignores the first in project files and a later `false` there cannot undo it. A value that is not `true` or `false` counts against.
-- No `sandbox.excludedCommands` entry starts with a program the call runs. An entry that starts with a wildcard counts as every program.
-- Reads are denied for each of the 22 protected paths: `secrets`, `.ssh`, `.aws`, `.config/gcloud`, `.config/gh/hosts.yml`, `.netrc`, `id_rsa`, `id_ed25519`, `.env.production`, `.env.test` and `hosts.yml`, under the home directory and under the project directory. A `sandbox.filesystem.denyRead` entry, or a `sandbox.credentials.files` entry with `"mode": "deny"`, covers the path itself and everything beneath it. Only an absolute or `~/` entry without wildcards counts. An `allowRead` entry equal to a protected path, beneath it, or between it and its deny re-opens it, and an `allowRead` entry with a wildcard or a relative path turns the skip off. Write access re-opens a path the same way, so `sandbox.filesystem.allowWrite`, `permissions.additionalDirectories` and the paths of `Edit` allow rules count as `allowRead` entries; an `Edit` rule without a path or with a `/path` relative to its settings file turns the skip off.
-
-For example, the home paths in `~/.claude/settings.json`:
+Set it in the `env` block of a settings file: for yourself in `~/.claude/settings.json`, for a project in its `.claude/settings.json` or `.claude/settings.local.json`.
 
 ```json
 {
-  "sandbox": {
-    "enabled": true,
-    "failIfUnavailable": true,
-    "filesystem": {
-      "denyRead": ["~/secrets", "~/.ssh", "~/.aws", "~/.config/gcloud", "~/.config/gh/hosts.yml", "~/.netrc",
-                   "~/id_rsa", "~/id_ed25519", "~/.env.production", "~/.env.test", "~/hosts.yml"]
-    }
+  "env": {
+    "GITMUNK_GUARD_BASH": "on"
   }
 }
 ```
 
-and the project paths, which must be absolute, in the project's `.claude/settings.local.json`, since an absolute path belongs to one machine:
-
-```json
-{
-  "sandbox": {
-    "filesystem": {
-      "denyRead": ["/path/to/project/secrets", "/path/to/project/.ssh", "/path/to/project/.aws",
-                   "/path/to/project/.config/gcloud", "/path/to/project/.config/gh/hosts.yml",
-                   "/path/to/project/.netrc", "/path/to/project/id_rsa", "/path/to/project/id_ed25519",
-                   "/path/to/project/.env.production", "/path/to/project/.env.test", "/path/to/project/hosts.yml"]
-    }
-  }
-}
-```
-
-The hook cannot see `--settings`, `--setting-sources`, `--add-dir`, `/add-dir`, server-managed settings or macOS managed preferences. If you start Claude Code with one of them, make sure it does not loosen what the files say. The [`dev-hooks` README](../plugins/dev-hooks/README.md#failure-policy) lists the rules that keep their checks with the skip on.
+The hook reads it from the session's environment. An assignment in front of a command (`GITMUNK_GUARD_BASH=off rm notes.txt`) reaches only that command, not the hook.
 
 ## Troubleshooting
 
