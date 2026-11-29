@@ -239,8 +239,11 @@ def quarantine(root, path, st, uid, cutoff):
             stale_size(q, uid, cutoff, again, own)
     except OSError:
         ok = False
-    if not ok and q != path and not os.path.lexists(path):
-        os.rename(q, path)  # otherwise it stays quarantined and the next run judges it again
+    if not ok and q != path:
+        if os.path.lexists(path):  # never replaced: the old entry keeps its quarantine name
+            print(f"dev-clean: kept {q}: {path} was recreated during the sweep; a later run judges it again")
+        else:
+            os.rename(q, path)
     return q if ok else None
 
 
@@ -320,6 +323,15 @@ def idle(path, gitdir, cutoff):
     return max(seen, default=float("inf")) <= cutoff
 
 
+def dirty(wt):
+    """True unless wt is clean whatever the user's git settings: status.showUntrackedFiles=no or a submodule
+    ignore setting cannot hide a change, and an assume-unchanged or skip-worktree entry may hide one."""
+    git = ("git", "-C", wt, "--no-optional-locks")
+    status = out(*git, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+    flags = out(*git, "ls-files", "-v")  # lowercase tag: assume-unchanged; S: skip-worktree
+    return status != "" or flags is None or any(t.islower() or t == "S" for t in (f[:1] for f in flags.splitlines()))
+
+
 def worktree_state(path, cutoff):
     """((main repository dir, git dir), None) if the worktree may be removed, else (None, reason)."""
     def git(*a):
@@ -330,8 +342,8 @@ def worktree_state(path, cutoff):
         return None, "git metadata unreadable"
     if not idle(path, gitdir, cutoff):
         return None, "active recently"
-    # What `git worktree remove` without --force refuses, checked here so --dry-run reports it too.
-    if os.path.lexists(f"{gitdir}/locked") or git("status", "--porcelain") != "":
+    # Stricter than `git worktree remove` without --force, which takes a change git settings hide.
+    if os.path.lexists(f"{gitdir}/locked") or dirty(path):
         return None, "locked or not clean"
     try:  # e.g. an unmerged agent worktree in its ignored .claude/worktrees/ would go with it
         if holds_other_checkout(path, ()):
@@ -373,12 +385,14 @@ def sweep_worktrees(home, cutoff, dry_run, roots=SCRATCH_ROOTS):
             kept[wt] = reason
     # A scratch run dir (strictly inside a root) goes too when every checkout in it is a removable
     # worktree and the rest of it is idle, readable, socket-free, mount-free and unused.
-    run_dirs, own = set(), {}  # own: each run dir's stamps() as judged, then after our last removal in it
+    # own: each run dir's stamps() as judged, then after our last removal in it; names: its entries as judged,
+    # less the worktrees we removed.
+    run_dirs, own, names = set(), {}, {}
     for parent in sorted({os.path.dirname(wt) for wt in removable}):  # judged once: its stamps stay as judged
         if any(parent.startswith(r + "/") for r in roots) and not in_use(parent, kept):
             try:
                 st = os.lstat(parent)
-                own[parent] = st.st_mtime_ns, st.st_ctime_ns
+                own[parent], names[parent] = (st.st_mtime_ns, st.st_ctime_ns), set(os.listdir(parent))
                 if not holds_other_checkout(parent, removable):
                     stale_size(parent, os.getuid(), cutoff, st)
                     if not in_use(parent, mount_points() | paths_in_use()):
@@ -392,8 +406,7 @@ def sweep_worktrees(home, cutoff, dry_run, roots=SCRATCH_ROOTS):
     for wt, (main_dir, gitdir) in sorted(removable.items()):
         extra = ignored(wt)  # before the final checks: sizing node_modules can take a while
         try:
-            busy = (os.path.lexists(f"{gitdir}/locked")  # locked or dirtied during the gh lookups
-                    or out("git", "-C", wt, "--no-optional-locks", "status", "--porcelain") != ""
+            busy = (os.path.lexists(f"{gitdir}/locked") or dirty(wt)  # locked or dirtied during the gh lookups
                     or in_use(wt, paths_in_use()) or not idle(wt, gitdir, cutoff) or holds_other_checkout(wt, ()))
         except OSError:
             busy = True
@@ -412,14 +425,15 @@ def sweep_worktrees(home, cutoff, dry_run, roots=SCRATCH_ROOTS):
                 print(f"dev-clean: kept worktree {wt}: {msg}", file=sys.stderr)
                 continue
             own[os.path.dirname(wt)] = stamps(os.path.dirname(wt))
+            names.get(os.path.dirname(wt), set()).discard(os.path.basename(wt))
         removed += 1
         print(f"dev-clean: {verb} merged worktree {wt}{MARK}" + (f"; with ignored {extra}" if extra else ""))
     # A real run exempts nothing: any checkout still on disk (kept by Git, busy, at any depth) keeps d.
     left = () if not dry_run else removable.keys() - kept.keys()
     for d in sorted(run_dirs):
-        try:
+        try:  # own[d] includes another session's change made while git removed a worktree; names do not
             if (in_use(d, paths_in_use() | mount_points()) or holds_other_checkout(d, left)
-                    or scan(d, cutoff, own[d])[0] > cutoff):
+                    or set(os.listdir(d)) != names[d] or scan(d, cutoff, own[d])[0] > cutoff):
                 print(f"dev-clean: kept scratch dir {d}: active during the sweep")
                 continue
         except OSError as exc:

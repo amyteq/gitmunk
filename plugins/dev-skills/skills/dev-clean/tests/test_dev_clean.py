@@ -426,6 +426,7 @@ class TmpTest(Fixture):
         with open(path) as f:
             self.assertEqual(f.read(), "new", "rollback must not overwrite it")
         self.assertTrue(os.path.exists(q), "kept quarantined for the next run")
+        self.assertIn(f"kept {q}: {path} was recreated during the sweep", self.out, "the old entry's location")
 
     def test_replacement_during_proc_walk_keeps_dir(self):  # AC-2 (g)
         path = make(self.root, "playwright-artifacts-REPL01")
@@ -629,6 +630,30 @@ class WorktreeTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(modified, "a")))
         self.assertEqual(len(self.listed()), 3)
 
+    def test_git_settings_that_hide_changes_keep_the_worktree(self):  # AC-3 (b)
+        git("config", "status.showUntrackedFiles", "no", cwd=self.repo)
+        untracked = self.add(os.path.join(self.scratch, "run1", "wt"))
+        write(os.path.join(untracked, "draft.md"), "")
+        assumed = self.add(os.path.join(self.scratch, "run2", "wt"))
+        write(os.path.join(assumed, "a"), "work in progress")
+        git("update-index", "--assume-unchanged", "a", cwd=assumed)
+        skipped = self.add(os.path.join(self.scratch, "run3", "wt"))
+        write(os.path.join(skipped, "a"), "local setting")
+        git("update-index", "--skip-worktree", "a", cwd=skipped)
+        late = self.add(os.path.join(self.scratch, "run4", "wt"))
+        real_out = dev_clean.out
+
+        def gh(*cmd):  # a draft appears during the PR lookup, so only the final check can see it
+            if cmd[0] != "gh":
+                return real_out(*cmd)
+            write(os.path.join(late, "draft.md"), "")
+            return "1"
+        with mock.patch.object(dev_clean, "out", gh):
+            self.assertEqual(self.sweep(), 0)
+        self.assertIn("removed 0 merged worktrees; kept 4 (3 locked or not clean, 1 active during the sweep)", self.out)
+        for path in ("run1/wt/draft.md", "run2/wt/a", "run3/wt/a", "run4/wt/draft.md"):
+            self.assertTrue(os.path.exists(os.path.join(self.scratch, path)), path)
+
     def test_unmerged_unknown_or_non_github_worktrees_are_kept_with_the_reason(self):  # AC-3 (d)
         wt = self.add(os.path.join(self.scratch, "run", "wt"))
         for merged, reason in (("0", "not in a merged PR"), ("", "not in a merged PR"), (None, "PR lookup failed")):
@@ -771,7 +796,7 @@ class WorktreeTest(unittest.TestCase):
                     lookups.append(cmd)
                     return "1"
                 r = real_out(*cmd)
-                if lookups and cmd[-2:] == ("status", "--porcelain"):  # the final status, after the lookup
+                if lookups and "status" in cmd:  # the final status, after the lookup
                     finals.append(r)  # the agent resumes while it runs; it still returns clean
                     if change == "use":
                         used.add(os.path.join(wt, "a"))
@@ -791,9 +816,11 @@ class WorktreeTest(unittest.TestCase):
 
     def test_change_during_earlier_removals_keeps_the_scratch_dir(self):  # AC-3 (i)
         real_run = dev_clean.run
-        for change in ("file", "use", "checkout"):
+        for change in ("file", "use", "checkout", "unlink"):
             run_dir = os.path.join(self.scratch, change)
             self.add(os.path.join(run_dir, "wt"))
+            for note in ("keep.md", "gone.md"):
+                write(os.path.join(run_dir, note), "")
             used = set()
 
             def run(*cmd):
@@ -804,6 +831,8 @@ class WorktreeTest(unittest.TestCase):
                         os.utime(os.path.join(run_dir, "new.md"), (FUTURE, FUTURE))
                     elif change == "use":
                         used.add(os.path.join(run_dir, "notes"))
+                    elif change == "unlink":  # touches only the run dir's own stamps, like our removal
+                        os.unlink(os.path.join(run_dir, "gone.md"))
                     else:
                         os.makedirs(os.path.join(run_dir, "clone"))
                         git("init", "-q", cwd=os.path.join(run_dir, "clone"))
@@ -811,7 +840,7 @@ class WorktreeTest(unittest.TestCase):
             with mock.patch.object(dev_clean, "run", run), \
                     mock.patch.object(dev_clean, "paths_in_use", lambda: set(used)):
                 self.sweep()
-            self.assertTrue(os.path.isdir(run_dir), change)
+            self.assertTrue(os.path.exists(os.path.join(run_dir, "keep.md")), change)
             self.assertFalse(os.path.exists(os.path.join(run_dir, "wt")), change)
 
     def test_change_during_the_final_proc_walk_keeps_it(self):  # AC-3 (e), (i)
