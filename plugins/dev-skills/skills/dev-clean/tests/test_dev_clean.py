@@ -683,7 +683,10 @@ class WorktreeTest(unittest.TestCase):
                        "[example.net]@github.com:example-org/example-repo.git",
                        "https://usér@github.com/example-org/example-repo.git",
                        "git://git@github.com/example-org/example-repo.git",  # native git: host git@github.com
-                       "git://git@github.com:9418/example-org/example-repo.git"):
+                       "git://git@github.com:9418/example-org/example-repo.git",
+                       "ssh://github.com:65536/example-org/example-repo.git",  # git: host github.com:65536
+                       "git://github.com:65536/example-org/example-repo.git",
+                       "ssh://git@github.com:00022/example-org/example-repo.git"):
             git("remote", "set-url", "origin", origin, cwd=self.repo)
             self.assertEqual(self.sweep(), 0)
             self.assertTrue(os.path.exists(wt), origin)
@@ -691,7 +694,7 @@ class WorktreeTest(unittest.TestCase):
         for origin in ("https://github.com/example-org/example-repo", "https://token@github.com/example-org/example-repo.git",
                        "ssh://git@github.com/example-org/example-repo.git", "ssh://git@github.com:22/example-org/example-repo",
                        "git@github.com:example-org/example-repo.git", "github.com:example-org/example-repo/",
-                       "git://github.com/example-org/example-repo.git"):
+                       "git://github.com/example-org/example-repo.git", "git://github.com:9418/example-org/example-repo"):
             self.assertEqual(dev_clean.GITHUB.fullmatch(origin)[1], "example-org/example-repo", origin)
 
     def test_recent_activity_or_use_keeps_the_worktree(self):  # AC-3 (a), (e)
