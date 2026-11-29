@@ -240,7 +240,7 @@ const finished = (state) => state === 'MERGED' || state === 'CLOSED';
 
 /**
  * AC-5: turn a collected inventory into removals and skips. Removal kinds run in this order:
- * worktree, local-branch, remote-branch, scratch. The session worktree is reported as
+ * move (scratch out of a worktree that goes), worktree, local-branch, remote-branch, scratch. The session worktree is reported as
  * exit-worktree for the agent's ExitWorktree call, never run by a script.
  */
 export function planCleanup(inv) {
@@ -271,8 +271,9 @@ export function planCleanup(inv) {
       : wt.dirty === null || wt.dirty === undefined || wt.hasIgnored === null ? 'state-unknown'
       : wt.dirty ? 'uncommitted-changes'
       : wt.locked ? 'locked'
-      // `git worktree remove` and ExitWorktree delete ignored files too (build output, drafts, .env …); keep them for the owner.
-      : wt.hasIgnored ? 'ignored-files'
+      // `git worktree remove` and ExitWorktree delete ignored files too (drafts, .env …); keep them for the owner. Scratch
+      // is moved first, which needs the plan directory.
+      : wt.hasIgnored || (wt.scratchEntries?.length && !inv.moveRoot) ? 'ignored-files'
       : !own && !(finished(prState(wt)) || wt.ancestorOfMain) ? (prState(wt) === 'OPEN' ? 'pr-open' : 'state-unknown')
       : !safeHead(wt) ? 'unmerged-commits'
       // Only the session worktree is known to be idle: this run is the process whose cwd is inside it, so neither
@@ -282,6 +283,10 @@ export function planCleanup(inv) {
       : wt.busy ? 'busy'
       : '';
     if (why) { skip.push({ kind: 'worktree', target: wt.path, reason: why }); continue; }
+    for (const entry of wt.scratchEntries ?? []) {
+      const path = entry.replace(/\/$/, '');
+      remove.push({ kind: 'move', target: `${wt.path}/${path}`, destination: `${inv.moveRoot}/${wt.path.split('/').pop()}/${path}`, worktree: wt.path });
+    }
     // The session worktree's branch stays until ExitWorktree frees it; a second plan run then removes it.
     if (wt.path === inv.sessionWorktree) { remove.push({ kind: 'exit-worktree', target: wt.path }); continue; }
     kept.delete(wt.branch);
@@ -313,7 +318,7 @@ export function planCleanup(inv) {
     if (why) { skip.push({ kind: 'scratch', target: dir.path, reason: why }); continue; }
     remove.push({ kind: 'scratch', target: dir.path });
   }
-  const order = ['worktree', 'local-branch', 'remote-branch', 'scratch', 'exit-worktree'];
+  const order = ['move', 'worktree', 'local-branch', 'remote-branch', 'scratch', 'exit-worktree'];
   remove.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
   return { ...bound, remove, skip };
 }
@@ -547,7 +552,8 @@ export function cleanupOutcome(item, lang = 'en') {
 }
 
 function cleanupSection(items, lang) {
-  const rows = items.map((item) => `| 🧹 ${kindText(lang, item.kind)} | \`${item.target}\` | ${cleanupOutcome(item, lang).mark} |`);
+  const target = (item) => (item.kind === 'move' ? t(lang, 'cleanup.moved', { source: item.target, destination: item.destination }) : `\`${item.target}\``);
+  const rows = items.map((item) => `| 🧹 ${kindText(lang, item.kind)} | ${target(item)} | ${cleanupOutcome(item, lang).mark} |`);
   const owner = items.filter((item) => cleanupOutcome(item, lang).owner && item.command);
   const block = owner.length ? `\n\n${t(lang, 'cleanup.owner')}\n\n\`\`\`bash\n${owner.map((item) => item.command).join('\n')}\n\`\`\`` : '';
   return `${t(lang, 'cleanup.columns')}\n| --- | --- | --- |\n${rows.join('\n') || `| 🧹 ${t(lang, 'none')} | — | — |`}${block}`;
