@@ -49,7 +49,7 @@ The file name is the writer's default, the UTC time of the run; the owner may ha
 | `sessions` | number | The number of records in `metrics.jsonl` |
 | `files` | array | `{ path, bytes, sha256 }` for every entry except `manifest.json`: its path in the zip, its uncompressed size in bytes, and the lowercase hex SHA-256 of its uncompressed content |
 
-A session is a main transcript, `<config dir>/projects/<slug>/<session id>.jsonl` with a UUID as its name. Only regular files and folders count: a transcript, session folder or `subagents/` folder that is a symlink is not read. `"filter"` selects the sessions whose recorded working directory is the `project=` path or a folder below it, and whose last timestamp is on or after the `since=` day; a given filter must hold.
+A session is a main transcript, `<config dir>/projects/<slug>/<session id>.jsonl` with a UUID as its name. Below `projects/` only regular files and folders count: a project folder, transcript, session folder, `subagents/` folder or subagent transcript that is a symlink is not read. `projects/` itself may be a link. `"filter"` selects the sessions whose recorded working directory is the `project=` path or a folder below it, and whose last timestamp is on or after the `since=` day; a given filter must hold.
 
 ## metrics.jsonl
 

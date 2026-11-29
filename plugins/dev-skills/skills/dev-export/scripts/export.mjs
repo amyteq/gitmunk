@@ -79,7 +79,7 @@ function* records(lines) {
 }
 
 // Main transcripts are `projects/<slug>/<session id>.jsonl`; subagent transcripts sit in `<session id>/subagents/`.
-// Only regular files and real folders count, so a symlink never leads the export outside `projects/`.
+// Below `projects/` only regular files and real folders count, so no symlink there is followed; `projects/` itself may be a link.
 const isDir = (p) => { try { return lstatSync(p).isDirectory(); } catch { return false; } };
 const listFiles = (dir, ok) => readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && ok(e.name)).map((e) => e.name).sort();
 function mainTranscripts(configDir) {
