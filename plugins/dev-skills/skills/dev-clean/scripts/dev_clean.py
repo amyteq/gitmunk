@@ -23,6 +23,7 @@
 A real run removes nothing unless /proc/1 is init: inside a sandbox /proc hides other sessions' processes.
 """
 import argparse
+import ctypes
 import getpass
 import glob
 import math
@@ -32,6 +33,7 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -324,9 +326,9 @@ def idle(path, gitdir, cutoff):
 
 
 def dirty(wt):
-    """True unless wt is clean whatever the user's git settings: status.showUntrackedFiles=no or a submodule
-    ignore setting cannot hide a change, and an assume-unchanged or skip-worktree entry may hide one."""
-    git = ("git", "-C", wt, "--no-optional-locks")
+    """True unless wt is clean whatever the user's git settings: status.showUntrackedFiles=no, core.ignoreCase
+    or a submodule ignore setting cannot hide a change, and an assume-unchanged or skip-worktree entry may hide one."""
+    git = ("git", "-C", wt, "--no-optional-locks", "-c", "core.ignoreCase=false")
     status = out(*git, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
     flags = out(*git, "ls-files", "-v")  # lowercase tag: assume-unchanged; S: skip-worktree
     return status != "" or flags is None or any(t.islower() or t == "S" for t in (f[:1] for f in flags.splitlines()))
@@ -372,6 +374,39 @@ def ignored(wt):
     return ", ".join(f"{p} ({human(tree_size(os.path.join(wt, p)))})" for p in top)
 
 
+def watch(d):
+    """An inotify descriptor for changes to directory d and its entries, or None where Linux gives none."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    except (OSError, AttributeError):
+        return None
+    # modify, attrib, close-write, moved from/to, create, delete, delete-self, move-self
+    if fd >= 0 and libc.inotify_add_watch(fd, os.fsencode(d), 0xFCE) >= 0:
+        return fd
+    if fd >= 0:
+        os.close(fd)
+    return None
+
+
+def only_removed(fd, name):
+    """True if the only change watch() saw is the removal of subdirectory name; closes fd."""
+    data = b""
+    try:
+        while chunk := os.read(fd, 65536):
+            data += chunk
+    except BlockingIOError:
+        pass
+    finally:
+        os.close(fd)
+    seen = []
+    while data:  # struct inotify_event: wd, mask, cookie, len, then len bytes of NUL-padded name
+        _, mask, _, n = struct.unpack_from("iIII", data)
+        seen.append((mask, data[16:16 + n].rstrip(b"\0")))
+        data = data[16 + n:]
+    return seen == [(0x40000200, os.fsencode(name))]  # IN_DELETE | IN_ISDIR
+
+
 def sweep_worktrees(home, cutoff, dry_run, roots=SCRATCH_ROOTS):
     """Remove merged, clean, idle agent worktrees, and scratch run dirs that held only those."""
     removable, kept = {}, {}
@@ -385,14 +420,14 @@ def sweep_worktrees(home, cutoff, dry_run, roots=SCRATCH_ROOTS):
             kept[wt] = reason
     # A scratch run dir (strictly inside a root) goes too when every checkout in it is a removable
     # worktree and the rest of it is idle, readable, socket-free, mount-free and unused.
-    # own: each run dir's stamps() as judged, then after our last removal in it; names: its entries as judged,
-    # less the worktrees we removed.
-    run_dirs, own, names = set(), {}, {}
+    # own: each run dir's stamps() as judged, then after our last removal in it, which a watch shows was the
+    # only change to it while git ran.
+    run_dirs, own = set(), {}
     for parent in sorted({os.path.dirname(wt) for wt in removable}):  # judged once: its stamps stay as judged
         if any(parent.startswith(r + "/") for r in roots) and not in_use(parent, kept):
             try:
                 st = os.lstat(parent)
-                own[parent], names[parent] = (st.st_mtime_ns, st.st_ctime_ns), set(os.listdir(parent))
+                own[parent] = st.st_mtime_ns, st.st_ctime_ns
                 if not holds_other_checkout(parent, removable):
                     stale_size(parent, os.getuid(), cutoff, st)
                     if not in_use(parent, mount_points() | paths_in_use()):
@@ -414,26 +449,28 @@ def sweep_worktrees(home, cutoff, dry_run, roots=SCRATCH_ROOTS):
             kept[wt] = "active during the sweep"
             run_dirs.discard(os.path.dirname(wt))
             continue
-        if stamps(os.path.dirname(wt)) != own.get(os.path.dirname(wt)):
-            run_dirs.discard(os.path.dirname(wt))  # changed by someone else since we last looked
+        d = os.path.dirname(wt)
+        fd = watch(d) if d in run_dirs and not dry_run else None  # set before the stamp check: no gap
+        if stamps(d) != own.get(d):
+            run_dirs.discard(d)  # changed by someone else since we last looked
         if not dry_run:
             r = run("git", "-C", main_dir, "worktree", "remove", wt)  # no --force: dirty trees stay
+            own[d] = stamps(d)  # read while still watched: a later change shows in the final stamp check
+            if fd is None or not only_removed(fd, os.path.basename(wt)):
+                run_dirs.discard(d)  # changed by someone else while git ran, or it could not be watched
             if r.returncode:
                 failed += 1
-                run_dirs.discard(os.path.dirname(wt))
                 msg = (r.stderr.strip().splitlines() or ["failed"])[0]
                 print(f"dev-clean: kept worktree {wt}: {msg}", file=sys.stderr)
                 continue
-            own[os.path.dirname(wt)] = stamps(os.path.dirname(wt))
-            names.get(os.path.dirname(wt), set()).discard(os.path.basename(wt))
         removed += 1
         print(f"dev-clean: {verb} merged worktree {wt}{MARK}" + (f"; with ignored {extra}" if extra else ""))
     # A real run exempts nothing: any checkout still on disk (kept by Git, busy, at any depth) keeps d.
     left = () if not dry_run else removable.keys() - kept.keys()
     for d in sorted(run_dirs):
-        try:  # own[d] includes another session's change made while git removed a worktree; names do not
+        try:
             if (in_use(d, paths_in_use() | mount_points()) or holds_other_checkout(d, left)
-                    or set(os.listdir(d)) != names[d] or scan(d, cutoff, own[d])[0] > cutoff):
+                    or scan(d, cutoff, own[d])[0] > cutoff):
                 print(f"dev-clean: kept scratch dir {d}: active during the sweep")
                 continue
         except OSError as exc:

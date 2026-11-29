@@ -641,6 +641,9 @@ class WorktreeTest(unittest.TestCase):
         write(os.path.join(skipped, "a"), "local setting")
         git("update-index", "--skip-worktree", "a", cwd=skipped)
         late = self.add(os.path.join(self.scratch, "run4", "wt"))
+        cased = self.add(os.path.join(self.scratch, "run5", "wt"))
+        write(os.path.join(cased, "A"), "draft beside the tracked a")
+        git("config", "core.ignoreCase", "true", cwd=self.repo)  # as copied from a case-insensitive disk
         real_out = dev_clean.out
 
         def gh(*cmd):  # a draft appears during the PR lookup, so only the final check can see it
@@ -650,8 +653,8 @@ class WorktreeTest(unittest.TestCase):
             return "1"
         with mock.patch.object(dev_clean, "out", gh):
             self.assertEqual(self.sweep(), 0)
-        self.assertIn("removed 0 merged worktrees; kept 4 (3 locked or not clean, 1 active during the sweep)", self.out)
-        for path in ("run1/wt/draft.md", "run2/wt/a", "run3/wt/a", "run4/wt/draft.md"):
+        self.assertIn("removed 0 merged worktrees; kept 5 (4 locked or not clean, 1 active during the sweep)", self.out)
+        for path in ("run1/wt/draft.md", "run2/wt/a", "run3/wt/a", "run4/wt/draft.md", "run5/wt/A"):
             self.assertTrue(os.path.exists(os.path.join(self.scratch, path)), path)
 
     def test_unmerged_unknown_or_non_github_worktrees_are_kept_with_the_reason(self):  # AC-3 (d)
@@ -816,7 +819,7 @@ class WorktreeTest(unittest.TestCase):
 
     def test_change_during_earlier_removals_keeps_the_scratch_dir(self):  # AC-3 (i)
         real_run = dev_clean.run
-        for change in ("file", "use", "checkout", "unlink"):
+        for change in ("file", "use", "checkout", "unlink", "chmod", "lock", "unwatched"):
             run_dir = os.path.join(self.scratch, change)
             self.add(os.path.join(run_dir, "wt"))
             for note in ("keep.md", "gone.md"):
@@ -833,11 +836,19 @@ class WorktreeTest(unittest.TestCase):
                         used.add(os.path.join(run_dir, "notes"))
                     elif change == "unlink":  # touches only the run dir's own stamps, like our removal
                         os.unlink(os.path.join(run_dir, "gone.md"))
+                    elif change == "chmod":
+                        os.chmod(run_dir, 0o700)
+                    elif change == "lock":  # created and gone again: names and notes as they were
+                        write(os.path.join(run_dir, "lock"), "")
+                        os.unlink(os.path.join(run_dir, "lock"))
+                    elif change == "unwatched":  # no change, but nothing shows git's removal was the only one
+                        pass
                     else:
                         os.makedirs(os.path.join(run_dir, "clone"))
                         git("init", "-q", cwd=os.path.join(run_dir, "clone"))
                 return r
-            with mock.patch.object(dev_clean, "run", run), \
+            watch = (lambda d: None) if change == "unwatched" else dev_clean.watch
+            with mock.patch.object(dev_clean, "run", run), mock.patch.object(dev_clean, "watch", watch), \
                     mock.patch.object(dev_clean, "paths_in_use", lambda: set(used)):
                 self.sweep()
             self.assertTrue(os.path.exists(os.path.join(run_dir, "keep.md")), change)
