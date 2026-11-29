@@ -34,19 +34,19 @@ For `dev-batch` with a local source, the result adds a batch view of every batch
 ## Procedure
 
 1. Create one scratch directory outside the checkout and reuse its literal path: `mktemp -d "${TMPDIR:-/tmp}/dev-eval.XXXXXX"`; it is `$S` below.
-2. Write the invocation's arguments, the text after `/dev-eval`, verbatim to `$S/args.txt` with the host's file-writing tool. Never interpolate them into a shell command.
+2. Write the invocation's arguments, the text after `/dev-eval`, verbatim to `$S/args.txt` with the host's file-writing tool. Never interpolate them into a shell command. This is the run's only file: it holds the arguments as typed, never a record or a result.
 3. Run the script once. Claude Code substitutes this skill's folder for `${CLAUDE_SKILL_DIR}`:
 
 ```bash
 node "${CLAUDE_SKILL_DIR}/scripts/eval.mjs" $S/args.txt
 ```
 
-4. Exit `2` is a usage problem: no or a malformed `<skill>`, a source that is neither a `.zip` file nor a config dir with `projects/`, an email that no listed config dir or more than one reports, a bad `since=`, an unknown argument or two sources. Exit `1` is an archive guard (not a zip, another format or a newer version, a size, checksum, line count, entry name, compression method or record shape that fails) or an unexpected failure. Either way there is no result: report ⛔ with the script's one stderr line and do not retry with other arguments unless the owner asks.
+4. Exit `2` is a usage problem: no or a malformed `<skill>`, a source that is neither a `.zip` file nor a config dir with `projects/`, an email that no listed config dir or more than one reports, a bad `since=`, an unknown argument or two sources. Exit `1` is an archive guard (not a zip, another format or a newer version, a size, checksum, line count, entry name, compression method, local header or record shape that fails), a local record that `/dev-export` would refuse too, or an unexpected failure. Either way there is no result: report ⛔ with the script's one stderr line and do not retry with other arguments unless the owner asks.
 5. Exit `0`: stdout is one JSON object. Render it as status tables, in this order; the only other file to read is [references/method.md](references/method.md), for its Limits:
    - **Source:** kind (`local` via `current`, `path` or `email` with the account alias, or `archive`), `since=`, and the number of records.
    - **Session view** of the skill: the number of sessions, goal-met and goal-checked sessions, then one row per measure with `n`, `sum`, `mean`, `median`, `p90` and `missing`. Show seconds as hours or minutes, tokens with thousands separators or in millions, and costs in USD. With `sessions` 0, say ❓ that no record in the source ran the skill. For `dev-batch`, add the coordinator rows of BL-5 and BL-6 as baseline columns.
    - **Each batch** (`batchView.batches`): its `batch` name, ✅ finished or 🔄 active. A stage table with one row per stage: tasks, median elapsed, owner wait and work time, owner questions, sessions, not in source, extra sessions, and the per-task mean of `primaryTokens`, `totalTokens` and `costUsd`. Then the PR table (number, task, review rounds, writer phases, open to merged), or ⚠️ with `githubError` when `github` is null. Then the summary (merged PRs, refine to first and last merge, cost and tokens per merged PR, implement goal-met rates). Then a baseline table with columns ID, measure, unit, baseline and current, ❓ where `current` is null.
    - **Limits:** one line each for the caveats under Limits in [references/method.md](references/method.md).
-6. End with one sentence: the evaluation ran offline on this machine, nothing was written or posted, and sharing the report is the owner's decision.
+6. End with one sentence: the evaluation ran offline on this machine, wrote and posted nothing (the run's only file is `$S/args.txt`, the arguments as typed), and sharing the report is the owner's decision.
 
 Never open, print or quote transcripts, archive entries or `dev-batch` files in the session, and never run the script over another source than the invocation names.

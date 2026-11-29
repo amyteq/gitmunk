@@ -43,7 +43,7 @@ class Stop extends Error {
 }
 class GhError extends Error {}
 const usage = (m) => new Stop(2, m); // usage errors exit 2
-const guard = (m) => new Stop(1, m); // archive guards exit 1
+const guard = (m) => new Stop(1, m); // archive guards and records /dev-export refuses exit 1
 const one = (s) => JSON.stringify(String(s));
 const firstLine = (s) => String(s ?? '').split(/\r\n|\n|\r/)[0].trim();
 
@@ -53,15 +53,25 @@ const strOrNull = (v) => v === null || str(v);
 const strs = (v) => Array.isArray(v) && v.every(str);
 const obj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const counts = (v) => obj(v) && Object.values(v).every(num);
+const uuid = (v) => str(v) && new RegExp(`^${UUID}$`).test(v);
+const time = (v) => str(v) && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(v) && !Number.isNaN(Date.parse(v)); // dev-export's ISO shape
+const timeOrNull = (v) => v === null || time(v);
+// An object with every key of `req`, any of `opt` and no other, each value of its shape.
+const shaped = (req, opt = {}) => {
+  const all = new Map(Object.entries({ ...opt, ...req }));
+  return (v) => obj(v) && Object.keys(req).every((k) => Object.hasOwn(v, k)) && Object.entries(v).every(([k, x]) => all.get(k)?.(x) === true);
+};
 // The value types of archive.md's record, key by key and in its order; checkShape adds the string shapes.
 const SHAPES = {
-  sessionId: str, project: str, title: strOrNull, branches: strs, prLinks: strs, claudeCodeVersion: strOrNull, entrypoint: strOrNull,
-  models: strs, startedAt: strOrNull, endedAt: strOrNull, activeSeconds: num, requests: num,
-  tokens: (v) => obj(v) && ['input', 'output', 'cacheWrite', 'cacheRead'].every((k) => num(v[k])),
-  costUsd: (v) => v === null || num(v), peakContext: num, compactions: (v) => Array.isArray(v) && v.every(obj),
-  goal: (v) => obj(v) && num(v.met) && num(v.notMet), rateLimits: num, apiErrors: num, denials: num, subagents: num,
+  sessionId: uuid, project: str, title: strOrNull, branches: strs, prLinks: strs, claudeCodeVersion: strOrNull, entrypoint: strOrNull,
+  models: strs, startedAt: timeOrNull, endedAt: timeOrNull, activeSeconds: num, requests: num,
+  tokens: shaped({ input: num, output: num, cacheWrite: num, cacheRead: num }),
+  costUsd: (v) => v === null || num(v), peakContext: num,
+  // Claude Code records postTokens only on some compactions, and JSON drops the missing value, so `post` may be absent.
+  compactions: (v) => Array.isArray(v) && v.every(shaped({ at: time, trigger: str, pre: num }, { post: num })),
+  goal: shaped({ met: num, notMet: num }), rateLimits: num, apiErrors: num, denials: num, subagents: num,
   skills: counts, tools: counts, toolErrors: counts,
-  permissions: (v) => Array.isArray(v) && v.every((p) => obj(p) && num(p.count) && ['decision', 'source', 'reasonCode'].every((k) => strOrNull(p[k]))),
+  permissions: (v) => Array.isArray(v) && v.every(shaped({ decision: strOrNull, source: strOrNull, reasonCode: strOrNull, count: num })),
 };
 const FIELDS = Object.keys(SHAPES).join();
 
@@ -132,13 +142,17 @@ export function localRecords(configDir, sinceMs, env = process.env) {
   const numbered = new Map();
   const labelOf = (p) => (p && pathLabels.find((l) => X.within(l.key, p))?.label)
     ?? numbered.get(p) ?? numbered.set(p, `project-${numbered.size + 1}`).get(p);
-  return sessions.map(({ t, s, f }) => ({
+  const recs = sessions.map(({ t, s, f }) => ({
     sessionId: t.id, project: labelOf(f.cwd), title: f.title, branches: f.branches, prLinks: f.prLinks,
     claudeCodeVersion: f.claudeCodeVersion, entrypoint: f.entrypoint,
     models: s.models, startedAt: s.startedAt, endedAt: s.endedAt, activeSeconds: s.activeSeconds, requests: s.requests, tokens: s.tokens,
     costUsd: s.costUsd, peakContext: s.peakContext, compactions: s.compactions, goal: s.goal, rateLimits: s.rateLimits, apiErrors: s.apiErrors, denials: s.denials,
     subagents: t.subs.length, skills: f.skills, tools: f.tools, toolErrors: f.toolErrors, permissions: f.permissions,
   }));
+  for (const r of recs) { // a record /dev-export refuses stops this source too, so both sources hold the same records
+    try { X.checkShape(r); } catch (e) { throw guard(`${firstLine(e?.message).replace(/; no archive written$/, '')}, which /dev-export refuses too`); }
+  }
+  return recs;
 }
 
 // D8: read only manifest.json and metrics.jsonl, in memory, through the central directory; nothing is extracted.
@@ -178,7 +192,9 @@ export function readArchive(file, limits = LIMITS) {
       if (en.usize > cap || en.csize > cap + (cap >> 13) + 1024) throw tooBig();
       const h = read(en.at, 30);
       if (h.length < 30 || h.readUInt32LE(0) !== 0x04034b50) throw notZip();
-      const data = read(en.at + 30 + h.readUInt16LE(26) + h.readUInt16LE(28), en.csize);
+      const n = h.readUInt16LE(26);
+      if (h.readUInt16LE(8) !== en.method || read(en.at + 30, n).toString('utf8') !== name) throw guard(`entry ${one(name)}: its local header differs from the central directory`);
+      const data = read(en.at + 30 + n + h.readUInt16LE(28), en.csize);
       if (data.length < en.csize) throw notZip();
       if (en.method === 0) { if (data.length > cap) throw tooBig(); return data; }
       try { return inflateRawSync(data, { maxOutputLength: cap }); } catch (err) { // the cap holds while inflating, whatever the header says

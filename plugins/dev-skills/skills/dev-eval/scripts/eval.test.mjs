@@ -327,6 +327,14 @@ test('AC-2 (b): archive guards exit 1 with one stderr line naming the reason', (
     ['extra key', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, prompt: 'text' } : r))))],
     ['title', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, title: 'one\ntwo' } : r))))],
     ['count type', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, requests: '3' } : r))))],
+    ['session id', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, sessionId: 'not-a-uuid' } : r))))],
+    ['started at', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, startedAt: 'not-a-date' } : r))))],
+    ['tokens key', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, tokens: { ...r.tokens, extra: 1 } } : r))))],
+    ['empty compaction', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, compactions: [{}] } : r))))],
+    ['compaction types', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, compactions: [{ at: 12, trigger: [], pre: 'text', post: false }] } : r))))],
+    ['permission key', /record shape/, list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, permissions: [{ decision: null, source: null, reasonCode: null, count: 1, note: 'x' }] } : r))))],
+    ['local method', /local header differs/, ((z) => { z.writeUInt16LE(0, 8); return z; })(zipOf(list(base)))], // the first entry's local header says stored, its central entry deflate
+    ['local name', /local header differs/, ((z) => { z.write('../secret.txt', 30); return z; })(zipOf(list(base)))], // as long as "metrics.jsonl"
     ['entry name', /outside the dev-export version 1 layout/, [...list(base), { name: 'notes/extra.txt', data: Buffer.from('x') }]],
     ['entry path', /outside the dev-export version 1 layout/, [...list(base), { name: 'transcripts/../x.jsonl', data: Buffer.from('x') }]],
     ['method', /compression method 12/, list(base, { 'report.md': { method: 12, raw: Buffer.from('xx') } })],
@@ -336,12 +344,16 @@ test('AC-2 (b): archive guards exit 1 with one stderr line naming the reason', (
   ];
   for (const [label, reason, entries] of cases) {
     const file = join(fx.out, `${label.replace(/\W+/g, '-')}.zip`);
-    writeFileSync(file, entries ? zipOf(entries) : 'plain text, not a zip');
+    writeFileSync(file, Buffer.isBuffer(entries) ? entries : entries ? zipOf(entries) : 'plain text, not a zip');
     const r = cli(fx, `dev-review-pr ${file}`);
     assert.equal(r.status, 1, label);
     assert.match(r.stderr, reason, label);
     assert.equal(codeOf(() => isolated(() => inProcess(fx, `dev-review-pr ${file}`))), 1, label); // (d)
   }
+  // Claude Code records postTokens only on some compactions, so a compaction without `post` is a valid record.
+  const noPost = join(fx.out, 'no-post.zip');
+  writeFileSync(noPost, zipOf(list(withMetrics(base, recs.map((r, i) => (i === 0 ? { ...r, compactions: [{ at: r.startedAt, trigger: 'manual', pre: 5 }] } : r))))));
+  assert.equal(cli(fx, `dev-review-pr ${noPost}`).status, 0);
   // The caps hold while inflating, whatever size the header declares; the defaults are AC-2 (b)'s.
   assert.deepEqual(LIMITS, { manifest: 2 ** 20, metrics: 256 * 2 ** 20 });
   const lying = join(fx.out, 'lying.zip');
@@ -372,6 +384,17 @@ test('AC-3: a local source gives the records and the view of /dev-export', (t) =
     }
   }
   assert.equal(unchanged(fx, () => localRecords(fx.c1, undefined, baseEnv(fx)))[0].project, 'project-1');
+  // A record /dev-export refuses (a branch with `+`, outside archive.md's branch shape) stops a local source too.
+  const c3 = join(fx.home, '.claude-three'), argsFile = join(fx.root, 'export-args.txt');
+  write(join(c3, 'projects', CWD.replace(/[^A-Za-z0-9]/g, '-'), `${id(301)}.jsonl`),
+    jsonl(transcript(id(301), { skills: ['dev-skills:dev-review-pr'] }).map((l) => ({ ...l, gitBranch: 'feature/example+fix' }))));
+  writeFileSync(argsFile, 'all');
+  const refused = spawnSync(process.execPath, [EXPORT, '', argsFile], { encoding: 'utf8', env: { ...env, CLAUDE_CONFIG_DIR: c3, DEV_EXPORT_OUT: join(fx.root, 'refused.zip') } });
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.throws(() => localRecords(c3, undefined, env), (e) => e.code === 1 && /field branches/.test(e.message));
+  const r = cli(fx, `dev-review-pr ${c3}`);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /field branches .*, which \/dev-export refuses too$/m);
 });
 
 test('AC-4: the session view of a skill', (t) => {
