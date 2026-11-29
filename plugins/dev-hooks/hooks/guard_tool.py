@@ -264,6 +264,7 @@ DELETE_OPTIONS = ("--delete", "--prune")
 
 def push_decision(command: str) -> tuple[str | None, str | None]:
     """Deny a force push or remote deletion in any spelling Git accepts; ask when config could imply one."""
+    ask = None, None
     for args in invocations(command, {"git"}):
         index, configured = 0, False
         while index < len(args) and args[index].startswith("-"):
@@ -304,9 +305,9 @@ def push_decision(command: str) -> tuple[str | None, str | None]:
             return "deny", "Refusing force push."
         if delete:
             return "deny", "Refusing remote branch deletion (preserve published branch history)."
-        if configured:
-            return "ask", "A push with command-line Git configuration requires approval."
-    return None, None
+        if configured:  # a later push in the same command may still be denied
+            ask = "ask", "A push with command-line Git configuration requires approval."
+    return ask
 
 
 def temp_roots() -> list[str]:
@@ -425,12 +426,14 @@ def bash_decision(command: str) -> tuple[str | None, str | None]:
 
     try:
         decision = push_decision(text)
-        if decision[0]:
+        if decision[0] == "deny":
             return decision
         if protected_operand(text, READ_PROGRAMS):
             return "deny", "Refusing shell read of protected secrets."
         if protected_operand(text, TRANSFER_PROGRAMS):
             return "deny", "Refusing shell exfiltration/metadata access pattern."
+        if decision[0]:  # a push ask, only once no deny applies
+            return decision
         removes_outside_temp = re.search(r"\brm\b", lc) and not rm_targets_only_temp(text)
     except ValueError:
         if STRUCTURAL_WORDS.search(lc):
