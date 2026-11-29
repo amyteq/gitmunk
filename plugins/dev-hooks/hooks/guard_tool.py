@@ -32,6 +32,7 @@ import re
 import shlex
 import stat
 import sys
+from collections import Counter
 from pathlib import Path
 
 
@@ -83,7 +84,7 @@ def path_is_protected(path: str) -> bool:
 
 
 def compact(command: str) -> str:
-    return " ".join(command.strip().split())
+    return " ".join(command.split())
 
 
 # --- command normalisation ----------------------------------------------------
@@ -198,6 +199,7 @@ SHELL_KEYWORDS = {"!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done
 # Programs that run the program named in their arguments.
 WRAPPERS = {"env", "command", "builtin", "exec", "nohup", "nice", "timeout", "xargs", "stdbuf", "sudo", "doas"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "ash"}
+SHELL_C_FLAG = re.compile(r"-[a-z]*c[a-z]*")  # `sh -c SCRIPT`, also bundled as in `bash -lc SCRIPT`
 ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 
 
@@ -237,8 +239,7 @@ def invocations(command: str, names: set[str], depth: int = 0) -> list[list[str]
         elif depth < 3 and program == "eval":
             found.extend(invocations(" ".join(words[1:]), names, depth + 1))
         elif depth < 3 and program in SHELLS:
-            # `sh -c SCRIPT`, also with bundled options such as `bash -lc SCRIPT`.
-            flag = next((i for i, word in enumerate(words[1:-1], 1) if re.fullmatch(r"-[a-z]*c[a-z]*", word)), None)
+            flag = next((i for i, word in enumerate(words[1:-1], 1) if SHELL_C_FLAG.fullmatch(word)), None)
             found.extend(invocations(words[flag + 1], names, depth + 1) if flag else [])
     return found
 
@@ -303,10 +304,11 @@ def temp_roots() -> list[str]:
     return ["/tmp"] + ([tmpdir] if os.path.isabs(tmpdir) and tmpdir != "/" else [])
 
 
-TMPDIR_PREFIX = re.compile(r"^\$(?:TMPDIR|\{TMPDIR\})/")
+TMPDIR_REF = r"(?:\$TMPDIR|\$\{TMPDIR\})"
+TMPDIR_PREFIX = re.compile("^" + TMPDIR_REF + "/")
 # #81: `cd` below $TMPDIR, then one simple command that runs only once `cd` succeeded. A literal `cd /abs &&`
 # stays with the scratchpad case of `scoped_operation`.
-TEMP_CD = re.compile(r"cd ((?:\$TMPDIR|\$\{TMPDIR\})/[\w./-]+) && ")
+TEMP_CD = re.compile(r"cd (" + TMPDIR_REF + r"/[\w./-]+) && ")
 # A path word no shell expands: no glob, brace, tilde, `=`, `$` or leading `-`.
 LITERAL_PATH = re.compile(r"[\w.][\w./-]*")
 
@@ -322,10 +324,12 @@ def rm_targets_only_temp(command: str, plain: bool = False) -> bool:
     if cd and (not command[cd.end():].startswith("rm ") or re.search(r"[;&|\n()`]", command[cd.end():])):
         cd = None  # a wrapper (`env -C`, `xargs -a`) may change the directory or add operands
     calls = invocations(command, {"rm"})
-    words = [Path(word).name for words in simple_commands(command) for word in words]
-    if not calls or words.count("rm") != len(calls):
+    names = [Path(word).name for cmd_words in simple_commands(command) for word in cmd_words]
+    if not calls or names.count("rm") != len(calls):
         return False  # an `rm` this reading did not resolve, such as `find -exec rm`
     redefined = re.search(r"(?<![$\w{])(?:TMPDIR|IFS)(?!\w)", command) is not None  # IFS splits $TMPDIR
+    # An unquoted $TMPDIR holding whitespace or a glob character splits or expands into other paths.
+    tmpdir_usable = len(roots) == 2 and not redefined and not re.search(r"[\s*?\[]", roots[-1])
     for args in calls:
         targets = [arg for index, arg in enumerate(args) if not arg.startswith("-") or "--" in args[:index]]
         if not targets:
@@ -334,9 +338,8 @@ def rm_targets_only_temp(command: str, plain: bool = False) -> bool:
             if cd and LITERAL_PATH.fullmatch(target):
                 target = cd[1] + "/" + target
             prefix = TMPDIR_PREFIX.match(target)
-            # An unquoted $TMPDIR holding whitespace or a glob character splits or expands into other paths.
-            if prefix and (len(roots) < 2 or redefined or re.search(r"[\s*?\[]", roots[-1])):
-                return False  # $TMPDIR is empty, unusable or not the hook's value
+            if prefix and not tmpdir_usable:
+                return False
             path = (roots[-1] + "/" + target[prefix.end():] if prefix else target).rstrip("/")
             if ".." in target or "$" in path or "~" in target[:1] or \
                     not any(path.startswith(root + "/") for root in (roots[-1:] if prefix else roots)):
@@ -348,6 +351,7 @@ def rm_targets_only_temp(command: str, plain: bool = False) -> bool:
 # `--upload-file=x`), prefixed by `@` or `<`, or follow a `host:` part.
 TRANSFER_PROGRAMS = {"curl", "wget", "scp", "rsync", "sftp"}
 READ_PROGRAMS = {"cat", "less", "more", "head", "tail", "grep", "rg", "awk", "sed", "xxd", "od", "strings", "base64"}
+STRUCTURAL_PROGRAMS = READ_PROGRAMS | TRANSFER_PROGRAMS | {"rm"}
 
 
 def operand_forms(word: str) -> set[str]:
@@ -369,6 +373,9 @@ SECRET_PATHS = r"(?<![\w.-])(?:" + "|".join(
     [re.escape(f.strip("/")) + (r"(?:/|(?![\w.-]))" if f.endswith("/") else "") for f in PROTECTED_FRAGMENTS]
     + [re.escape(name) + r"(?![\w.-])" for name in sorted(PROTECTED_NAMES)]
 ) + ")"
+SECRET_READ = "Refusing shell read of protected secrets."
+EXFILTRATION = "Refusing shell exfiltration/metadata access pattern."
+OPERAND_DENIES = ((READ_PROGRAMS, SECRET_READ), (TRANSFER_PROGRAMS, EXFILTRATION))
 
 DENY_PATTERNS = [
     (r"\bsudo\b", "Refusing sudo from the agent."),
@@ -389,12 +396,12 @@ DENY_PATTERNS = [
     (r"\bgh\s+extension\s+remove\b", "Refusing gh extension removal."),
     (r"\bdocker\s+run\b.*\s--privileged\b", "Refusing privileged Docker container."),
     (
-        r"\b(cat|less|more|head|tail|grep|rg|awk|sed|xxd|od|strings|base64)\b.*(" + SECRET_PATHS + ")",
-        "Refusing shell read of protected secrets.",
+        r"\b(" + "|".join(sorted(READ_PROGRAMS)) + r")\b.*(" + SECRET_PATHS + ")",
+        SECRET_READ,
     ),
     (
         r"\b(curl|wget|scp|rsync)\b.*(" + SECRET_PATHS + r"|metadata\.google|169\.254\.169\.254)",
-        "Refusing shell exfiltration/metadata access pattern.",
+        EXFILTRATION,
     ),
     # In either order: a heredoc piped into the client puts the statement first.
     (r"^(?=.*\b(psql|sqlite3|mysql)\b).*\b(drop\s+database|drop\s+schema)\b", "Refusing database/schema drop from the agent."),
@@ -414,12 +421,13 @@ ASK_PATTERNS = [
 
 
 # Words whose command the structural rules must read; unreadable quoting around one asks.
-STRUCTURAL_WORDS = re.compile(r"\b(?:push|rm|curl|wget|scp|rsync|sftp|cat|less|more|head|tail|grep|rg|awk|sed|xxd|od|strings|base64)\b")
+STRUCTURAL_WORDS = re.compile(r"\b(?:" + "|".join(sorted(STRUCTURAL_PROGRAMS | {"push"})) + r")\b")
+COMMAND_VARIABLE = r"\s*(?:\w+=\S*\s+)*[\"'\\]*\$"  # after a separator: a variable in command position
 # Shell text these rules cannot resolve: a command or process substitution, whose output becomes
 # words or a program, and a variable or substitution in command position.
-UNRESOLVED = re.compile(r"\$\(|`|[<>]\(|(?:^|[|;&\n(])\s*(?:\w+=\S*\s+)*[\"'\\]*\$")
+UNRESOLVED = re.compile(r"\$\(|`|[<>]\(|(?:^|[|;&\n(])" + COMMAND_VARIABLE)
 # The same constructs inside quoted text, which a program may run as a script of its own.
-RUNNABLE = re.compile(r"\$\(|`|[<>]\(|[|;&\n(]\s*(?:\w+=\S*\s+)*[\"'\\]*\$")
+RUNNABLE = re.compile(r"\$\(|`|[<>]\(|[|;&\n(]" + COMMAND_VARIABLE)
 # The one closed literal form allowed through: `$(cat <<'TAG'` with its body already removed as data.
 LITERAL_SUBSTITUTION = re.compile(r"\$\(cat <<-?\s*'(?P<tag>[A-Za-z_]\w*)'\n\s*(?P=tag)\n\s*\)")
 
@@ -441,7 +449,7 @@ NAME = re.compile(r"[A-Za-z_]\w*")
 ZSH_SUFFIX = re.compile(r":[A-Za-z&]|\[")  # zsh applies `$D:t` and `$D[2,-1]` to the value
 # A value that stays one literal word. A leading $TMPDIR stays in the text, so that
 # rm_targets_only_temp resolves it with the hook's own value, as it always has.
-LITERAL_VALUE = re.compile(r"(?:\$TMPDIR|\$\{TMPDIR\})(?:/[^\s$`'\"*?\[\\#(){}<>]*)?|[^\s$`'\"*?\[\\#(){}<>]*")
+LITERAL_VALUE = re.compile(TMPDIR_REF + r"(?:/[^\s$`'\"*?\[\\#(){}<>]*)?|[^\s$`'\"*?\[\\#(){}<>]*")
 # Names bash or zsh set on their own (`cd`, `read`, every command), or that refuse an assignment.
 SHELL_VARIABLES = {"_", "pwd", "oldpwd", "reply", "random", "srandom", "seconds", "lineno", "histcmd", "optarg",
                    "optind", "mapfile", "match", "mbegin", "mend", "coproc", "pipestatus", "dirstack", "groups",
@@ -452,7 +460,6 @@ SEPARATORS = ("&&", "||", ";;", "|&", ";", "&", "|")
 REDIRECTION = re.compile(r"\d*(?:<<<|<<-|<<|<>|<&|>&|>>|>\||<|>)|&>>?")
 KEYWORDS = SHELL_KEYWORDS | {"for", "select", "function"}
 COMPOUND_OPEN, COMPOUND_CLOSE = {"if", "while", "until", "for", "select", "{"}, {"fi", "done", "}"}
-STRUCTURAL_PROGRAMS = READ_PROGRAMS | TRANSFER_PROGRAMS | {"rm"}
 SHELL_RUNNERS = SHELLS | {"eval", "source", "."}
 # Builtins that can set a variable without naming it in the text; with one, nothing resolves.
 RUNS_TEXT = {"eval", "source", ".", "trap"}
@@ -466,7 +473,7 @@ RUNS_GIVEN_TEXT = {"awk", "sed"}
 # Heredoc consumers whose code has no backtick syntax: a backtick in their body is Markdown text (AC1), unless
 # the body hands text to a shell through one of the calls below.
 LANGUAGES = {"python", "python3"}
-PYTHON_RUNNABLE = re.compile(RUNNABLE.pattern.replace("|`", "", 1))
+PYTHON_RUNNABLE = re.compile(r"\$\(|[<>]\(|[|;&\n(]" + COMMAND_VARIABLE)  # RUNNABLE without the backtick
 PYTHON_SHELL = re.compile(r"system|popen|subprocess|spawn|exec|pty|getoutput|commands")
 SUBSTITUTION_REASON = "A substitution or variable decides what this command runs or reads; spell it out literally."
 
@@ -559,7 +566,7 @@ class ShellReader:
         self.commands: list[Command] = []
         self.uses: list[tuple[int, int, str]] = []  # (start, stop, name) of `$NAME` and `${NAME}`
         self.assigned: dict[str, list[tuple[str, int, bool]]] = {}  # name -> (raw value, end, eligible)
-        self.mentions: dict[str, int] = {}  # bare names outside quotes, lowercased (zsh ties `path` to PATH)
+        self.mentions: Counter[str] = Counter()  # bare names outside quotes, lowercased (zsh ties `path` to PATH)
         self.dynamic = False  # something may set a variable without naming it
         self.compound = self.quiet = 0
         self.pending: list[tuple[str, bool, bool, Command]] = []  # heredocs waiting for a newline
@@ -568,8 +575,7 @@ class ShellReader:
             raise Unreadable("a heredoc has no body")
 
     def mention(self, text: str) -> None:
-        for name in NAME.findall(text):
-            self.mentions[name.lower()] = self.mentions.get(name.lower(), 0) + 1
+        self.mentions.update(name.lower() for name in NAME.findall(text))
 
     def use(self, name: str, start: int, stop: int) -> None:
         if not self.quiet:
@@ -681,7 +687,7 @@ class ShellReader:
             if action is not None and not action.text.startswith("-"):
                 self.read_payload([action], action.text, depth)
         flag = next((j for j in range(entry + 1, len(cmd.words) - 1)
-                     if re.fullmatch(r"-[a-z]*c[a-z]*", cmd.words[j].text)), None) if target in SHELLS else None
+                     if SHELL_C_FLAG.fullmatch(cmd.words[j].text)), None) if target in SHELLS else None
         if flag is not None:
             self.read_payload([cmd.words[flag + 1]], cmd.words[flag + 1].text, depth)
 
@@ -691,8 +697,7 @@ class ShellReader:
         child = ShellReader(text, depth + 1)
         self.commands.extend(child.commands)
         self.dynamic |= child.dynamic  # what the payload sets only ever blocks resolution here
-        for name, count in child.mentions.items():
-            self.mentions[name] = self.mentions.get(name, 0) + count
+        self.mentions.update(child.mentions)
 
     def read_bodies(self, i: int, end: int, depth: int, joined: bool) -> int:
         """Read the heredoc bodies after a newline, joining an unquoted body's continued lines; return the index after."""
@@ -952,8 +957,7 @@ def read_shell(text: str, raw: str | None = None, plain: bool = False) -> tuple[
             except Exception:  # unreadable with its messages: resolve nothing
                 other, first.dynamic = first, True
             first.dynamic |= other.dynamic
-            for name, count in other.mentions.items():
-                first.mentions[name] = max(count, first.mentions.get(name, 0))
+            first.mentions |= other.mentions  # the larger count of each name
         strict, loose = first.resolved(), first.resolved(strict=False)
         second = first if strict == text else ShellReader(strict, plain=plain)
         # A resolved program may turn out to be a setter (`S=declare; "$S" -t "$N"`), and one still named by an
@@ -1108,13 +1112,13 @@ def bash_decision(command: str, sandboxed: bool = False, plain: bool = False) ->
     for pattern, reason in DENY_PATTERNS:
         if any(re.search(pattern, lc, flags=re.IGNORECASE) for lc in lowered):
             return "deny", reason
-    try:  # a protected path that reaches a read or transfer program through any assigned variable
-        if loose != text and protected_operand(loose, READ_PROGRAMS):
-            return "deny", "Refusing shell read of protected secrets."
-        if loose != text and protected_operand(loose, TRANSFER_PROGRAMS):
-            return "deny", "Refusing shell exfiltration/metadata access pattern."
-    except ValueError:
-        pass  # the loose reading only ever adds denies
+    if loose != text:  # a protected path that reaches a read or transfer program through any assigned variable
+        try:
+            for programs, reason in OPERAND_DENIES:
+                if protected_operand(loose, programs):
+                    return "deny", reason
+        except ValueError:
+            pass  # the loose reading only ever adds denies
 
     structural = set().union(*(STRUCTURAL_WORDS.findall(lc) for lc in lowered))
     reads_only = sandboxed and structural <= READ_PROGRAMS
@@ -1123,10 +1127,9 @@ def bash_decision(command: str, sandboxed: bool = False, plain: bool = False) ->
         decision = next((d for wanted in ("deny", "ask") for d in decisions if d[0] == wanted), None)
         if decision:
             return decision
-        if any(protected_operand(t, READ_PROGRAMS) for t in texts):
-            return "deny", "Refusing shell read of protected secrets."
-        if any(protected_operand(t, TRANSFER_PROGRAMS) for t in texts):
-            return "deny", "Refusing shell exfiltration/metadata access pattern."
+        for programs, reason in OPERAND_DENIES:
+            if any(protected_operand(t, programs) for t in texts):
+                return "deny", reason
         removes_outside_temp = "rm" in structural and not rm_targets_only_temp(resolved, plain)
     except ValueError:
         if structural and not reads_only:
@@ -1154,7 +1157,6 @@ def bash_decision(command: str, sandboxed: bool = False, plain: bool = False) ->
 # unreadable or of an unexpected type turns it off.
 
 MANAGED_DIRS = {"linux": "/etc/claude-code", "darwin": "/Library/Application Support/ClaudeCode"}
-# The 11 protected names; joined to the home and project directories they give the 22 required paths.
 REQUIRED_NAMES = sorted({fragment.strip("/") for fragment in PROTECTED_FRAGMENTS} | PROTECTED_NAMES)
 SWITCHES = ("enabled", "failIfUnavailable", "enableWeakerNestedSandbox")
 # Allow rules whose paths Claude Code adds to the sandbox's write paths, which can re-open a read.
@@ -1295,7 +1297,6 @@ def sandbox_signal(tool_input: dict, env, platform: str, managed_dir: str | None
         return False
 
 
-# These exceptions apply to complete, literal operations after the normal guard has returned a specific ask.
 FILE_NAME = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
 MARKDOWN_GROUP = re.compile(
     rf"(?:cd (?:\$TMPDIR/|/)?[\w./-]+ && )?\{{ (.+)\n\}} > ({FILE_NAME}\.md)(?:; wc -l \2)?\n?", re.DOTALL)
@@ -1432,8 +1433,7 @@ def main() -> int:
             decision, reason = bash_decision(command, sandboxed=True)
         if decision == "ask" and sys.platform in MANAGED_DIRS and not tool_input.get("dangerouslyDisableSandbox"):
             level = guard_level()
-            case = scoped_operation(command, reason, payload, level) \
-                if reason in (DATABASE_ASK, DELETE_ASK, SUBSTITUTION_REASON) else None
+            case = scoped_operation(command, reason, payload, level)
             if not case and level != "low" and bash_decision(command, sandboxed=sandboxed, plain=True)[0] is None:
                 case = "plain-data text"  # #81: only plain data drew the ask
             if case:
