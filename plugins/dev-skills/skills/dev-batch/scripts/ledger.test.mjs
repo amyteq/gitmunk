@@ -159,3 +159,142 @@ test('fold earlier list', () => {
 });
 
 test('STATUS values', () => assert.equal(STATUS.hold, '⏸️'));
+
+// ---- #56: ledger v=2, rows from several repositories ----
+
+const ER = 'example-org/example-repo';
+const EL = 'example-org/example-lib';
+const LEGEND2 = [{ abbr: 'er', repo: ER, source: true }, { abbr: 'el', repo: EL }];
+const row2 = (n, repo, issue, over = {}) => ({ n, repo, ...row(n, issue, over) });
+const example2 = () => ({
+  version: 2,
+  header: { coordinator: 'er-i40c', alias: 'A1', loop: 'running', cap: 4, merge: 'auto', changed: '2026-11-30 10:12 UTC', waiting: 1 },
+  authorization: `Owner authorization (2026-11-30 09:58 UTC, coordinator session \`er-i40c\`, owner's invocation \`/dev-batch init src=40\`): for every task in this ledger in ${ER} and ${EL}, refine the issue.`,
+  repos: LEGEND2,
+  rows: [
+    row2(1, ER, 7, { title: 'Export', status: 'merged', pr: 12, head: '4f2a9c1', session: 'er-pr12m' }),
+    row2(2, EL, 7, { title: 'Export too', deps: [`${ER}#7`], batch: 2, status: 'reviewing', pr: 12, head: '9b0e7d3', session: 'el-pr12', next: 'round 2 of 10' }),
+    row2(3, EL, 9, { title: 'Import', deps: [`${ER}#7`, `${EL}#7`], batch: 3, status: 'queued' }),
+  ],
+  log: [{ time: '11-30 10:05', event: `${EL}#7 review round 1: 3 findings` }],
+});
+
+test('v=2 round trip: legend, qualified Task and Deps cells, er#7 and el#7 stay two rows (#56 AC1.a)', () => {
+  const text = renderLedger(example2(), { eol: '\n' });
+  assert.match(text, /^<!-- dev-batch:ledger v=2 -->\n### Batch ledger\n\nCoordinator: A1 · `er-i40c` · 🟢 running · cap 4 workers · merge auto · changed 2026-11-30 10:12 UTC\nOwner authorization/);
+  assert.match(text, /\nRoll call: 3 tasks · ✅ 1 · 🔄 1 · 🆕 1 · ❗ 1 events waiting\nRepositories: er example-org\/example-repo \(source\) · el example-org\/example-lib\n\n/);
+  assert.match(text, /\| 3 \| example-org\/example-lib#9 Import \| example-org\/example-repo#7, example-org\/example-lib#7 \| B3 \| 🆕 \|/);
+  const { ledger, problems } = parseLedger(text);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(ledger, example2());
+  assert.equal(renderLedger(ledger, { eol: '\n' }), text);
+  assert.deepEqual(ledger.rows.map((r) => `${r.repo}#${r.issue}`), [`${ER}#7`, `${EL}#7`, `${EL}#9`]);
+});
+
+test('v=2 Task and Deps cells: owner/repo#N, an issue URL and a bare #N read back as owner/repo#N (#56 AC1.b)', () => {
+  const text = renderLedger(example2(), { eol: '\n' })
+    .replace(`| 2 | ${EL}#7 Export too | ${ER}#7 |`, `| 2 | https://github.com/${EL}/issues/7 Export too | #7 |`)
+    .replace(`| 3 | ${EL}#9 Import | ${ER}#7, ${EL}#7 |`, `| 3 | ${EL.toUpperCase()}#9 Import | https://github.com/${ER}/issues/7#issuecomment-1, ${EL}#7 |`);
+  const { ledger, problems } = parseLedger(text);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(ledger.rows, example2().rows);
+  assert.equal(renderLedger(ledger, { eol: '\n' }), renderLedger(example2(), { eol: '\n' }));
+});
+
+test('v=2 unreadable cells: a repository absent from the legend, a pull request or discussion URL keep the previous row (#56 AC1.b)', () => {
+  const previous = example2();
+  const text = renderLedger(previous, { eol: '\n' });
+  for (const [from, to, reason] of [
+    [`| 2 | ${EL}#7 Export too |`, '| 2 | example-org/other-repo#7 Export too |', 'unreadable task cell'],
+    [`| 2 | ${EL}#7 Export too |`, `| 2 | https://github.com/${EL}/pull/7 Export too |`, 'unreadable task cell'],
+    [`| 2 | ${EL}#7 Export too |`, `| 2 | https://github.com/${EL}/discussions/7 Export too |`, 'unreadable task cell'],
+    [`| 3 | ${EL}#9 Import | ${ER}#7, ${EL}#7 |`, `| 3 | ${EL}#9 Import | example-org/other-repo#7 |`, 'unreadable deps cell'],
+    [`| 3 | ${EL}#9 Import | ${ER}#7, ${EL}#7 |`, `| 3 | ${EL}#9 Import | https://github.com/${ER}/pull/7 |`, 'unreadable deps cell'],
+  ]) {
+    const { ledger, problems } = parseLedger(text.replace(from, to), { previous });
+    assert.deepEqual(problems, [{ row: Number(from.slice(2, 3)), reason }], to);
+    assert.deepEqual(ledger.rows, previous.rows, to);
+  }
+});
+
+test('v=2 owner edits are keyed by repository and issue: an edit of el#7 changes nothing of er#7 (#56 AC1.c)', () => {
+  const was = example2();
+  was.rows[0] = { ...was.rows[0], status: 'owner', pr: null, head: null, session: 'er-i7r' };
+  was.rows.push(row2(4, EL, 11, { status: 'hold' }), row2(5, ER, 11, { status: 'blocked' }));
+  const now = structuredClone(was);
+  Object.assign(now.rows.find((r) => r.repo === EL && r.issue === 7), { deps: [], batch: 5, status: 'hold' });
+  now.rows.find((r) => r.repo === EL && r.issue === 11).status = 'queued'; // release
+  now.rows.find((r) => r.repo === ER && r.issue === 11).status = 'queued'; // answered
+  now.rows = now.rows.filter((r) => !(r.repo === EL && r.issue === 9)); // deleted
+  now.rows.reverse();
+  const edits = ownerEdits(was, parseLedger(renderLedger(now, { eol: '\n' }), { previous: was }).ledger);
+  assert.deepEqual(edits, [
+    { type: 'deleted', repo: EL, issue: 9 },
+    { type: 'order', value: [`${ER}#11`, `${EL}#11`, `${EL}#7`, `${ER}#7`] },
+    { type: 'deps', repo: EL, issue: 7, value: [] },
+    { type: 'batch', repo: EL, issue: 7, value: 5 },
+    { type: 'hold', repo: EL, issue: 7 },
+    { type: 'release', repo: EL, issue: 11 },
+    { type: 'answered', repo: ER, issue: 11 },
+  ]);
+  assert.ok(edits.every((e) => e.type === 'order' || !(e.repo === ER && e.issue === 7)));
+});
+
+// ---- #56 AC5 (D12): the owner's extra columns ----
+
+// `Owner` between Task and Deps and, unless notes=false, `Notes` after Next; row 1's Notes cell holds an escaped pipe.
+function withExtras(text, { notes = true } = {}) {
+  return text.split('\n').map((l) => {
+    if (!l.startsWith('| ') || l.startsWith('| Time') || /^\| \d+-\d+ /.test(l)) return l;
+    const c = l.slice(2, -2).split(/ (?<!\\)\| /);
+    if (c[0] === '#') return `| ${[c[0], c[1], 'Owner', ...c.slice(2), ...(notes ? ['Notes'] : [])].join(' | ')} |`;
+    const n = Number(c[0]);
+    return `| ${[c[0], c[1], n === 2 ? 'a-reviewer' : '—', ...c.slice(2), ...(notes ? [n === 1 ? 'see a \\| b' : `note ${n}`] : [])].join(' | ')} |`;
+  }).join('\n').replace('|---|---|---|---|---|---|---|---|', `|---|---|---|---|---|---|---|---|---|${notes ? '---|' : ''}`);
+}
+
+test('extra columns round-trip byte-identically in v=1 and v=2, and the fixed cells read as without them (#56 AC5.a)', () => {
+  for (const plain of [renderLedger(example(), { eol: '\n' }), renderLedger(example2(), { eol: '\n' })]) {
+    const text = withExtras(plain);
+    assert.ok(text.includes('\n| # | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |\n|---|---|---|---|---|---|---|---|---|---|\n'));
+    assert.ok(text.includes('| see a \\| b |'));
+    const { ledger, problems } = parseLedger(text);
+    assert.deepEqual(problems, []);
+    assert.equal(renderLedger(ledger, { eol: '\n' }), text);
+    assert.deepEqual(ledger.columns, ['#', 'Task', 'Owner', 'Deps', 'Batch', 'Status', 'PR · head', 'Session', 'Next', 'Notes']);
+    assert.deepEqual(ledger.rows.map((r) => r.extra), [{ Owner: '—', Notes: 'see a | b' }, { Owner: 'a-reviewer', Notes: 'note 2' }, { Owner: '—', Notes: 'note 3' }]);
+    const { columns, ...rest } = ledger;
+    assert.deepEqual({ ...rest, rows: rest.rows.map(({ extra, ...r }) => r) }, parseLedger(plain).ledger);
+  }
+});
+
+test('refused header shapes (#56 AC5.e)', () => {
+  const text = withExtras(renderLedger(example(), { eol: '\n' }));
+  const header = '| # | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |';
+  for (const [shape, refused] of [
+    ['| # | Task |  | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'has a column with no name'],
+    ['| # | Task | Notes | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the extra column "Notes" twice'],
+    ['| # | Task | Owner | Deps | Size | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "Batch"'],
+    ['| # | Task | Deps | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the fixed column "Deps" twice'],
+    ['| # | Task | Owner | Deps | Status | Batch | PR · head | Session | Next | Notes |', 'puts "Status" before "Batch"'],
+  ]) assert.equal(parseLedger(text.replace(header, shape)).refused, refused, shape);
+  assert.equal(parseLedger(text).refused, undefined);
+});
+
+test('with an extra column after Next a row of another cell count is unreadable; without one Next takes the rest (#56 AC5.e)', () => {
+  const previous = parseLedger(withExtras(renderLedger(example(), { eol: '\n' }))).ledger;
+  const text = renderLedger(previous, { eol: '\n' });
+  for (const changed of [text.replace('| note 2 |', '| note 2 | stray |'), text.replace('| round 2 of 10 | note 2 |', '| round 2 of 10 |')]) {
+    const { ledger, problems } = parseLedger(changed, { previous });
+    assert.equal(problems.length, 1);
+    assert.equal(problems[0].row, 2);
+    assert.match(problems[0].reason, /cells where the header has 10/);
+    assert.deepEqual(ledger.rows[1], previous.rows[1]);
+    assert.equal(renderLedger(ledger, { eol: '\n' }), text); // written back as the previous row
+  }
+  const ownerOnly = withExtras(renderLedger(example(), { eol: '\n' }), { notes: false });
+  const { ledger, problems } = parseLedger(ownerOnly.replace('| round 2 of 10 |', '| round 2 of 10 | and more |'));
+  assert.deepEqual(problems, []);
+  assert.equal(ledger.rows[1].next, 'round 2 of 10 | and more');
+  assert.deepEqual(ledger.rows[1].extra, { Owner: 'a-reviewer' });
+});

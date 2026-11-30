@@ -519,7 +519,12 @@ export function tick(ctx) {
     const from = PIPELINE.indexOf(d.row.status);
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
-    for (const a of d.actions) if (a.type === 'event') ev({ type: a.kind, ...tag(d.row), detail: a.detail, judgment: a.judgment }, a.detail);
+    for (const a of d.actions.filter((x) => x.type === 'event')) {
+      // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
+      const gap = a.kind === 'authorization-missing' && lineOk;
+      const detail = gap ? `${ref(d.row)}: the authorization line does not name ${repoOf(d.row)}` : a.detail;
+      ev({ type: a.kind, ...tag(d.row), detail, judgment: a.judgment || gap }, detail);
+    }
   }
   flush();
   const newRows = decided.map((d) => d.next);

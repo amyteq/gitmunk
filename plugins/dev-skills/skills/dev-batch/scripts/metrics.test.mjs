@@ -98,3 +98,32 @@ test('cost alert: null costs add nothing, a row with none is left out of the med
   assert.deepEqual(costAlerts([cost(41, null)], 3), []);
   assert.deepEqual(costAlerts([], 3), []);
 });
+
+// ---- #56 (D9): a v=2 batch keys records by repository and issue; a record without `repo` is the source's ----
+const ER = 'example-org/example-repo';
+const EL = 'example-org/example-lib';
+
+test('sessionRecord names the row\'s repository in a v=2 batch and none in v=1 (#56 AC1.n, AC2.d)', () => {
+  const rec = (row) => sessionRecord({ session: { name: 'el-i7r', stage: 'refine', id: 'sid', account: 'A1' }, row, settings: {}, summary: summarizeTranscript(main, []), outcome: 'fact reached' });
+  assert.deepEqual([rec({ repo: EL, issue: 7, pr: null }).task, rec({ repo: EL, issue: 7, pr: null }).repo], [7, EL]);
+  assert.equal(Object.hasOwn(rec({ issue: 7, pr: null }), 'repo'), false);
+});
+
+test('cost alert by repository and issue: el#7 alone passes twice the batch median (#56 AC1.n)', () => {
+  const at = (repo, task, costUsd) => ({ name: `s${task}`, stage: 'implement', task, ...(repo !== ER && { repo }), costUsd }); // er's records name no repo
+  const records = [at(ER, 7, 1), at(EL, 7, 5), at(ER, 9, 1), at(EL, 9, 1)];
+  assert.deepEqual(costAlerts(records, 2, [], ER), [{ task: 7, repo: EL, cost: 5, median: 1 }]);
+  assert.deepEqual(costAlerts(records, 2), []); // by issue number alone #7 costs $6 against a median of $4
+  assert.deepEqual(costAlerts(records, 2, [`${EL}#7`], ER), []); // already alerted
+  // er#7 at $9: costs 9, 5, 1, 1 make the median $3, which $9 passes twice over
+  assert.deepEqual(costAlerts([...records, at(ER, 7, 8)], 2, [`${EL}#7`], ER), [{ task: 7, repo: ER, cost: 9, median: 3 }]);
+});
+
+test('batchSummary reports er#7 and el#7 as two tasks with their own stage durations (#56 AC1.n)', () => {
+  const ev = (at, type, repo, task, stage) => ({ at: `2026-01-01T${at}Z`, type, task, ...(repo !== ER && { repo }), stage });
+  const events = [
+    ev('10:00:00', 'launch', ER, 7, 'refine'), ev('10:10:00', 'stage-done', ER, 7, 'refine'),
+    ev('10:00:00', 'launch', EL, 7, 'refine'), ev('10:30:00', 'stage-done', EL, 7, 'refine'),
+  ];
+  assert.deepEqual(batchSummary(events, [], ER).tasks, { [`${ER}#7`]: { refine: 600 }, [`${EL}#7`]: { refine: 1800 } });
+});
