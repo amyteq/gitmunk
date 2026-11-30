@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -26,14 +26,26 @@ const out = (v) => process.stdout.write(JSON.stringify(v));
 const q = argv.find((a) => a.startsWith('query=')) ?? '';
 const field = (k) => argv.find((a) => a.startsWith(k + '='))?.slice(k.length + 1);
 const body = () => fs.readFileSync(field('body').slice(1), 'utf8');
+const named = field('owner') && \`\${field('owner')}/\${field('name')}\`; // #56: another repository's issues are keyed "owner/repo#N"
+const nodeOf = (repo, n) => (repo === w.repo ? w.node : w.nodes?.[repo + '#' + n] ?? w.node);
 if (argv[0] === 'repo') out({ nameWithOwner: w.repo });
 else if (argv[1] === 'user') out({ login: w.login });
-else if (q.includes('issueOrPullRequest')) {
-  const t = w.kinds[field('number')];
+else if (/^repos\\/[^/]+\\/[^/]+$/.test(argv[1] ?? '')) {
+  const v = w.repoInfo?.[argv[1].slice(6)];
+  if (v) out(v); else { process.stderr.write('HTTP 404: Not Found'); process.exitCode = 1; }
+} else if (q.includes('issueOrPullRequest')) {
+  const t = w.kinds[named && named !== w.repo ? named + '#' + field('number') : field('number')];
   out({ data: { repository: { issueOrPullRequest: t && t !== 'Discussion' ? { __typename: t } : null, discussion: t === 'Discussion' ? { id: 'D_1' } : null } }, errors: [{ type: 'NOT_FOUND' }] });
   process.exitCode = 1;
 } else if (q.includes(': issue(number') && w.factsDown) process.exitCode = 1;
-else if (q.includes(': issue(number')) out({ data: { repository: Object.fromEntries([...q.matchAll(/issue_(\\d+): issue/g)].map((m) => ['issue_' + m[1], w.node])) } });
+else if (q.includes(': repository(owner: $owner_')) {
+  out({ data: Object.fromEntries(q.split(/(?=repo_\\d+: repository)/).slice(1).map((part) => {
+    const i = part.match(/^repo_(\\d+)/)[1];
+    const repo = field('owner_' + i) + '/' + field('name_' + i);
+    return ['repo_' + i, Object.fromEntries([...part.matchAll(/issue_(\\d+): issue/g)].map((m) => ['issue_' + m[1], nodeOf(repo, m[1])]))];
+  })) });
+}
+else if (q.includes(': issue(number')) out({ data: { repository: Object.fromEntries([...q.matchAll(/issue_(\\d+): issue/g)].map((m) => ['issue_' + m[1], nodeOf(named || w.repo, m[1])])) } });
 else if (argv.includes('POST')) { w.comments.push(body()); save(); out({ id: 900 }); }
 else if (argv.includes('PATCH')) { w.sources[argv[3]].body = body(); save(); out({}); }
 else if (w.sources[argv[1]]) out(w.sources[argv[1]]);
@@ -44,6 +56,7 @@ const GIT = `
 const w = fixture();
 if (argv.join(' ') === 'rev-parse --show-toplevel' && w.checkout) process.stdout.write(w.checkout + '\\n');
 else if (argv.join(' ') === 'remote get-url origin') process.stdout.write(w.origin + '\\n');
+else if (argv[0] === '-C' && argv.slice(2).join(' ') === 'remote get-url origin' && w.origins?.[argv[1]]) process.stdout.write(w.origins[argv[1]] + '\\n');
 else process.exitCode = 128;
 `;
 // claude: login per config directory, the agents listed per directory, and a launch that always starts.
@@ -755,4 +768,270 @@ test('ask and config refuse an invalid slots or cost_alert with exit 2 naming th
     }
   }
   assert.equal(readFileSync(w.file('settings.json'), 'utf8'), settings);
+});
+
+// ---- #56: rows from several repositories (ledger v=2) ----
+
+const LIB = 'example-org/example-lib';
+const PRIV = 'example-org/example-private';
+const AUTH2 = AUTH.replace('for every task in this ledger,', `for every task in this ledger in ${REPO} and ${LIB},`);
+const T41 = { issue: 41, title: 'Export', deps: [] };
+const EL7 = { repo: LIB, issue: 7, title: 'Parser', deps: [41] };
+const P3 = { repo: PRIV, issue: 3, title: 'Keys', deps: [] };
+// The refined facts fixture as another issue's: its task comment, `ready` verdict and /goal line name that issue.
+const refinedNode = (repo, n, labels = []) => ({
+  ...JSON.parse(JSON.stringify(json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41).replaceAll(REPO, repo).replaceAll('/issues/41', `/issues/${n}`).replaceAll('issue=41', `issue=${n}`)),
+  labels: { nodes: labels.map((name) => ({ name })) },
+});
+
+// world() plus checkouts of example-lib and example-private, the visibility of each repository and their issues' kinds.
+function multi(opts) {
+  const w = world(opts);
+  const lib = join(w.root, 'lib');
+  const priv = join(w.root, 'private');
+  mkdirSync(lib);
+  mkdirSync(priv);
+  w.set((v) => {
+    v.origins = { [lib]: `https://github.com/${LIB}.git`, [priv]: `git@github.com:${PRIV}.git` };
+    v.repoInfo = Object.fromEntries([[REPO, 'public'], [LIB, 'public'], [PRIV, 'private']].map(([r, visibility]) => [r, { full_name: r, visibility }]));
+    Object.assign(v.kinds, { [`${LIB}#7`]: 'Issue', [`${LIB}#9`]: 'Issue', [`${LIB}#12`]: 'PullRequest', [`${LIB}#13`]: 'Discussion', [`${PRIV}#3`]: 'Issue', [`${PRIV}#4`]: 'Issue' });
+    v.nodes = {};
+  });
+  // --checkout for each repository new to the batch that `tasks` name
+  const checkouts = (tasks) => [...new Set(tasks.map((t) => t.repo).filter(Boolean))].flatMap((r) => ['--checkout', `${r}=${r === LIB ? lib : priv}`]);
+  return Object.assign(w, {
+    lib, priv, checkouts,
+    initWith: (tasks, flags = checkouts(tasks), authorization = AUTH2) => w.cli('init', '--src', '40', '--tasks', w.tasks(tasks), '--settings', '{"cap":"2"}', '--authorization', authorization, ...flags),
+  });
+}
+const region = (body) => { const { start, end } = findRegion(body); return body.slice(start, end); };
+
+test('init with another repository\'s issue records its checkout and abbreviation and writes a v=2 region (#56 AC1.i)', () => {
+  const w = multi();
+  const r = w.initWith([T41, EL7]);
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual(r.out.warnings, []);
+  assert.ok(w.body().includes('<!-- dev-batch:ledger v=2 -->'));
+  assert.ok(w.body().includes(`\nRepositories: er ${REPO} (source) · el ${LIB}\n`));
+  assert.deepEqual(w.ledger().rows.map((x) => [x.repo, x.issue, x.deps]), [[REPO, 41, []], [LIB, 7, [`${REPO}#41`]]]);
+  assert.deepEqual(json(w.file('settings.json')).repos, { [LIB]: { cwd: w.lib, abbr: 'el' } });
+  assert.equal(readFileSync(w.file('ledger.last.md'), 'utf8'), region(w.body()));
+});
+
+test('add switches a v=1 region to v=2 and keeps its authorization line, so the new row waits; config --authorization naming both repositories lets the next tick launch it (#56 AC1.i, AC1.l)', () => {
+  const w = multi({ accounts: ['A1', 'A2'] }); // an account of unknown usage takes one session at a time
+  assert.equal(w.initWith([T41], [], AUTH).code, 0);
+  w.cli('pause');
+  const r = w.cli('add', '--tasks', w.tasks([{ ...EL7, deps: [] }]), '--checkout', `${LIB}=${w.lib}`, '--repo-abbr', `${LIB}=lib`);
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual(r.out.added, [`${LIB}#7`]);
+  assert.ok(w.body().includes('<!-- dev-batch:ledger v=2 -->'));
+  assert.ok(w.body().includes(`\nRepositories: er ${REPO} (source) · lib ${LIB}\n`));
+  // add's own tick, paused, already holds the new row: the recorded line names no repository, so it covers only the source (D7)
+  assert.deepEqual(w.ledger().rows.map((x) => [x.repo, x.issue, x.deps, x.status, x.next]), [[REPO, 41, [], 'queued', ''], [LIB, 7, [], 'owner', "waiting for the owner's authorization"]]);
+  assert.deepEqual(json(w.file('settings.json')).repos, { [LIB]: { cwd: w.lib, abbr: 'lib' } });
+  assert.ok(w.body().includes(`\n${AUTH}\n`));
+  assert.equal(json(w.file('settings.json')).authorization, AUTH);
+
+  w.cli('resume');
+  assert.equal(w.cli('tick').code, 0);
+  assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.next]), [['refining', w.ledger().rows[0].next], ['owner', "waiting for the owner's authorization"]]);
+  assert.deepEqual(w.calls('claude', '--bg').map((c) => c.cwd), [w.checkout]);
+  const judged = readdirSync(w.file('pending')).map((n) => json(join(w.file('pending'), n))).filter((e) => e.type === 'authorization-missing');
+  assert.deepEqual(judged.map((e) => [e.task, e.repo]), [[7, LIB]]);
+
+  assert.equal(w.cli('config', '--authorization', AUTH2).code, 0);
+  assert.ok(w.body().includes(`\n${AUTH2}\n`));
+  assert.equal(w.cli('tick').code, 0);
+  const launched = w.calls('claude', '--bg').at(-1);
+  assert.deepEqual([launched.argv[launched.argv.indexOf('--name') + 1], launched.cwd], ['lib-i7r', w.lib]);
+  assert.deepEqual(w.ledger().rows[1].status, 'refining');
+});
+
+// Each refusal of AC1.i: [error, (w) => [tasks besides the source's, flags]].
+const REFUSALS = [
+  ['checkout-missing', () => [[EL7], []]],
+  ['checkout-missing', (w) => [[EL7], ['--checkout', `${LIB}=${join(w.root, 'gone')}`]]],
+  ['checkout-origin', (w) => [[EL7], ['--checkout', `${LIB}=${w.priv}`]]],
+  ['abbr-taken', (w) => [[EL7], ['--checkout', `${LIB}=${w.lib}`, '--repo-abbr', `${LIB}=er`]]],
+  ['not-an-issue', (w) => [[{ ...EL7, issue: 12 }], ['--checkout', `${LIB}=${w.lib}`]]],
+  ['not-an-issue', (w) => [[{ ...EL7, issue: 13 }], ['--checkout', `${LIB}=${w.lib}`]]],
+  ['issue-closed', (w) => { w.set((v) => { v.nodes[`${LIB}#7`] = { ...PLAIN, state: 'CLOSED' }; }); return [[EL7], ['--checkout', `${LIB}=${w.lib}`]]; }],
+  ['visibility-unknown', (w) => { w.set((v) => { delete v.repoInfo[LIB]; }); return [[EL7], ['--checkout', `${LIB}=${w.lib}`]]; }],
+];
+
+test('init refuses a new repository without a checkout of it, a taken abbreviation, a pull request or discussion, a closed issue or unknown visibility, and writes nothing (#56 AC1.i)', () => {
+  for (const [error, input] of REFUSALS) {
+    const w = multi();
+    const before = w.body();
+    const [tasks, flags] = input(w);
+    const r = w.initWith([T41, ...tasks], flags);
+    assert.deepEqual([r.code, r.out?.error], [1, error], r.text);
+    assert.deepEqual([w.body(), w.get().comments, existsSync(join(w.root, 'state'))], [before, [], false], error);
+  }
+});
+
+test('add refuses the same and writes nothing to GitHub or the state directory (#56 AC1.i)', () => {
+  for (const [error, input] of REFUSALS) {
+    const w = multi();
+    assert.equal(w.initWith([T41], [], AUTH).code, 0);
+    w.cli('pause');
+    const files = () => readdirSync(w.dir).sort().map((n) => [n, statSync(join(w.dir, n)).isFile() ? readFileSync(join(w.dir, n), 'utf8') : 'dir']);
+    const before = [w.body(), files()];
+    const [tasks, flags] = input(w);
+    const r = w.cli('add', '--tasks', w.tasks(tasks), ...flags);
+    assert.deepEqual([r.code, r.out?.error], [1, error], r.text);
+    assert.deepEqual([w.body(), files()], before, error);
+  }
+});
+
+test('a private or internal repository\'s row in a public source\'s ledger is added with one warning naming what it publishes; other rows add none (#56 AC1.i, OD3 = B)', () => {
+  const warned = (source, tasks, privacy = 'private') => {
+    const w = multi();
+    w.set((v) => { v.repoInfo[REPO].visibility = source; v.repoInfo[PRIV].visibility = privacy; });
+    const r = w.initWith([T41, ...tasks]);
+    assert.equal(r.code, 0, r.text);
+    assert.deepEqual(w.ledger().rows.map((x) => x.issue), [41, ...tasks.map((t) => t.issue)]);
+    return r.out.warnings;
+  };
+  const warning = (privacy) => `private-row-in-public-ledger: ${PRIV} is ${privacy}, and this public ledger now publishes ${PRIV}#3 "Keys", ${PRIV}#4 "Tokens"`;
+  const two = [P3, { ...P3, issue: 4, title: 'Tokens' }];
+  assert.deepEqual(warned('public', [EL7, ...two]), [warning('private')]);
+  assert.deepEqual(warned('public', two, 'internal'), [warning('internal')]);
+  assert.deepEqual(warned('public', [EL7]), []);
+  assert.deepEqual(warned('private', two), []);
+  assert.deepEqual(warned('internal', two), []);
+
+  const w = multi();
+  assert.equal(w.initWith([T41], [], AUTH).code, 0);
+  w.cli('pause');
+  const r = w.cli('add', '--tasks', w.tasks(two), ...w.checkouts(two));
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual(r.out.warnings, [warning('private')]);
+});
+
+test('rm and launch take owner/repo#N, or a number for the source\'s issue, in a v=2 batch, and a number alone in v=1 (#56 D11, AC2.d)', () => {
+  const w = multi();
+  assert.equal(w.initWith([{ issue: 7, title: 'Core', deps: [] }, { ...EL7, deps: [] }, { repo: LIB, issue: 9, title: 'Lexer', deps: [] }]).code, 0);
+  w.cli('pause');
+  assert.deepEqual(w.cli('rm', '--task', '7').out.removed, `${REPO}#7`);
+  assert.deepEqual(w.cli('rm', '--task', `${LIB}#9`).out.removed, `${LIB}#9`);
+  assert.deepEqual(w.ledger().rows.map((x) => [x.repo, x.issue, x.status]), [[REPO, 7, 'removed'], [LIB, 7, 'queued'], [LIB, 9, 'removed']]);
+  assert.equal(w.cli('rm', '--task', `${LIB}#99`).out.error, 'no-such-task');
+  assert.equal(w.cli('rm', '--task', 'el#7').code, 2);
+  const r = w.cli('launch', '--task', `${LIB}#7`, '--stage', 'refine');
+  assert.equal(r.code, 0, r.text);
+  const [call] = w.calls('claude', '--bg');
+  assert.deepEqual([r.out.launched, call.cwd], ['el-i7r', w.lib]);
+  assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.name, x.issue, x.repo]), [['el-i7r', 7, LIB]]);
+  assert.deepEqual(lines(w.file('events.jsonl')).filter((e) => e.type === 'launch').map((e) => [e.task, e.repo]), [[7, LIB]]);
+
+  const v1 = world();
+  v1.init();
+  v1.cli('pause');
+  assert.equal(v1.cli('rm', '--task', `${REPO}#41`).code, 2);
+  assert.equal(v1.cli('launch', '--task', '41', '--stage', 'refine').code, 0);
+  for (const x of [...json(v1.file('sessions.json')), ...lines(v1.file('events.jsonl'))]) assert.equal(Object.hasOwn(x, 'repo'), false, JSON.stringify(x));
+});
+
+test('launch --task example-org/example-lib#7 reads el#7\'s labels in example-lib: slot-full while they carry slot:e2e, else it launches in el\'s checkout (#56 AC1.m)', () => {
+  const w = multi({ accounts: ['A1', 'A2'] }); // er-i7a takes A1, whose usage is unknown
+  assert.equal(w.initWith([{ issue: 7, title: 'Core', deps: [] }, { ...EL7, deps: [] }]).code, 0);
+  w.cli('pause');
+  assert.equal(w.cli('config', 'slots=e2e=1').code, 0);
+  writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i7a', stage: 'implement', issue: 7, pr: null, attempt: 1, account: 'A1', id: 'er-i7a', sessionId: null,
+    startedAt: '2026-11-19T09:00:00.000Z', endedAt: null, state: 'working', slots: ['e2e'] }]));
+  w.set((v) => { v.node = refinedNode(REPO, 7, ['slot:e2e']); v.nodes[`${LIB}#7`] = refinedNode(LIB, 7, ['slot:e2e']); });
+  let r = w.cli('launch', '--task', `${LIB}#7`, '--stage', 'implement');
+  assert.deepEqual([r.code, r.out?.error, r.out?.slot, r.out?.holders], [1, 'slot-full', 'e2e', ['er-i7a']], r.text);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  w.set((v) => { v.nodes[`${LIB}#7`] = refinedNode(LIB, 7); }); // the label only on example-repo#7
+  r = w.cli('launch', '--task', `${LIB}#7`, '--stage', 'implement');
+  assert.equal(r.code, 0, r.text);
+  const [call] = w.calls('claude', '--bg');
+  assert.deepEqual([r.out.launched, call.cwd], ['el-i7a', w.lib]);
+  assert.match(call.argv.at(-1), new RegExp(`^/goal .*${LIB}/issues/7#issuecomment-`));
+  assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.name, x.repo ?? null, x.slots ?? []]), [['er-i7a', null, ['e2e']], ['el-i7a', LIB, []]]);
+});
+
+// ---- #56 AC5 (D12): the owner's extra columns ----
+
+const COLUMNS = ['#', 'Task', 'Owner', 'Deps', 'Batch', 'Status', 'PR · head', 'Session', 'Next', 'Notes'];
+// The owner adds `Owner` after Task and `Notes` after Next on GitHub.
+function addExtras(w) {
+  const body = w.body();
+  const { start, end } = findRegion(body);
+  const l = parseLedger(body.slice(start, end)).ledger;
+  l.columns = COLUMNS;
+  for (const r of l.rows) r.extra = { Owner: `owner of ${r.issue}`, Notes: `note | ${r.issue}` };
+  w.set((v) => { v.sources[ISSUE].body = body.slice(0, start) + renderLedger(l) + body.slice(end); });
+}
+
+test('add inserts a row with — in every extra column; rm turns a row ⏭️ removed with its extra cells unchanged (#56 AC5.c)', () => {
+  const w = world();
+  w.init();
+  w.cli('pause');
+  addExtras(w);
+  assert.equal(w.cli('add', '--tasks', w.tasks([{ issue: 43, title: 'Bulk delete', deps: [] }])).code, 0);
+  assert.deepEqual(w.ledger().columns, COLUMNS);
+  assert.deepEqual(w.ledger().rows.map((x) => [x.issue, x.extra]), [[41, { Owner: 'owner of 41', Notes: 'note | 41' }], [42, { Owner: 'owner of 42', Notes: 'note | 42' }], [43, { Owner: '—', Notes: '—' }]]);
+  assert.equal(w.cli('rm', '--task', '41').code, 0);
+  assert.deepEqual([w.ledger().rows[0].status, w.ledger().rows[0].extra], ['removed', { Owner: 'owner of 41', Notes: 'note | 41' }]);
+  assert.equal(readFileSync(w.file('ledger.last.md'), 'utf8'), region(w.body()));
+});
+
+test('init on a source whose older region has extra columns writes the template\'s columns and folds the older region unchanged (#56 AC5.c)', () => {
+  const w = world({ body: 'Intro text.\n' });
+  w.init();
+  addExtras(w);
+  const older = region(w.body());
+  rmSync(join(w.root, 'state'), { recursive: true, force: true }); // another machine
+  const r = w.init();
+  assert.equal(r.code, 0, r.text);
+  assert.equal(w.ledger().columns, undefined);
+  assert.ok(region(w.body()).includes('\n| # | Task | Deps | Batch | Status | PR · head | Session | Next |\n'));
+  assert.ok(w.body().includes(`<details><summary>Earlier task list</summary>\n\n${older.split('\n').slice(1, -1).join('\n')}\n\n</details>`), w.body());
+});
+
+test('takeover src= refuses ledger-region on a refused task table header and writes no state (#56 AC5.e)', () => {
+  const headers = [
+    ['| # | Task |  | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'has a column with no name'],
+    ['| # | Task | Notes | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the extra column "Notes" twice'],
+    ['| # | Task | Owner | Deps | Size | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "Batch"'],
+    ['| # | Task | Deps | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the fixed column "Deps" twice'],
+    ['| # | Task | Owner | Deps | Status | Batch | PR · head | Session | Next | Notes |', 'puts "Status" before "Batch"'],
+  ];
+  for (const [header, shape] of headers) {
+    const w = elsewhere();
+    addExtras(w);
+    w.set((v) => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(`| ${COLUMNS.join(' | ')} |`, header); });
+    const r = w.cli('takeover', 'src=40', '--force');
+    assert.deepEqual([r.code, r.out?.error], [1, 'ledger-region'], r.text);
+    assert.ok(r.out.detail.includes(shape), r.out.detail);
+    assert.equal(existsSync(join(w.root, 'state')), false);
+  }
+});
+
+// #56 AC2.b: the regions a batch whose rows are all in the source writes, as the base (b621b95) wrote them. The golden file was
+// captured by running this test against the base's batch.mjs with DEV_BATCH_GOLDEN=write; times and dates are masked.
+const GOLDEN = fileURLToPath(new URL('./fixtures/golden-v1.json', import.meta.url));
+test('a batch whose rows are all in the source writes the base\'s region bytes at init, add, rm, config and tick (#56 AC2.b)', () => {
+  const w = world({ body: 'Intro text.\n\n- [ ] #41 Export\n- [x] #42 Import\n\nOutro.\n' });
+  const mask = () => region(w.body()).replace(/\d{4}-\d\d-\d\d/g, 'YYYY-MM-DD').replace(/\b\d\d-\d\d (?=\d\d:\d\d)/g, 'MM-DD ').replace(/\b\d\d:\d\d\b/g, 'HH:MM');
+  const got = {};
+  assert.equal(w.init().code, 0);
+  got.init = mask();
+  w.cli('pause');
+  assert.equal(w.cli('add', '--tasks', w.tasks([{ issue: 43, title: 'Bulk delete', deps: [] }]), '--pos', '1').code, 0);
+  assert.equal(w.cli('add', '--tasks', w.tasks([{ issue: 44, title: 'Follow-up', deps: [42] }]), '--hold', 'follow-up, not queued').code, 0);
+  got.add = mask();
+  assert.equal(w.cli('rm', '--task', '43').code, 0);
+  got.rm = mask();
+  assert.equal(w.cli('config', 'cap=3', 'merge=off').code, 0);
+  got.config = mask();
+  w.cli('resume');
+  assert.equal(w.cli('tick').code, 0);
+  got.tick = mask();
+  if (process.env.DEV_BATCH_GOLDEN === 'write') writeFileSync(GOLDEN, `${JSON.stringify(got, null, 2)}\n`);
+  assert.deepEqual(got, json(GOLDEN));
 });
