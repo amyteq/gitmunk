@@ -2,13 +2,14 @@
 title: "dev-batch: design"
 skill: dev-batch
 plugin: dev-skills
-version: 0.2.1
+version: 0.3.0
 status: implemented
 created: 2026-11-18
-updated: 2026-11-22
+updated: 2026-12-01
 issue: 44
 pr: 45
 history:
+  - "0.3.0 (2026-12-01): #56, task revision 4: ledger v=2 with rows from several repositories, and the owner's extra columns in the task table (§21). Owner answers OD2 = B (changed from A on 2026-11-30, gate waived), OD3 = B, OD4 = A; requirements D1–D7, defaults D8–D12"
   - "0.2.1 (2026-11-22): owner comment on PR #45 (Several enhancements): dispatch by issue priority from labels before Batch (§7)"
   - "0.2.0 approved by the owner (2026-11-18); implementation plan in docs/plans/dev-batch-plan.md"
   - "0.2.0 (2026-11-18): owner review of 0.1.0 (design accepted; file renamed without a date; this frontmatter). Follow-up proposals: sub-command argument hint with one ask round, `setup`, `autocompact` default 300k, `mcp=none` for workers, logs and metrics for later evaluation, what to watch after go-live"
@@ -189,11 +190,13 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 ```
 
 - **Dispatch order.** When a slot frees, the loop takes the eligible row whose issue has the highest priority, then the lowest Batch, then the earliest row order. The priority comes from the issue's labels at every tick (`P0`–`P9`, `priority:P1`, `priority/high`, `high priority` and similar; `critical` or `urgent` is P0, `high` P1, `medium` or `normal` P2, `low` P3; several labels take the highest). An issue without one ranks as P2, and a labelled priority shows in the Batch cell (`B2 · P0`). The owner changes it on the issue, not in the ledger. A running session is never stopped for a higher-priority row; the priority decides only which launch takes the next free slot, for every stage. Batch is a priority among rows of equal issue priority, not a barrier: only Deps hold a task back, so a B2 row whose dependencies (those that are rows of this ledger; one outside it counts as met) are merged can start while an unrelated B1 row is still in review. Strict order comes from adding a dependency or putting rows on ⏸️ hold.
-- **Owner edits that count**, read at every tick: row order, Deps, Batch, setting a row to ⏸️ (hold), setting a ⏸️ row to 🆕 (release), setting 👤 or ⛔ back to 🆕 (answered or unblocked: the loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine), deleting a row (same as `rm`), and editing or deleting the authorization line (see §11). The loop owns Status for every other transition, and PR · head, Session and Next. Any other change inside the region — by anyone, including `/dev-merge` editing ledger rows of a tracker — is overwritten by the next write. The owner and the workers usually share one GitHub login, so the loop recognises owner edits by what changed, not by who changed it.
+- **Owner edits that count**, read at every tick: row order, Deps, Batch, setting a row to ⏸️ (hold), setting a ⏸️ row to 🆕 (release), setting 👤 or ⛔ back to 🆕 (answered or unblocked: the loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine), deleting a row (same as `rm`), and editing or deleting the authorization line (see §11). The loop owns Status for every other transition, and PR · head, Session and Next. The owner's extra columns and their cells are kept as the owner leaves them (§21.8). Any other change inside the region — by anyone, including `/dev-merge` editing ledger rows of a tracker — is overwritten by the next write. The owner and the workers usually share one GitHub login, so the loop recognises owner edits by what changed, not by who changed it.
 - **Write only on change.** The loop edits the source only when the region's content changes; `changed` records that time. Each edit fires `issues: edited` / `discussion: edited` workflows, so there is no heartbeat write. The loop's liveness is its local lease (§10).
 - **Machine fields stay local.** Account paths, session ids and the event log live in the state directory; the ledger shows only aliases (A1, A2), session names and GitHub links. That keeps machine paths and account identities off GitHub.
 - **The Log** keeps the last 20 events, folded. The full history is the local event log.
 - **No conditional write exists on GitHub.** The loop re-fetches and splices just before writing, so the window for losing a concurrent edit is about a second. `shortcut: last-writer-wins within ~1 s of a concurrent body edit; add a post-write read-back and retry if lost edits are ever seen.`
+
+A ledger whose rows span several repositories is `v=2` (§21).
 
 ## 8. Settings
 
@@ -364,5 +367,86 @@ A task branch from `develop` and one PR into `develop` (the beta channel), track
 18. Metrics are read from transcripts when a session stops, not exported through OpenTelemetry.
 19. Codex reviewer usage needs a separate `dev-review-pr` change; `dev-batch` only copies it when present.
 20. Worker sessions get no MCP servers by default (`mcp=none`); a project that needs some names them in a config file.
+
+## 21. Rows from several repositories (ledger `v=2`) and extra columns (#56)
+
+A batch may drive issues of other repositories than its source's, for example a library and the application that uses it, with one ledger, one loop and one cap. Version 0.3.0 adds this as ledger `v=2`, and lets the owner keep their own columns in the task table of either version.
+
+### 21.1 Owner answers
+
+- **OD2 = B, gate waived** (changed from A on 2026-11-30). Implemented on the current `develop` without waiting for PR #45's §18 live checks, which stay owed on #44.
+- **OD3 = B, warn** (2026-11-24). `init` and `add` add a private or internal repository's row to a ledger in a public repository and print a warning (§21.5).
+- **OD4 = A, the line names its repositories** (2026-11-24). The authorization line that the owner's `init` or `config` writes names the repositories it covers (§21.6).
+- Kept out: the `v=1` parser defects (an issue URL of another repository read as the source's issue number) go to their own follow-up issue.
+
+### 21.2 Requirements D1–D7
+
+- **D1 version switch.** The region stays `v=1` while every row is in the source's repository. The first row of another repository, through `init` or `add`, makes it `v=2`; a `v=2` region stays `v=2`, and nothing turns it back.
+- **D2 cell forms.** In a `v=2` region the Task and Deps cells hold `owner/repo#N`. A bare `#N` typed by the owner means the source's repository and an issue URL means its own; both are written back as `owner/repo#N`.
+- **D3 legend.** One line after the roll call: `Repositories: er example-org/example-repo (source) · el example-org/example-lib`, carrying only each abbreviation and `owner/repo`. Checkout paths never reach GitHub.
+- **D4 names and abbreviations.** Each repository has its own abbreviation, derived like `abbr` unless given, unique within the batch. A stage session is named with its row's repository's abbreviation (`el-i7r`, `el-pr12m`); the coordinator keeps the source's (`er-i40c`).
+- **D5 checkouts.** The source's checkout stays the recorded `cwd`. Every other repository's checkout is an absolute path that `init` or `add` records with `--checkout <owner/repo>=<dir>` (the owner's word `checkout=`, same form) when its first issue joins, accepted only when its `origin` is that repository. `--repo-abbr <owner/repo>=<abbr>` (`repo_abbr=`) gives its abbreviation. Both land in `settings.json` as `repos: { "<owner/repo>": { cwd, abbr } }`. A cross-machine `takeover` rebuild records only the source's checkout and each abbreviation from the legend, and says `checkouts: "needed"`; the other repositories' rows raise `checkout-missing` until `config --checkout` records theirs, with the same origin check.
+- **D6 facts errors.** One GraphQL request per tick asks for every active row: a `repository(owner:, name:)` alias per repository that has one, each with its issue aliases. An error anywhere in it makes the whole tick GitHub-unavailable, as in `v=1`; no repository advances on partial facts.
+- **D7 authorization coverage.** A line covers the repositories of the batch it names as `owner/repo`, in any case, as a whole word. A line that names none, as every line written before `v=2` does, covers only the source's repository. An abbreviation names nothing.
+
+### 21.3 Defaults D8–D12
+
+Each is the default in use until the owner changes it.
+
+- **D8 named slots.** `slots` stays one batch-wide setting, like `cap`. A stage of a row needs a slot when that row's issue, in its own repository, carries `slot:<name>`; the running sessions of every repository hold a slot together. A session adopted at takeover gets its slots from its own row's labels once a tick reads them.
+- **D9 records and the cost alert.** In a `v=2` batch every session record, event, judgment and `metrics.jsonl` record of a row carries `repo: "<owner/repo>"` beside its issue number. A record without one, such as one written while the region was `v=1`, is the source's. A `v=1` batch writes the base's fields only, and its merge lock gains no field. The cost alert sums a row's `costUsd` by repository and issue, compares it with the median over every row whatever its repository, and is raised once per row; its detail names the row as `owner/repo#N`. `summary.json` keys a `v=2` batch's tasks the same way.
+- **D10 Coordinator line and roll call.** A `v=2` region keeps the `v=1` Coordinator line: `cap N workers` counts the worker sessions of every repository together, and the coordinator carries the source's abbreviation. The roll call counts every row in one line, and the legend follows it.
+- **D11 task arguments.** In a `v=2` batch, `launch --task` and `rm --task` take `owner/repo#N`, or a bare number for the source's issue; a value that matches no row refuses `no-such-task` and writes nothing. In a `v=1` batch they take an issue number, as before.
+- **D12 extra columns.** §21.8.
+
+### 21.4 Keys and the loop
+
+A row is its repository and issue number. No `v=2` path looks a row, session record, event, judgment, metrics record, label set, slot holder, cost, owner edit or lock up by issue number alone: `er#7` and `el#7` are two rows. Owner edits (§7) are matched by that key, so moving or deleting `el#7` never touches `er#7`.
+
+- **Launch and binding.** A row's sessions launch in its repository's checkout. A listed session binds to a row only when its name carries that row's repository's abbreviation and it runs in that checkout, so a session named `el-i7r` in the source's checkout is not adopted and the row launches `el-i7r2`.
+- **Missing checkout.** A row of a repository with no recorded checkout, or whose checkout directory is gone, gets no launch and raises one `checkout-missing` judgment naming the repository; the other repositories' rows advance in the same tick. A missing source checkout still refuses every command, as in `v=1` (§13).
+- **Dependencies** may name a row of any repository of the batch. One that is not a row of the ledger counts as met.
+- **Trust** is judged in the row's own repository: a task comment, verdict, review report or marker counts when its author is the signed-in login or has `OWNER`, `MEMBER` or `COLLABORATOR` there (§9, §11).
+- **Merge locks.** A merge holds `<state>/dev-batch/<owner>/<repo>/merge.lock` of its row's repository, which every batch with rows there shares, whatever its source. A lock taken for a repository other than the batch's source records `home: "<source owner/repo>"`, so the other batch can find this batch's lease and sessions before it reclaims the lock. Merges of different repositories run side by side; two in one repository run one at a time. A row that waits for a named slot leaves its repository's lock to the next row there. A listed merge session keeps a lock only for a row of its own repository, running in that repository's checkout.
+- **Cap and slots** span every repository (D8, D10); a row's labels, records and alert are its own (D9).
+
+### 21.5 Adding a repository: refusals and the visibility warning
+
+`init` and `add` with an issue of a new repository record its checkout and abbreviation and write the region as `v=2`. Each of these refuses and writes nothing to GitHub or the state directory:
+
+| Refusal | When |
+|---|---|
+| `checkout-missing` | No `--checkout` for a repository new to the batch, or one that is not an absolute path to an existing directory |
+| `checkout-origin` | The checkout's `origin` is another repository |
+| `abbr-taken` | The abbreviation is already another repository's in this batch |
+| `not-an-issue` | The number is a pull request or discussion of that repository |
+| `issue-closed` | The issue is closed |
+| `visibility-unknown` | `gh api repos/<owner/repo>` cannot say the repository's visibility |
+
+When the source's repository is public and an added issue's repository is private or internal, the row is added and the result carries one warning per repository: `private-row-in-public-ledger: <owner/repo> is <visibility>, and this public ledger now publishes <owner/repo#N "title">, …`. A public repository's row in a public source, and every row in a private or internal source, adds no warning.
+
+### 21.6 Authorization across repositories
+
+The owner's `init` or `config` writes a line that names each repository it covers, after "for every task in this ledger". A launch of a row, merge included, needs the row's repository among those the recorded line covers (D7). A row of a repository it does not name waits at 👤 "waiting for the owner's authorization" with one `authorization-missing` judgment, while the covered repositories' rows go on; `merge=auto` under a line naming only the source merges only the source's rows. `add` leaves the region's line and the recorded one byte-identical, so a new repository's rows wait until the owner's own `config --authorization` names it, after which the next tick launches them from their current facts. `launch` refuses such a row with `not-authorized`. No sub-command a model runs widens the set.
+
+### 21.7 The `v=1` → `v=2` switch
+
+Under the lease, `add` reads the region, upgrades it when its first row of another repository arrives, and writes it back: each existing row takes the source's repository, each dependency becomes `<source>#N`, the legend is added with the source's abbreviation, and the authorization line stays as it was. A `v=1` region with only the source's rows is written byte-identical to the base by `init`, `add`, `rm`, `config` and `tick` (a golden file captured from the base proves it).
+
+### 21.8 D12: the owner's extra columns
+
+The task table may carry the owner's own columns besides the fixed ones, in both `v=1` and `v=2` (owner's request, 2026-11-30).
+
+- **Read by name.** The table is read by its header row's cell names, not by position. The fixed columns are `#`, `Task`, `Deps`, `Batch`, `Status`, `PR · head`, `Session` and `Next`. Each appears exactly once, in that order, with `#` first; a first cell `#` still marks the header row. Every other header cell names an extra column, which may sit anywhere after `#`.
+- **The owner's cells.** The loop and every sub-command never read extra cells for a decision and never change them. Each rewrite keeps the header with each extra column in its place, and each row's extra cells as the region read at that rewrite holds them, keyed by the row. An owner's edit to an extra cell between ticks survives, and a reordered row carries its cells along.
+- **Rows added and removed.** A row that `add` adds gets `—` in each extra column. A row the owner deletes comes back at its place as ⏭️ removed, as before, with the extra cells it had in the ledger the loop decided from. A row that `rm` removes stays ⏭️ with its cells. `init` writes the fixed columns only; an older region it replaces stays unchanged, extra columns included, in its "Earlier task list" fold.
+- **Columns changed.** An extra column the owner adds, renames or removes stays so at the next rewrite, with no judgment.
+- **Cell counts.** Without an extra column after `Next`, `Next` takes the rest of the row, as before. With one after it, a row whose cell count differs from the header's is unreadable: like an unreadable Task cell, it keeps its previous row with its extra cells, raises a `ledger-unreadable-row` event naming the row, and is written back as that previous row.
+- **Refused headers.** A header cell with no name, a name used twice, and a fixed column that is missing, doubled or out of order. Each is handled as a broken region (§10, §13): one `ledger-region` judgment naming the shape while it stays, nothing launched, nothing written to GitHub, `ledger.last.md` or `ledger.next.md`. A `takeover` rebuild from such a region refuses `ledger-region` and writes no state, and `reconcile` adopts nothing from it. This changes `v=1`: a header that renames or drops a fixed column, which the base ignored because it read rows by position, is now refused.
+- The lines above the table and the Log table keep their fixed form. A table with only the fixed columns renders byte-identical to the base.
+
+### 21.9 Non-goals
+
+Per-repository `cap`, `merge`, `usage_cap`, `slots`, `cost_alert`, model or effort settings; one authorization line per repository; refusing a private repository's row; several machines running one batch; one PR spanning two repositories; running sub-commands from a checkout other than the source's; turning a `v=2` ledger back into `v=1`; live verification of a multi-repository batch.
 
 Credit: the stage separation, "a worker's report is a lead, not evidence", never reusing an identifier, and the takeover rule "redo only the missing step" were adapted from `dabingfy-dot/solo-to-team-skills` (MIT).

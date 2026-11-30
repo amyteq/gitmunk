@@ -2,11 +2,11 @@
 title: "dev-batch: implementation plan"
 skill: dev-batch
 plugin: dev-skills
-version: 0.1.0
+version: 0.2.0
 status: implemented
 created: 2026-11-18
-updated: 2026-11-19
-design: docs/specs/dev-batch-design.md (0.2.0, approved 2026-11-18)
+updated: 2026-12-01
+design: docs/specs/dev-batch-design.md (0.2.0, approved 2026-11-18; 0.3.0 for Tasks 17–19)
 issue: 44
 pr: 45
 ---
@@ -490,6 +490,46 @@ test('CLAUDE_CODE_AUTO_COMPACT_WINDOW in the environment gives a warning');
 
 - [x] **Step 1: Failing tests.** `priorityOf` conventions; `issueFacts` reads the labels and the query asks for them; `order: issue priority first, unlabelled ranks as P2, then Batch and row`; the Batch cell round trip; the loop gives a P0 row in B2 the only slot before an unlabelled B1 row.
 - [x] **Steps 2–5:** run (FAIL), implement, run (PASS), commit.
+
+---
+
+### Task 17: Ledger `v=2` and the owner's extra columns (`ledger.mjs`; #56, design §21)
+
+**Files:**
+- Modify: `scripts/ledger.mjs` (`readHeader`, `FIXED`, the `Repositories` legend, `owner/repo#N` cells, `rowKey`, `upgradeLedger`, `renderLedger` with `columns` and `row.extra`); `scripts/ledger.test.mjs`.
+
+**Interfaces:**
+- `parseLedger(text) → { ledger, problems, refused? }`: `ledger.version` 1 or 2; in `v=2`, `ledger.repos = [{ abbr, repo, source? }]` and rows `{ n, repo, issue, …, deps: ['owner/repo#N'] }`; `ledger.columns` and `row.extra` only when the table has extra columns; `refused` names a refused header shape.
+- `rowKey(row)`: `owner/repo#N` for a `v=2` row, the issue number for a `v=1` row.
+- `upgradeLedger(ledger, repos)`: a `v=1` ledger as `v=2` with the legend `repos` (source first), every row and dependency in the source's repository.
+
+- [x] **Step 1: Failing tests.** `v=2` round trip with the legend and URL and bare-`#N` cells (AC1.a); Coordinator line and roll call (AC1.b); owner edits keyed by repository and issue (AC1.c); extra columns round trip in `v=1` and `v=2` with an escaped `\|` (AC5.a); five refused headers and the cell-count rule (AC5.e).
+- [x] **Steps 2–5:** run (FAIL), implement, run (PASS), commit.
+
+### Task 18: Facts, records and the loop across repositories (`facts.mjs`, `prompts.mjs`, `metrics.mjs`, `events.mjs`, `sessions.mjs`, `advance.mjs`, `loop.mjs`)
+
+**Files:**
+- Modify: `scripts/facts.mjs` (`factsQueryByRepo`, `fetchFactsByRepo`), `scripts/prompts.mjs` (`coveredRepos`), `scripts/metrics.mjs` (`taskKey`, `costAlerts` and `batchSummary` by repository and issue), `scripts/events.mjs` (`repo`), `scripts/sessions.mjs` (launch `cwd`), `scripts/advance.mjs` (cycle detail by row key), `scripts/loop.mjs` (`checkoutOf`, `abbrOf`, `lockFile`, per-repository `claimLock` and `dropLock`, keys, `checkout-missing`, D7 coverage, extra cells kept at each write, refused header as `ledger-region`); their tests.
+
+**Interfaces:**
+- `factsQueryByRepo(groups) → { query, variables }`: one `repo_<i>: repository(owner: $owner_<i>, name: $name_<i>)` alias per `{ repo, issues }` group; `fetchFactsByRepo({ groups, gh }) → { [repo]: rawFacts }`, any error a `GithubUnavailable`.
+- `coveredRepos(line, repos, source) → Set`: the repositories the line names, else the source's alone (D7).
+- `costAlerts(records, multiple, alerted, source)` and `batchSummary(events, records, source)`: keyed `owner/repo#N` when `source` is given.
+
+- [x] **Step 1: Failing tests.** The facts query and per-repository trust (AC1.d, AC1.e); launch cwd, names and binding (AC1.f, AC1.g); missing checkout, cross-repository dependencies, end to end, authorization coverage, named slots, records and the cost alert (AC1.h, AC1.j–AC1.n); base settings and `v=1` records (AC2.c, AC2.d); per-repository merge locks (AC3.a–AC3.e); extra cells kept, decided from never, refused headers and unreadable rows (AC5.b–AC5.e).
+- [x] **Steps 2–5:** run (FAIL), implement, run (PASS), commit.
+
+### Task 19: The CLI across repositories (`batch.mjs`, `config.mjs`)
+
+**Files:**
+- Modify: `scripts/batch.mjs` (`joinRepos`, `taskOf`, `--checkout` and `--repo-abbr` for `init` and `add`, `config --checkout`, `rm` and `launch` by row key, the rebuild of a `v=2` or refused region), `scripts/config.mjs` (the ask words `checkout=` and `repo_abbr=`); `scripts/batch.test.mjs`; `scripts/fixtures/golden-v1.json`; `SKILL.md`, `references/ledger.md`, `references/prompts.md`, `references/metrics.md`; design §21.
+
+**Interfaces:**
+- `joinRepos(tasks, { source, abbr, repos, ledger, flags }) → { tasks, v2, added, repos, warnings }`: refuses `checkout-missing`, `checkout-origin`, `abbr-taken`, `not-an-issue`, `issue-closed` or `visibility-unknown` before anything is written.
+- `taskOf(value, settings, ledger) → { repo, issue, ref }`: `owner/repo#N` or a number in `v=2`, a number in `v=1` (D11).
+
+- [x] **Step 1: Failing tests.** `init` and `add` with another repository, the six refusals and the visibility warning (AC1.i); `add` keeps the line and `config --authorization` lets the next tick launch (AC1.l); `launch --task example-org/example-lib#7` and slots (AC1.m); the `--task` forms (D11, AC2.d); `config --checkout` after a rebuild (D5); `add` and `rm` with extra columns, `init` folding an older region (AC5.c); a rebuild from a refused header (AC5.e); the `v=1` golden captured from the base with `DEV_BATCH_GOLDEN=write` (AC2.b).
+- [x] **Steps 2–5:** run (FAIL), implement, run (PASS), commit. Then the base's `dev-batch` tests over the head (AC2.a), and the release wiring of Task 15 at the next patch version.
 
 ---
 

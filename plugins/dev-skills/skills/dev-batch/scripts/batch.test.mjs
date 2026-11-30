@@ -1035,3 +1035,19 @@ test('a batch whose rows are all in the source writes the base\'s region bytes a
   if (process.env.DEV_BATCH_GOLDEN === 'write') writeFileSync(GOLDEN, `${JSON.stringify(got, null, 2)}\n`);
   assert.deepEqual(got, json(GOLDEN));
 });
+
+test('a takeover rebuild records only the source\'s checkout; config --checkout records another repository\'s once its origin matches (#56 D5, AC1.h)', async (t) => {
+  const w = multi();
+  assert.equal(w.initWith([T41, { ...EL7, deps: [] }]).code, 0);
+  rmSync(join(w.root, 'state'), { recursive: true, force: true }); // another machine
+  w.set((v) => { v.factsDown = true; }); // the started loop's ticks stop before any write
+  const r = w.cli('takeover', 'src=40', '--force');
+  assert.equal(r.code, 0, r.text);
+  t.after(() => { try { process.kill(r.out.loop.pid); } catch { /* already gone */ } });
+  assert.deepEqual([r.out.checkouts, json(w.file('settings.json')).repos], ['needed', { [LIB]: { abbr: 'el' } }]);
+  await stopLoopOf(w, w.dir, r);
+  assert.deepEqual([w.cli('config', '--checkout', `${LIB}=${w.priv}`).out?.error, json(w.file('settings.json')).repos], ['checkout-origin', { [LIB]: { abbr: 'el' } }]);
+  assert.equal(w.cli('config', '--checkout', `${REPO}=${w.checkout}`).code, 2); // the source's checkout is the recorded cwd
+  assert.equal(w.cli('config', '--checkout', `${LIB}=${w.lib}`).code, 0);
+  assert.deepEqual(json(w.file('settings.json')).repos, { [LIB]: { abbr: 'el', cwd: w.lib } });
+});

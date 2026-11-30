@@ -2,7 +2,7 @@
 
 The batch records enough for a later evaluation skill to measure it. Everything stays in the batch's local state directory ([ledger.md](ledger.md#local-state)); nothing is exported. Analysis belongs to the evaluation skill.
 
-**GitHub cost.** The facts query of one tick costs about 4.6k GraphQL nodes per active issue (rows not merged, removed or on hold). That is fine for v1 batch sizes, but a large batch spends rate limit at every tick: keep `cap`, the batch size and the 5-minute tick interval in mind.
+**GitHub cost.** The facts query of one tick costs about 4.6k GraphQL nodes per active issue (rows not merged, removed or on hold). That is fine for v1 batch sizes, but a large batch spends rate limit at every tick: keep `cap`, the batch size and the 5-minute tick interval in mind. A `v=2` batch asks for every repository's rows in the same single request.
 
 ## events.jsonl
 
@@ -17,6 +17,7 @@ One JSON line per event, appended:
 | `at` | ISO time |
 | `type` | The event type below |
 | `task` | The issue number of the row, when there is one |
+| `repo` | In a `v=2` batch, the row's repository as `owner/repo`. A record without it, such as one written while the region was still `v=1`, is the source's; a `v=1` batch never writes it |
 | `stage` | `refine`, `implement`, `review` or `merge`, when it applies |
 | `session` | The session name, when it applies |
 | `account` | The account alias, when it applies |
@@ -34,14 +35,14 @@ Fields that do not apply are absent.
 | `limit` | A session hit a usage limit; its account cools ([accounts.md](accounts.md#usage-limits)) |
 | `owner-edit` | An owner edit of the region: `order`, `deps`, `batch`, `hold`, `answered`, `release`, `deleted` or `authorization`, with the issue and new value |
 | `owner-question` | A worker asked the owner; the row is 👤 |
-| `authorization-missing` | A launch waits for the owner's authorization line; the row is 👤 |
+| `authorization-missing` | A launch waits for the owner's authorization line; the row is 👤. In a `v=2` batch, a recorded line that does not name the row's repository makes it a judgment |
 | `account-unreadable` | `claude agents` failed for an account |
 | `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value |
 | `github-unavailable` | A GitHub call failed and aborted the tick; the third in a row is a judgment |
 | `ledger-write` | The tick wrote the ledger region to the source |
 | `setting-change` | `config` (detail `config: <changed keys>`), `pause` (`paused`) or `resume` (`resumed`) changed the settings |
 | `wake` | `wait` returned events; the detail lists their types |
-| Judgment types | `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
+| Judgment types | `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
 
 Coordinator decisions are not recorded as events in v1.
 
@@ -58,6 +59,7 @@ One record per session that the loop launched, written when the loop stops the s
 | Field | Content |
 |---|---|
 | `name`, `stage`, `task`, `pr`, `account`, `sessionId` | The session, its row and its account alias |
+| `repo` | In a `v=2` batch, the row's repository, as in `events.jsonl`. The cost alert sums a row's `costUsd` by repository and issue, and the median spans every row of every repository |
 | `models` | The model ids seen in the transcript |
 | `effort`, `autocompact` | The settings it launched with, from its session record (`autocompact` is null for a merge); null for a session the batch adopted rather than launched |
 | `startedAt`, `endedAt` | The first and last transcript timestamps |
@@ -82,7 +84,7 @@ Written once, when every row is ✅ or ⏭️. Durations are in seconds.
 
 | Field | Content |
 |---|---|
-| `tasks` | Per task and stage: from the stage's first `launch` to its first `stage-done` |
+| `tasks` | Per task and stage: from the stage's first `launch` to its first `stage-done`. A `v=2` batch keys each task as `owner/repo#N` |
 | `stages` | Per stage: `{ mean, median }` of those durations |
 | `costPerMergedPr` | The sum of `costUsd` over every record, divided by the merged PRs |
 | `measures.mergedPrs` | PRs merged |
