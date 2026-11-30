@@ -6,17 +6,17 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, readSnapshot } from './accounts.mjs';
 import { layers } from './advance.mjs';
 import { InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, stateDir } from './config.mjs';
 import * as events from './events.mjs';
-import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, foldEarlierList, parseLedger, renderLedger, spliceLedger } from './ledger.mjs';
+import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
+import { findRegion, foldEarlierList, parseLedger, renderLedger, rowKey, spliceLedger, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
-import { appendedScope, coordinatorName, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
+import { appendedScope, coordinatorName, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import { applySetup, planSetup } from './setup.mjs';
 
@@ -75,6 +75,8 @@ function ghJson(args) {
 }
 const currentRepo = () => ghJson(['repo', 'view', '--json', 'nameWithOwner']).nameWithOwner;
 const git = (args) => spawnSync('git', args, { encoding: 'utf8' });
+// `owner/repo` of a checkout's origin (the current directory's without `dir`), or undefined.
+const originOf = (dir) => git([...(dir ? ['-C', dir] : []), 'remote', 'get-url', 'origin']).stdout?.trim().match(/([^/:]+\/[^/:]+?)(?:\.git)?\/?$/)?.[1];
 function checkoutRoot() {
   const r = git(['rev-parse', '--show-toplevel']);
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : refuse('checkout-missing', { detail: "run this command inside a checkout of the batch's repository" });
@@ -216,17 +218,121 @@ function readTasks(file) {
   let tasks;
   try { tasks = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { bad(`--tasks: ${e.message}`); }
   const id = (n) => Number.isSafeInteger(n) && n > 0;
-  if (!Array.isArray(tasks) || !tasks.every((t) => id(t?.issue) && typeof t.title === 'string' && (t.deps === undefined || (Array.isArray(t.deps) && t.deps.every(id))))) {
-    bad('--tasks must be a JSON array of { issue, title, deps }');
+  const dep = (d) => id(d) || (typeof d === 'string' && REF.test(d) && id(Number(REF.exec(d)[2]))); // #56: `owner/repo#N` too
+  if (!Array.isArray(tasks) || !tasks.every((t) => id(t?.issue) && typeof t.title === 'string' && (t.repo === undefined || (typeof t.repo === 'string' && REPO_NAME.test(t.repo)))
+    && (t.deps === undefined || (Array.isArray(t.deps) && t.deps.every(dep))))) {
+    bad('--tasks must be a JSON array of { issue, title, deps }, each with an optional repo');
   }
-  if (new Set(tasks.map((t) => t.issue)).size !== tasks.length) bad('--tasks names an issue twice');
-  return tasks.map((t) => ({ issue: t.issue, title: oneLine(t.title), deps: t.deps ?? [] }));
+  if (new Set(tasks.map((t) => `${t.repo ?? ''}#${t.issue}`)).size !== tasks.length) bad('--tasks names an issue twice');
+  return tasks.map((t) => ({ issue: t.issue, title: oneLine(t.title), deps: t.deps ?? [], ...(t.repo && { repo: t.repo }) }));
 }
-const newRow = (t, batch, status = 'queued', next = '') => ({ n: 0, issue: t.issue, title: t.title, deps: t.deps, batch, status, pr: null, head: null, session: null, next });
+const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
+const REF = /^([\w.-]+\/[\w.-]+)#(\d+)$/;
+
+/**
+ * #56 (D1, D4, D5, OD3): the tasks' repositories, all checked before anything is written. A repository new to the batch
+ * needs its checkout (`--checkout owner/repo=<dir>`: absolute, existing, its origin that repository) and an abbreviation
+ * unique in the batch (`--repo-abbr owner/repo=<abbr>`, else derived); its numbers must be open issues; every repository's
+ * visibility must be readable. → { tasks (the `v=1` shape while every row is the source's), v2, added: { [repo]: { cwd,
+ * abbr } }, repos (the `v=2` legend), warnings (a private or internal repository's rows in a public source's ledger) }.
+ */
+function joinRepos(tasks, { source, abbr, repos = {}, ledger = null, flags }) {
+  const pairs = (list, flag) => new Map((list ?? []).map((p) => {
+    const m = /^([\w.-]+\/[\w.-]+)=(.+)$/.exec(p) ?? bad(`--${flag} must be owner/repo=<value>: ${p}`);
+    return [m[1].toLowerCase(), m[2]];
+  }));
+  const checkouts = pairs(flags.checkout, 'checkout');
+  const abbrs = pairs(flags['repo-abbr'], 'repo-abbr');
+  const known = [source, ...Object.keys(repos)];
+  const canon = (name) => known.find((r) => r.toLowerCase() === name.toLowerCase()) ?? name;
+  const others = [...new Set(tasks.map((t) => canon(t.repo ?? source)).filter((r) => r !== source))];
+  const fresh = others.filter((r) => !known.includes(r));
+  for (const name of [...checkouts.keys(), ...abbrs.keys()]) if (!fresh.some((r) => r.toLowerCase() === name)) bad(`--checkout and --repo-abbr name only a repository new to the batch: ${name}`);
+
+  const info = (repo) => {
+    const r = gh(['api', `repos/${repo}`]);
+    let v = null;
+    try { v = r.code === 0 ? JSON.parse(r.stdout) : null; } catch { /* below */ }
+    return v?.full_name && v.visibility ? v : refuse('visibility-unknown', { repo, detail: `the visibility of ${repo} cannot be read (gh api repos/${repo}: ${r.stderr.trim() || `exit ${r.code}`}): nothing was written` });
+  };
+  const visibility = new Map(others.length ? [[source, info(source).visibility]] : []);
+  const named = new Map(); // a new repository's name as GitHub spells it
+  for (const r of others) {
+    const v = info(r);
+    if (fresh.includes(r)) named.set(r, v.full_name);
+    visibility.set(named.get(r) ?? r, v.visibility);
+  }
+  const repoOf = (name) => { const r = canon(name); return named.get(r) ?? r; };
+
+  const taken = [abbr, ...Object.values(repos).map((x) => x.abbr)].filter(Boolean).map((a) => a.toLowerCase());
+  const added = {};
+  for (const r of fresh) {
+    const repo = named.get(r);
+    const cwd = checkouts.get(r.toLowerCase()) ?? refuse('checkout-missing', { repo, detail: `${repo} is new to the batch: give its checkout with --checkout ${repo}=<absolute dir>; nothing was written` });
+    if (!isAbsolute(cwd) || !existsSync(cwd)) refuse('checkout-missing', { repo, detail: `${cwd} is not an absolute path to an existing checkout of ${repo}; nothing was written` });
+    const origin = originOf(cwd);
+    if (origin?.toLowerCase() !== repo.toLowerCase()) refuse('checkout-origin', { repo, detail: `${cwd} is a checkout of ${origin ?? 'no origin'}, not of ${repo}; nothing was written` });
+    const a = abbrs.get(r.toLowerCase()) ?? deriveAbbr(repo.split('/')[1]);
+    if (!/^[a-z0-9]{1,8}$/i.test(a)) bad(`--repo-abbr must be 1-8 letters or digits: ${a}`);
+    if (taken.includes(a.toLowerCase())) refuse('abbr-taken', { repo, detail: `${a} is already another repository's abbreviation in this batch: give ${repo} its own with --repo-abbr ${repo}=<abbr>; nothing was written` });
+    taken.push(a.toLowerCase());
+    added[repo] = { cwd, abbr: a };
+  }
+
+  const v2 = ledger?.version === 2 || others.length > 0; // D1
+  const inBatch = new Set([source, ...Object.keys(repos), ...Object.keys(added)]);
+  const out = tasks.map((t) => {
+    const repo = repoOf(t.repo ?? source);
+    const deps = t.deps.map((d) => {
+      if (typeof d === 'number') return v2 ? `${source}#${d}` : d; // D2: a bare number is the source's
+      const [, name, n] = REF.exec(d);
+      if (!inBatch.has(repoOf(name))) bad(`--tasks: the dependency ${d} is in a repository that is not in the batch`);
+      return v2 ? `${repoOf(name)}#${n}` : Number(n);
+    });
+    return v2 ? { repo, issue: t.issue, title: t.title, deps } : { issue: t.issue, title: t.title, deps };
+  });
+  if (new Set(out.map(rowKey)).size !== out.length) bad('--tasks names an issue twice');
+
+  const theirs = out.filter((t) => t.repo && t.repo !== source);
+  for (const t of theirs) {
+    const kind = sourceKind({ repo: t.repo, number: t.issue, gh });
+    if (kind !== 'issue') refuse('not-an-issue', { task: rowKey(t), detail: `${rowKey(t)} is ${kind === 'pull-request' ? 'a pull request' : kind ? `a ${kind}` : 'not an issue'}; nothing was written` });
+  }
+  if (theirs.length) {
+    const groups = [...new Set(theirs.map((t) => t.repo))].map((repo) => ({ repo, issues: theirs.filter((t) => t.repo === repo).map((t) => t.issue) }));
+    const facts = fetchFactsByRepo({ groups, gh });
+    const closed = theirs.filter((t) => facts[t.repo].repository[`issue_${t.issue}`].state === 'CLOSED').map(rowKey);
+    if (closed.length) refuse('issue-closed', { issues: closed, detail: 'already closed: drop them from the tasks; nothing was written' });
+  }
+
+  const warnings = []; // OD3 = B: added, with one warning per repository naming what its rows publish
+  if (visibility.get(source) === 'public') {
+    for (const repo of new Set(theirs.map((t) => t.repo))) {
+      if (visibility.get(repo) === 'public') continue;
+      const rows = theirs.filter((t) => t.repo === repo).map((t) => `${rowKey(t)} "${t.title}"`).join(', ');
+      warnings.push(`private-row-in-public-ledger: ${repo} is ${visibility.get(repo)}, and this public ledger now publishes ${rows}`);
+    }
+  }
+  const legend = ledger?.repos?.length ? ledger.repos : [{ abbr, repo: source, source: true }];
+  return { tasks: out, v2, added, repos: v2 ? [...legend, ...Object.entries(added).map(([repo, x]) => ({ abbr: x.abbr, repo }))] : null, warnings };
+}
+
+const newRow = (t, batch, status = 'queued', next = '') => ({ n: 0, ...(t.repo && { repo: t.repo }), issue: t.issue, title: t.title, deps: t.deps, batch, status, pr: null, head: null, session: null, next });
+// Batches by row key: the issue number, or `owner/repo#N` in a `v=2` ledger.
 function batchesOf(rows) {
-  const { batches, cycle } = layers(rows);
-  return batches ?? refuse('cycle', { cycle, detail: `dependency cycle: ${cycle.map((n) => `#${n}`).join(' → ')}` });
+  const { batches, cycle } = layers(rows.map((r) => ({ issue: rowKey(r), deps: r.deps })));
+  return batches ?? refuse('cycle', { cycle, detail: `dependency cycle: ${cycle.map((k) => (typeof k === 'number' ? `#${k}` : k)).join(' → ')}` });
 }
+// D11: a row named by `--task`: `owner/repo#N` or a bare number (the source's) in a `v=2` ledger, an issue number in `v=1`.
+// → { repo, issue, ref }, `ref` as the row's messages name it.
+function taskOf(value, s, ledger) {
+  const v2 = ledger.version === 2;
+  const m = /^\d+$/.test(value ?? '') ? [value, s.repo, value] : v2 && REF.exec(value ?? '');
+  if (!m || !(Number(m[2]) > 0)) bad(v2 ? '--task must be owner/repo#N or an issue number' : '--task must be an issue number');
+  const repo = ledger.repos?.find((r) => r.repo.toLowerCase() === m[1].toLowerCase())?.repo ?? m[1];
+  return { repo, issue: Number(m[2]), ref: v2 ? `${repo}#${Number(m[2])}` : `#${Number(m[2])}` };
+}
+const sameTask = (s, task) => (x) => x.issue === task.issue && (x.repo ?? s.repo) === task.repo; // a record or row without `repo` is the source's (D9)
 
 // The ask round's `model_effort` answer ("opus high") is two settings; `keep` leaves a setting as it is.
 function settingArgs(args) {
@@ -250,7 +356,6 @@ function mergeGate({ merge, authorization }) {
     refuse('merge-not-authorized', { detail: 'merge=auto needs the merge clause ("squash merge each PR that …") in the owner\'s authorization line: record a line with it, or use merge=off' });
   }
 }
-const taskFlag = (value) => (/^\d+$/.test(value ?? '') && Number(value) > 0 ? Number(value) : bad('--task must be an issue number'));
 
 // ---- Sub-commands ----
 
@@ -294,7 +399,7 @@ function placeRegion(body, region, tasks) {
 
 function init(flags) {
   if (!flags.src || !flags.tasks || flags.settings === undefined) bad('init needs --src, --tasks and --settings');
-  const tasks = readTasks(flags.tasks);
+  let tasks = readTasks(flags.tasks);
   let args;
   try { args = JSON.parse(flags.settings); } catch (e) { bad(`--settings: ${e.message}`); }
   if (!args || typeof args !== 'object' || Array.isArray(args)) bad('--settings must be a JSON object of the key=value arguments');
@@ -303,21 +408,25 @@ function init(flags) {
   const authorization = flags.authorization === undefined ? null : authLine(flags.authorization);
   mergeGate({ merge: values.merge, authorization });
   if (!tasks.length) refuse('no-tasks', { detail: 'no tasks: nothing was written' });
-  const batches = batchesOf(tasks);
 
   const repo = currentRepo();
   const [owner, name] = repo.split('/');
+  const abbr = values.abbr ?? deriveAbbr(name);
+  const joined = joinRepos(tasks, { source: repo, abbr, flags }); // #56: a row of another repository makes the region `v=2`
+  tasks = joined.tasks;
+  const batches = batchesOf(tasks);
   const cwd = checkoutRoot();
   let src = resolveSrc(flags.src, repo);
   const existing = named(batchDirs(repo), src);
   if (existing.length) refuse('batch-exists', { detail: 'this source already has a batch: use takeover or add', candidates: existing.map(describe) });
   const login = ghJson(['api', 'user']).login;
-  const abbr = values.abbr ?? deriveAbbr(name);
+  warnings.push(...joined.warnings);
   for (const a of values.accounts) if (!sessions.loggedIn(cli(a))) warnings.push(`account ${a.alias} (${a.dir}) is not logged in`);
   const ledger = {
+    ...(joined.v2 && { version: 2 }),
     header: { alias: values.accounts.find((a) => resolve(a.dir) === currentDir())?.alias ?? '—', coordinator: coordinatorName({ abbr, src }),
       loop: 'running', cap: values.cap, merge: values.merge, changed: `${utc()} UTC`, waiting: 0 },
-    authorization, rows: tasks.map((t, i) => ({ ...newRow(t, batches.get(t.issue)), n: i + 1 })), log: [],
+    authorization, ...(joined.v2 && { repos: joined.repos }), rows: tasks.map((t, i) => ({ ...newRow(t, batches.get(rowKey(t))), n: i + 1 })), log: [],
   };
 
   // I6: a host sandbox may block the state directory; find that out before the first GitHub write.
@@ -339,82 +448,101 @@ function init(flags) {
   }
   const dir = stateDir({ owner, repo: name, src }, env);
   mkdirSync(dir, { recursive: true });
-  saveSettings(dir, { ...values, abbr, repo, src, login, authorization, extra, paused: false, sources, cwd });
+  saveSettings(dir, { ...values, abbr, repo, src, login, authorization, extra, paused: false, sources, cwd, ...(Object.keys(joined.added).length && { repos: joined.added }) });
   writeAtomic(join(dir, 'ledger.last.md'), renderLedger(ledger));
   return { initialized: true, dir, src: sourceUrl(repo, src), tasks: tasks.length, batches: Object.fromEntries(batches), ...(movedToComment && { movedToComment }), warnings };
 }
 
 function add(dir, flags) {
   if (!flags.tasks) bad('add needs --tasks');
-  const tasks = readTasks(flags.tasks);
+  let tasks = readTasks(flags.tasks);
   if (flags.pos !== undefined && !/^(end|top|\d+)$/.test(flags.pos)) bad('--pos must be end, top or a row number');
   if (!tasks.length) refuse('no-tasks', { detail: 'no tasks to add' });
-  const { repository } = fetchFacts({ repo: settingsOf(dir).repo, issues: tasks.map((t) => t.issue), gh });
-  const closed = tasks.filter((t) => repository[`issue_${t.issue}`].state === 'CLOSED').map((t) => t.issue);
-  if (closed.length) refuse('issue-closed', { issues: closed, detail: 'already closed: drop them from the tasks' });
+  const s = settingsOf(dir);
+  const joined = joinRepos(tasks, { source: s.repo, abbr: s.abbr ?? deriveAbbr(s.repo.split('/')[1]), repos: s.repos, ledger: ledgerOf(dir), flags });
+  tasks = joined.tasks;
+  const mine = tasks.filter((t) => (t.repo ?? s.repo) === s.repo); // another repository's were checked by joinRepos
+  if (mine.length) {
+    const { repository } = fetchFacts({ repo: s.repo, issues: mine.map((t) => t.issue), gh });
+    const closed = mine.filter((t) => repository[`issue_${t.issue}`].state === 'CLOSED').map((t) => t.issue);
+    if (closed.length) refuse('issue-closed', { issues: closed, detail: 'already closed: drop them from the tasks' });
+  }
   return underLease(dir, () => {
-    const { rows } = ledgerOf(dir);
-    const twice = tasks.filter((t) => rows.some((r) => r.issue === t.issue)).map((t) => t.issue);
+    // D1: the first row of another repository turns the decided rows `v=2`; the next tick writes them so.
+    const current = ledgerOf(dir);
+    const l0 = joined.v2 ? upgradeLedger(current, joined.repos) : current;
+    const twice = tasks.filter((t) => l0.rows.some((r) => rowKey(r) === rowKey(t))).map(rowKey);
     if (twice.length) refuse('already-in-ledger', { issues: twice });
-    const batches = batchesOf([...rows, ...tasks]);
+    const batches = batchesOf([...l0.rows, ...tasks]);
+    const { rows } = l0;
     const pos = flags.pos === undefined || flags.pos === 'end' ? rows.length : flags.pos === 'top' ? 0 : Number(flags.pos) - 1;
     if (pos < 0 || pos > rows.length) bad(`--pos must be end, top or a row number from 1 to ${rows.length + 1}`);
     const hold = flags.hold === undefined ? null : oneLine(flags.hold); // §11: follow-ups are added on hold, not queued
-    changeLedger(dir, (l) => l.rows.splice(pos, 0, ...tasks.map((t) => newRow(t, batches.get(t.issue), hold === null ? 'queued' : 'hold', hold ?? ''))));
+    if (Object.keys(joined.added).length) { const cur = settingsOf(dir); saveSettings(dir, { ...cur, repos: { ...cur.repos, ...joined.added } }); }
+    changeLedger(dir, (l) => {
+      if (joined.v2) Object.assign(l, upgradeLedger(l, joined.repos));
+      // D12: no extra cells, so each of the owner's extra columns shows `—` in the new rows
+      l.rows.splice(pos, 0, ...tasks.map((t) => newRow(t, batches.get(rowKey(t)), hold === null ? 'queued' : 'hold', hold ?? '')));
+    });
     rmSync(join(dir, 'summary.json'), { force: true }); // with new rows the batch is no longer complete
-    return { added: tasks.map((t) => t.issue), tick: tickNow(dir) };
+    return { added: tasks.map(rowKey), tick: tickNow(dir), ...(joined.warnings.length && { warnings: joined.warnings }) };
   });
 }
 
 function rm(dir, flags) {
-  const issue = taskFlag(flags.task);
+  const task = taskOf(flags.task, settingsOf(dir), ledgerOf(dir)); // D11
   return underLease(dir, () => {
     const s = settingsOf(dir);
-    const row = ledgerOf(dir).rows.find((r) => r.issue === issue) ?? refuse('no-such-task', { detail: `#${issue} is not a row of this ledger` });
-    if (row.status === 'merged') refuse('already-merged', { detail: `#${issue} is merged` });
-    changeLedger(dir, (l) => Object.assign(l.rows.find((r) => r.issue === issue), { status: 'removed', next: '' }));
+    const same = sameTask(s, task);
+    const row = ledgerOf(dir).rows.find(same) ?? refuse('no-such-task', { detail: `${task.ref} is not a row of this ledger` });
+    if (row.status === 'merged') refuse('already-merged', { detail: `${task.ref} is merged` });
+    changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: 'removed', next: '' })); // D12: its extra cells stay
     const stopped = [];
     const stopFailed = [];
     if (flags.stop) { // without --stop a running session finishes its stage
       const records = readJson(join(dir, 'sessions.json'), []);
       for (const rec of records) {
-        if (rec.issue !== issue || ENDED.has(rec.state)) continue;
+        if (!same(rec) || ENDED.has(rec.state)) continue;
         const account = s.accounts.find((a) => a.alias === rec.account);
         // By id only (C29). The record stays, without endedAt, so the tick below records its end and metrics (§16).
         if (account && rec.id && sessions.stop(cli(account), rec.id)) { stopped.push(rec.name); rec.state = 'stopped'; } else stopFailed.push(rec.name);
       }
       writeJson(join(dir, 'sessions.json'), records);
     }
-    return { removed: issue, stopped, stopFailed, tick: tickNow(dir) };
+    return { removed: rowKey(row), stopped, stopFailed, tick: tickNow(dir) };
   });
 }
 
 // #58: refuses slot-full, counted as the cap is: the records the launch retires and the row's limited sessions free theirs.
-function slotCheck(s, records, issue, stage, labels) {
-  const full = loop.fullSlot(s, records, loop.slotsNeeded(s, labels, stage), records.filter((r) => r.issue === issue && (r.stage === stage || r.state === 'limited')));
+function slotCheck(s, records, same, stage, labels) {
+  const full = loop.fullSlot(s, records, loop.slotsNeeded(s, labels, stage), records.filter((r) => same(r) && (r.stage === stage || r.state === 'limited')));
   if (full) refuse('slot-full', { slot: full.name, holders: full.holders, detail: `slot ${full.name} (${full.count}): ${full.holders.join(', ')} hold it` });
 }
 
 // A coordinator's judgment-driven relaunch. It retires every earlier record of the row's stage, including one stuck as
 // `unknown`, so the loop follows the new session; the retired names stay taken (§9: a name is never reused).
 function launchStage(dir, flags) {
-  const issue = taskFlag(flags.task);
+  const task = taskOf(flags.task, settingsOf(dir), ledgerOf(dir)); // D11
+  const { issue, repo, ref } = task;
   const stage = Object.hasOwn(STAGES, flags.stage ?? '') ? flags.stage : bad('--stage must be refine, implement, review or merge');
   const pre = settingsOf(dir); // #58: with a loop running, a full slot refuses before the lease as well as under it, so it stops no loop
-  if (Array.isArray(pre.slots) && loopHere(leaseOf(dir), dir) && ledgerOf(dir).rows.some((r) => r.issue === issue)) {
-    slotCheck(pre, readJson(join(dir, 'sessions.json'), []), issue, stage, issueFacts(fetchFacts({ repo: pre.repo, issues: [issue], gh }), issue, pre).labels);
+  const same = sameTask(pre, task);
+  // D8: a row's labels are read in its own repository
+  if (Array.isArray(pre.slots) && loopHere(leaseOf(dir), dir) && ledgerOf(dir).rows.some(same)) {
+    slotCheck(pre, readJson(join(dir, 'sessions.json'), []), same, stage, issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { ...pre, repo }).labels);
   }
   return underLease(dir, () => {
     const s = settingsOf(dir);
     const base = ledgerOf(dir);
-    const row = base.rows.find((r) => r.issue === issue) ?? refuse('no-such-task', { detail: `#${issue} is not a row of this ledger` });
+    const v2 = base.version === 2;
+    const row = base.rows.find(same) ?? refuse('no-such-task', { detail: `${ref} is not a row of this ledger` });
     if (stage === 'merge' && s.merge !== 'auto') refuse('merge-off', { detail: 'merge=off: the owner merges by hand' });
     if (stage === 'merge') mergeGate(s);
     const records = readJson(join(dir, 'sessions.json'), []);
-    const old = records.filter((r) => r.issue === issue && r.stage === stage);
+    const old = records.filter((r) => same(r) && r.stage === stage);
     if (old.some((r) => r.state === 'working')) refuse('session-working', { detail: `${old.findLast((r) => r.state === 'working').name} is still working` });
     // §8, §12: the loop's limits. The records this launch retires, and the row's limited sessions it stops, free their slot.
-    const limited = records.filter((r) => r.issue === issue && r.state === 'limited');
+    const limited = records.filter((r) => same(r) && r.state === 'limited');
     const running = records.filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r));
     if (running.length >= s.cap) refuse('at-cap', { detail: `cap ${s.cap}: ${running.map((r) => r.name).join(', ')} hold every slot` });
     const body = readSource({ repo: s.repo, src: s.src, gh }).body;
@@ -423,12 +551,18 @@ function launchStage(dir, flags) {
     if (!s.authorization || parseLedger(body.slice(found.start, found.end)).ledger.authorization?.trim() !== s.authorization.trim()) {
       refuse('not-authorized', { detail: "the region's authorization line is not the one the owner recorded (§11)" });
     }
-    const facts = issueFacts(fetchFacts({ repo: s.repo, issues: [issue], gh }), issue, { repo: s.repo, login: s.login, pr: row.pr, sessions: records.filter((r) => r.issue === issue) });
-    if (facts.closedAs) refuse('issue-closed', { detail: `#${issue} is closed (${facts.closedAs}): nothing to launch` });
+    // D7 (OD4 = A): the line covers the repositories it names; one that names none covers only the source's.
+    if (v2 && !coveredRepos(s.authorization, base.repos.map((r) => r.repo), s.repo).has(repo)) {
+      refuse('not-authorized', { detail: `the owner's authorization line does not name ${repo}: the owner's config --authorization names it (D7)` });
+    }
+    const checkout = loop.checkoutOf(s, repo); // D5: the source's was checked on entry
+    if (!checkout || !existsSync(checkout)) refuse('checkout-missing', { repo, detail: `${repo} has no checkout on this machine: record one with config --checkout ${repo}=<absolute dir>` });
+    const facts = issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { repo, login: s.login, pr: row.pr, sessions: records.filter(same) });
+    if (facts.closedAs) refuse('issue-closed', { detail: `${ref} is closed (${facts.closedAs}): nothing to launch` });
     const slots = loop.slotsNeeded(s, facts.labels, stage);
-    slotCheck(s, records, issue, stage, facts.labels);
+    slotCheck(s, records, same, stage, facts.labels);
     const pr = facts.pr?.number ?? row.pr;
-    if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `#${issue} has no pull request to ${stage}` });
+    if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });
     let prompt;
     try {
       prompt = stagePrompt({ stage, issue, pr, goal: facts.goal, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
@@ -445,9 +579,10 @@ function launchStage(dir, flags) {
     const account = s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', { detail: 'every account is at its cap, cooling or logged out', ...choice });
     const taken = new Set([...records.map((r) => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
       ...[...lists.values()].flatMap((l) => (Array.isArray(l) ? l.map((x) => x.name) : []))]);
-    const name = nextFreeName(sessionName({ abbr: s.abbr, stage, issue, pr }), taken);
-    // The repository's one-merge lock (§9), claimed as the loop claims it: refused while another row or batch holds it.
-    const claim = stage === 'merge' && (loop.claimLock(dir, issue, now) ?? refuse('merge-lock-held', { lock: readJson(join(dirname(dir), 'merge.lock'), {}) }));
+    const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
+    // The row's repository's one-merge lock (§9), claimed as the loop claims it: refused while another row or batch holds it.
+    const lockRepo = repo === s.repo ? undefined : repo;
+    const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const startedAt = new Date(now).toISOString();
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
     for (const r of limited) {
@@ -459,20 +594,20 @@ function launchStage(dir, flags) {
       Object.assign(r, { state: 'stopped', limited: true }); // no endedAt yet: the next tick records its end and metrics
     }
     const autocompact = stage === 'merge' ? null : s.autocompact;
-    const rec = { name, stage, issue, pr, attempt: 1, account: account.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort: s.effort, autocompact };
+    const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: account.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort: s.effort, autocompact };
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
-    const launched = sessions.launch(cli(account), { name, model: s.model, effort: s.effort, autocompact,
+    const launched = sessions.launch({ ...cli(account), cwd: checkout }, { name, model: s.model, effort: s.effort, autocompact,
       mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt });
     if (launched.error) {
       writeJson(join(dir, 'sessions.json'), records);
-      if (claim?.fresh) loop.dropLock(dir, claim.lock);
+      if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo);
       refuse('launch-failed', { detail: launched.error });
     }
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
       { ...rec, id: launched.id }]);
-    changeLedger(dir, (l) => Object.assign(l.rows.find((r) => r.issue === issue), { status: STAGES[stage], pr, session: name, next: '' }));
-    events.appendEvent(dir, { type: 'launch', task: issue, stage, session: name, account: account.alias, detail: 'relaunched by the coordinator' }, now);
+    changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '' }));
+    events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: account.alias, detail: 'relaunched by the coordinator' }, now);
     return { launched: name, account: account.alias, tick: tickNow(dir) };
   });
 }
@@ -513,7 +648,7 @@ function rebuild(text, settingWords) {
   const repo = currentRepo();
   const [owner, name] = repo.split('/');
   const cwd = checkoutRoot();
-  const origin = git(['remote', 'get-url', 'origin']).stdout?.trim().match(/([^/:]+\/[^/:]+?)(?:\.git)?\/?$/)?.[1];
+  const origin = originOf();
   if (origin?.toLowerCase() !== repo.toLowerCase()) refuse('checkout-missing', { detail: `${cwd} is not a checkout of ${repo} (its origin is ${origin ?? 'missing'}): run takeover in one` });
   const src = resolveSrc(text, repo);
   const login = ghJson(['api', 'user']).login;
@@ -524,7 +659,10 @@ function rebuild(text, settingWords) {
   const found = findRegion(source.body);
   if (!found || found.error) refuse('ledger-region', { detail: `the source's ledger region is ${found?.error ?? 'missing'}` });
   const region = source.body.slice(found.start, found.end).replace(/\r\n/g, '\n');
-  const { header } = parseLedger(region).ledger;
+  const parsed = parseLedger(region);
+  if (parsed.refused) refuse('ledger-region', { detail: `the task table header of the source's ledger region ${parsed.refused}: fix it, then take over again` });
+  const { header, repos } = parsed.ledger;
+  const others = (repos ?? []).filter((r) => !r.source);
   const args = settingArgs(settingWords);
   const fromLedger = ['cap', 'merge'].filter((k) => args[k] === undefined && header[k] != null);
   for (const k of fromLedger) args[k] = String(header[k]);
@@ -535,9 +673,11 @@ function rebuild(text, settingWords) {
   writeAtomic(join(dir, 'ledger.last.md'), region);
   writeJson(join(dir, 'sessions.json'), []); // the other machine's sessions show as unknown through reconcile
   // Written last: settings.json is what makes the directory a batch.
-  saveSettings(dir, { ...values, abbr: values.abbr ?? deriveAbbr(name), repo, src, login, authorization: null, extra: null, paused: false, sources, cwd });
+  saveSettings(dir, { ...values, abbr: values.abbr ?? repos?.find((r) => r.source)?.abbr ?? deriveAbbr(name), repo, src, login, authorization: null, extra: null, paused: false, sources, cwd,
+    ...(others.length && { repos: Object.fromEntries(others.map((r) => [r.repo, { abbr: r.abbr }])) }) });
   return { rebuilt: dir, authorization: 'needs-owner', extra: 'unrecovered',
-    detail: 'rebuilt from the region: the owner restores the authorization with config --authorization; extra could not be recovered' };
+    detail: 'rebuilt from the region: the owner restores the authorization with config --authorization; extra could not be recovered',
+    ...(others.length && { checkouts: 'needed', repos: others.map((r) => r.repo) }) };
 }
 
 async function takeover(flags, words) {
@@ -572,15 +712,17 @@ async function takeover(flags, words) {
 // session, the coordinator, or one it did not launch. The loop reads the new states on its next tick.
 function clear(dir) {
   const s = settingsOf(dir);
-  const status = new Map(ledgerOf(dir).rows.map((r) => [r.issue, r.status]));
-  const finished = (rec) => status.get(rec.issue) === 'removed' || PIPELINE.indexOf(status.get(rec.issue)) > PIPELINE.indexOf(STAGES[rec.stage]);
+  const l = ledgerOf(dir);
+  const key = (x) => (l.version === 2 ? `${x.repo ?? s.repo}#${x.issue}` : x.issue); // #56: a record without `repo` is the source's
+  const status = new Map(l.rows.map((r) => [key(r), r.status]));
+  const finished = (rec) => status.get(key(rec)) === 'removed' || PIPELINE.indexOf(status.get(key(rec))) > PIPELINE.indexOf(STAGES[rec.stage]);
   const records = readJson(join(dir, 'sessions.json'), []);
   let stopped = 0;
   for (const a of s.accounts) {
     const list = sessions.listAgents(cli(a));
     if (!Array.isArray(list)) continue; // unreadable account: its sessions are unknown
     for (const rec of records.filter((r) => r.account === a.alias && finished(r))) {
-      const agent = list.find((x) => (rec.id ? x.id === rec.id : x.name === rec.name && sessions.inCheckout(s.cwd, x)));
+      const agent = list.find((x) => (rec.id ? x.id === rec.id : x.name === rec.name && sessions.inCheckout(loop.checkoutOf(s, rec.repo ?? s.repo), x)));
       if (IDLE.has(agent?.state) && sessions.stop(cli(a), agent.id)) stopped++;
     }
   }
@@ -597,8 +739,9 @@ function status(dir) {
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
     dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: l.header.alias, rollCall,
-    rows: l.rows.map(({ n, issue, title, status: st, pr, session, next }) => ({ n, issue, title, status: st, pr, session, next })),
-    sessions: readJson(join(dir, 'sessions.json'), []).filter((r) => !ENDED.has(r.state)).map(({ name, stage, issue, account, state, startedAt }) => ({ name, stage, issue, account, state, startedAt })),
+    rows: l.rows.map(({ n, repo, issue, title, status: st, pr, session, next }) => ({ n, ...(repo && { repo }), issue, title, status: st, pr, session, next })),
+    sessions: readJson(join(dir, 'sessions.json'), []).filter((r) => !ENDED.has(r.state))
+      .map(({ name, stage, repo, issue, account, state, startedAt }) => ({ name, stage, ...(repo && { repo }), issue, account, state, startedAt })),
     pending: events.pendingCount(dir),
     loop: { pid: lease?.pid ?? null, host: lease?.host ?? null, alive: lease ? (lease.host === HOST ? events.pidAlive(lease.pid) : null) : false,
       lastTick, paused: !!s.paused, complete: !active(dir), unwritten: existsSync(join(dir, 'ledger.next.md')) },
@@ -618,12 +761,31 @@ function setAuthorizationLine(s) {
   writeSource({ repo: s.repo, src: s.src, gh, body: body.slice(0, found.start) + lines.join(eol) + body.slice(found.end) });
 }
 
+// D5: `owner/repo=<dir>` pairs for repositories of the batch other than the source → the new settings.repos, or null.
+function recordCheckouts(s, ledger, pairs) {
+  if (!pairs.length) return null;
+  const repos = structuredClone(s.repos ?? {});
+  for (const p of pairs) {
+    const m = /^([\w.-]+\/[\w.-]+)=(.+)$/.exec(p) ?? bad(`--checkout must be owner/repo=<dir>: ${p}`);
+    const entry = (ledger.repos ?? []).find((r) => !r.source && r.repo.toLowerCase() === m[1].toLowerCase());
+    if (!entry) bad(`--checkout names ${m[1]}, which is not a repository of this batch other than its source`);
+    const cwd = m[2];
+    if (!isAbsolute(cwd) || !existsSync(cwd)) refuse('checkout-missing', { repo: entry.repo, detail: `${cwd} is not an absolute path to an existing checkout of ${entry.repo}; nothing changed` });
+    const origin = originOf(cwd);
+    if (origin?.toLowerCase() !== entry.repo.toLowerCase()) refuse('checkout-origin', { repo: entry.repo, detail: `${cwd} is a checkout of ${origin ?? 'no origin'}, not of ${entry.repo}; nothing changed` });
+    repos[entry.repo] = { ...repos[entry.repo], cwd, abbr: repos[entry.repo]?.abbr ?? entry.abbr };
+  }
+  return repos;
+}
+
 function config(dir, flags, words) {
   const s = settingsOf(dir);
   const { src, session, extra, ...rest } = words;
   const args = settingArgs(rest);
-  const show = () => ({ settings: Object.fromEntries([...SETTINGS.map((x) => x.key), 'extra', 'authorization', 'paused'].map((k) => [k, s[k] ?? null])), sources: s.sources ?? {} });
-  if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined) return show();
+  const show = () => ({ settings: Object.fromEntries([...SETTINGS.map((x) => x.key), 'extra', 'authorization', 'paused'].map((k) => [k, s[k] ?? null])), sources: s.sources ?? {},
+    ...(s.repos && { repos: s.repos }) });
+  if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
+  const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
   const { values } = resolveSettings(args, env);
   s.sources = { ...s.sources };
   for (const k of Object.keys(args)) {
@@ -634,8 +796,9 @@ function config(dir, flags, words) {
   if (flags.authorization !== undefined) s.authorization = authLine(flags.authorization);
   if (args.merge !== undefined || flags.authorization !== undefined) mergeGate(s);
   if (flags.authorization !== undefined) setAuthorizationLine(s);
+  if (checkouts) s.repos = checkouts;
   saveSettings(dir, s);
-  const changed = [...Object.keys(args), ...(extra === undefined ? [] : ['extra']), ...(flags.authorization === undefined ? [] : ['authorization'])];
+  const changed = [...Object.keys(args), ...(extra === undefined ? [] : ['extra']), ...(flags.authorization === undefined ? [] : ['authorization']), ...(checkouts ? ['checkout'] : [])];
   events.appendEvent(dir, { type: 'setting-change', detail: `config: ${changed.join(', ')}` });
   return { changed, ...show() };
 }
@@ -713,10 +876,11 @@ async function waitEvents(dir, flags) {
 
 const S = { type: 'string' };
 const B = { type: 'boolean' };
+const M = { type: 'string', multiple: true };
 const FLAGS = {
-  ask: {}, init: { src: S, tasks: S, settings: S, authorization: S }, setup: { acct: { type: 'string', multiple: true }, apply: B },
-  add: { tasks: S, pos: S, hold: S }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { force: B },
-  pause: {}, resume: {}, config: { authorization: S }, status: {}, clear: {}, start: {}, stop: { force: B }, run: {}, tick: {}, wait: { timeout: S },
+  ask: {}, init: { src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
+  add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { force: B },
+  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B }, run: {}, tick: {}, wait: { timeout: S },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), 'model_effort'];
 const WORDS = { config: [...SETTING_WORDS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };

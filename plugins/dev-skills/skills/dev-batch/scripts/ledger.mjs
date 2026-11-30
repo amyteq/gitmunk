@@ -5,6 +5,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 
 export const STATUS = { queued: '🆕', waiting: '⏳', refining: '🔍', implementing: '🛠️', reviewing: '🔄', merging: '🔀', merged: '✅', owner: '👤', blocked: '⛔', hold: '⏸️', removed: '⏭️' };
 const OPEN = '<!-- dev-batch:ledger v=1 -->';
+const OPEN2 = '<!-- dev-batch:ledger v=2 -->'; // #56: rows from several repositories, keyed `owner/repo#N`
 const CLOSE = '<!-- /dev-batch:ledger -->';
 const LEGEND = 'Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ implementing · 🔄 in review · 🔀 merging · ✅ merged · 👤 needs the owner · ⛔ blocked · ⏸️ on hold · ⏭️ removed';
 const LOOP = { running: '🟢', paused: '🟡', stopped: '🔴' };
@@ -34,7 +35,7 @@ export function findRegion(body) {
   body.split('\n').forEach((raw, i) => {
     const line = raw.replace(/\r$/, '');
     if (!code.has(i)) {
-      if (line.trim() === OPEN) opens.push(offset + raw.length - raw.trimStart().length);
+      if (line.trim() === OPEN || line.trim() === OPEN2) opens.push(offset + raw.length - raw.trimStart().length);
       else if (line.trim() === CLOSE) closes.push(offset + line.trimEnd().length);
     }
     offset += raw.length + 1;
@@ -55,11 +56,52 @@ function cells(line) {
 
 const dash = (s) => (s === '—' || s === '' ? '' : s);
 
+// #56: a row's identity, its issue number in a `v=1` region and `owner/repo#N` in a `v=2` one, where Deps hold keys too.
+export const rowKey = (r) => (r.repo ? `${r.repo}#${r.issue}` : r.issue);
+const REPO = '[\\w.-]+/[\\w.-]+';
+const LEGEND_ENTRY = new RegExp(`^([a-z0-9]{1,8}) (${REPO})( \\(source\\))?$`, 'i');
+// D3: `Repositories: er example-org/example-repo (source) · el example-org/example-lib` → [{ abbr, repo, source? }], or null.
+function parseRepos(line) {
+  const entries = line.slice('Repositories:'.length).split(' · ').map((s) => LEGEND_ENTRY.exec(s.trim()));
+  if (!entries.every(Boolean) || entries.filter((m) => m[3]).length !== 1) return null;
+  return entries.map(([, abbr, repo, source]) => ({ abbr, repo, ...(source && { source: true }) }));
+}
+/** D2: `owner/repo#N`, an issue URL or a bare `#N` (the source's) → { repo, issue } of a legend repository, else null. */
+export function refOf(text, repos) {
+  const named = (name) => repos.find((r) => r.repo.toLowerCase() === name.toLowerCase())?.repo;
+  const m = /^#(\d+)$/.exec(text) ?? new RegExp(`^(${REPO})#(\\d+)$`).exec(text) ?? new RegExp(`^https://github\\.com/(${REPO})/issues/(\\d+)(?:[#?]\\S*)?$`).exec(text);
+  const repo = m && (m.length === 2 ? repos.find((r) => r.source)?.repo : named(m[1]));
+  const issue = m && Number(m.at(-1));
+  return repo && issue > 0 ? { repo, issue } : null;
+}
+
+// The template's task table columns. D12 (AC5): the table is read by its header's names; any other name is the owner's
+// extra column, kept but never read for a decision.
+const FIXED = ['#', 'Task', 'Deps', 'Batch', 'Status', 'PR · head', 'Session', 'Next'];
+/** D12: header cell names → { names, at, extras, strict } or { refused } (a phrase completing "the header …"). */
+function readHeader(names) {
+  if (names.includes('')) return { refused: 'has a column with no name' };
+  const twice = names.find((x, i) => names.indexOf(x) !== i);
+  if (twice) return { refused: `names the ${FIXED.includes(twice) ? 'fixed' : 'extra'} column "${twice}" twice` };
+  const lacking = FIXED.find((x) => !names.includes(x));
+  if (lacking) return { refused: `lacks the fixed column "${lacking}"` };
+  const order = names.filter((x) => FIXED.includes(x));
+  const k = order.findIndex((x, i) => x !== FIXED[i]);
+  if (k >= 0) return { refused: `puts "${order[k]}" before "${FIXED[k]}"` };
+  // `strict`: an extra column after Next, so a row's cell count must match; otherwise Next takes the rest of the row.
+  return { names, at: Object.fromEntries(names.map((x, i) => [x, i])), extras: names.filter((x) => !FIXED.includes(x)), strict: names.at(-1) !== 'Next' };
+}
+const TEMPLATE = readHeader(FIXED); // a region without a header row is read as the template's
+
+/** → { ledger, problems }, plus `refused` (D12) when the task table's header has a refused shape: nothing else is usable then. */
 export function parseLedger(regionText, { previous } = {}) {
   const lines = regionText.split(/\r?\n/);
+  const v2 = lines[0]?.trim() === OPEN2;
   const problems = [];
-  const ledger = { header: { coordinator: null, alias: null, loop: null, cap: null, merge: null, changed: null, waiting: 0 }, authorization: null, rows: [], log: [] };
+  const ledger = { ...(v2 && { version: 2 }), header: { coordinator: null, alias: null, loop: null, cap: null, merge: null, changed: null, waiting: 0 }, authorization: null,
+    ...(v2 && { repos: previous?.repos ?? [] }), rows: [], log: [] };
   let inLog = false;
+  let h = TEMPLATE;
   for (const line of lines) {
     if (line.startsWith('<details')) inLog = true;
     if (line.startsWith('Coordinator:')) {
@@ -70,52 +112,83 @@ export function parseLedger(regionText, { previous } = {}) {
       });
     } else if (line.startsWith('Owner authorization')) ledger.authorization = line;
     else if (line.startsWith('Roll call:')) ledger.header.waiting = Number(/❗ (\d+)/.exec(line)?.[1] ?? 0);
+    else if (v2 && line.startsWith('Repositories:')) ledger.repos = parseRepos(line) ?? ledger.repos; // the loop writes it again
     else if (line.includes('|')) { // a row, its leading pipe optional; unreadable cells are reported, never dropped
       const c = cells(line);
-      if (/^:?-+:?$/.test(c[0]) || c[0] === '#' || c[0] === 'Time (UTC)') continue;
+      if (c[0] === '#' && !inLog) { // the task table's header row (D12)
+        h = readHeader(c);
+        if (h.refused) return { ledger, problems, refused: h.refused };
+        if (h.extras.length) ledger.columns = h.names;
+        continue;
+      }
+      if (/^:?-+:?$/.test(c[0]) || c[0] === 'Time (UTC)') continue;
       if (inLog) { ledger.log.push({ time: c[0], event: c.slice(1).join(' | ') }); continue; }
+      const col = (name) => c[h.at[name]] ?? '';
       const n = Number(c[0]);
-      // `#42 Title`, `42 Title`, `[#42](…/issues/42) Title` or an issues URL.
-      const cell = c[1] ?? '';
-      const task = /^\[#?(\d+)\]\([^)]*\)\s*(.*)$/.exec(cell) ?? /^https?:\/\/\S*\/issues\/(\d+)\S*\s*(.*)$/.exec(cell) ?? /^#?(\d+)\s*(.*)$/.exec(cell);
-      if (!task) {
-        // Keep the previous row so a typo is never read as a deletion.
-        problems.push({ row: n, reason: 'unreadable task cell' });
-        const was = previous?.rows.find((r) => r.n === n);
+      const cell = col('Task');
+      let id, title, deps;
+      if (v2) { // `owner/repo#N Title`, an issue URL or `#N Title`; Deps of the same forms
+        const [, first, rest] = /^(\S*)\s*(.*)$/.exec(cell);
+        [id, title] = [refOf(first, ledger.repos), rest];
+        const list = dash(col('Deps')).split(/[\s,]+/).filter(Boolean).map((d) => refOf(d, ledger.repos));
+        deps = list.every(Boolean) ? list.map(rowKey) : null;
+      } else { // `#42 Title`, `42 Title`, `[#42](…/issues/42) Title` or an issues URL.
+        const task = /^\[#?(\d+)\]\([^)]*\)\s*(.*)$/.exec(cell) ?? /^https?:\/\/\S*\/issues\/(\d+)\S*\s*(.*)$/.exec(cell) ?? /^#?(\d+)\s*(.*)$/.exec(cell);
+        [id, title] = task ? [{ issue: Number(task[1]) }, task[2]] : [null, null];
+        deps = [...col('Deps').matchAll(/#(\d+)/g)].map((m) => Number(m[1]));
+      }
+      const unreadable = h.strict && c.length !== h.names.length ? `${c.length} cells where the header has ${h.names.length}`
+        : !id || !deps ? `unreadable ${id ? 'deps' : 'task'} cell` : null;
+      if (unreadable) {
+        // Keep the previous row, extra cells included, so a typo is never read as a deletion.
+        problems.push({ row: n, reason: unreadable });
+        const was = previous?.rows.find((r) => (id ? rowKey(r) === rowKey(id) : r.n === n));
         if (was) ledger.rows.push(structuredClone(was));
         continue;
       }
-      const issue = Number(task[1]);
-      const emoji = bare(c[4] ?? '');
+      const emoji = bare(col('Status'));
       let status = byEmoji.get(emoji);
       if (!status) {
         problems.push({ row: n, reason: `unknown status ${emoji}` });
-        status = previous?.rows.find((r) => r.issue === issue)?.status ?? null;
+        status = previous?.rows.find((r) => rowKey(r) === rowKey(id))?.status ?? null;
       }
-      const pr = /^#(\d+)(?:\s*·\s*`([^`]*)`)?/.exec(c[5] ?? '');
-      const priority = /\bP(\d)\b/.exec(c[3] ?? ''); // shown from the issue's label; the loop sets it again every tick
+      const pr = /^#(\d+)(?:\s*·\s*`([^`]*)`)?/.exec(col('PR · head'));
+      const priority = /\bP(\d)\b/.exec(col('Batch')); // shown from the issue's label; the loop sets it again every tick
       ledger.rows.push({
-        n, issue, title: task[2], deps: [...(c[2] ?? '').matchAll(/#(\d+)/g)].map((m) => Number(m[1])),
-        batch: Number(/\d+/.exec(c[3] ?? '')?.[0]), status, pr: pr ? Number(pr[1]) : null, head: pr?.[2] ?? null,
-        session: dash(c[6] ?? '') || null, next: dash(c.slice(7).join(' | ')), ...(priority && { priority: Number(priority[1]) }),
+        n, ...id, title, deps,
+        batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr: pr ? Number(pr[1]) : null, head: pr?.[2] ?? null,
+        session: dash(col('Session')) || null, next: dash(h.strict ? col('Next') : c.slice(h.at.Next).join(' | ')), ...(priority && { priority: Number(priority[1]) }),
+        ...(h.extras.length && { extra: Object.fromEntries(h.extras.map((x) => [x, col(x)])) }),
       });
     }
   }
   return { ledger, problems };
 }
 
+/** D1: a `v=1` ledger as `v=2`, every row and Deps entry in the source's repository; `repos` is the legend, source first. */
+export function upgradeLedger(ledger, repos) {
+  if (ledger.version === 2) return { ...ledger, repos };
+  const source = repos.find((r) => r.source).repo;
+  return { ...ledger, version: 2, repos, rows: ledger.rows.map(({ n, ...r }) => ({ n, repo: source, ...r, deps: r.deps.map((d) => `${source}#${d}`) })) };
+}
+
 export function renderLedger(ledger, { eol = '\n' } = {}) {
   const { header: h, rows } = ledger;
+  const v2 = ledger.version === 2;
+  const columns = ledger.columns ?? FIXED; // D12: the owner's extra columns in their place; a row without a cell shows `—`
+  const fixed = (r) => ({ '#': r.n, Task: `${v2 ? rowKey(r) : `#${r.issue}`} ${escapeCell(r.title)}`, Deps: r.deps.map((d) => (v2 ? d : `#${d}`)).join(', ') || '—',
+    Batch: `B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`}`, Status: STATUS[r.status], 'PR · head': r.pr == null ? '—' : `#${r.pr}${r.head ? ` · \`${r.head}\`` : ''}`,
+    Session: r.session ?? '—', Next: escapeCell(r.next) || '—' });
+  const row = (r) => { const f = fixed(r); return `| ${columns.map((x) => (Object.hasOwn(f, x) ? f[x] : escapeCell(r.extra?.[x] ?? '—'))).join(' | ')} |`; };
   const counts = ROLL_ORDER.map((s) => [s, rows.filter((r) => r.status === s).length]).filter(([, n]) => n);
   const roll = [`${rows.length} tasks`, ...counts.map(([s, n]) => `${STATUS[s]} ${n}`), `❗ ${h.waiting} events waiting`].join(' · ');
   const out = [
-    OPEN, '### Batch ledger', '',
+    v2 ? OPEN2 : OPEN, '### Batch ledger', '',
     `Coordinator: ${h.alias} · \`${h.coordinator}\` · ${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · merge ${h.merge} · changed ${h.changed}`,
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
-    `Roll call: ${roll}`, '', LEGEND, '',
-    '| # | Task | Deps | Batch | Status | PR · head | Session | Next |', '|---|---|---|---|---|---|---|---|',
-    ...rows.map((r) => `| ${r.n} | #${r.issue} ${escapeCell(r.title)} | ${r.deps.map((d) => `#${d}`).join(', ') || '—'} | B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`} | ${STATUS[r.status]} | ${
-      r.pr == null ? '—' : `#${r.pr}${r.head ? ` · \`${r.head}\`` : ''}`} | ${r.session ?? '—'} | ${escapeCell(r.next) || '—'} |`),
+    `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []), '', LEGEND, '',
+    `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
+    ...rows.map(row),
     '', '<details><summary>Log</summary>', '', '| Time (UTC) | Event |', '|---|---|',
     ...ledger.log.slice(-LOG_KEEP).map((e) => `| ${e.time} | ${escapeCell(e.event)} |`),
     '', '</details>', CLOSE,
@@ -142,21 +215,23 @@ export function foldEarlierList(body, listText) {
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+// Each edit names its row by `issue`, plus `repo` in a `v=2` region (AC1.c).
 export function ownerEdits(lastWritten, current) {
   const edits = [];
+  const id = (r) => (r.repo ? { repo: r.repo, issue: r.issue } : { issue: r.issue });
   if (lastWritten.authorization !== current.authorization) edits.push({ type: 'authorization' });
-  const now = new Map(current.rows.map((r) => [r.issue, r]));
-  const kept = lastWritten.rows.filter((r) => now.has(r.issue));
-  for (const r of lastWritten.rows) if (!now.has(r.issue)) edits.push({ type: 'deleted', issue: r.issue });
-  const order = current.rows.filter((r) => kept.some((k) => k.issue === r.issue)).map((r) => r.issue);
-  if (!same(kept.map((r) => r.issue), order)) edits.push({ type: 'order', value: order });
+  const now = new Map(current.rows.map((r) => [rowKey(r), r]));
+  const kept = lastWritten.rows.filter((r) => now.has(rowKey(r)));
+  for (const r of lastWritten.rows) if (!now.has(rowKey(r))) edits.push({ type: 'deleted', ...id(r) });
+  const order = current.rows.filter((r) => kept.some((k) => rowKey(k) === rowKey(r))).map(rowKey);
+  if (!same(kept.map(rowKey), order)) edits.push({ type: 'order', value: order });
   for (const was of kept) {
-    const r = now.get(was.issue);
-    if (!same(was.deps, r.deps)) edits.push({ type: 'deps', issue: r.issue, value: r.deps });
-    if (was.batch !== r.batch) edits.push({ type: 'batch', issue: r.issue, value: r.batch });
-    if (r.status === 'hold' && was.status !== 'hold') edits.push({ type: 'hold', issue: r.issue });
-    else if (r.status === 'queued' && (was.status === 'owner' || was.status === 'blocked')) edits.push({ type: 'answered', issue: r.issue });
-    else if (r.status === 'queued' && was.status === 'hold') edits.push({ type: 'release', issue: r.issue });
+    const r = now.get(rowKey(was));
+    if (!same(was.deps, r.deps)) edits.push({ type: 'deps', ...id(r), value: r.deps });
+    if (was.batch !== r.batch) edits.push({ type: 'batch', ...id(r), value: r.batch });
+    if (r.status === 'hold' && was.status !== 'hold') edits.push({ type: 'hold', ...id(r) });
+    else if (r.status === 'queued' && (was.status === 'owner' || was.status === 'blocked')) edits.push({ type: 'answered', ...id(r) });
+    else if (r.status === 'queued' && was.status === 'hold') edits.push({ type: 'release', ...id(r) });
   }
   return edits;
 }
