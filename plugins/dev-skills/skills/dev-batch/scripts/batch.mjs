@@ -548,7 +548,7 @@ function launchStage(dir, flags) {
   const same = sameTask(pre, task);
   // D8: a row's labels are read in its own repository
   if (Array.isArray(pre.slots) && loopHere(leaseOf(dir), dir) && ledgerOf(dir).rows.some(same)) {
-    slotCheck(pre, codex.records(dir), same, stage, issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { ...pre, repo }).labels);
+    slotCheck(pre, codex.observedRecords(dir), same, stage, issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { ...pre, repo }).labels);
   }
   return underLease(dir, () => {
     const s = settingsOf(dir);
@@ -557,8 +557,7 @@ function launchStage(dir, flags) {
     const row = base.rows.find(same) ?? refuse('no-such-task', { detail: `${ref} is not a row of this ledger` });
     if (stage === 'merge' && s.merge !== 'auto') refuse('merge-off', { detail: 'merge=off: the owner merges by hand' });
     if (stage === 'merge') mergeGate(s);
-    const records = codex.records(dir);
-    for (const rec of records) if (rec.transport === 'codex') Object.assign(rec, codex.observe(dir, rec));
+    const records = codex.observedRecords(dir);
     const old = records.filter((r) => same(r) && r.stage === stage);
     if (old.some((r) => r.state === 'unknown' && (r.transport === 'codex' || (stage === 'implement' && !r.account)))) {
       refuse('session-unknown', { detail: 'cannot verify the previous implement worker' });
@@ -767,7 +766,7 @@ function status(dir) {
   return {
     dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: l.header.alias, rollCall,
     rows: l.rows.map(({ n, repo, issue, title, status: st, pr, session, next }) => ({ n, ...(repo && { repo }), issue, title, status: st, pr, session, next })),
-    sessions: codex.records(dir).map((rec) => rec.transport === 'codex' ? { ...rec, ...codex.observe(dir, rec) } : rec)
+    sessions: codex.observedRecords(dir)
       .filter((r) => !ENDED.has(r.state)).map(({ name, stage, repo, issue, account, state, startedAt, transport, id, sessionId, pid, worktree, lastActivity }) =>
         ({ name, stage, ...(repo && { repo }), issue, account, state, startedAt, ...(transport === 'codex' && { transport, id, sessionId, pid, worktree, lastActivity }) })),
     pending: events.pendingCount(dir),

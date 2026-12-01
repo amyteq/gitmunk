@@ -79,6 +79,10 @@ export function observe(dir, rec) {
   } catch { return { state: 'unknown' }; }
 }
 
+export function observedRecords(dir) {
+  return records(dir).map((rec) => rec.transport === 'codex' ? { ...rec, ...observe(dir, rec) } : rec);
+}
+
 export function stop(dir, rec) {
   Object.assign(rec, observe(dir, rec));
   if (rec.state === 'unknown') return false;

@@ -415,7 +415,7 @@ export function tick(ctx) {
   }
   const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
   const noCheckout = new Set();
-  const snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
+  let snapshots;
   // §12: logged in, checked before an account's first launch each hour.
   const loggedIn = (alias) => {
     if (!(now - (st.login[alias]?.at ?? -Infinity) < HOUR)) st.login[alias] = { at: now, ok: sessions.loggedIn(cli(alias)) };
@@ -458,7 +458,10 @@ export function tick(ctx) {
       ev({ type: 'launch-refused', ...tag(d.row), stage, detail: `${ref(d.row)}: ${e.message}`, judgment: true }, `${ref(d.row)}: ${stage} not launched: ${e.message}`);
       continue;
     }
-    if (!onCodex) choosable ??= s.accounts.map((acc) => ({ ...acc, loggedIn: !!agents[acc.alias] && loggedIn(acc.alias) }));
+    if (!onCodex && !choosable) {
+      snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
+      choosable = s.accounts.map((acc) => ({ ...acc, loggedIn: !!agents[acc.alias] && loggedIn(acc.alias) }));
+    }
     const choice = onCodex ? { alias: null } : chooseAccount({ accounts: choosable, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
       unknownRunning: new Map(s.accounts.map((acc) => [acc.alias, records.some((x) => x.account === acc.alias && RUNNING.has(x.state))])) });
     if (!onCodex && !choice.alias) {

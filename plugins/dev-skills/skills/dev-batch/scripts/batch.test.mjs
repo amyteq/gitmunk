@@ -1251,6 +1251,8 @@ function fixtureGit(w, checkout, args) {
   assert.equal(r.status, 0, r.stderr);
 }
 
+const processTest = process.platform === 'linux' ? test : test.skip;
+
 function codexWorld() {
   const w = multi();
   for (const checkout of [w.checkout, w.lib]) {
@@ -1296,7 +1298,7 @@ const timer = setInterval(() => {
   return w;
 }
 
-test('Codex dispatch survives ticks, holds cap, and explicit relaunch and stop target one attempt', () => {
+processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and stop target one attempt', () => {
   const w = codexWorld();
   const libTask = { ...T41, repo: LIB };
   const init = w.initWith([T41, libTask]);
@@ -1309,22 +1311,24 @@ test('Codex dispatch survives ticks, holds cap, and explicit relaunch and stop t
   waitForAttempt(w, records()[0].id, 'sessionId');
   assert.equal(tick().launched.length, 0);
   const [first] = records();
-  const [call] = w.calls('codex', 'exec');
-  assert.equal(call.cwd, first.worktree);
+  const checkLaunch = (rec, call) => {
+    assert.equal(call.cwd, rec.worktree);
+    assert.equal(rec.transport, 'codex');
+    assert.equal(rec.profile, 'batch');
+    assert.ok(call.argv.includes('--json'));
+    assert.ok(call.argv.includes('model="test-model"'));
+    assert.ok(call.argv.includes('model_provider="test-provider"'));
+    assert.ok(call.argv.some((arg) => arg.startsWith('model_providers.test-provider=') && arg.includes('https://example.invalid/api')));
+    assert.equal(Number(readFileSync(join(w.root, `world.json.${rec.sessionId}`), 'utf8')), rec.pid);
+    assert.ok(call.argv.includes('approval_policy="never"'));
+    assert.ok(call.argv.includes('--ignore-user-config') && call.argv.includes('--ignore-rules'));
+    assert.ok(call.argv.at(-1).startsWith(`/goal Execute from https://github.com/${rec.repo}/issues/41#issuecomment-1.`));
+    assert.ok(call.argv.at(-1).includes(AUTH2));
+    assert.match(rec.sessionId, /^thread-\d+$/);
+    assert.ok(Date.parse(rec.lastActivity));
+  };
   assert.equal(first.repo, REPO);
-  assert.equal(first.transport, 'codex');
-  assert.equal(first.profile, 'batch');
-  assert.ok(call.argv.includes('--json'));
-  assert.ok(call.argv.includes('model="test-model"'));
-  assert.ok(call.argv.includes('model_provider="test-provider"'));
-  assert.ok(call.argv.some((arg) => arg.startsWith('model_providers.test-provider=') && arg.includes('https://example.invalid/api')));
-  assert.equal(Number(readFileSync(join(w.root, `world.json.${first.sessionId}`), 'utf8')), first.pid);
-  assert.ok(call.argv.includes('approval_policy="never"'));
-  assert.ok(call.argv.includes('--ignore-user-config') && call.argv.includes('--ignore-rules'));
-  assert.match(call.argv.at(-1), /\/goal Execute from https:\/\/github\.com\/example-org\/example-repo\/issues\/41#issuecomment-1\./);
-  assert.ok(call.argv.at(-1).includes(AUTH2));
-  assert.match(first.sessionId, /^thread-\d+$/);
-  assert.ok(Date.parse(first.lastActivity));
+  checkLaunch(first, w.calls('codex', 'exec')[0]);
   const launch = (task) => w.cli('launch', '--task', task, '--stage', 'implement');
   assert.equal(launch(`${LIB}#41`).out.error, 'at-cap');
   assert.equal(launch('41').out.error, 'session-working');
@@ -1343,6 +1347,8 @@ test('Codex dispatch survives ticks, holds cap, and explicit relaunch and stop t
   assert.equal(r.code, 0, r.text);
   tick();
   const replacement = records().at(-1);
+  const native = waitForAttempt(w, replacement.id, 'sessionId');
+  checkLaunch({ ...replacement, ...native }, w.calls('codex', 'exec')[2]);
   assert.notEqual(replacement.id, second.id);
   assert.equal(replacement.worktree, second.worktree);
   assert.equal(replacement.state, 'working');
@@ -1351,7 +1357,7 @@ test('Codex dispatch survives ticks, holds cap, and explicit relaunch and stop t
   assert.deepEqual(w.cli('rm', '--task', `${LIB}#41`, '--stop').out.stopped, [replacement.name]);
 });
 
-test('Codex launches refuse untrusted goals, missing authorization and unavailable bounds', () => {
+processTest('Codex launches refuse untrusted goals, missing authorization and unavailable bounds', () => {
   for (const problem of ['goal', 'authorization', 'policy', 'approval', 'project', 'probe', 'mcp']) {
     const w = codexWorld();
     assert.equal(w.initWith([T41]).code, 0);
@@ -1377,7 +1383,7 @@ test('Codex launches refuse untrusted goals, missing authorization and unavailab
   }
 });
 
-test('an ambiguous Codex worker cannot be signalled or replaced', () => {
+processTest('an ambiguous Codex worker cannot be signalled or replaced', () => {
   const w = codexWorld();
   assert.equal(w.initWith([T41]).code, 0);
   assert.equal(w.cli('tick').out.launched.length, 1);
@@ -1396,7 +1402,7 @@ test('an ambiguous Codex worker cannot be signalled or replaced', () => {
   assert.deepEqual(w.cli('rm', '--task', '41', '--stop').out.stopped, [record.name]);
 });
 
-test('Codex exits retry once without a PR, then queue one failure judgment', () => {
+processTest('Codex exits retry once without a PR, then queue one failure judgment', () => {
   const w = codexWorld();
   assert.equal(w.initWith([T41]).code, 0);
   const tick = () => w.cli('tick').out;
@@ -1418,7 +1424,7 @@ test('Codex exits retry once without a PR, then queue one failure judgment', () 
   assert.equal(w.calls('claude', '--bg').length, 0);
 });
 
-test('a Codex exit hands a matching open PR to review once', () => {
+processTest('a Codex exit hands a matching open PR to review once', () => {
   const w = codexWorld();
   assert.equal(w.initWith([T41]).code, 0);
   assert.equal(w.cli('tick').out.launched.length, 1);
@@ -1434,7 +1440,7 @@ test('a Codex exit hands a matching open PR to review once', () => {
   assert.equal(w.calls('codex', 'exec').length, 1);
 });
 
-test('a failed Codex executable launch records the existing launch failure', () => {
+processTest('a failed Codex executable launch records the existing launch failure', () => {
   const w = codexWorld();
   stubBin(join(w.root, 'bin'), 'codex', "if (argv[0] === 'sandbox') fs.unlinkSync(process.argv[1]);");
   assert.equal(w.initWith([T41]).code, 0);
@@ -1444,7 +1450,7 @@ test('a failed Codex executable launch records the existing launch failure', () 
   assert.equal(w.calls('codex', 'exec').length, 0);
 });
 
-test('a running Codex attempt with four hours of unchanged GitHub facts raises one stall', async () => {
+processTest('a running Codex attempt with four hours of unchanged GitHub facts raises one stall', async () => {
   const w = codexWorld();
   assert.equal(w.initWith([T41]).code, 0);
   assert.equal(w.cli('tick').out.launched.length, 1);
@@ -1480,7 +1486,7 @@ test('Claude remains the default implement worker and handles refine when Codex 
   }
 });
 
-test('takeover keeps the live Codex attempt and a late stop targets only its original ID', async () => {
+processTest('takeover keeps the live Codex attempt and a late stop targets only its original ID', async () => {
   const w = codexWorld();
   assert.equal(w.initWith([T41]).code, 0);
   assert.equal(w.cli('tick').out.launched.length, 1);
@@ -1493,11 +1499,17 @@ test('takeover keeps the live Codex attempt and a late stop targets only its ori
   assert.equal(active.transport, 'codex');
   assert.match(active.sessionId, /^thread-/);
   assert.equal(w.calls('codex', 'exec').length, 1);
+  const [beforeExit] = json(w.file('sessions.json'));
   const retired = w.cli('stop', '--attempt', active.id);
   assert.equal(retired.code, 0, retired.text);
   assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').code, 0);
   const [next] = w.cli('status').out.sessions;
   assert.notEqual(active.id, next.id);
+  // Reconcile the old exit after the replacement started, as with a delayed observation of the first attempt.
+  const index = w.file('sessions.json');
+  writeFileSync(index, JSON.stringify(json(index).map((r) => r.id === active.id ? beforeExit : r)));
+  assert.deepEqual(w.cli('tick').out.launched, []);
+  assert.deepEqual(json(index).map((r) => [r.id, r.state]), [[active.id, 'stopped'], [next.id, 'working']]);
   assert.equal(w.cli('stop', '--attempt', active.id).code, 0);
   assert.equal(w.cli('status').out.sessions[0].id, next.id);
   assert.equal(w.cli('stop', '--attempt', next.id).code, 0);
