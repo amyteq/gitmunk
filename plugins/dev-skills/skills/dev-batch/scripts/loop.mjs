@@ -13,6 +13,7 @@ import { findRegion, ownerEdits, parseLedger, renderLedger, spliceLedger, upgrad
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
 import { appendedScope, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
+import * as codex from './codex.mjs';
 
 const TICK_MS = 300_000; // §8: the loop interval
 const CHECK_MS = 15_000; // §8: the check for setting changes and sessions that left `working`
@@ -254,7 +255,7 @@ export function tick(ctx) {
   const rawOf = (row) => (v2 ? fetched.value[repoOf(row)] : fetched.value);
 
   // 4. Sessions of every account. Review Focus 3: an unreadable account's sessions are unknown, never relaunched.
-  const records = readJson(at('sessions.json'), []);
+  const records = codex.records(dir);
   const account = new Map(s.accounts.map((a) => [a.alias, a]));
   const cli = (alias) => ({ configDir: account.get(alias).dir, run: ctx.claude });
   const agents = Object.fromEntries(s.accounts.map((a) => { const l = sessions.listAgents(cli(a.alias)); return [a.alias, Array.isArray(l) ? l : null]; }));
@@ -279,6 +280,14 @@ export function tick(ctx) {
   };
   const ended = []; // ended by themselves this tick: metrics in step 6
   for (const rec of records) {
+    if (rec.transport === 'codex') {
+      const was = rec.state;
+      Object.assign(rec, codex.observe(dir, rec));
+      if (ENDED.has(rec.state) && !rec.metrics) ended.push(rec);
+      if (rec.state === 'unknown' && was !== 'unknown') ev({ type: 'session-unknown', ...tag(rec), stage: rec.stage,
+        session: rec.name, detail: `${rec.name}: cannot verify the Codex attempt`, judgment: true });
+      continue;
+    }
     if (!rec.account && !ENDED.has(rec.state)) { // reconcile found it on no readable account: match it by name once one lists it
       const alias = Object.keys(agents).find((a) => agents[a]?.some((x) => x.name === rec.name && inRepo(repoOf(rec), x)));
       if (alias) Object.assign(rec, { account: alias, id: agents[alias].find((x) => x.name === rec.name && inRepo(repoOf(rec), x)).id });
@@ -347,7 +356,7 @@ export function tick(ctx) {
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now) });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
     if ((row.status === 'queued' || row.status === 'waiting') && !dispatchable(row, byKey, merged) && r.status !== 'merged'
-      && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing')) {
+      && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing' || a.kind === 'implement-handoff')) {
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
     }
     // #58: a merge that waits for a full slot leaves the lock, free or its own, to a later row, unless a merge session of its row may still merge (live, or listed for step 7 to adopt).
@@ -420,7 +429,7 @@ export function tick(ctx) {
   }
   const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
   const noCheckout = new Set();
-  const snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
+  let snapshots;
   let choosable = null;
   for (const d of dispatchOrder(decided)) {
     const a = d.actions.find((x) => x.type === 'launch');
@@ -433,6 +442,7 @@ export function tick(ctx) {
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
     if (paused || free + limited.length <= 0) { keep(); continue; }
     const { stage, attempt } = a;
+    const onCodex = codex.usesCodex(s, stage);
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     const pr = d.next.pr;
     const first = sessionName({ abbr: abbrOf(s, repo), stage, issue, pr, attempt });
@@ -457,23 +467,25 @@ export function tick(ctx) {
       ev({ type: 'launch-refused', ...tag(d.row), stage, detail: `${ref(d.row)}: ${e.message}`, judgment: true }, `${ref(d.row)}: ${stage} not launched: ${e.message}`);
       continue;
     }
-    choosable ??= s.accounts.map(({ alias }) => {
-      const list = agents[alias];
-      const { loggedIn, metered } = accountStatus(alias, true);
-      // Records were just reconciled, including successful stops. Only unrecorded listings add occupancy.
-      const known = new Set(records.filter((r) => r.account === alias).map((r) => r.id));
-      return { alias, loggedIn, metered, listedWorker: metered && hasListedWorker(list, known) };
-    });
-    const choice = chooseAccount({ accounts: choosable, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
+    if (!onCodex && !choosable) {
+      snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
+      choosable = s.accounts.map(({ alias }) => {
+        const { loggedIn, metered } = accountStatus(alias, true);
+        // Records were just reconciled, including successful stops. Only unrecorded listings add occupancy.
+        const known = new Set(records.filter((r) => r.account === alias).map((r) => r.id));
+        return { alias, loggedIn, metered, listedWorker: metered && hasListedWorker(agents[alias], known) };
+      });
+    }
+    const choice = onCodex ? { alias: null } : chooseAccount({ accounts: choosable, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
       occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) });
-    if (!choice.alias) {
+    if (!onCodex && !choice.alias) {
       keep();
       const detail = choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session';
       if (!st.atCap) ev({ type: 'accounts-at-cap', detail, judgment: true }, 'no account is free: launches wait');
       st.atCap = true;
       continue;
     }
-    st.atCap = false;
+    if (!onCodex) st.atCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped before its replacement launches.
@@ -488,16 +500,18 @@ export function tick(ctx) {
       scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
       effort: opts.effort, autocompact: opts.autocompact, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
+    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.implement_profile), { effort: null, autocompact: null });
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded
     let launched;
-    try { launched = sessions.launch({ ...cli(choice.alias), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
+    try { launched = onCodex ? codex.launch(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
+    const route = onCodex ? 'codex' : choice.alias;
     if (launched.error) {
       records.splice(records.indexOf(rec), 1);
       if (claim?.fresh) dropLock(dir, claim.lock, lockRepo(repo));
       keep();
       st.launchFailures++;
-      ev({ type: 'launch-failed', ...tag(d.row), stage, session: name, account: choice.alias, detail: launched.error }, `${ref(d.row)} ${stage}: ${name} failed to launch on ${choice.alias}`);
+      ev({ type: 'launch-failed', ...tag(d.row), stage, session: name, account: choice.alias, detail: launched.error }, `${ref(d.row)} ${stage}: ${name} failed to launch on ${route}`);
       if (st.launchFailures >= 3) { // §9: three in a row pause the batch until `resume`
         paused = true;
         st.launchFailures = 0;
@@ -512,7 +526,7 @@ export function tick(ctx) {
     rec.id = launched.id;
     d.next.session = name;
     out.launched.push(name);
-    ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${choice.alias}`);
+    ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: onCodex ? { transport: 'codex', profile: rec.profile } : sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${route}`);
   }
   writeJson(at('sessions.json'), records);
   // AC1.h: one checkout-missing judgment per repository while its checkout is missing; the Log line names no path.
@@ -546,7 +560,8 @@ export function tick(ctx) {
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
   // accounts list (takeover, no account here) has no metrics this machine can collect, so it does not.
   const preserved = JSON.stringify(current.preserved) === JSON.stringify(seen.preserved) ? base.preserved : current.preserved;
-  const complete = !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status)) && records.every((x) => ENDED.has(x.state) || !x.account);
+  const complete = !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
+    && records.every((x) => ENDED.has(x.state) || (!x.account && x.transport !== 'codex'));
   let summary = null;
   let headline = null;
   if (complete) {
@@ -619,7 +634,8 @@ export function tick(ctx) {
 
 // The 15 s check: has a batch session that was working left `working`?
 function leftWorking(ctx, s, now) {
-  const working = readJson(join(ctx.dir, 'sessions.json'), []).filter((r) => r.state === 'working');
+  const working = codex.records(ctx.dir).filter((r) => r.state === 'working');
+  if (working.some((r) => r.transport === 'codex' && codex.observe(ctx.dir, r).state !== 'working')) return true;
   return s.accounts.some((a) => {
     const mine = working.filter((r) => r.account === a.alias);
     const list = mine.length ? sessions.listAgents({ configDir: a.dir, run: ctx.claude }) : null;
@@ -685,7 +701,7 @@ export function reconcile(ctx) {
   const found = body == null ? null : findRegion(body);
   const region = found && !found.error ? parseLedger(body.slice(found.start, found.end), { repo: s.repo }) : null;
   if (region && !region.refused && !region.logProblem) { // D12: nothing is adopted from a refused header; the tick raises it
-    const records = readJson(join(dir, 'sessions.json'), []);
+    const records = codex.records(dir);
     const lists = s.accounts.map((a) => [a.alias, sessions.listAgents({ configDir: a.dir, run: ctx.claude })]);
     for (const row of region.ledger.rows) {
       const stage = STAGE_OF[row.status];

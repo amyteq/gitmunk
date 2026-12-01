@@ -27,7 +27,9 @@ Reading a snapshot: a window whose `resets_at` has passed counts as 0%. Otherwis
 
 ## Account choice
 
-The loop and explicit stage launches skip logged-out and unreadable accounts. They choose in this order:
+A Codex implement attempt uses the batch cap and any named slots assigned to the issue. Its eligibility is independent of Claude account usage and login. The batch does not collect Codex usage.
+
+For Claude workers, the loop and explicit stage launches skip logged-out and unreadable accounts. Both choose an account in the following order.
 
 1. The coordinator's subscription if both windows are below `usage_cap` and the account is available.
 2. The available subscription with the lowest usage below `usage_cap`.

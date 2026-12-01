@@ -303,7 +303,8 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
 
   const labels = (node.labels?.nodes ?? []).map((l) => l.name);
   return {
-    task, goal, verdict, ownerQuestion, ownerAnswer, pr, closedAs, priority: priorityOf(labels), labels,
+    task, goal, taskBody: goal ? comments.find((c) => c.id === task.commentId).body : null,
+    verdict, ownerQuestion, ownerAnswer, pr, closedAs, priority: priorityOf(labels), labels,
     lastActivity: newest([...comments.map((c) => c.createdAt), pr?.lastActivity]),
   };
 }

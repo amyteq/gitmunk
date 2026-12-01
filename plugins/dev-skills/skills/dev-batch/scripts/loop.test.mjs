@@ -2012,6 +2012,19 @@ test('a Log the base wrote turns newest first at its next write with no row drop
   assert.deepEqual([r.wrote, w.edits.length], [false, 1]);
 });
 
+test('selecting Codex for implementation preserves the Claude review roles and merge command', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  const settings = w.ctx(T(10)).settings;
+  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...settings, implement: 'codex', reviewer_profile: 'test-review' }));
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { pr: { number: 51, approved: true } };
+  w.tick(T(10));
+  const [review, merge] = w.launches();
+  assert.equal(review.args.at(-1), '/dev-review-pr pr=50 10 codex claude');
+  assert.ok(review.args.at(-2).includes('reviewer codex: profile test-review'));
+  assert.match(merge.args.at(-1), /^\/dev-merge pr=51 issues=42 /);
+});
+
 test('a hand-written merge clause keeps the recorded setting and authorization gate', () => {
   const clause = 'merge on: /dev-merge once approval-eligible (manual note)';
   for (const [merge, authorization, launches] of [

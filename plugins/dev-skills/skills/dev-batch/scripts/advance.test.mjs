@@ -62,6 +62,8 @@ const event = (kind, judgment) => ({ type: 'event', kind, judgment });
 const LOCK = { type: 'lock' };
 const UNLOCK = { type: 'unlock' };
 const at = (status, next = '') => ({ status, next });
+const taskReady = { ...READY, task: { ...READY.task, commentId: 9 } };
+const readyAttempt = ses('er-i41a', 'implement', 'stopped', { handoff: true, commentId: 9, revision: 2 });
 
 // [name, input, expected]. Input defaults: issue #41, merge=auto, rounds=10, authorized, lock free, now 12:00.
 // Expected `next` defaults to '' and `actions` to []; an event's free-text detail is checked apart.
@@ -86,6 +88,15 @@ const cases = [
     { status: 'blocked', next: 'ready verdict without a /goal line', actions: [event('stage-failed', true)] }],
   ['… raised once', { row: at('blocked', 'ready verdict without a /goal line'), facts: verdict('ready') }, { status: 'blocked', next: 'ready verdict without a /goal line' }],
   // implement
+  ['a handoff needs the current repository authorization', { row: at('implementing'), authorized: false,
+    facts: taskReady, sessions: [readyAttempt] },
+    { status: 'owner', next: "waiting for the owner's authorization", actions: [event('authorization-missing', false)] }],
+  ['restoring authorization recovers the same waiting handoff', { row: at('owner', "waiting for the owner's authorization"),
+    facts: taskReady, sessions: [readyAttempt] },
+    { status: 'implementing', next: 'coordinator PR handoff for er-i41a', actions: [event('implement-handoff', true)] }],
+  ['a handoff for an older task comment cannot deliver into the current revision', { row: at('implementing'),
+    facts: taskReady, sessions: [{ ...readyAttempt, commentId: 8, revision: 1 }] },
+    { status: 'implementing', actions: [launch('implement', 2)] }],
   ['implement: open PR by the login and the session done → stop it, review',
     { row: at('implementing'), facts: prFacts(), sessions: [ses('er-i41r', 'refine', 'stopped'), ses('er-i41a', 'implement', 'done')] },
     { status: 'reviewing', pr: 55, head: '9b0e7d3', actions: [stop('er-i41a'), launch('review')] }],
