@@ -4,8 +4,14 @@
 
 - **`accounts`** (`DEV_BATCH_ACCOUNTS`) lists Claude config directories: a JSON array of paths or of `{ "alias": "A1", "dir": "<config dir>" }` objects, or a comma-separated list of paths. They are shown as A1, A2, … in that order unless an entry names its alias. The default is the current `CLAUDE_CONFIG_DIR`, else `~/.claude`. The list is fixed at `init` and changes only through `config`.
 - Only aliases reach GitHub; directories stay in the local state.
-- **Validity** is `claude auth status --json` run with that `CLAUDE_CONFIG_DIR`, reading only `loggedIn`. `init` warns about an account that is not logged in, `handover` refuses one, and the loop checks before an account's first launch each hour.
+- **Validity** is `claude auth status --json` run with that `CLAUDE_CONFIG_DIR`, reading `loggedIn` and `apiProvider`. `init` warns about an account that is not logged in, `handover` refuses one, and the loop checks before choosing a launch or interpreting a blocked worker. It shares one probe per account within a tick and can reuse it for display for an hour. Failed probes and invalid JSON make the account ineligible.
 - An account whose `claude agents --json --all` fails is **unreadable**. Its sessions show as unknown until it answers, nothing relaunches over them, and one `account-unreadable` event is logged.
+
+## Account transport
+
+Claude Code reports the provider selected by each account's own routing configuration. `first_party_provider` names the provider with subscription windows. At `init`, the argument takes precedence over `DEV_BATCH_FIRST_PARTY_PROVIDER`, followed by `first_party_provider` in the `dev-batch` section of the file selected by `DEV_SKILLS_CONFIG`. The default is `firstParty`. To update a saved batch, use `config first_party_provider=<provider>`.
+
+Any other nonempty provider is metered, including `foundry`, `bedrock`, `vertex` and further providers. To switch a fallback account, change its Claude Code routing configuration. The batch reads the new provider before its next scheduling decision. A legacy response without a provider follows the subscription rules.
 
 ## Usage snapshots
 
@@ -17,22 +23,27 @@ Each account's status line writes `<config dir>/dev-batch-usage.json` at every r
 
 `at` is in epoch milliseconds and `resets_at` in epoch seconds. A window missing from Claude Code's status-line input keeps its previous value. The status line prints the owner's previous status line first, if any, then `5h 42% · 7d 18%`.
 
-Reading a snapshot: a window whose `resets_at` has passed counts as 0%. Otherwise the last value stands; usage can only have risen since, so it is a lower bound. An account with no snapshot is unknown.
+Reading a snapshot: a window whose `resets_at` has passed counts as 0%. Otherwise the last value stands; usage can only have risen since, so it is a lower bound. A subscription with no snapshot has unknown usage. Metered accounts ignore these files, including any windows left by an earlier subscription.
 
 ## Account choice
 
-Before each launch, skipping accounts that are logged out, unreadable or cooling:
+The loop and explicit stage launches skip logged-out and unreadable accounts. They choose in this order:
 
-1. the coordinator's own account, when its highest window is below `usage_cap`;
-2. otherwise the known account with the lowest usage below `usage_cap`;
-3. otherwise an unknown account, one session at a time until a snapshot appears;
-4. otherwise no launch and one `accounts-at-cap` judgment. Later ticks try again, and launches resume once a capped window resets or a cooling ends.
+1. The coordinator's subscription if both windows are below `usage_cap` and the account is available.
+2. The available subscription with the lowest usage below `usage_cap`.
+3. An available subscription with unknown usage, one exploratory worker at a time.
+4. The first free metered account in configured `accounts` order, one worker per account. The coordinator itself uses no worker slot.
+
+Cooling subscriptions wait until their reset. An occupied metered account waits until its worker stops. Both kinds of account obey the batch cap and applicable named slots. If no account can take a worker, the loop raises one `accounts-at-cap` judgment and retries on later ticks.
+
+`B status` labels a metered account, for example `A3 metered`. The ledger places `metered` beside the coordinator alias.
 
 Codex usage is not read in v1. A review blocked by a Codex limit surfaces as a judgment event.
 
 ## Usage limits
 
-- A session whose job turns `blocked` with a usage-limit message in `claude logs` becomes `limited`. Its account cools until the reset time the message states, or for one hour, and a `limit` event is logged.
+- A metered worker blocked on a limit stays visible as `session-blocked` and retains its worker slot. Only subscriptions acquire a window cooldown.
+- A subscription session whose job turns `blocked` with a usage-limit message in `claude logs` becomes `limited`. Its account cools until the reset time the message states, or for one hour, and a `limit` event is logged.
 - A limited session resumes by itself after its reset. So the loop stops it first, then launches its replacement in another account under the next session name, continuing from the pushed branch. Until the stop succeeds, nothing launches for that row and the stop is retried every tick. The limited session holds its cap slot until it is stopped, and the replacement takes that slot. The relaunch keeps the attempt number, including after a failed launch or a crash during the handoff: a usage limit is not a failed attempt. `launch` stops a limited session of the row the same way and refuses with `stop-failed` while it cannot.
 - The loop recognises a message by "hit your … limit" and reads the cooling end from "resets [<D>, ]<T> (<TZ>)". Only the last 20 lines of the log count, and the last reset stated in them: a limited session resumes by itself, so an older limit line is history, and a session blocked on anything else is `session-blocked`. A message with no reset time, or with an unknown time zone, cools for one hour.
 

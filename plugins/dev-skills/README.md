@@ -47,7 +47,7 @@ For each setting, the invocation wins, followed by the existing environment vari
 
 | Section | JSON keys and types |
 | --- | --- |
-| `dev-batch` | Positive integers `cap`, `rounds`, and `usage_cap` (1–100). An account array for `accounts`. A number greater than 1 or the string `"off"` for `cost_alert`. Strings for `merge`, `reviewer`, `writer`, `model`, `effort`, `reviewer_model`, `reviewer_effort`, `writer_model`, `writer_effort`, `reviewer_profile`, `writer_profile`, `autocompact`, `abbr`, `mcp` and `slots`. Each role profile requires that role to resolve to `codex`. |
+| `dev-batch` | Positive integers `cap`, `rounds`, and `usage_cap` (1–100). An account array for `accounts`. A nonblank string for `first_party_provider`. A number greater than 1 or the string `"off"` for `cost_alert`. Strings for `merge`, `reviewer`, `writer`, `model`, `effort`, `reviewer_model`, `reviewer_effort`, `writer_model`, `writer_effort`, `reviewer_profile`, `writer_profile`, `autocompact`, `abbr`, `mcp` and `slots`. Each role profile requires that role to resolve to `codex`. |
 | `dev-clean` | Nonnegative numbers for `min_age_hours`, `container_age_days` and `server_age_hours`. Boolean `docker`. Strings for `tmp_names`, `docker_protect` and `server_ports`, using the flag's list syntax. |
 | `dev-explain` | Strings `type` and `lang`. Boolean `branch_helper` also controls the branch lookup used by `dev-interview`. |
 | `dev-interview` | Language-tag strings `ask-lang` and `note-lang`. |

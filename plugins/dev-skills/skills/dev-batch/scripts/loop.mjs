@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { advance, dispatchable, dispatchOrder } from './advance.mjs';
-import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
+import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceUrl, writeSource } from './facts.mjs';
@@ -264,6 +264,19 @@ export function tick(ctx) {
   }
   st.unreadable = unreadable;
   for (const [alias, until] of Object.entries(st.cooling)) if (until <= now) delete st.cooling[alias];
+  const probed = new Set();
+  const accountStatus = (alias, fresh) => {
+    if (!account.has(alias) || !agents[alias]) return { loggedIn: false, metered: false };
+    const { dir } = account.get(alias);
+    const cached = st.login[alias];
+    // A routing change can make a second worker billable. Only display can reuse an earlier tick's probe.
+    if (!probed.has(alias) && (fresh || cached?.dir !== dir || !(now - cached.at < HOUR))) {
+      st.login[alias] = { ...sessions.authStatus(cli(alias)), dir, at: now };
+      probed.add(alias);
+    }
+    const auth = st.login[alias];
+    return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
+  };
   const ended = []; // ended by themselves this tick: metrics in step 6
   for (const rec of records) {
     if (!rec.account && !ENDED.has(rec.state)) { // reconcile found it on no readable account: match it by name once one lists it
@@ -285,7 +298,8 @@ export function tick(ctx) {
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
     if (agent?.state === 'working') delete rec.limited; // listed as resumed (not merely registering): a later end is its own
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
-    const until = rec.state === 'blocked' && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
+    const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
+    const until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
     if (until) {
       rec.state = 'limited';
       rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
@@ -399,7 +413,6 @@ export function tick(ctx) {
   //    Focus 4), else build the prompt, choose the account (§12), take the lock for a merge (R9), and launch.
   let paused = !!s.paused;
   let free = s.cap - records.filter((x) => RUNNING.has(x.state)).length;
-  let noAccount = false;
   const recorded = new Set(records.map((x) => x.name));
   const adoptable = new Map(); // live sessions that no record knows, by name
   for (const [alias, list] of Object.entries(agents)) {
@@ -408,11 +421,6 @@ export function tick(ctx) {
   const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
   const noCheckout = new Set();
   const snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
-  // §12: logged in, checked before an account's first launch each hour.
-  const loggedIn = (alias) => {
-    if (!(now - (st.login[alias]?.at ?? -Infinity) < HOUR)) st.login[alias] = { at: now, ok: sessions.loggedIn(cli(alias)) };
-    return st.login[alias].ok;
-  };
   let choosable = null;
   for (const d of dispatchOrder(decided)) {
     const a = d.actions.find((x) => x.type === 'launch');
@@ -423,7 +431,7 @@ export function tick(ctx) {
     const limited = records.filter((x) => keyOf(x) === keyOf(d.row) && x.state === 'limited'); // stopped below; the launch takes its slot
     // AC1.h: a repository without its checkout launches nothing; its rows keep their status and GitHub's facts still apply.
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
-    if (paused || free + limited.length <= 0 || noAccount) { keep(); continue; }
+    if (paused || free + limited.length <= 0) { keep(); continue; }
     const { stage, attempt } = a;
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     const pr = d.next.pr;
@@ -449,12 +457,17 @@ export function tick(ctx) {
       ev({ type: 'launch-refused', ...tag(d.row), stage, detail: `${ref(d.row)}: ${e.message}`, judgment: true }, `${ref(d.row)}: ${stage} not launched: ${e.message}`);
       continue;
     }
-    choosable ??= s.accounts.map((acc) => ({ ...acc, loggedIn: !!agents[acc.alias] && loggedIn(acc.alias) }));
+    choosable ??= s.accounts.map(({ alias }) => {
+      const list = agents[alias];
+      const { loggedIn, metered } = accountStatus(alias, true);
+      // Records were just reconciled, including successful stops. Only unrecorded listings add occupancy.
+      const known = new Set(records.filter((r) => r.account === alias).map((r) => r.id));
+      return { alias, loggedIn, metered, listedWorker: metered && hasListedWorker(list, known) };
+    });
     const choice = chooseAccount({ accounts: choosable, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
-      unknownRunning: new Map(s.accounts.map((acc) => [acc.alias, records.some((x) => x.account === acc.alias && RUNNING.has(x.state))])) });
+      occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) });
     if (!choice.alias) {
       keep();
-      noAccount = true;
       const detail = choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session';
       if (!st.atCap) ev({ type: 'accounts-at-cap', detail, judgment: true }, 'no account is free: launches wait');
       st.atCap = true;
@@ -559,7 +572,8 @@ export function tick(ctx) {
   const ledger = {
     preserved,
     ...(v2 && { version: 2 }),
-    header: { ...base.header, mergeClause: current.header.mergeClause, loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
+    header: { ...base.header, metered: accountStatus(base.header.alias, false).metered, mergeClause: current.header.mergeClause,
+      loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it
     ...(v2 && { repos: base.repos }),
     // D12: the header and each row's extra cells as GitHub has them now, never read for a decision. A row GitHub lacks
