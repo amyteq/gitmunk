@@ -69,9 +69,9 @@ class LedgerTests(unittest.TestCase):
         self.assertIn(output, published.replace(" " + bills.AUTO, ""))
 
     def test_broken_regions_refused(self):
-        for body in [bills.START, bills.END, bills.render({}) * 2,
+        for body in [bills.START, bills.END, bills.START + "\n" + bills.END, bills.render({}) * 2,
                      bills.render({}).replace(bills.END, "| prose |\n"+bills.END)]:
-            with self.assertRaises(ValueError): bills.merge(body, {})
+            with self.assertRaises(bills.BillingError): bills.merge(body, {})
 
     def test_first_insert_preserves_entire_unmarked_body(self):
         for newline in ("\n", "\r\n"):
@@ -85,7 +85,7 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(bills.destination("https://github.com/example-org/example-repo/discussions/8#discussion-123"),
                          ("example-org", "example-repo", 8))
         for url in ["https://example.invalid/a/b/discussions/8", "https://github.com/a/b/discussions/8#discussioncomment-1"]:
-            with self.assertRaises(ValueError): bills.destination(url)
+            with self.assertRaises(bills.BillingError): bills.destination(url)
 
     def test_explicit_destination_updates_and_reads_back_selected_discussion(self):
         recent = bills.months(dt.date.today())
@@ -128,6 +128,94 @@ class LedgerTests(unittest.TestCase):
 
 
 class DiagnosticTests(unittest.TestCase):
+    dest = "https://github.com/example-org/example-repo/discussions/8"
+
+    def failed_cli(self, env, *responses):
+        results = [subprocess.CompletedProcess([], 0, json.dumps(value), "") if isinstance(value, (list, dict)) else value
+                   for value in responses]
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(bills.os.environ, env, clear=True), patch.object(sys, "argv", ["bills", self.dest]), \
+             patch.object(subprocess, "run", side_effect=results) as cli, \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+            runpy.run_path(bills.__file__, run_name="__main__")
+        self.assertTrue(stopped.exception.code)
+        diagnostics = str(stopped.exception.code) + err.getvalue() + out.getvalue()
+        self.assertNotIn(self.dest, diagnostics)
+        self.assertNotIn(bills.__file__, diagnostics)
+        return stopped.exception.code, err.getvalue(), cli.call_args_list
+
+    def failed_publication(self, *responses):
+        recent = bills.months(dt.date.today())
+        google = [{"month": m.replace("-", ""), "currency": "AUD", "net": "1"} for m in recent]
+        aws = {"ResultsByTime": [{"TimePeriod": {"Start": m + "-01"}, "Estimated": False,
+               "Total": {"UnblendedCost": {"Amount": "2", "Unit": "USD"}}} for m in recent]}
+        azure = {"properties": {"columns": [{"name": n} for n in ("Currency", "BillingMonth", "PreTaxCost")],
+                                "rows": [["USD", m + "-01", 3] for m in recent]}}
+        env = {"CLOUD_BILLS_GCP_TABLE": "example-project.bills.gcp_billing_export_v1_example",
+               "CLOUD_BILLS_AZURE_SCOPES": "/subscriptions/" + "a" * 36}
+        reason, err, calls = self.failed_cli(env, google, aws, azure, *responses)
+        self.assertEqual(err, "")
+        operations = [json.loads(call.kwargs["input"])["query"].partition("(")[0]
+                      for call in calls if call.args[0][0] == "gh"]
+        return reason, operations
+
+    def test_missing_sources_name_google_settings_and_stop_before_publication(self):
+        failed = subprocess.CompletedProcess([], 7, "", self.dest)
+        reason, err, calls = self.failed_cli({}, failed, FileNotFoundError(self.dest))
+        self.assertIn("Google Cloud: set CLOUD_BILLS_GCP_ACCOUNT, CLOUD_BILLS_GCP_TABLE or CLOUD_BILLS_GCP_CSV", err)
+        self.assertIn("AWS: aws exited 7", err)
+        self.assertIn("Azure: az unavailable or timed out", err)
+        self.assertEqual(reason, "all provider amounts unavailable")
+        self.assertEqual([call.args[0][0] for call in calls], ["aws", "az"])
+
+    def test_discussion_diagnostics_distinguish_prewrite_change_from_readback_mismatch(self):
+        original = {"data": {"repository": {"discussion": {"id": "example", "body": "Opening"}}}}
+        changed = {"data": {"repository": {"discussion": {"id": "example", "body": "Edited"}}}}
+        reason, operations = self.failed_publication(original, changed)
+        self.assertEqual(operations, ["query", "query"])
+        self.assertEqual(reason, "Discussion changed before the update. Nothing was written. Rerun to use the latest body.")
+        reason, operations = self.failed_publication(original, original, {"data": {}}, changed)
+        self.assertEqual(operations, ["query", "query", "mutation", "query"])
+        self.assertEqual(reason, "Discussion readback differs after the update. Inspect the discussion before retrying.")
+
+    def test_unavailable_discussions_hide_graphql_response_details(self):
+        for response, expected in (({"errors": [{"message": self.dest}]}, "GitHub rejected the ledger operation"),
+                                   ({"data": {"repository": {"discussion": None}}}, "discussion unavailable")):
+            with self.subTest(reason=expected):
+                self.assertEqual(self.failed_publication(response), (expected, ["query"]))
+
+    def test_invalid_google_sources_and_azure_scope_show_safe_reasons(self):
+        projects = [{"projectId": self.dest, "billingEnabled": True}]
+        denied = subprocess.CompletedProcess([], 1, "", self.dest)
+        cases = [
+            ({"CLOUD_BILLS_GCP_TABLE": self.dest, "CLOUD_BILLS_GCP_CSV": self.dest}, [],
+             "select either a billing export table or a monthly CSV"),
+            ({"CLOUD_BILLS_GCP_TABLE": self.dest}, [], "expected a fully qualified standard billing export table"),
+            ({"CLOUD_BILLS_GCP_CSV": "example.csv"}, [], "invalid or duplicate GCP CSV month or basis"),
+            ({"CLOUD_BILLS_GCP_ACCOUNT": self.dest}, [], "invalid Google Cloud billing account ID"),
+            ({"CLOUD_BILLS_GCP_ACCOUNT": "AAAAAA-BBBBBB-CCCCCC"}, [projects, denied],
+             "expected one visible standard export; found 0 (some projects or datasets unavailable); "
+             "set CLOUD_BILLS_GCP_TABLE for an export in another project"),
+        ]
+        for env, responses, expected in cases:
+            csv_data = io.StringIO(f"month,basis\n2026-11,{self.dest}\n")
+            with self.subTest(reason=expected), patch.object(Path, "open", return_value=csv_data):
+                _, err, _ = self.failed_cli(env, *responses, {"ResultsByTime": []}, {"id": self.dest})
+                self.assertIn("Google Cloud: " + expected, err.splitlines())
+                self.assertIn("Azure: expected distinct Azure subscription scopes", err.splitlines())
+
+    def test_invalid_amount_currency_and_pagination_show_safe_reasons(self):
+        env = {"CLOUD_BILLS_AZURE_SCOPES": "/subscriptions/" + "a" * 36}
+        page = {"properties": {"columns": [{"name": n} for n in ("Currency", "BillingMonth", "PreTaxCost")],
+                               "rows": [["USD", "2026-11-01", 3]], "nextLink": self.dest}}
+        for amount, unit, expected in (("1", self.dest, "unexpected currency"), ("NaN", "USD", "invalid amount")):
+            aws = {"ResultsByTime": [{"TimePeriod": {"Start": "2026-11-01"}, "Estimated": False,
+                   "Total": {"UnblendedCost": {"Amount": amount, "Unit": unit}}}]}
+            with self.subTest(reason=expected):
+                _, err, _ = self.failed_cli(env, aws, page)
+                self.assertIn("AWS: " + expected, err.splitlines())
+                self.assertIn("Azure: unexpected Azure pagination", err.splitlines())
+
     def test_argument_errors_hide_program_and_destination(self):
         dest = "https://github.com/example-org/example-repo/discussions/8"
         for args in (["--dest=" + dest], [dest, dest], ["--help=" + dest]):
@@ -163,31 +251,15 @@ class DiagnosticTests(unittest.TestCase):
                     self.assertNotIn(str(path), out.getvalue() + err.getvalue())
 
     def test_terminal_errors_hide_exception_details(self):
-        dest = "https://github.com/example-org/example-repo/discussions/8"
-        for error in (KeyError(dest), RuntimeError(dest)):
-            def run(cmd, **kwargs):
-                if cmd[0] == "gh":
-                    raise error
-                month = bills.months(dt.date.today())[0].replace("-", "")
-                rows = [{"month": month, "currency": "AUD", "net": "1"}] if cmd[0] == "bq" else {}
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
-
-            env = {"CLOUD_BILLS_GCP_TABLE": "example-project.bills.gcp_billing_export_v1_example"}
-            out, err = io.StringIO(), io.StringIO()
-            with self.subTest(error=type(error).__name__), patch.object(sys, "argv", ["bills", dest]), \
-                 patch.dict(bills.os.environ, env, clear=True), patch.object(subprocess, "run", side_effect=run) as cli, \
-                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                with self.assertRaises(SystemExit) as stopped:
-                    runpy.run_path(bills.__file__, run_name="__main__")
-                self.assertEqual(cli.call_args.args[0][0], "gh")
-                self.assertTrue(stopped.exception.code)
-                diagnostics = str(stopped.exception.code) + err.getvalue() + out.getvalue()
-                self.assertNotIn(dest, diagnostics)
-                self.assertNotIn(bills.__file__, diagnostics)
+        for error in (KeyError, RuntimeError, ValueError):
+            with self.subTest(error=error.__name__):
+                reason, operations = self.failed_publication(error(self.dest))
+                self.assertEqual(operations, ["query"])
+                self.assertEqual(reason, "Cloud bill run failed. Check the sources and discussion body before retrying.")
 
     def test_provider_errors_redact_external_details(self):
         detail = "example-private-detail"
-        for error in (ValueError, KeyError, TypeError, ArithmeticError):
+        for error in (ValueError, KeyError, TypeError, ArithmeticError, OSError, csv.Error):
             out, err = io.StringIO(), io.StringIO()
             with self.subTest(error=error.__name__), patch.object(sys, "argv", ["bills"]), \
                  patch.object(bills, "months", return_value=["2026-11"]), patch.object(bills, "gcp_cost", return_value={}), \
@@ -195,7 +267,7 @@ class DiagnosticTests(unittest.TestCase):
                  patch.object(bills, "azure_cost", return_value={"2026-11": "USD 3.00 (pre-tax)"}), \
                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 bills.main()
-                self.assertIn("AWS:", err.getvalue())
+                self.assertIn("AWS: billing data unavailable. Check source configuration and access.", err.getvalue())
                 self.assertNotIn(detail, err.getvalue() + out.getvalue())
                 self.assertIn("| — | — | $3.00 |", out.getvalue())
 

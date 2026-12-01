@@ -24,6 +24,9 @@ Amounts are in their original currencies. `A$` means AUD, `$` means USD, and a d
 CURRENCY = re.compile(r"\b(AUD|USD) ([+-]?)(?=\d)")
 MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
 
+class BillingError(ValueError):
+    """Operator-facing reason. Keep private inputs and external error text out."""
+
 def months(today):
     cursor = today.replace(day=1)
     result = []
@@ -37,10 +40,10 @@ def auto(text):
 
 def money(amount, unit):
     if not isinstance(unit, str) or not re.fullmatch(r"[A-Z]{3}", unit):
-        raise ValueError("unexpected currency")
+        raise BillingError("unexpected currency")
     number = Decimal(str(amount))
     if not number.is_finite():
-        raise ValueError("invalid amount")
+        raise BillingError("invalid amount")
     return f"{unit} {number:,.2f}"
 
 def format_row(cells):
@@ -71,18 +74,18 @@ def merge(body, incoming):
     newline = "\r\n" if "\r\n" in body else "\n"
     prefix, found, rest = body.partition(START)
     if body.count(START) != body.count(END) or body.count(START) > 1:
-        raise ValueError("ambiguous bill ledger markers")
+        raise BillingError("ambiguous bill ledger markers")
     rows = {}
     if found:
         block, end, suffix = rest.partition(END)
         table = block.replace("\r\n", "\n").strip().removeprefix(DESCRIPTION + "\n\n")
         lines = table.splitlines()
         if not end or lines[:2] != [HEADER, DIVIDER]:
-            raise ValueError("unrecognized bill ledger format")
+            raise BillingError("unrecognized bill ledger format")
         for line in lines[2:]:
             cols = [cell.strip() for cell in re.split(r"(?<!\\)\|", line)]
             if len(cols) != 7 or cols[0] or cols[-1] or not MONTH.fullmatch(cols[1]) or cols[1] in rows:
-                raise ValueError("invalid or duplicate monthly bill row")
+                raise BillingError("invalid or duplicate monthly bill row")
             rows[cols[1]] = cols[2:-1]
     else:
         prefix = body + newline * 2 + "## Monthly cloud bills" + newline * 2
@@ -98,10 +101,10 @@ def run_json(cmd, payload=None):
     try:
         result = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"{cmd[0]} unavailable or timed out") from exc
+        raise BillingError(f"{cmd[0]} unavailable or timed out") from exc
     if result.returncode:
         # Cloud CLI error output may contain account information or a GitHub body.
-        raise ValueError(f"{cmd[0]} exited {result.returncode}; check authentication, permissions and scope")
+        raise BillingError(f"{cmd[0]} exited {result.returncode}; check authentication, permissions and scope")
     return json.loads(result.stdout, parse_float=Decimal) if result.stdout.strip() else {}
 
 def aws_cost(start, end):
@@ -123,7 +126,7 @@ def azure_cost(start, end):
     # Multiple configured subscriptions must be disjoint to avoid counting a charge twice.
     if len(set(s.lower() for s in scopes)) != len(scopes) or not all(
             re.fullmatch(r"/subscriptions/[0-9a-fA-F-]{36}", s) for s in scopes):
-        raise ValueError("expected distinct Azure subscription scopes")
+        raise BillingError("expected distinct Azure subscription scopes")
     last = dt.date.fromisoformat(end) - dt.timedelta(days=1)
     query = {"type":"ActualCost", "timeframe":"Custom", "timePeriod":{"from":start+"T00:00:00Z","to":f"{last}T23:59:59Z"},
              "dataset":{"granularity":"Monthly","aggregation":{"amount":{"name":"PreTaxCost","function":"Sum"}}}}
@@ -134,7 +137,7 @@ def azure_cost(start, end):
         seen = set()
         while url:
             if not url.startswith("https://management.azure.com/") or url in seen:
-                raise ValueError("unexpected Azure pagination")
+                raise BillingError("unexpected Azure pagination")
             seen.add(url)
             data = run_json(["az","rest","--method","post","--url",url,"--body",json.dumps(query),"--output","json"])
             page = data.get("properties", {})
@@ -154,7 +157,7 @@ def azure_cost(start, end):
 
 def discover_export(account):
     if not re.fullmatch(r"[0-9A-Fa-f]{6}(?:-[0-9A-Fa-f]{6}){2}", account):
-        raise ValueError("invalid Google Cloud billing account ID")
+        raise BillingError("invalid Google Cloud billing account ID")
     projects = run_json(["gcloud","billing","projects","list","--billing-account="+account,"--format=json"])
     matches = []
     incomplete = False
@@ -173,30 +176,30 @@ def discover_export(account):
             incomplete = True
     if len(matches) != 1:
         detail = " (some projects or datasets unavailable)" if incomplete else ""
-        raise ValueError("expected one visible standard export; found " + str(len(matches)) + detail +
-                         "; set CLOUD_BILLS_GCP_TABLE for an export in another project")
+        raise BillingError("expected one visible standard export; found " + str(len(matches)) + detail +
+                           "; set CLOUD_BILLS_GCP_TABLE for an export in another project")
     return matches[0]
 
 def gcp_cost(start, end):
     table = os.getenv("CLOUD_BILLS_GCP_TABLE")
     path = os.getenv("CLOUD_BILLS_GCP_CSV")
     if table and path:
-        raise ValueError("select either a billing export table or a monthly CSV")
+        raise BillingError("select either a billing export table or a monthly CSV")
     if path:
         result = {}
         with Path(path).open(encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
                 month, basis = row["month"], row["basis"]
                 if not MONTH.fullmatch(month) or basis not in ("invoice", "usage report", "estimate") or month in result:
-                    raise ValueError("invalid or duplicate GCP CSV month or basis")
+                    raise BillingError("invalid or duplicate GCP CSV month or basis")
                 result[month] = f"{money(row['amount'],row['currency'])} ({basis})"
         return result
     if not table and os.getenv("CLOUD_BILLS_GCP_ACCOUNT"):
         table = discover_export(os.environ["CLOUD_BILLS_GCP_ACCOUNT"])
     if not table:
-        raise ValueError("set CLOUD_BILLS_GCP_ACCOUNT, CLOUD_BILLS_GCP_TABLE or CLOUD_BILLS_GCP_CSV")
+        raise BillingError("set CLOUD_BILLS_GCP_ACCOUNT, CLOUD_BILLS_GCP_TABLE or CLOUD_BILLS_GCP_CSV")
     if not re.fullmatch(r"[a-z][a-z0-9-]*\.[A-Za-z0-9_]+\.gcp_billing_export_v1_[A-Za-z0-9_]+", table):
-        raise ValueError("expected a fully qualified standard billing export table")
+        raise BillingError("expected a fully qualified standard billing export table")
     # Aggregate each line's credits before summing to preserve lines with multiple credits.
     sql = f"""SELECT invoice.month AS month, currency,
       SUM(CAST(cost AS NUMERIC) + IFNULL((SELECT SUM(CAST(c.amount AS NUMERIC)) FROM UNNEST(credits) c), 0)) AS net
@@ -212,12 +215,12 @@ def gcp_cost(start, end):
 
 def destination(value):
     match = re.fullmatch(r"https://github\.com/([\w.-]+)/([\w.-]+)/discussions/([1-9]\d*)/?(?:#discussion-\d+)?", value)
-    if not match: raise ValueError("dest must be a GitHub discussion body URL")
+    if not match: raise BillingError("dest must be a GitHub discussion body URL")
     return match[1], match[2], int(match[3])
 
 def graphql(query, variables):
     result = run_json(["gh","api","--hostname","github.com","graphql","--input","-"], json.dumps({"query":query,"variables":variables}))
-    if result.get("errors"): raise ValueError("GitHub rejected the ledger operation")
+    if result.get("errors"): raise BillingError("GitHub rejected the ledger operation")
     return result["data"]
 
 def publish(target, data):
@@ -226,14 +229,15 @@ def publish(target, data):
         query = "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){discussion(number:$n){id body}}}"
         return graphql(query, {"o":owner,"r":repo,"n":number})["repository"]["discussion"]
     initial = read()
-    if not initial: raise ValueError("discussion unavailable")
+    if not initial: raise BillingError("discussion unavailable")
     updated = merge(initial["body"],data)
     if updated == initial["body"]: return
-    if read() != initial: raise ValueError("discussion changed during read; rerun")
+    if read() != initial:
+        raise BillingError("Discussion changed before the update. Nothing was written. Rerun to use the latest body.")
     graphql("mutation($id:ID!,$body:String!){updateDiscussion(input:{discussionId:$id,body:$body}){discussion{id}}}",
             {"id":initial["id"],"body":updated})
     if read()["body"].replace("\r\n","\n") != updated.replace("\r\n","\n"):
-        raise ValueError("discussion readback differs; inspect before retrying")
+        raise BillingError("Discussion readback differs after the update. Inspect the discussion before retrying.")
 
 class BillArgumentParser(argparse.ArgumentParser):
     def error(self, message):
@@ -254,13 +258,16 @@ def main():
                 collected[month][column] = values.get(month)
             if any(month not in values for month in recent):
                 print(f"{name}: incomplete coverage for one or more months", file=sys.stderr)
+        except BillingError as exc:
+            print(f"{name}: {exc}", file=sys.stderr)
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError, csv.Error):
             print(f"{name}: billing data unavailable. Check source configuration and access.", file=sys.stderr)
     print(render({m:[*[v or "—" for v in vals],""] for m,vals in collected.items()}).split("\n",1)[1].rsplit("\n",1)[0])
     if not any(any(row) for row in collected.values()):
-        raise ValueError("all provider amounts unavailable")
+        raise BillingError("all provider amounts unavailable")
     if target: publish(target,collected)
 
 if __name__ == "__main__":
     try: main()
+    except BillingError as exc: sys.exit(str(exc))
     except Exception: sys.exit("Cloud bill run failed. Check the sources and discussion body before retrying.")
