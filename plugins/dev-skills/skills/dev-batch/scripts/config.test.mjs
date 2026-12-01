@@ -120,6 +120,21 @@ test('reviewer and writer model/effort settings default to null and follow the p
   assert.ok(!ask('config').some((q) => keys.includes(q.key)));
 });
 
+// #103: a Codex profile per review role.
+test('reviewer_profile and writer_profile follow the precedence, take none to clear, and need that role on codex (#103 AC1, AC2)', () => {
+  const keys = ['reviewer_profile', 'writer_profile'];
+  const { values, sources } = resolveSettings({}, {});
+  for (const key of keys) { assert.equal(values[key], null); assert.equal(sources[key], 'default'); }
+  const r = resolveSettings({ writer: 'codex', writer_profile: 'azure-x' }, { DEV_BATCH_REVIEWER_PROFILE: 'ro_1', DEV_BATCH_WRITER_PROFILE: 'other' });
+  assert.deepEqual(pick(r.values, keys.join(' ')), { reviewer_profile: 'ro_1', writer_profile: 'azure-x' });
+  assert.deepEqual(keys.map((k) => r.sources[k]), ['environment', 'argument']);
+  assert.equal(resolveSettings({ writer: 'codex', writer_profile: 'none' }, { DEV_BATCH_WRITER_PROFILE: 'x' }).values.writer_profile, null);
+  for (const bad of ['', 'a b', 'a.b', 'x'.repeat(65), '"q"']) assert.throws(() => resolveSettings({ writer: 'codex', writer_profile: bad }, {}), InputError);
+  assert.throws(() => resolveSettings({ writer_profile: 'azure-x' }, {}), /writer_profile needs writer=codex: writer is claude/);
+  assert.throws(() => resolveSettings({ reviewer: 'claude', writer: 'codex' }, { DEV_BATCH_REVIEWER_PROFILE: 'x' }), /reviewer_profile needs reviewer=codex/);
+  assert.deepEqual(parseInvocation('config writer_profile=azure-x').args, { writer_profile: 'azure-x' });
+});
+
 // #58: named slots and the cost alert.
 const ALL = ['refine', 'implement', 'review', 'merge'];
 test('slots and cost_alert default to none and off and follow the precedence (AC-3 a)', () => {

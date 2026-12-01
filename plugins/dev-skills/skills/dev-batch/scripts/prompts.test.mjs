@@ -35,6 +35,15 @@ test('refine prompt and scope', () => {
   assert.ok(s.includes('<!-- dev-batch:owner issue=41 -->') && s.includes('"go"') && s.includes('default in use until the owner changes it'));
 });
 
+test('review scope names each role\'s Codex profile; without one the sentence is unchanged (#103 AC3)', () => {
+  const before = appendedScope({ stage: 'review', issue: 41, settings, authorization: 'go' });
+  assert.ok(before.includes("The owner's choice for the review phases: reviewer codex: model gpt-x; writer claude: effort high."));
+  const s = appendedScope({ stage: 'review', issue: 41, settings: { ...settings, writer: 'codex', writer_profile: 'azure-x', writer_effort: null }, authorization: 'go' });
+  assert.ok(s.includes("The owner's choice for the review phases: reviewer codex: model gpt-x; writer codex: profile azure-x."));
+  const both = appendedScope({ stage: 'review', issue: 41, settings: { ...settings, reviewer_profile: 'ro', reviewer_model: null }, authorization: 'go' });
+  assert.ok(both.includes('reviewer codex: profile ro; writer claude: effort high.'));
+});
+
 test('review scope carries models; extra is appended', () => {
   const s = appendedScope({ stage: 'review', issue: 41, settings, authorization: 'go', extra: 'EXTRA' });
   assert.ok(s.includes('reviewer codex: model gpt-x') && s.includes('writer claude: effort high') && s.endsWith('EXTRA'));

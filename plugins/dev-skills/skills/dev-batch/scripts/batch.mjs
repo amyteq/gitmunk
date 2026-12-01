@@ -792,7 +792,9 @@ function config(dir, flags, words) {
     ...(s.repos && { repos: s.repos }) });
   if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
-  const { values } = resolveSettings(args, env);
+  // #103: the role/profile check sees the batch's stored roles and profiles, not the environment's defaults.
+  const stored = Object.fromEntries(['reviewer', 'writer', 'reviewer_profile', 'writer_profile'].filter((k) => s[k] != null).map((k) => [k, String(s[k])]));
+  const { values } = resolveSettings({ ...stored, ...args }, env);
   s.sources = { ...s.sources };
   for (const k of Object.keys(args)) {
     s[k] = values[k];

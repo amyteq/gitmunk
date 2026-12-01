@@ -79,7 +79,8 @@ export function appendedScope({ stage, issue, settings = {}, authorization, extr
     : `To ask the owner a question, post it on the issue with the first line <!-- dev-batch:owner issue=${issue} --> and end your session; do not wait for an answer.`);
   if (stage === 'refine') parts.push(`As your last step post exactly one verdict comment whose first line is <!-- dev-batch:verdict issue=${issue} revision=<R> state=ready|owner|not-ready --> (R is the revision of the task comment you refined), followed by one plain sentence.`);
   if (stage === 'review') {
-    const c = (k) => [settings[`${k}_model`] && `model ${settings[`${k}_model`]}`, settings[`${k}_effort`] && `effort ${settings[`${k}_effort`]}`].filter(Boolean).join(', ') || 'the CLI defaults';
+    const c = (k) => [settings[`${k}_profile`] && `profile ${settings[`${k}_profile`]}`, settings[`${k}_model`] && `model ${settings[`${k}_model`]}`,
+      settings[`${k}_effort`] && `effort ${settings[`${k}_effort`]}`].filter(Boolean).join(', ') || 'the CLI defaults';
     parts.push(`The owner's choice for the review phases: reviewer ${settings.reviewer}: ${c('reviewer')}; writer ${settings.writer}: ${c('writer')}.`);
   }
   if (extra) parts.push(extra);

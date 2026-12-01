@@ -243,6 +243,23 @@ test('config prints sources', () => {
   assert.equal(w.cli('config', '--authorization', 'merge everything').code, 2);
 });
 
+test('config checks a Codex profile against the batch\'s stored roles, not the environment\'s defaults (#103 AC2)', () => {
+  const w = world();
+  w.init();
+  assert.equal(w.cli('config', 'writer_profile=azure-x').code, 2); // the batch's writer is claude
+  assert.equal(json(w.file('settings.json')).writer_profile ?? null, null);
+  let r = w.cli('config', 'writer=codex', 'writer_profile=azure-x');
+  assert.equal(r.code, 0, r.text);
+  r = w.cli('config', 'writer_effort=high'); // writer=codex is stored; the environment's default (claude) must not refuse this
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual([r.out.settings.writer, r.out.settings.writer_profile, r.out.sources.writer_profile], ['codex', 'azure-x', 'config']);
+  assert.equal(w.cli('config', 'writer=claude').code, 2);
+  assert.equal(json(w.file('settings.json')).writer, 'codex');
+  r = w.cli('config', 'writer=claude', 'writer_profile=none');
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual([r.out.settings.writer, r.out.settings.writer_profile], ['claude', null]);
+});
+
 test('config, pause and resume record a setting-change event; showing the settings records none (I10)', () => {
   const w = world();
   w.init();

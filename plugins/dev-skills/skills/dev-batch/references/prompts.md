@@ -49,7 +49,7 @@ Each worker gets these parts, in this order, as its `--append-system-prompt`:
 2. The decision policy: `Decision policy: for a decision that can be reversed and stays inside the issue's scope, take the recommended option, record it on the issue as "default in use until the owner changes it", and continue. Stop with state=owner for a decision that deletes data, spends money, touches security or credentials, deploys, or widens the scope.`
 3. Owner questions: `To ask the owner a question, post it on the issue with the first line <!-- dev-batch:owner issue=<N> --> and end your session; do not wait for an answer.` A coordinator gets `Never block on an owner question: post it on the source and keep waiting on events.` instead.
 4. Refine only: `As your last step post exactly one verdict comment whose first line is <!-- dev-batch:verdict issue=<N> revision=<R> state=ready|owner|not-ready --> (R is the revision of the task comment you refined), followed by one plain sentence.`
-5. Review only: the owner's choice of model and effort for `/dev-review-pr`'s reviewer and writer phases, because that skill takes no extra arguments. An unset choice reads "the CLI defaults".
+5. Review only: the owner's choice of Codex profile, model and effort for `/dev-review-pr`'s reviewer and writer phases, because that skill takes no extra arguments; a profile reaches the phase helper as `--profile`. An unset choice reads "the CLI defaults".
 6. The batch's `extra` rules, as the owner wrote them.
 
 ## Authorization line

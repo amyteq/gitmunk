@@ -64,6 +64,10 @@ export const SETTINGS = [
   { key: 'effort', env: 'DEV_BATCH_EFFORT', default: 'xhigh', parse: text('effort') },
   ...['reviewer_model', 'reviewer_effort', 'writer_model', 'writer_effort']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null, parse: text(key) })),
+  // #103: a Codex configuration profile for that role's `/dev-review-pr` phases, passed on as a bare TOML key; `none` clears it.
+  ...['reviewer_profile', 'writer_profile']
+    .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
+      parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
   { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: '300k',
     parse: (v) => v === 'auto' || (/^\d+k$/.test(v) && parseInt(v, 10) >= 100) ? v : fail(`autocompact must be auto or at least 100k, like 300k: ${v}`) },
   { key: 'abbr', env: 'DEV_BATCH_ABBR', default: null, parse: (v) => /^[a-z0-9]{1,8}$/i.test(v) ? v : fail(`abbr must be 1-8 letters or digits: ${v}`) },
@@ -97,6 +101,12 @@ export function parseInvocation(input) {
   return { sub, args, extra };
 }
 
+/** A Codex profile only for a role that runs on Codex (#103). */
+function checkProfiles(values) {
+  for (const role of ['reviewer', 'writer'])
+    if (values[`${role}_profile`] && values[role] !== 'codex') fail(`${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
+}
+
 /** args (strings from the invocation) > env > default. Returns parsed values, where each came from, and warnings. */
 export function resolveSettings(args, env) {
   const values = {}; const sources = {}; const warnings = [];
@@ -110,6 +120,7 @@ export function resolveSettings(args, env) {
     }
     sources[key] = source;
   }
+  checkProfiles(values);
   if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);
   return { values, sources, warnings };
 }
