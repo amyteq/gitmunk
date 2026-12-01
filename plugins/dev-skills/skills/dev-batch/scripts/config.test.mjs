@@ -155,17 +155,6 @@ test('every profile name in the contract, keep and a leading _ or - included, re
   assert.match(parse('writer', '.x'), /--profile names one existing Codex configuration profile/);
 });
 
-test('with argsOnly (ask config) only a role and profile the invocation names together are checked (#103 AC2, F001)', () => {
-  const env = { DEV_BATCH_WRITER: 'claude', DEV_BATCH_REVIEWER_PROFILE: 'env-p' };
-  assert.equal(resolveSettings({ writer_profile: 'azure-x' }, env, true).values.writer_profile, 'azure-x');
-  assert.equal(resolveSettings({ writer: 'claude' }, { DEV_BATCH_WRITER_PROFILE: 'p' }, true).values.writer, 'claude');
-  assert.equal(resolveSettings({ cap: '3' }, { ...env, DEV_BATCH_WRITER_PROFILE: 'p' }, true).values.cap, 3);
-  assert.throws(() => resolveSettings({ writer: 'claude', writer_profile: 'azure-x' }, {}, true), /writer_profile needs writer=codex/);
-  assert.throws(() => resolveSettings({ reviewer: 'claude', reviewer_profile: 'p' }, {}, true), /reviewer_profile needs reviewer=codex/);
-  assert.equal(resolveSettings({ reviewer: 'claude', reviewer_profile: 'none' }, env, true).values.reviewer_profile, null);
-  assert.throws(() => resolveSettings({ writer_profile: 'azure-x' }, env), /writer_profile needs writer=codex: writer is claude/); // without argsOnly, the whole resolution
-});
-
 // #58: named slots and the cost alert.
 const ALL = ['refine', 'implement', 'review', 'merge'];
 test('slots and cost_alert default to none and off and follow the precedence (AC-3 a)', () => {

@@ -368,13 +368,15 @@ function mergeGate({ merge, authorization }) {
 
 // ---- Sub-commands ----
 
-// #103: `config` checks a profile against the batch's stored roles and profiles (an unset one as `none`), not the environment's.
+// #103: `config` and its ask check a profile against the located batch's stored roles and profiles (an unset one as `none`), not the environment's.
 const storedRoles = (s) => Object.fromEntries(['reviewer', 'writer', 'reviewer_profile', 'writer_profile'].map((k) => [k, String(s[k] ?? 'none')]));
 
-function ask(words) {
+function ask(words, flags = {}) {
   const { sub, args, extra } = parseInvocation(words.join(' '));
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
-  const resolved = resolveSettings(args, env, sub === 'config');
+  const stored = sub === 'config' ? storedRoles(settingsOf(locate(flags, args))) : {}; // a batch it cannot locate exits as `config` would
+  const resolved = resolveSettings({ ...stored, ...args }, env);
+  for (const k of Object.keys(stored)) if (args[k] === undefined) resolved.sources[k] = 'stored';
   const context = { args };
   if (sub === 'handover') {
     context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));
@@ -907,7 +909,7 @@ const HANDLERS = {
 
 async function main([sub, ...argv]) {
   if (!Object.hasOwn(FLAGS, sub ?? '')) bad(`expected a sub-command: ${Object.keys(FLAGS).join(', ')}`);
-  if (sub === 'ask') return ask(argv);
+  if (sub === 'ask') return argv[0] === '--batch' ? ask(argv.slice(2), { batch: argv[1] }) : ask(argv);
   const located = Object.hasOwn(HANDLERS, sub);
   let parsed;
   try {

@@ -102,7 +102,7 @@ export function parseInvocation(input) {
 }
 
 /** args (strings from the invocation) > env > default. Returns parsed values, where each came from, and warnings. */
-export function resolveSettings(args, env, argsOnly = false) {
+export function resolveSettings(args, env) {
   const values = {}; const sources = {}; const warnings = [];
   for (const { key, env: name, default: dflt, parse } of SETTINGS) {
     const [raw, source] = args[key] !== undefined ? [args[key], 'argument'] : env[name] !== undefined && env[name] !== '' ? [env[name], 'environment'] : [undefined, 'default'];
@@ -114,8 +114,7 @@ export function resolveSettings(args, env, argsOnly = false) {
     }
     sources[key] = source;
   }
-  // #103: a profile only for a role on Codex. With argsOnly (`ask config`, which cannot see the batch) only a pair the invocation names; `config` checks the stored ones.
-  for (const role of ['reviewer', 'writer'].filter((r) => !argsOnly || (r in args && `${r}_profile` in args)))
+  for (const role of ['reviewer', 'writer']) // #103: a profile only for a role on Codex
     if (values[`${role}_profile`] && values[role] !== 'codex') fail(`${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
   if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);
   return { values, sources, warnings };
