@@ -17,6 +17,8 @@ const PROBE_SECONDS = 60;
 const SESSION_VARIABLE = /^(?:CLAUDE|CODEX_COMPANION_)/;
 // shortcut: keeps only login and CLAUDE_CODE_USE_* provider switches; widen it when another env-configured route needs more.
 const CLAUDE_ROUTE = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_USE_[A-Z0-9_]+)$/;
+// The bounded shell is the command boundary. An operator hook cannot reach its files or log there.
+const CLAUDE_CHILD_SETTINGS = { disableAllHooks: true };
 const GRACE_MS = 2000;
 const STREAM_LIMIT = 4 << 20;
 // A detached group survives its launcher, so a signal to the helper stops every group still live.
@@ -260,8 +262,8 @@ function launchCommand(request, bounds, settings = {}) {
     args: ['-p', ...(request.model ? ['--model', request.model] : []), ...(request.effort ? ['--effort', request.effort] : []),
       '--permission-mode', 'dontAsk', '--allowedTools', 'Bash', '--no-session-persistence',
       // The worktree's `.claude/settings*.json` is PR content: its hooks, permissions and environment never load.
-      '--setting-sources', 'user',
-      '--output-format', 'json', '--tools', 'Bash', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'] }; }
+      '--setting-sources', 'user', '--settings', JSON.stringify(CLAUDE_CHILD_SETTINGS),
+      '--output-format', 'stream-json', '--verbose', '--tools', 'Bash', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'] }; }
   // Codex's own Linux sandbox applies a named permission profile to every command it runs: no network, a cleared environment,
   // read access to the system minimum, the toolchain and Git metadata, and the worktree writable only for a writer.
   // Git directories come last and are the most specific entries, so a worktree's own `.git` stays read-only.
@@ -292,14 +294,16 @@ function usageOf(rows, fields) {
     ...(rows.some((row) => row[4] !== undefined) ? { reasoning: sum(4) } : {}), ...fields }, usage_reason: undefined };
 }
 
-// Codex --json events, read as each stdout line arrives. Only a whole line that is a JSON object is an event; an agent
-// message's text is a string inside its item, so no line it contains is ever read as one.
+// Only a whole stdout line that is a JSON object is an event. Text inside an agent message is never read as one.
+function streamEvent(line) {
+  try { const event = JSON.parse(line); return isTable(event) ? event : null; } catch { return null; }
+}
+
 function codexEvents() {
   const events = { threads: [], turns: [], errors: [], malformed: false };
   events.line = (line) => {
-    let event = null;
-    try { event = JSON.parse(line); } catch { /* not an event */ }
-    if (!isTable(event)) events.malformed = true;
+    const event = streamEvent(line);
+    if (!event) events.malformed = true;
     else if (event.type === 'thread.started') events.threads.push(event.thread_id);
     else if (event.type === 'turn.completed') events.turns.push(isTable(event.usage) ? event.usage : {});
     else if (event.type === 'error' || event.type === 'turn.failed') {
@@ -321,8 +325,8 @@ function codexObserved(events, identity) {
 }
 
 // Claude's input counts cache reads and writes as well, so the record's input adds them; cost is the run's total_cost_usd.
-function claudeUsage(stdout, result) {
-  if (!isTable(result)) return usageOf(stdout.trim() ? null : [], {});
+function claudeUsage(result, malformed) {
+  if (!result) return usageOf(malformed ? null : [], {});
   const entries = isTable(result.modelUsage) ? Object.values(result.modelUsage) : [];
   const keys = ['inputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens', 'outputTokens'];
   if (!entries.some((entry) => keys.some((key) => entry?.[key] !== undefined)) || result.total_cost_usd === undefined) return usageOf([], {});
@@ -339,11 +343,29 @@ function deniedOperation({ tool_name: tool, tool_input: input }) {
   return /\bgit\b[^;&|]*\bpush\b/.test(command) ? 'push' : /\bgit\b[^;&|]*\bcommit\b/.test(command) ? 'commit' : tool;
 }
 
-function claudeObserved(stdout, stderr, request) {
-  let result;
-  try { result = JSON.parse(stdout); } catch { result = null; }
+function claudeEvents() {
+  const events = { bashCalls: new Set(), result: null, malformed: false };
+  events.line = (line) => {
+    const event = streamEvent(line);
+    if (!event) events.malformed = true;
+    else if (event.type === 'result') events.result = event;
+    else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
+      for (const block of event.message.content) {
+        if (block?.type === 'tool_use' && block.name === 'Bash' && typeof block.id === 'string' && block.id) events.bashCalls.add(block.id);
+      }
+    }
+  };
+  return events;
+}
+
+function claudeObserved({ result, bashCalls, malformed }, { stderr }, request) {
   const usage = result?.modelUsage ?? {};
   const names = Object.keys(usage);
+  const denials = result?.permission_denials ?? [];
+  const refused = new Set(denials.filter((entry) => entry.tool_name === 'Bash').map((entry) => entry.tool_use_id));
+  // A denial also identifies a call whose assistant line was unreadable.
+  const toolBlocker = refused.size && [...bashCalls].every((id) => refused.has(id))
+    ? `bounded-tools: ${refused.size} of ${refused.size} Bash calls were refused by a hook or permission rule the helper does not control` : null;
   // A single reported usage entry identifies the model. Keep canonical identity separately
   // when this CLI emits it; do not require a source-machine-specific model or context window.
   const model = names.length === 1 ? names[0] : null;
@@ -351,7 +373,7 @@ function claudeObserved(stdout, stderr, request) {
     reported_model: model, context: usage[model]?.contextWindow ?? 'N/A (not emitted)',
     effort: /Unknown --effort value/.test(stderr) ? 'rejected' : request.effort ? `${request.effort} (requested)` : 'N/A (not emitted)',
     session: result?.session_id ?? null, completed: result?.subtype === 'success' && result?.is_error === false,
-    denied: (result?.permission_denials ?? []).map(deniedOperation), text: result?.result, tokens: claudeUsage(stdout, result) };
+    denied: denials.map(deniedOperation), toolBlocker, text: result?.result, tokens: claudeUsage(result, malformed) };
 }
 
 // The Codex CLI writes the last message to -o without the newline its human-mode stdout adds, so the report restores it.
@@ -494,18 +516,19 @@ async function runPhase(request) {
   }
   const link = gitLink(request.worktree);
   record.started_at = new Date().toISOString();
-  const events = route.cli === 'codex' ? codexEvents() : null;
+  const isCodex = route.cli === 'codex';
+  const events = isCodex ? codexEvents() : claudeEvents();
   const phase = await runBounded(cli, args, { cwd: request.worktree, env: phaseEnv, promptPath: request.prompt,
-    timeoutSeconds: request.timeout, label: `the ${request.role} phase`, onLine: events?.line });
+    timeoutSeconds: request.timeout, label: `the ${request.role} phase`, onLine: events.line });
   record.ended_at = new Date().toISOString();
   record.elapsed_seconds = Math.round(phase.elapsedMs / 1000);
   record.exit_code = phase.code;
   // Codex reports no denials; its uncommitted change is the coordinator's to commit, never a denial.
-  const { denied = [], text, tokens, ...observed } = events ? codexObserved(events, codex.identity) : claudeObserved(phase.stdout, phase.stderr, request);
+  const { denied = [], toolBlocker, text, tokens, ...observed } = isCodex ? codexObserved(events, codex.identity) : claudeObserved(events, phase, request);
   record.observed = observed;
   Object.assign(record, tokens);
   // A failed --json run reports its cause as events and may leave stderr empty.
-  record.errors = [...(events?.errors ?? []), ...errorLines(phase.stderr)].slice(0, 3);
+  record.errors = [...(events.errors ?? []), ...errorLines(phase.stderr)].slice(0, 3);
   if (gitLink(request.worktree) !== link) {
     record.blockers.push('git-metadata: the phase changed the worktree\'s .git entry, so no Git command runs in it; inspect it before any commit');
     return { ...finish('blocked'), output: { output: phase.stdout, meta: phase.stderr } };
@@ -523,7 +546,8 @@ async function runPhase(request) {
     return { ...finish('failed', { transport_failure: record.errors[0] ?? phase.spawnError ?? `exit ${phase.code}${phase.signal ? ` (${phase.signal})` : ''}` }), output };
   }
   record.blockers.push(...verify(request, record.requested, observed));
-  const report = events ? lastMessage(bounds.last) : unwrapReport(text);
+  if (toolBlocker) record.blockers.push(toolBlocker);
+  const report = isCodex ? lastMessage(bounds.last) : unwrapReport(text);
   if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
   if (request.role === 'reviewer' && (record.head_after !== record.head_before || record.dirty_after)) record.blockers.push('read-only violation: the reviewer changed the worktree');
   return { ...finish(record.blockers.length ? 'blocked' : 'completed'), output };

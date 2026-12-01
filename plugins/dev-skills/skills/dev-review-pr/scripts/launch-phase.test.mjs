@@ -84,6 +84,23 @@ if (cli === 'codex') {
   if (env.STUB_EXIT) process.exit(Number(env.STUB_EXIT));
 } else {
   const model = env.STUB_MODEL ?? after('--model') ?? 'configured-claude';
+  const commands = JSON.parse(env.STUB_BASH ?? '["git status","git push origin HEAD"]');
+  const refused = (env.STUB_DENY ?? '').split(',');
+  const denials = [];
+  for (const [index, command] of commands.entries()) {
+    const call = { type: 'tool_use', id: 'call-' + index, name: 'Bash', input: { command } };
+    if (refused.includes(String(index))) denials.push({ tool_name: call.name, tool_use_id: call.id, tool_input: call.input });
+    if (after('--output-format') !== 'stream-json') continue;
+    const content = [call];
+    if (index === 1 && env.STUB_STDOUT_FLOOD) {
+      const text = 'x'.repeat(1 << 20);
+      for (let i = 0; i < 5; i++) console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text }] } }));
+    }
+    if (index === 1 && env.STUB_BAD_CALL === 'oversized') content.push({ type: 'text', text: 'x'.repeat(4 << 20) });
+    const event = { type: 'assistant', message: { content } };
+    console.log(JSON.stringify(index === 1 && env.STUB_BAD_CALL === 'non-object' ? [event] : event));
+  }
+  if (env.STUB_NO_RESULT) return;
   // The CLI keys modelUsage by the requested model and names the canonical one inside that entry.
   const usage = { contextWindow: Number(env.STUB_CONTEXT ?? 1000000), provider: 'firstParty', ...(env.STUB_USAGE ? JSON.parse(env.STUB_USAGE) : {}) };
   if (env.STUB_CANONICAL !== 'omitted') usage.canonicalModel = env.STUB_CANONICAL ?? model;
@@ -91,7 +108,8 @@ if (cli === 'codex') {
     ...(env.STUB_RESULT === 'absent' ? {} : { result: env.STUB_RESULT === undefined ? 'OK' : JSON.parse(env.STUB_RESULT) }),
     ...(env.STUB_COST === undefined ? {} : { total_cost_usd: JSON.parse(env.STUB_COST) }),
     modelUsage: env.STUB_MULTIPLE ? { [model]: usage, other: usage } : { [model]: usage },
-    permission_denials: env.STUB_DENY ? [{ tool_name: 'Bash', tool_input: { command: 'git push origin HEAD' } }] : [] }));
+    permission_denials: denials }));
+  if (env.STUB_EXIT) process.exitCode = Number(env.STUB_EXIT);
 }
 if (env.STUB_FLOOD) { const block = 'x'.repeat(1 << 20); for (let i = 0; i < 5; i++) process.stderr.write(block); }
 `;
@@ -189,6 +207,15 @@ test('each supported CLI role receives the quote handoff and uses configured def
       assert.equal(readFileSync(config, 'utf8'), before);
       assert.deepEqual(readdirSync(join(f.home, '.codex')), ['config.toml']);
     }
+  }
+});
+
+test('Codex reviewer and writer launches omit --settings from every CLI call and report no denials', () => {
+  for (const role of ['reviewer', 'writer']) {
+    const run = launch(fixture(), { provider: 'codex', role });
+    assert.deepEqual([run.code, run.record.status, run.record.denied], [0, 'completed', []], run.recordText);
+    assert.deepEqual(run.log.map(({ argv }) => argv[0]), ['--version', 'sandbox', 'exec']);
+    for (const { argv } of run.log) assert.ok(!argv.includes('--settings'), `${role} ${argv[0]}`);
   }
 });
 
@@ -486,6 +513,54 @@ test('a denied push is reported as that operation, and writer commits are listed
   assert.match(committed.record.commits[0].committer, /^Writer <w@x>$/);
 });
 
+const allRefused = { STUB_BASH: JSON.stringify(['git status', 'git diff']), STUB_DENY: '0,1' };
+const pushRefused = { STUB_BASH: JSON.stringify(['git push origin HEAD', 'git status']), STUB_DENY: '0' };
+
+function assertAllRefused(run) {
+  assert.deepEqual([run.code, run.record.status, run.record.denied, run.record.blockers.length], [1, 'blocked', ['Bash', 'Bash'], 1], run.recordText);
+  assert.match(run.record.blockers[0], /^bounded-tools: .*2 of 2 Bash calls.*hook or permission rule .*helper does not control/i);
+}
+
+test('two refused Bash calls block both Claude roles', () => {
+  for (const role of ['reviewer', 'writer']) assertAllRefused(launch(fixture(), { provider: 'claude', role, env: allRefused }));
+});
+
+test('a Claude writer completes when only its push is refused', () => {
+  const run = launch(fixture(), { provider: 'claude', role: 'writer', env: pushRefused });
+  assert.deepEqual([run.code, run.record.status, run.record.denied, run.record.blockers], [0, 'completed', ['push'], []]);
+});
+
+test('a Claude phase completes with zero or one Bash call and no denial', () => {
+  for (const commands of [[], ['git status']]) {
+    const run = launch(fixture(), { provider: 'claude', env: { STUB_BASH: JSON.stringify(commands) } });
+    assert.deepEqual([run.code, run.record.status, run.record.denied, run.record.blockers], [0, 'completed', [], []]);
+  }
+});
+
+test('Claude failures and timeouts take precedence over refused Bash calls', () => {
+  for (const [env, status] of [[{ STUB_SUBTYPE: 'error_during_execution' }, 'failed'], [{ STUB_EXIT: '1' }, 'failed'], [{ STUB_SLEEP: '1' }, 'timeout']]) {
+    const run = launch(fixture(), { provider: 'claude', env: { ...allRefused, ...env }, flags: { timeout: '2' } });
+    assert.deepEqual([run.code, run.record.status, run.record.denied], [1, status, ['Bash', 'Bash']], run.recordText);
+  }
+});
+
+test('Claude reads the last Bash call and result beyond the stdout capture cap', () => {
+  for (const env of [allRefused, pushRefused]) {
+    const run = launch(fixture(), { provider: 'claude', role: 'writer', env: { ...env, STUB_STDOUT_FLOOD: '1', STUB_USAGE: claudeCounts(), STUB_COST: '0.1' } });
+    assert.ok(run.output.endsWith('\n[stream truncated]\n') && !run.output.includes('call-1'));
+    if (env === allRefused) assertAllRefused(run);
+    else assert.deepEqual([run.code, run.record.status, run.record.denied, run.record.blockers], [0, 'completed', ['push'], []]);
+    assert.deepEqual([run.record.observed.session, run.record.observed.model, run.record.usage], ['stub-claude', 'configured-claude',
+      { input: 8, cached_input: 3, cache_write: 4, output: 2, cost_usd: 0.1, source: 'claude:modelUsage' }]);
+  }
+});
+
+test('an unreadable Bash call cannot let an entirely refused Claude phase complete', () => {
+  for (const STUB_BAD_CALL of ['non-object', 'oversized']) {
+    assertAllRefused(launch(fixture(), { provider: 'claude', env: { ...allRefused, STUB_BAD_CALL } }));
+  }
+});
+
 test('a writer that leaves uncommitted changes completes, and the coordinator commit is attributed to the coordinator', () => {
   const f = fixture();
   const run = launch(f, { provider: 'claude', role: 'writer', env: { STUB_DIRTY: '1' } });
@@ -730,7 +805,7 @@ test('a Claude report loses exactly one outer fence, and any other wrapper or mi
       env: { STUB_RESULT: result === 'absent' ? 'absent' : JSON.stringify(result) } });
     if (typeof expected === 'string') assert.deepEqual([run.code, run.record.status, run.report], [0, 'completed', expected], JSON.stringify(result));
     else { assert.deepEqual([run.code, run.record.status, run.report], [1, 'blocked', ''], JSON.stringify(result)); assert.match(run.record.blockers.join('\n'), expected); }
-    assert.equal(JSON.parse(run.output).session_id, 'stub-claude', '--output still carries the raw result');
+    assert.equal(JSON.parse(run.output.trimEnd().split('\n').at(-1)).session_id, 'stub-claude', '--output ends with the raw result');
   }
   const codex = launch(fixture(), { phase: 'review' });
   assert.deepEqual([codex.code, codex.report], [0, 'OK\n'], 'a Codex report is its last message, as human-mode stdout carried it');
@@ -806,6 +881,16 @@ test('AC1.e a failed or timed-out phase records the usage its output reports, el
   }
 });
 
+test('a Claude timeout before the result distinguishes unreported usage from malformed stdout', () => {
+  for (const [badCall, reason] of [['', 'not-reported'], ['non-object', 'malformed'], ['oversized', 'malformed']]) {
+    const env = { STUB_NO_RESULT: '1', STUB_SLEEP: '1', STUB_BAD_CALL: badCall };
+    const run = launch(fixture(), { provider: 'claude', env, flags: { timeout: '2' } });
+    assert.match(run.output, /^\{"type":"assistant"/);
+    assert.doesNotMatch(run.output, /^\{"type":"result"/m);
+    assert.deepEqual([run.code, run.record.status, run.record.usage, run.record.usage_reason], [1, 'timeout', null, reason], run.recordText);
+  }
+});
+
 test('AC2.a AC5.b the Codex exec argv is the earlier one plus --json and -o, and the sandbox probe argv is unchanged', () => {
   for (const flags of [{}, { model: 'chosen-model', effort: 'high' }]) {
     const f = fixture();
@@ -827,14 +912,18 @@ test('AC2.a AC5.b the Codex exec argv is the earlier one plus --json and -o, and
   }
 });
 
-test('AC5.a the Claude argv and environment for a request are those at ee0b084', () => {
-  for (const [role, flags] of [['reviewer', {}], ['writer', { model: 'chosen-model', effort: 'high' }]]) {
+test('AC5.a both Claude roles disable hooks and request verbose stream-json with the bounded worker environment', () => {
+  const pinned = { model: 'chosen-model', effort: 'high' };
+  for (const [role, flags] of [['reviewer', {}], ['reviewer', pinned], ['writer', pinned]]) {
     const f = fixture();
     const [, options] = launchSpec(f, { provider: 'claude', role });
     const run = launch(f, { provider: 'claude', role, flags });
     assert.equal(run.code, 0, run.recordText);
+    const settings = run.exec.argv.filter((_, i, argv) => argv[i - 1] === '--settings');
+    assert.deepEqual(settings.map((value) => JSON.parse(value)), [{ disableAllHooks: true }]);
     assert.deepEqual(run.exec.argv, ['-p', ...(flags.model ? ['--model', 'chosen-model', '--effort', 'high'] : []), '--permission-mode', 'dontAsk',
-      '--allowedTools', 'Bash', '--no-session-persistence', '--setting-sources', 'user', '--output-format', 'json', '--tools', 'Bash',
+      '--allowedTools', 'Bash', '--no-session-persistence', '--setting-sources', 'user', '--settings', '{"disableAllHooks":true}',
+      '--output-format', 'stream-json', '--verbose', '--tools', 'Bash',
       '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']);
     const scratch = run.exec.worker.BOUNDED_SCRATCH;
     assert.deepEqual(run.exec.worker, { CLAUDE_CODE_SHELL_PREFIX: BOUNDED_SHELL, BOUNDED_WORKTREE: f.repo, BOUNDED_MODE: role === 'writer' ? 'write' : 'read',
