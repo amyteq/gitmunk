@@ -2,13 +2,14 @@
 title: "dev-batch: design"
 skill: dev-batch
 plugin: dev-skills
-version: 0.3.0
+version: 0.3.1
 status: implemented
 created: 2026-11-18
 updated: 2026-12-01
 issue: 44
 pr: 45
 history:
+  - "0.3.1 (2026-12-01): #100, task revision 2: the ledger keeps one authorization line, replaced in place with no history (§7, §11); the Log keeps the newest 30 rows, newest first under the summary `Log, newest first`, which turns a Log written earlier at its next write (§7, §21.7); the owner's steps for an extra column and the coordinator's rule (§21.8). Owner answers OD1–OD5 = A, D1 = A, D2 = A, D3 = newest first; defaults D4–D7"
   - "0.3.0 (2026-12-01): #56, task revision 4: ledger v=2 with rows from several repositories, and the owner's extra columns in the task table (§21). Owner answers OD2 = B (changed from A on 2026-11-30, gate waived), OD3 = B, OD4 = A; requirements D1–D7, defaults D8–D12"
   - "0.2.1 (2026-11-22): owner comment on PR #45 (Several enhancements): dispatch by issue priority from labels before Batch (§7)"
   - "0.2.0 approved by the owner (2026-11-18); implementation plan in docs/plans/dev-batch-plan.md"
@@ -179,11 +180,12 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 | 2 | #42 Import from CSV | #41 | B2 | 🔄 | #55 · `9b0e7d3` | ex-pr55 | round 2 of 10 |
 | 3 | #43 Bulk delete | — | B1 · P1 | 👤 | — | ex-i43r | [decision on #43](<link>) |
 
-<details><summary>Log</summary>
+<details><summary>Log, newest first</summary>
 
 | Time (UTC) | Event |
 |---|---|
 | 11-18 10:05 | #42 review round 1: 3 findings |
+| 11-18 09:40 | #43 refine: ex-i43r on A1 |
 
 </details>
 <!-- /dev-batch:ledger -->
@@ -193,7 +195,8 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 - **Owner edits that count**, read at every tick: row order, Deps, Batch, setting a row to ⏸️ (hold), setting a ⏸️ row to 🆕 (release), setting 👤 or ⛔ back to 🆕 (answered or unblocked: the loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine), deleting a row (same as `rm`), and editing or deleting the authorization line (see §11). The loop owns Status for every other transition, and PR · head, Session and Next. The owner's extra columns and their cells are kept as the owner leaves them (§21.8). Any other change inside the region — by anyone, including `/dev-merge` editing ledger rows of a tracker — is overwritten by the next write. The owner and the workers usually share one GitHub login, so the loop recognises owner edits by what changed, not by who changed it.
 - **Write only on change.** The loop edits the source only when the region's content changes; `changed` records that time. Each edit fires `issues: edited` / `discussion: edited` workflows, so there is no heartbeat write. The loop's liveness is its local lease (§10).
 - **Machine fields stay local.** Account paths, session ids and the event log live in the state directory; the ledger shows only aliases (A1, A2), session names and GitHub links. That keeps machine paths and account identities off GitHub.
-- **The Log** keeps the last 20 events, folded. The full history is the local event log.
+- **One authorization line.** The region holds at most one "Owner authorization" line and no history of it: `config --authorization` replaces it in place (§11).
+- **The Log** keeps the last 30 events, folded and newest first: a write puts its new rows at the top and drops the oldest at the bottom beyond 30 (20 before 0.3.1). The full history is the local event log. The summary line `<details><summary>Log, newest first</summary>` marks the order; a Log under any other line, such as the `<details><summary>Log</summary>` written before 0.3.1, is read newest last. So a Log written before then turns newest first at its next write with no row dropped, which rewrites each live ledger once even on a tick without events, and a Log kept newest first by hand needs that summary line to be read in its order. The helper keeps the parsed Log oldest first and turns it only where it meets the page.
 - **No conditional write exists on GitHub.** The loop re-fetches and splices just before writing, so the window for losing a concurrent edit is about a second. `shortcut: last-writer-wins within ~1 s of a concurrent body edit; add a post-write read-back and retry if lost edits are ever seen.`
 
 A ledger whose rows span several repositories is `v=2` (§21).
@@ -265,6 +268,7 @@ Two Claude Code facts the helper respects: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in 
 ## 11. Authority and safety
 
 - **One authorization line for the whole pipeline.** The owner chose a fully automatic batch, so `init` writes one "Owner authorization" line (§7's example) covering every stage: refine writes, implementation commits, branch push and PR creation, review comments and fix pushes, and with `merge=auto` the squash merge with closeout and `cleanup=own`. It quotes the owner's invocation verbatim, with the time and the coordinator session's name; no URL is needed. The skill writes it only when the owner's own message invoked `init` or `config`; a model-selected invocation writes none, and then every row stops at 👤 "waiting for the owner's authorization" before its first launch.
+- **One line, no history** (0.3.1, #100). The ledger holds exactly one authorization line. A line re-recorded with `config --authorization` replaces it in place, at the same line, and the old line is not kept in the ledger. The owner's later instructions that grant no new authority (settings such as `cap` and `extra`, `pause`, `resume`, `add`, `rm`, a ⏸️ hold, the row order) take effect through their sub-command or ledger edit and are never appended to the line or kept beside it. The line itself stays, because without it nothing launches; `merge=auto` is a setting, not an authorization.
 - **The line is checked at every tick.** Each worker's appended scope and each merge prompt quote it, so `/dev-refine-issue`'s "actual authorizing request", `/dev-review-pr`'s existing authorization and `/dev-merge`'s explicit-request rule are met, and every action traces to one owner instruction. No sibling skill changes. The owner revokes it by editing or deleting the line: from the next tick nothing new launches (merges included) until the owner restores it or runs `config` again. Sessions already running finish their current stage.
 - **Decision policy in worker prompts.** For a decision that can be reversed and stays inside the issue's scope, take the recommended option, record it on the issue as "default in use until the owner changes it", and continue. Stop with `state=owner` for a decision that deletes data, spends money, touches security or credentials, deploys, or widens the scope.
 - **Owner questions are asynchronous.** A worker posts its question on the issue with a `<!-- dev-batch:owner issue=<N> -->` first line and ends; the row turns 👤 with the link, and the loop stops the asking session once it is idle. The owner answers either by setting the row back to 🆕 (the reliable signal) or by commenting on the issue. Because the owner and the workers usually share one login, a comment counts as an answer when it comes after the question, carries no agent marker, and was posted while no session of that row was running (a session the loop could not stop counts as running only until it left `working`). Either raises an event for the coordinator. The coordinator itself never blocks on a question either: it posts on the source and keeps waiting on events.
@@ -431,7 +435,7 @@ The owner's `init` or `config` writes a line that names each repository it cover
 
 ### 21.7 The `v=1` → `v=2` switch
 
-Under the lease, `add` reads the region, upgrades it when its first row of another repository arrives, and writes it back: each existing row takes the source's repository, each dependency becomes `<source>#N`, the legend is added with the source's abbreviation, and the authorization line stays as it was. A `v=1` region with only the source's rows is written byte-identical to the base by `init`, `add`, `rm`, `config` and `tick` (a golden file captured from the base proves it).
+Under the lease, `add` reads the region, upgrades it when its first row of another repository arrives, and writes it back: each existing row takes the source's repository, each dependency becomes `<source>#N`, the legend is added with the source's abbreviation, and the authorization line stays as it was. A `v=1` region with only the source's rows is written byte-identical to the base by `init`, `add`, `rm`, `config` and `tick` (a golden file captured from the base proves it), except for its Log, which since 0.3.1 runs newest first under `<details><summary>Log, newest first</summary>` (§7); the golden file's Log lines were edited by hand to that line.
 
 ### 21.8 D12: the owner's extra columns
 
@@ -441,6 +445,7 @@ The task table may carry the owner's own columns besides the fixed ones, in both
 - **The owner's cells.** The loop and every sub-command never read extra cells for a decision and never change them. Each rewrite keeps the header with each extra column in its place, and each row's extra cells as the region read at that rewrite holds them, byte for byte with their padding, keyed by the row. An owner's edit to an extra cell between ticks survives, and a reordered row carries its cells along.
 - **Rows added and removed.** A row that `add` adds gets `—` in each extra column. A row the owner deletes comes back at its place as ⏭️ removed, as before, with the extra cells it had in the ledger the loop decided from. A row that `rm` removes stays ⏭️ with its cells. `init` writes the fixed columns only; an older region it replaces stays unchanged, extra columns included, in its "Earlier task list" fold.
 - **Columns changed.** An extra column the owner adds, renames or removes stays so at the next rewrite, with no judgment.
+- **Who changes them** (0.3.1, #100). The owner, in GitHub's editor, by the steps in the ledger reference's "Adding an extra column". The coordinator session adds, renames or removes a column only when the owner's own message asks for it, and writes an extra cell only when the owner's message names that cell; otherwise it never fills or updates extra cells.
 - **Cell counts.** Without an extra column after `Next`, `Next` takes the rest of the row, as before. With one after it, a row whose cell count differs from the header's is unreadable: like an unreadable Task cell, it keeps its previous row with its extra cells, raises a `ledger-unreadable-row` event naming the row, and is written back as that previous row.
 - **Refused headers.** A header cell with no name, a name used twice, and a fixed column that is missing, doubled or out of order, including a table whose first row is not a header with `#` first and a region with no task table at all, which is never read as every row deleted. Each is handled as a broken region (§10, §13): one `ledger-region` judgment naming the shape while it stays, nothing launched, nothing written to GitHub, `ledger.last.md` or `ledger.next.md`. A `takeover` rebuild from such a region refuses `ledger-region` and writes no state, and `reconcile` adopts nothing from it; `launch` and `config --authorization`, which read the region on GitHub, refuse `ledger-region` as they do for a broken region. This changes `v=1`: a header that renames or drops a fixed column, which the base ignored because it read rows by position, is now refused.
 - The lines above the table and the Log table keep their fixed form. A table with only the fixed columns renders byte-identical to the base.

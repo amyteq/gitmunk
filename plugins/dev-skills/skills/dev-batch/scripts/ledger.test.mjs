@@ -143,13 +143,22 @@ test('owner edits', () => {
   }), []);
 });
 
-test('log keeps the last 20 rows', () => {
+// #100: e1 … eN, logged in that order; and the Log's event cells from the top, as the page shows them.
+const events = (n) => Array.from({ length: n }, (_, i) => ({ time: `11-18 10:${String(i + 1).padStart(2, '0')}`, event: `e${i + 1}` }));
+const logEvents = (text) => text.slice(text.indexOf('<details>')).split('\n').filter((l) => /^\| \d\d-\d\d /.test(l)).map((l) => /^\| [^|]* \| (.*) \|$/.exec(l)[1]);
+const LOG_LINE = '<details><summary>Log, newest first</summary>';
+
+test('log keeps the last 30 rows', () => { // #100 AC2.a
   const l = example();
-  l.log = Array.from({ length: 25 }, (_, i) => ({ time: `11-18 10:${String(i).padStart(2, '0')}`, event: `e${i}` }));
-  const { ledger } = parseLedger(renderLedger(l, { eol: '\n' }));
-  assert.equal(ledger.log.length, 20);
-  assert.equal(ledger.log[0].event, 'e5');
-  assert.equal(ledger.log[19].event, 'e24');
+  l.log = events(35);
+  const text = renderLedger(l, { eol: '\n' });
+  assert.deepEqual(logEvents(text), events(35).slice(5).reverse().map((e) => e.event)); // e35 … e6
+  const { ledger } = parseLedger(text);
+  assert.equal(ledger.log.length, 30);
+  assert.equal(ledger.log[0].event, 'e6'); // D6: the parsed log stays oldest first
+  assert.equal(ledger.log[29].event, 'e35');
+  l.log = events(30);
+  assert.deepEqual(logEvents(renderLedger(l)), events(30).reverse().map((e) => e.event));
 });
 
 test('fold earlier list', () => {
@@ -307,4 +316,63 @@ test('with an extra column after Next a row of another cell count is unreadable;
   assert.deepEqual(problems, []);
   assert.equal(ledger.rows[1].next, 'round 2 of 10 | and more');
   assert.deepEqual(ledger.rows[1].extra, { Owner: 'a-reviewer' });
+});
+
+// ---- #100: the Log runs newest first ----
+
+test('the Log renders newest first under its marker line: e35 at the top down to e6, e3 e2 e1, or no rows, in v=1 and v=2 (#100 AC5.a)', () => {
+  for (const make of [example, example2]) {
+    const l = make();
+    l.log = events(35);
+    const text = renderLedger(l);
+    assert.ok(text.includes(`\n\n${LOG_LINE}\n\n| Time (UTC) | Event |\n|---|---|\n| 11-18 10:35 | e35 |\n`));
+    assert.ok(text.endsWith('\n| 11-18 10:06 | e6 |\n\n</details>\n<!-- /dev-batch:ledger -->'));
+    l.log = events(3);
+    assert.deepEqual(logEvents(renderLedger(l)), ['e3', 'e2', 'e1']);
+    l.log = [];
+    assert.ok(renderLedger(l).endsWith(`\n\n${LOG_LINE}\n\n| Time (UTC) | Event |\n|---|---|\n\n</details>\n<!-- /dev-batch:ledger -->`));
+  }
+});
+
+test('a Log rendered newest first reads back oldest first and renders the same text, with 0, 1, 3 and 30 rows (#100 AC5.b)', () => {
+  for (const make of [example, example2]) {
+    for (const n of [0, 1, 3, 30]) {
+      const l = { ...make(), log: events(n) };
+      const text = renderLedger(l);
+      const { ledger } = parseLedger(text);
+      assert.deepEqual(ledger.log, l.log);
+      assert.equal(renderLedger(ledger), text);
+    }
+  }
+});
+
+test('a Log reads newest first only under a line holding the marker; the base\'s line and any other read in page order (#100 AC5.c)', () => {
+  const text = renderLedger({ ...example(), log: events(3) }); // e3, e2, e1 from the top
+  const read = (t) => parseLedger(t).ledger.log.map((e) => e.event);
+  assert.deepEqual(read(text), ['e1', 'e2', 'e3']);
+  assert.deepEqual(read(text.replace(LOG_LINE, '<details open><summary>Log, newest first</summary>')), ['e1', 'e2', 'e3']);
+  // The base's line: page order, as at the base, although the rows' times run newest first.
+  assert.deepEqual(read(text.replace(LOG_LINE, '<details><summary>Log</summary>')), ['e3', 'e2', 'e1']);
+  assert.deepEqual(read(text.replace(LOG_LINE, '<details><summary>Events</summary>')), ['e3', 'e2', 'e1']);
+});
+
+test('another fold before, inside or after a Log of 30 rows leaves its order, so the next row drops the oldest, in v=1 and v=2 (#100 AC5.c, F001)', () => {
+  const notes = '<details><summary>Notes</summary>\n\nThe owner\'s notes, prose only.\n\n</details>';
+  const oneLine = '<details><summary>Notes</summary>The owner\'s note.</details>';
+  for (const make of [example, example2]) {
+    const text = renderLedger({ ...make(), log: events(30) }); // e30 … e1 from the top
+    const after = text.replace('</details>\n<!-- /dev-batch:ledger -->', `</details>\n${notes}\n<!-- /dev-batch:ledger -->`);
+    const before = text.replace(`\n${LOG_LINE}\n`, `\n${notes}\n\n${LOG_LINE}\n`);
+    const inside = text.replace(`\n${LOG_LINE}\n`, `\n${LOG_LINE}\n\n${notes}\n`); // nested, closed before the first row
+    const insideOneLine = text.replace(`\n${LOG_LINE}\n`, `\n${LOG_LINE}\n\n${oneLine}\n`);
+    const insideIndented = text.replace(`\n${LOG_LINE}\n`, `\n${LOG_LINE}\n\n  ${notes}\n`); // its opener indented, its close not
+    const insideCloseAfterProse = text.replace(`\n${LOG_LINE}\n`, `\n${LOG_LINE}\n\n${notes.replace('\n\n</details>', ' </details>')}\n`);
+    for (const t of [after, before, inside, insideOneLine, insideIndented, insideCloseAfterProse]) {
+      assert.notEqual(t, text);
+      const { ledger } = parseLedger(t);
+      assert.deepEqual(ledger.log.map((e) => e.event), events(30).map((e) => e.event));
+      ledger.log.push({ time: '11-18 11:00', event: 'new' });
+      assert.deepEqual(logEvents(renderLedger(ledger)), ['new', ...events(30).slice(1).reverse().map((e) => e.event)]);
+    }
+  }
 });
