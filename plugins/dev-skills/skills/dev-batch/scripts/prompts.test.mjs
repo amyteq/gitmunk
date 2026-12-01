@@ -35,6 +35,25 @@ test('refine prompt and scope', () => {
   assert.ok(s.includes('<!-- dev-batch:owner issue=41 -->') && s.includes('"go"') && s.includes('default in use until the owner changes it'));
 });
 
+test('review scope names each role\'s Codex profile; without one the whole scope is unchanged (#103 AC3, F010)', () => {
+  const before = appendedScope({ stage: 'review', issue: 41, settings, authorization: 'go' });
+  // F010: develop's render at e21f07c, byte for byte and independent of this renderer; change it only with a deliberate prompt change.
+  assert.equal(before, "Owner authorization, quoted verbatim: \"go\". It covers every action of this stage and no other.\n\nDecision policy: for a decision that can be reversed and stays inside the issue's scope, take the recommended option, record it on the issue as \"default in use until the owner changes it\", and continue. Stop with state=owner for a decision that deletes data, spends money, touches security or credentials, deploys, or widens the scope.\n\nTo ask the owner a question, post it on the issue with the first line <!-- dev-batch:owner issue=41 --> and end your session; do not wait for an answer.\n\nThe owner's choice for the review phases: reviewer codex: model gpt-x; writer claude: effort high.");
+  // The whole no-profile scope is the implement scope plus the sentence develop renders, whether the profiles are absent or null.
+  const base = appendedScope({ stage: 'implement', issue: 41, settings, authorization: 'go' });
+  for (const [extra, sentence] of [[{}, 'reviewer codex: model gpt-x; writer claude: effort high'], [{ reviewer_effort: 'xhigh' }, 'reviewer codex: model gpt-x, effort xhigh; writer claude: effort high'],
+    [{ reviewer_model: null, writer_effort: null }, 'reviewer codex: the CLI defaults; writer claude: the CLI defaults']]) {
+    for (const profiles of [{}, { reviewer_profile: null, writer_profile: null }]) {
+      const got = appendedScope({ stage: 'review', issue: 41, settings: { ...settings, ...extra, ...profiles }, authorization: 'go' });
+      assert.equal(got, `${base}\n\nThe owner's choice for the review phases: ${sentence}.`);
+    }
+  }
+  const s = appendedScope({ stage: 'review', issue: 41, settings: { ...settings, writer: 'codex', writer_profile: 'azure-x', writer_effort: null }, authorization: 'go' });
+  assert.ok(s.includes("The owner's choice for the review phases: reviewer codex: model gpt-x; writer codex: profile azure-x."));
+  const both = appendedScope({ stage: 'review', issue: 41, settings: { ...settings, reviewer_profile: 'ro', reviewer_model: null }, authorization: 'go' });
+  assert.ok(both.includes('reviewer codex: profile ro; writer claude: effort high.'));
+});
+
 test('review scope carries models; extra is appended', () => {
   const s = appendedScope({ stage: 'review', issue: 41, settings, authorization: 'go', extra: 'EXTRA' });
   assert.ok(s.includes('reviewer codex: model gpt-x') && s.includes('writer claude: effort high') && s.endsWith('EXTRA'));

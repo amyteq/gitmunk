@@ -213,6 +213,7 @@ A ledger whose rows span several repositories is `v=2` (§21).
 | `rounds` | `DEV_BATCH_ROUNDS` | `10` | `/dev-review-pr` round budget |
 | `model` / `effort` | `DEV_BATCH_MODEL` / `DEV_BATCH_EFFORT` | `opus` / `xhigh` | Model and effort of every Claude session the loop launches |
 | `reviewer_model`, `reviewer_effort`, `writer_model`, `writer_effort` | `DEV_BATCH_REVIEWER_MODEL`, … | unset (the CLI's defaults) | Passed to `/dev-review-pr` as the owner's choice for its phases |
+| `reviewer_profile`, `writer_profile` | `DEV_BATCH_REVIEWER_PROFILE`, `DEV_BATCH_WRITER_PROFILE` | unset; `none` clears | A Codex configuration profile for that role's phases, passed to `/dev-review-pr` with the owner's choice and on to its helper as `--profile`. Only while that role is `codex` (#103) |
 | `autocompact` | `DEV_BATCH_AUTOCOMPACT` | `300k` | `--autocompact` for refine, implement and review sessions and the coordinator. Merge sessions get none: none came near it in the pilot |
 | `abbr` | `DEV_BATCH_ABBR` | initials of the repository name (`example-repo` → `er`; one word → its first two letters) | Session name prefix |
 | `mcp` | `DEV_BATCH_MCP` | `none` | MCP servers for worker sessions: `none` launches them with `--strict-mcp-config` and no servers (each unused server held 0.2–0.5 GB in the pilot); a path to an MCP config file gives exactly those servers; `inherit` keeps the account's servers |

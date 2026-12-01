@@ -618,7 +618,7 @@ function readInput(argv) {
   if (!existsSync(absolute(given.prompt, 'prompt')) || !statSync(given.prompt).isFile()) fail('--prompt must be an existing file');
   if (given.model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/.test(given.model)) fail('--model must be one installed CLI model identifier');
   if (given.effort !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(given.effort)) fail('--effort must be one installed CLI effort value');
-  if (given.profile !== undefined && (given.provider !== 'codex' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(given.profile))) fail('--profile names one existing Codex configuration profile');
+  if (given.profile !== undefined && (given.provider !== 'codex' || !/^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}|[A-Za-z0-9_-]{1,64})$/.test(given.profile))) fail('--profile names one existing Codex configuration profile');
   if (Object.hasOwn(given, 'push') && (given.role !== 'writer' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(given.push))) fail('--push names one remote a writer phase is authorized to push to');
   return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'],
     round: positive(given.round, 'round'), attempt: positive(given.attempt, 'attempt'), timeout: positive(given.timeout, 'timeout'),
