@@ -545,7 +545,7 @@ export function tick(ctx) {
 
   // 9. Write the region only when it changed (or held an unreadable row), spliced into the body fetched again just
   //    now, so text added outside it meanwhile survives (Review Focus 2). 10. Record what was written.
-  const extraOf = new Map(current.rows.filter((r) => r.extra).map((r) => [keyOf(r), r.extra]));
+  const extraOf = new Map(current.rows.filter((r) => r.extra).map((r) => [keyOf(r), { extra: r.extra, raw: r.raw }]));
   const ledger = {
     ...(v2 && { version: 2 }),
     header: { ...base.header, loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
@@ -554,7 +554,7 @@ export function tick(ctx) {
     // D12: the header and each row's extra cells as GitHub has them now, never read for a decision. A row GitHub lacks
     // (added, or deleted by the owner) keeps the decided row's cells, and renders `—` for a column it has none in.
     ...(current.columns && { columns: current.columns }),
-    rows: newRows.map(({ extra, ...r }) => (current.columns ? { ...r, extra: extraOf.get(keyOf(r)) ?? extra ?? {} } : r)),
+    rows: newRows.map(({ extra, raw, ...r }) => (current.columns ? { ...r, ...(extraOf.get(keyOf(r)) ?? { extra: extra ?? {}, raw }) } : r)),
     log: [...base.log, ...logLines.map((event) => ({ time: iso(now).slice(5, 16).replace('T', ' '), event }))].slice(-20),
   };
   const changed = !!nextText || renderLedger(ledger) !== lastText || parsed.problems.length > 0; // decisions not yet written are always written

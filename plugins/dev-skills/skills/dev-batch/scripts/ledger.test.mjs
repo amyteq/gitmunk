@@ -264,7 +264,10 @@ test('extra columns round-trip byte-identically in v=1 and v=2, and the fixed ce
     assert.deepEqual(ledger.columns, ['#', 'Task', 'Owner', 'Deps', 'Batch', 'Status', 'PR · head', 'Session', 'Next', 'Notes']);
     assert.deepEqual(ledger.rows.map((r) => r.extra), [{ Owner: '—', Notes: 'see a | b' }, { Owner: 'a-reviewer', Notes: 'note 2' }, { Owner: '—', Notes: 'note 3' }]);
     const { columns, ...rest } = ledger;
-    assert.deepEqual({ ...rest, rows: rest.rows.map(({ extra, ...r }) => r) }, parseLedger(plain).ledger);
+    assert.deepEqual({ ...rest, rows: rest.rows.map(({ extra, raw, ...r }) => r) }, parseLedger(plain).ledger);
+    // Padding, a tab and a cell without spaces are the owner's bytes too (#56 F005).
+    const padded = text.replace('| a-reviewer |', '|   a-reviewer |').replace('| see a \\| b |', '|  see a \\| b\t|').replace('| note 3 |', '|note 3|');
+    assert.equal(renderLedger(parseLedger(padded).ledger, { eol: '\n' }), padded);
   }
 });
 

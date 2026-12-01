@@ -66,7 +66,7 @@ Repositories: er example-org/example-repo (source) · el example-org/example-lib
 - **Checkouts**: each repository other than the source's has its own checkout, recorded locally (`settings.json` `repos`). A row's sessions run in its repository's checkout, and a listed session binds to a row only when it runs there. A row whose repository has no recorded checkout, or whose checkout is gone, waits and raises one `checkout-missing` judgment; the other repositories' rows go on.
 - **Dependencies** may name a row of any repository of the batch. One that is not a row counts as met, as in `v=1`.
 - **Facts and trust** are read in each row's own repository, with one GitHub request per tick for every repository; an error anywhere in it makes the tick GitHub-unavailable for all.
-- **Authorization**: the line covers the repositories it names as `owner/repo`, never inside a URL or a longer path. A line that names none covers only the source's repository, so a row of a repository the line does not name waits at 👤 "waiting for the owner's authorization", with one `authorization-missing` judgment, until the owner's own `config` names it ([prompts.md](prompts.md#authorization-line)).
+- **Authorization**: the line covers the repositories it names as `owner/repo`, Markdown emphasis or a code span allowed, never in a URL (its query included) or inside a longer path. A line that names none covers only the source's repository, so a row of a repository the line does not name waits at 👤 "waiting for the owner's authorization", with one `authorization-missing` judgment, until the owner's own `config` names it ([prompts.md](prompts.md#authorization-line)).
 
 ## Extra columns
 
@@ -78,7 +78,7 @@ The task table may carry the owner's own columns besides the fixed ones, in `v=1
 | 1 | #41 Export | design team | — | B1 | 🔍 | — | er-i41r | — | wait for the \| mockups |
 ```
 
-- Extra cells belong to the owner. No decision reads them, and no write changes them: each rewrite keeps the header and each row's extra cells as the region read at that rewrite holds them, keyed by the row. An edit to an extra cell survives the next tick, and a reordered row carries its cells along.
+- Extra cells belong to the owner. No decision reads them, and no write changes them: each rewrite keeps the header and each row's extra cells as the region read at that rewrite holds them, byte for byte with their padding, keyed by the row. An edit to an extra cell survives the next tick, and a reordered row carries its cells along.
 - `add` gives a new row `—` in every extra column. `rm` and a row the owner deletes turn the row ⏭️ removed with the extra cells it had.
 - `init` writes the fixed columns only. An older region it replaces stays, extra columns included, unchanged in its "Earlier task list" fold.
 - An extra column the owner adds, renames or removes stays so at the next rewrite, with no judgment.

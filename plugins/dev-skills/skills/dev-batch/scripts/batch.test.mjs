@@ -1033,13 +1033,15 @@ test('launch and config --authorization refuse ledger-region on a refused task t
 });
 
 test('launch --task of an el row refuses not-authorized while the owner\'s line names example-lib only inside a URL (#56 F001, D7)', () => {
-  const w = multi();
-  const line = AUTH.replace('approval-eligible PR.', `approval-eligible PR; see https://github.com/${LIB}/issues/9.`);
-  assert.equal(w.initWith([T41, { ...EL7, deps: [] }], undefined, line).code, 0);
-  w.cli('pause');
-  const r = w.cli('launch', '--task', `${LIB}#7`, '--stage', 'refine');
-  assert.deepEqual([r.code, r.out?.error], [1, 'not-authorized'], r.text);
-  assert.deepEqual(w.calls('claude', '--bg'), []);
+  for (const url of [`https://github.com/${LIB}/issues/9`, `[the library search](https://github.com/search?q=${LIB})`]) {
+    const w = multi();
+    const line = AUTH.replace('approval-eligible PR.', `approval-eligible PR; see ${url}.`);
+    assert.equal(w.initWith([T41, { ...EL7, deps: [] }], undefined, line).code, 0);
+    w.cli('pause');
+    const r = w.cli('launch', '--task', `${LIB}#7`, '--stage', 'refine');
+    assert.deepEqual([r.code, r.out?.error], [1, 'not-authorized'], r.text);
+    assert.deepEqual(w.calls('claude', '--bg'), []);
+  }
 });
 
 // #56 AC2.b: the regions a batch whose rows are all in the source writes, as the base (b621b95) wrote them. The golden file was

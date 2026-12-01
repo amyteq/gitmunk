@@ -47,12 +47,13 @@ export function findRegion(body) {
 }
 
 const escapeCell = (s) => String(s).replaceAll('|', '\\|');
-// Splits on unescaped `|`, tolerating a missing leading or trailing pipe and extra spaces.
-function cells(line) {
+// Splits on unescaped `|`, tolerating a missing leading or trailing pipe; each cell keeps its bytes, `cellText` reads it.
+function rawCells(line) {
   const parts = line.trim().replace(/^\|/, '').split(/(?<!\\)\|/);
   if (parts.length > 1 && parts.at(-1).trim() === '') parts.pop();
-  return parts.map((c) => c.trim().replaceAll('\\|', '|'));
+  return parts;
 }
+const cellText = (raw) => raw.trim().replaceAll('\\|', '|');
 
 const dash = (s) => (s === '—' || s === '' ? '' : s);
 
@@ -113,7 +114,8 @@ export function parseLedger(regionText, { previous } = {}) {
     else if (line.startsWith('Roll call:')) ledger.header.waiting = Number(/❗ (\d+)/.exec(line)?.[1] ?? 0);
     else if (v2 && line.startsWith('Repositories:')) ledger.repos = parseRepos(line) ?? ledger.repos; // the loop writes it again
     else if (line.includes('|')) { // a row, its leading pipe optional; unreadable cells are reported, never dropped
-      const c = cells(line);
+      const raw = rawCells(line);
+      const c = raw.map(cellText);
       if (c[0] === '#' && !inLog) { // the task table's header row (D12)
         h = readHeader(c);
         if (h.refused) return { ledger, problems, refused: h.refused };
@@ -158,7 +160,7 @@ export function parseLedger(regionText, { previous } = {}) {
         n, ...id, title, deps,
         batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr: pr ? Number(pr[1]) : null, head: pr?.[2] ?? null,
         session: dash(col('Session')) || null, next: dash(h.strict ? col('Next') : c.slice(h.at.Next).join(' | ')), ...(priority && { priority: Number(priority[1]) }),
-        ...(h.extras.length && { extra: Object.fromEntries(h.extras.map((x) => [x, col(x)])) }),
+        ...(h.extras.length && { extra: Object.fromEntries(h.extras.map((x) => [x, col(x)])), raw: Object.fromEntries(h.extras.map((x) => [x, raw[h.at[x]]])) }),
       });
     }
   }
@@ -179,7 +181,9 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const fixed = (r) => ({ '#': r.n, Task: `${v2 ? rowKey(r) : `#${r.issue}`} ${escapeCell(r.title)}`, Deps: r.deps.map((d) => (v2 ? d : `#${d}`)).join(', ') || '—',
     Batch: `B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`}`, Status: STATUS[r.status], 'PR · head': r.pr == null ? '—' : `#${r.pr}${r.head ? ` · \`${r.head}\`` : ''}`,
     Session: r.session ?? '—', Next: escapeCell(r.next) || '—' });
-  const row = (r) => { const f = fixed(r); return `| ${columns.map((x) => (Object.hasOwn(f, x) ? f[x] : escapeCell(r.extra?.[x] ?? '—'))).join(' | ')} |`; };
+  // An extra cell keeps the bytes it was read with (D12), unless its value has changed since.
+  const extra = (r, x) => { const v = r.extra?.[x] ?? '—'; const raw = r.raw?.[x]; return raw != null && cellText(raw) === v ? raw : ` ${escapeCell(v)} `; };
+  const row = (r) => { const f = fixed(r); return `|${columns.map((x) => (Object.hasOwn(f, x) ? ` ${f[x]} ` : extra(r, x))).join('|')}|`; };
   const counts = ROLL_ORDER.map((s) => [s, rows.filter((r) => r.status === s).length]).filter(([, n]) => n);
   const roll = [`${rows.length} tasks`, ...counts.map(([s, n]) => `${STATUS[s]} ${n}`), `❗ ${h.waiting} events waiting`].join(' · ');
   const out = [

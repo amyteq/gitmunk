@@ -1474,13 +1474,17 @@ test('v=2 end to end: both refine sessions, then both implement sessions with th
   assert.deepEqual(at2(one)['el#7'], ['queued', '']);
 });
 
-test('v=2 authorization: a line naming both repositories launches a row of each (#56 AC1.l)', () => {
-  assert.deepEqual(v2world([row2(1, REPO, 7), row2(2, LIB, 7)]).tick(T(10)).launched, ['er-i7r', 'el-i7r']);
+test('v=2 authorization: a line naming both repositories launches a row of each, Markdown emphasis included (#56 AC1.l, F006)', () => {
+  const emphasis = (mark) => AUTH.replace('for every task in this ledger,', `for every task in this ledger in ${REPO} and ${mark}${LIB}${mark},`);
+  for (const authorization of [AUTH2, emphasis('_'), emphasis('__'), emphasis('**'), emphasis('`')]) {
+    assert.deepEqual(v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization }).tick(T(10)).launched, ['er-i7r', 'el-i7r'], authorization);
+  }
 });
 
 test('v=2 authorization: a line naming only the source, none, el by its abbreviation, or el only inside a URL or path keeps el\'s row at 👤 with one authorization-missing judgment (#56 AC1.l)', () => {
   const also = (text) => AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR, ${text}.`);
-  for (const line of [AUTH_ER, AUTH, also('el included'), also(`see https://github.com/${LIB}/issues/9`), also(`see ${LIB}/issues/9`), also(`see git@github.com:${LIB}.git`)]) {
+  for (const line of [AUTH_ER, AUTH, also('el included'), also(`see https://github.com/${LIB}/issues/9`), also(`see ${LIB}/issues/9`), also(`see git@github.com:${LIB}.git`),
+    also(`see the [library search](https://github.com/search?q=${LIB})`), also(`see https://github.com/search?type=code&q=a,${LIB}`)]) {
     const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization: line });
     assert.deepEqual(w.tick(T(10)).launched, ['er-i7r']);
     assert.deepEqual(at2(w)['el#7'], ['owner', "waiting for the owner's authorization"]);
@@ -1489,15 +1493,18 @@ test('v=2 authorization: a line naming only the source, none, el by its abbrevia
   }
 });
 
-test('v=2 authorization: merge=auto under a line naming only the source merges er\'s row, not el\'s (#56 AC1.l)', () => {
-  const w = v2world([row2(1, REPO, 7, { status: 'reviewing', pr: 12, session: 'er-pr12' }), row2(2, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' })], { authorization: AUTH_ER });
-  w.issues[7] = { refined: true, pr: { number: 12, approved: true } };
-  w.issues[lib(7)] = { refined: true, pr: { number: 12, approved: true } };
-  w.agent('er-pr12', { stage: 'review', issue: 7, pr: 12 });
-  w.agent('el-pr12', { stage: 'review', issue: 7, repo: LIB, pr: 12 });
-  assert.deepEqual(w.tick(T(10)).launched, ['er-pr12m']);
-  assert.deepEqual(at2(w)['el#7'], ['owner', "waiting for the owner's authorization"]);
-  assert.equal(lockIn(w, LIB), null);
+test('v=2 authorization: merge=auto under a line naming only the source, or el only in a link\'s query, merges er\'s row, not el\'s (#56 AC1.l, F001)', () => {
+  const search = AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR; see the [library search](https://github.com/search?q=${LIB}).`);
+  for (const authorization of [AUTH_ER, search]) {
+    const w = v2world([row2(1, REPO, 7, { status: 'reviewing', pr: 12, session: 'er-pr12' }), row2(2, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' })], { authorization });
+    w.issues[7] = { refined: true, pr: { number: 12, approved: true } };
+    w.issues[lib(7)] = { refined: true, pr: { number: 12, approved: true } };
+    w.agent('er-pr12', { stage: 'review', issue: 7, pr: 12 });
+    w.agent('el-pr12', { stage: 'review', issue: 7, repo: LIB, pr: 12 });
+    assert.deepEqual(w.tick(T(10)).launched, ['er-pr12m']);
+    assert.deepEqual(at2(w)['el#7'], ['owner', "waiting for the owner's authorization"]);
+    assert.equal(lockIn(w, LIB), null);
+  }
 });
 
 test('v=2 authorization: once the owner\'s config names both repositories, the next tick launches the waiting el row (#56 AC1.l)', () => {
@@ -1712,11 +1719,14 @@ test('extra columns: a tick that changes a row\'s Status, PR · head and Next ke
     w.agent('er-i41a', { stage: 'implement', issue: 41, ...w.firstRepo });
     w.issues[w.first(41)] = { refined: true, pr: { number: 50 } };
     extras(w);
+    const cellsOf41 = ['|   owner of 41 |', '|  note \\| 41\t|']; // the owner's padding, kept byte for byte (#56 F005)
+    w.body = w.body.replace('| owner of 41 |', cellsOf41[0]).replace('| note \\| 41 |', cellsOf41[1]);
     w.tick(T(10));
     const l = w.ledger();
     assert.deepEqual([l.rows[0].status, l.rows[0].pr, l.rows[0].head, l.rows[0].next], ['reviewing', 50, HEAD.slice(0, 7), '']);
     assert.deepEqual(l.columns, COLUMNS);
     assert.deepEqual(l.rows.map((r) => r.extra), [{ Owner: 'owner of 41', Notes: 'note | 41' }, { Owner: 'owner of 43', Notes: 'note | 43' }]);
+    for (const cell of cellsOf41) assert.ok(w.body.includes(cell), cell);
   }
 });
 
