@@ -15,6 +15,8 @@ Write one local zip of this account's Claude Code session records, in archive fo
 
 Claude Code only: it reads Claude Code transcripts of the current config dir (`CLAUDE_CONFIG_DIR`, else `~/.claude`). Codex session files, other accounts' config dirs and `dev-batch`'s state files are not read.
 
+When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+
 ## Inputs
 
 Usage: `/dev-export [project=<path>] [since=YYYY-MM-DD] [all] [transcripts=yes] [out=<path>]`.
@@ -26,9 +28,11 @@ Usage: `/dev-export [project=<path>] [since=YYYY-MM-DD] [all] [transcripts=yes] 
 | `since=YYYY-MM-DD` | The sessions whose last timestamp is on or after that UTC date; combines with `project=` | — |
 | `all` | Every session of this config dir; combines with neither `project=` nor `since=` | — |
 | `transcripts=yes` | Add the redacted transcripts of the selected sessions | metrics only |
-| `out=<path>` | The archive's path; a path ending in `/` or naming a folder gets the default file name inside it. An existing file is never overwritten | `DEV_EXPORT_OUT`, else `<config dir>/exports/dev-export-<YYYYMMDDTHHMMSSZ>.zip` |
+| `out=<path>` | The archive's path; a path ending in `/` or naming a folder gets the default file name inside it. An existing file is never overwritten | `DEV_EXPORT_OUT`, then JSON `out`, else `<config dir>/exports/dev-export-<YYYYMMDDTHHMMSSZ>.zip` |
 
 Environment: `DEV_EXPORT_OUT`, the output path when `out=` is absent, and `DEV_EXPORT_LABELS`, comma-separated `<absolute path or owner/repo>=<label>` pairs such as `~/work/repo=P1,example-org/example-repo=P2`. A labelled path names the sessions in it by that label instead of `project-<n>`; with transcripts, every labelled path (below the home directory also in its `~/` spelling) and `owner/repo` is also replaced by its label.
+
+The `dev-export` section of `DEV_SKILLS_CONFIG` accepts strings `out` and `labels` with the same path and mapping syntax. See [shared JSON settings](../../README.md#shared-json-settings).
 
 **Opt-in only by the invocation.** Transcripts are included only when this invocation says `transcripts=yes`, and the scope widens beyond this session only through this invocation's `project=`, `since=` or `all`. No environment variable turns transcripts on or widens the scope. Never add `transcripts=yes`, `project=`, `since=` or `all` that the invocation did not give.
 

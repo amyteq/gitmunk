@@ -32,6 +32,37 @@ To install the plugin in Claude Code or Codex, see the [install guide](../../doc
 
 The skills also need `gh` (authenticated), and `dev-review-pr` needs the `claude` and/or `codex` CLI for the sessions it launches. `dev-merge` reads `dev-review-pr`'s review reports (or a formal approval) as its merge evidence; `dev-hooks`' `guard_pr_merge` still blocks merging a PR the signed-in account did not author.
 
+## Shared JSON settings
+
+Set `DEV_SKILLS_CONFIG` to the path of a UTF-8 JSON file. Use an absolute path for sessions or timers with different working directories. Each top-level property names a skill. All sections and settings are optional.
+
+```json
+{
+  "dev-batch": { "cap": 2, "reviewer": "codex", "reviewer_profile": "review-example" },
+  "dev-clean": { "min_age_hours": 24 },
+  "dev-explain": { "lang": "en" }
+}
+```
+
+For each setting, the invocation wins, followed by the existing environment variable, the file value and the skill's usual default. An unset variable or a missing file skips the file layer. Helpers never search the working directory. Other read errors, malformed JSON, unknown sections or keys, and incorrect JSON types stop the operation, even when the bad key belongs to another skill.
+
+| Section | JSON keys and types |
+| --- | --- |
+| `dev-batch` | Positive integers `cap`, `rounds`, and `usage_cap` (1–100). An account array for `accounts`. A number greater than 1 or the string `"off"` for `cost_alert`. Strings for `merge`, `reviewer`, `writer`, `model`, `effort`, `reviewer_model`, `reviewer_effort`, `writer_model`, `writer_effort`, `reviewer_profile`, `writer_profile`, `autocompact`, `abbr`, `mcp` and `slots`. Each role profile requires that role to resolve to `codex`. |
+| `dev-clean` | Nonnegative numbers for `min_age_hours`, `container_age_days` and `server_age_hours`. Boolean `docker`. Strings for `tmp_names`, `docker_protect` and `server_ports`, using the flag's list syntax. |
+| `dev-explain` | Strings `type` and `lang`. Boolean `branch_helper` also controls the branch lookup used by `dev-interview`. |
+| `dev-interview` | Language-tag strings `ask-lang` and `note-lang`. |
+| `dev-merge` | Strings `rebuildable` and `scratch` hold comma-separated cleanup patterns. Review cleanup uses the same lists and protected paths. |
+| `dev-export` | Strings `out` and `labels`. Labels use the existing comma-separated mapping and also apply to local evaluation records. |
+| `dev-eval` | An account array for `accounts`. Email lookup checks `DEV_EVAL_ACCOUNTS`, `DEV_BATCH_ACCOUNTS`, `dev-eval.accounts`, then `dev-batch.accounts` before the current config directory. |
+| `dev-review-pr` | Boolean `run_dir_helper`. |
+| `dev-analyse-rp` | String `root`, the parent directory for result packets. |
+| `dev-compact` | String `wrap` (`soft` or `keep`) and positive integer `threshold`. The invocation selects the target and the level of content removal. |
+| `dev-reply` | String `since` for the lookback, such as `"12h"` or `"5d"`. The invocation selects reply and copy destinations. |
+| `dev-track`, `dev-refine-story`, `dev-refine-issue` | No file keys. Tracking categories, destination threads, story and ticket identifiers, operations and write authority come from the invocation or the skill's existing context. |
+
+An account array contains directory strings or objects with a string `dir` and optional string `alias`. Store only preferences in this file. Keep credentials in their existing credential stores. The owner's invocation still supplies all authorization, including the batch merge clause. A batch records its resolved settings and sources at initialization. Use its authorized `config` command to change them.
+
 ## Check quoted evidence
 
 To find several literal quotations in saved evidence, write a nonempty JSON array to `checks.json` in the run's private scratch directory.

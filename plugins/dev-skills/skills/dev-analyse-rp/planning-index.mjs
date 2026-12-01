@@ -9,6 +9,7 @@
 // `node planning-index.mjs verify-homes <proposal.json> <index.json> [--json]`
 // `node planning-index.mjs next <index.json> feat|story [count]`   (count 0 to 999; 0 prints nothing)
 // Exit 0 = built / no findings, 1 = build stopped / findings, 2 = CLI usage or unreadable input.
+import { readSettings, SettingsError } from '../../scripts/settings.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -272,12 +273,13 @@ function main(argv) {
       return 2;
     }
     try {
+      readSettings();
       const index = buildIndex(process.cwd());
       fs.writeFileSync(rest[1], serializeIndex(index));
       console.log(`${index.commit} ${index.digest} feat ${index.counts.feat} · story ${index.counts.story}`);
       return 0;
     } catch (e) {
-      if (!(e instanceof BuildStop)) throw e;
+      if (!(e instanceof BuildStop || e instanceof SettingsError)) throw e;
       console.error(`build stopped — ${e.message}`);
       return 1;
     }

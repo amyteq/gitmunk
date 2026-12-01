@@ -1,6 +1,7 @@
 // Decision helpers for /dev-merge. Every exported function is pure: it reads JSON the agent or
 // apply-cleanup.mjs collected and returns one decision. Only the `edit` subcommand talks to GitHub,
 // through the injected runner in runGuardedEdit. Exit 0 proceeds, 1 stops, 2 the check did not run.
+import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
@@ -705,6 +706,7 @@ if (invoked()) {
     process.exitCode = 2;
   } else {
     try {
+      readSettings();
       const result = COMMANDS[command](JSON.parse(readFileSync(file, 'utf8')));
       if (out && result.markdown !== undefined) writeFileSync(out, result.markdown);
       else if (out) writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);

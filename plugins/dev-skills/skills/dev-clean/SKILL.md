@@ -53,17 +53,17 @@ It never deletes a branch, runs `git worktree prune` or `--force`, or touches an
 
 ## Settings
 
-Flags win over `DEV_CLEAN_*` environment variables, which win over the defaults; an invalid value stops the run with exit `2` before anything is listed. The timer reads the same variables from `~/.config/dev-clean.env`, one `KEY=value` per line; write that file only when the user asks.
+Flags win over `DEV_CLEAN_*` environment variables, followed by the `dev-clean` section of `DEV_SKILLS_CONFIG` and the defaults; an invalid value stops the run with exit `2` before anything is listed. The timer reads the same variables from `~/.config/dev-clean.env`, one `KEY=value` per line; write that file only when the user asks. To select the JSON for the installed copy, add `DEV_SKILLS_CONFIG=<absolute path to the JSON file>` there, replacing the placeholder with the file's actual path. The service passes the path through its existing `EnvironmentFile`. Python reads and validates the file directly. See [shared JSON settings](../../README.md#shared-json-settings).
 
-| Flag | Variable | Default | Meaning |
-|---|---|---|---|
-| `--min-age-hours` | `DEV_CLEAN_MIN_AGE_HOURS` | `72` | Idle threshold for `/tmp` entries, worktrees and scratch run directories |
-| `--tmp-names` | `DEV_CLEAN_TMP_NAMES` | none | More `/tmp` names: whitespace-separated regular expressions, each matching a whole name. Keep them narrow: a matching entry goes whatever it holds |
-| `--docker` | `DEV_CLEAN_DOCKER` | `off` | `on`, `true`, `yes` or `1` turns the Docker part on |
-| `--docker-protect` | `DEV_CLEAN_DOCKER_PROTECT` | none | Comma-separated container names, Compose projects or Supabase projects never removed |
-| `--container-age-days` | `DEV_CLEAN_CONTAINER_AGE_DAYS` | `14` | Time since a container exited before it goes |
-| `--server-ports` | `DEV_CLEAN_SERVER_PORTS` | none | Comma-separated ports whose orphaned listeners get `SIGTERM` |
-| `--server-age-hours` | `DEV_CLEAN_SERVER_AGE_HOURS` | `3` | Age before an orphaned server is stopped |
+| JSON key and type | Flag | Variable | Default | Meaning |
+|---|---|---|---|---|
+| `min_age_hours` (number) | `--min-age-hours` | `DEV_CLEAN_MIN_AGE_HOURS` | `72` | Idle threshold for `/tmp` entries, worktrees and scratch run directories |
+| `tmp_names` (string) | `--tmp-names` | `DEV_CLEAN_TMP_NAMES` | none | More `/tmp` names: whitespace-separated regular expressions, each matching a whole name. Keep them narrow: a matching entry goes whatever it holds |
+| `docker` (boolean) | `--docker` | `DEV_CLEAN_DOCKER` | `off` | `on`, `true`, `yes` or `1` turns the Docker part on |
+| `docker_protect` (string) | `--docker-protect` | `DEV_CLEAN_DOCKER_PROTECT` | none | Comma-separated container names, Compose projects or Supabase projects never removed |
+| `container_age_days` (number) | `--container-age-days` | `DEV_CLEAN_CONTAINER_AGE_DAYS` | `14` | Time since a container exited before it goes |
+| `server_ports` (string) | `--server-ports` | `DEV_CLEAN_SERVER_PORTS` | none | Comma-separated ports whose orphaned listeners get `SIGTERM` |
+| `server_age_hours` (number) | `--server-age-hours` | `DEV_CLEAN_SERVER_AGE_HOURS` | `3` | Age before an orphaned server is stopped |
 
 ## Known host limits
 
