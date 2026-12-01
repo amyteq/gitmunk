@@ -1474,9 +1474,10 @@ test('v=2 end to end: both refine sessions, then both implement sessions with th
   assert.deepEqual(at2(one)['el#7'], ['queued', '']);
 });
 
-test('v=2 authorization: a line naming both repositories launches a row of each, Markdown emphasis included (#56 AC1.l, F006)', () => {
-  const emphasis = (mark) => AUTH.replace('for every task in this ledger,', `for every task in this ledger in ${REPO} and ${mark}${LIB}${mark},`);
-  for (const authorization of [AUTH2, emphasis('_'), emphasis('__'), emphasis('**'), emphasis('`')]) {
+test('v=2 authorization: a line naming both repositories launches a row of each, Markdown emphasis or a list without spaces included (#56 AC1.l, F006, F007)', () => {
+  const naming = (names) => AUTH.replace('for every task in this ledger,', `for every task in this ledger in ${names},`);
+  const emphasis = (mark) => naming(`${REPO} and ${mark}${LIB}${mark}`);
+  for (const authorization of [AUTH2, emphasis('_'), emphasis('__'), emphasis('**'), emphasis('`'), naming(`${REPO},${LIB}`), naming(`${REPO};${LIB}`)]) {
     assert.deepEqual(v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization }).tick(T(10)).launched, ['er-i7r', 'el-i7r'], authorization);
   }
 });
