@@ -25,3 +25,6 @@ ${script}
 
 // PATH value with dir first, for a spawned process's env.
 export const withPath = (dir, path = process.env.PATH) => `${dir}${delimiter}${path ?? ''}`;
+
+// A body whose owner deleted the ledger's task table: every table line before the Log, header and rows alike.
+export const noTable = (body) => body.replace(/^\|[^\n]*\n(?=[\s\S]*<details><summary>Log)/gm, '');

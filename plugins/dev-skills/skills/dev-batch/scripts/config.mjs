@@ -74,7 +74,8 @@ export const SETTINGS = [
 ];
 
 const SUBS = ['status', 'init', 'add', 'rm', 'pause', 'resume', 'config', 'clear', 'handover', 'takeover', 'setup'];
-const SUB_KEYS = ['src', 'label', 'milestone', 'pos', 'deps', 'task', 'stop', 'acct', 'session', 'force', 'apply', 'confirm'];
+// #56: `checkout=owner/repo=<dir>` and `repo_abbr=owner/repo=<abbr>` name a repository's checkout and abbreviation (D4, D5).
+const SUB_KEYS = ['src', 'label', 'milestone', 'pos', 'deps', 'task', 'stop', 'acct', 'session', 'force', 'apply', 'confirm', 'checkout', 'repo_abbr'];
 const KEYS = new Set([...SETTINGS.map((s) => s.key), ...SUB_KEYS]);
 
 /** `<sub> key=value… extra="…"` → { sub, args, extra }. Unknown sub-commands and keys throw. */

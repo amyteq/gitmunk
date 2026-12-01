@@ -6,8 +6,8 @@ import { join } from 'node:path';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let seq = 0; // monotonic per process, so names never collide
 
-export function appendEvent(dir, { type, task, stage, session, account, detail }, now = Date.now()) {
-  const event = { at: new Date(now).toISOString(), type, task, stage, session, account, detail };
+export function appendEvent(dir, { type, task, repo, stage, session, account, detail }, now = Date.now()) {
+  const event = { at: new Date(now).toISOString(), type, task, ...(repo && { repo }), stage, session, account, detail }; // #56: repo in a v=2 batch
   mkdirSync(dir, { recursive: true });
   appendFileSync(join(dir, 'events.jsonl'), `${JSON.stringify(event)}\n`);
   return event;

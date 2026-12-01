@@ -17,9 +17,9 @@ const defaultRun = (cmd, args, { env, cwd } = {}) => {
   return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.error ? String(r.error.message) : (r.stderr ?? '') };
 };
 
-// The child inherits the parent environment; only CLAUDE_CONFIG_DIR is set.
-const call = ({ configDir, run = defaultRun }, args) =>
-  run('claude', args, { env: { ...process.env, CLAUDE_CONFIG_DIR: configDir } });
+// The child inherits the parent environment; only CLAUDE_CONFIG_DIR is set. `cwd` (#56): the checkout a launch runs in.
+const call = ({ configDir, run = defaultRun, cwd }, args) =>
+  run('claude', args, { env: { ...process.env, CLAUDE_CONFIG_DIR: configDir }, ...(cwd && { cwd }) });
 
 export function launchArgs({ name, model, effort, autocompact, mcp, scope, prompt }) {
   if (typeof prompt !== 'string' || !prompt.startsWith('/')) throw new Error('launch prompt must start with "/"');

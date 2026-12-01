@@ -1,6 +1,7 @@
 // Dependency layers and dispatch order (§7), and the per-stage state machine (§9–§12). Pure functions, no I/O.
 
 // B1 = no deps inside the batch; a dependency outside the batch counts as met. A cycle is named by its members.
+// `issue` and `deps` hold row keys: issue numbers, or `owner/repo#N` in a `v=2` ledger (#56).
 export function layers(tasks) {
   const known = new Set(tasks.map((t) => t.issue));
   const deps = new Map(tasks.map((t) => [t.issue, t.deps.filter((d) => known.has(d))]));
@@ -12,7 +13,7 @@ export function layers(tasks) {
       const seen = [];
       let at = [...deps.keys()].find((i) => !batches.has(i));
       while (!seen.includes(at)) { seen.push(at); at = deps.get(at).find((d) => !batches.has(d)); }
-      return { cycle: seen.slice(seen.indexOf(at)).sort((a, b) => a - b) };
+      return { cycle: seen.slice(seen.indexOf(at)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)) }; // numbers, or `owner/repo#N` keys (#56)
     }
     // A task lands one layer above its deepest dep. Placing this round's `ready` together is safe: none depends on another.
     for (const [i, ds] of ready) batches.set(i, Math.max(0, ...ds.map((d) => batches.get(d))) + 1);
@@ -79,9 +80,10 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
   const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);
   const q = facts.ownerQuestion;
-  const decision = q ? `[decision on #${row.issue}](${q.url})` : `decision needed on #${row.issue}`;
+  const ref = row.repo ? `${row.repo}#${row.issue}` : `#${row.issue}`; // #56: a `v=2` row names its repository
+  const decision = q ? `[decision on ${ref}](${q.url})` : `decision needed on ${ref}`;
   const to = (status, next = '', ...actions) => ({ status, next, actions });
-  const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: JUDGMENT.has(kind), detail: `#${row.issue}: ${next}` });
+  const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: JUDGMENT.has(kind), detail: `${ref}: ${next}` });
   const launch = (stage, attempt) => to(STATUS_OF[stage], '', { type: 'launch', stage, attempt });
 
   // Move to what GitHub asks for, adopting a live session of that stage instead of starting a second one.

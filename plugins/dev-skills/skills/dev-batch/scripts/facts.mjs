@@ -26,12 +26,26 @@ const ISSUE_FIELDS = `body state stateReason authorAssociation editor { login } 
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { ...pr } }
   timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 20) { nodes { ... on CrossReferencedEvent { willCloseTarget source { ... on PullRequest { ...pr } } } } }`;
 
+const issueFields = (issues) => {
+  for (const n of issues) if (!Number.isSafeInteger(n) || n < 1) throw new TypeError(`bad issue number ${n}`);
+  return issues.map((n) => `issue_${n}: issue(number: ${n}) { ${ISSUE_FIELDS} }`).join('\n    ');
+};
+
 export function factsQuery(repo, issues) {
   const [owner, name] = repo.split('/');
-  for (const n of issues) if (!Number.isSafeInteger(n) || n < 1) throw new TypeError(`bad issue number ${n}`);
-  const fields = issues.map((n) => `issue_${n}: issue(number: ${n}) { ${ISSUE_FIELDS} }`).join('\n    ');
-  const query = `query($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n    ${fields}\n  }\n}\n${PR_FIELDS}`;
+  const query = `query($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n    ${issueFields(issues)}\n  }\n}\n${PR_FIELDS}`;
   return { query, variables: { owner, name } };
+}
+
+/** #56: one query for several repositories, `groups` = [{ repo, issues }]: alias `repo_<i>` with variables `owner_<i>`, `name_<i>`. */
+export function factsQueryByRepo(groups) {
+  const variables = {};
+  const parts = groups.map(({ repo, issues }, i) => {
+    [variables[`owner_${i}`], variables[`name_${i}`]] = repo.split('/');
+    return `repo_${i}: repository(owner: $owner_${i}, name: $name_${i}) {\n    ${issueFields(issues)}\n  }`;
+  });
+  const params = groups.map((_, i) => `$owner_${i}: String!, $name_${i}: String!`).join(', ');
+  return { query: `query(${params}) {\n  ${parts.join('\n  ')}\n}\n${PR_FIELDS}`, variables };
 }
 
 const run = (gh, args) => {
@@ -138,18 +152,31 @@ export function discussionCommentNode({ repo, number, id, gh }) {
 }
 
 /** raw = { repo, repository: { issue_<N>: node }, extra: { <N>: REST comments } }; throws GithubUnavailable. */
-export function fetchFacts({ repo, issues, gh }) {
-  const { query, variables } = factsQuery(repo, issues);
+const queryFacts = (gh, { query, variables }) => {
   const res = run(gh, ['api', 'graphql', '-f', `query=${query}`, ...Object.entries(variables).flatMap(([k, v]) => ['-f', `${k}=${v}`])]);
-  if (res.errors?.length || !res.data?.repository) throw new GithubUnavailable(`GraphQL error: ${JSON.stringify(res.errors ?? 'no data').slice(0, 300)}`);
+  if (res.errors?.length || !res.data) throw new GithubUnavailable(`GraphQL error: ${JSON.stringify(res.errors ?? 'no data').slice(0, 300)}`);
+  return res.data;
+};
+function rawFacts(gh, repo, repository, issues) {
+  if (!repository) throw new GithubUnavailable(`GraphQL error: no data for ${repo}`);
   const extra = {};
   for (const n of issues) {
-    const node = res.data.repository[`issue_${n}`];
+    const node = repository[`issue_${n}`];
     if (!node) throw new GithubUnavailable(`issue #${n} not found`);
     // shortcut: a full REST re-read replaces the GraphQL page when it overflowed; fine until comment counts need streaming.
     if (node.comments.totalCount > 100) extra[n] = run(gh, ['api', '--paginate', '--slurp', `repos/${repo}/issues/${n}/comments`]).flat();
   }
-  return { repo, repository: res.data.repository, extra };
+  return { repo, repository, extra };
+}
+
+export function fetchFacts({ repo, issues, gh }) {
+  return rawFacts(gh, repo, queryFacts(gh, factsQuery(repo, issues)).repository, issues);
+}
+
+/** #56: { [repo]: raw } from one request, `groups` = [{ repo, issues }]. D6: any error throws for every repository. */
+export function fetchFactsByRepo({ groups, gh }) {
+  const data = queryFacts(gh, factsQueryByRepo(groups));
+  return Object.fromEntries(groups.map(({ repo, issues }, i) => [repo, rawFacts(gh, repo, data[`repo_${i}`], issues)]));
 }
 
 const time = (x) => String(x ?? '');

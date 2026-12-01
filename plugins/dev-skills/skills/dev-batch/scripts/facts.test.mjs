@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { createComment, discussionCommentNode, factsQuery, fetchFacts, issueFacts, priorityOf, readSource, sourceKind, sourceUrl, writeSource, GithubUnavailable } from './facts.mjs';
+import { createComment, discussionCommentNode, factsQuery, factsQueryByRepo, fetchFacts, fetchFactsByRepo, issueFacts, priorityOf, readSource, sourceKind, sourceUrl, writeSource, GithubUnavailable } from './facts.mjs';
 
 const REPO = 'example-org/example-repo';
 const LOGIN = 'bot-user';
@@ -257,6 +257,78 @@ test('fetchFacts passes variables with -f, paginates an overflowing comment list
   assert.equal(raw.extra[41][0].id, 7);
   assert.throws(() => fetchFacts({ repo: REPO, issues: [41], gh: () => ({ code: 1, stdout: '', stderr: 'rate limit' }) }), GithubUnavailable);
   assert.throws(() => fetchFacts({ repo: REPO, issues: [41], gh: () => ({ code: 0, stdout: '{"errors":[{"message":"boom"}]}', stderr: '' }) }), GithubUnavailable);
+});
+
+// ---- #56: facts of several repositories in one request ----
+
+const ER = REPO;
+const EL = 'example-org/example-lib';
+// The fixture's refined issue #41 as issue `n` of `repo`, edited by the test.
+const nodeOf = (repo, n, edit = () => {}) => {
+  const text = readFileSync(new URL('./fixtures/facts-base.json', import.meta.url), 'utf8')
+    .replaceAll(ER, repo).replaceAll('issues/41', `issues/${n}`).replaceAll('issue=41', `issue=${n}`);
+  const node = JSON.parse(text).data.repository.issue_41;
+  edit(node);
+  return node;
+};
+
+test('factsQueryByRepo: one query with one repository alias per repository and its own issues (#56 AC1.d)', () => {
+  const { query, variables } = factsQueryByRepo([{ repo: ER, issues: [7] }, { repo: EL, issues: [7, 9] }]);
+  assert.equal(query.match(/: repository\(/g).length, 2);
+  assert.match(query, /repo_0: repository\(owner: \$owner_0, name: \$name_0\) \{\s+issue_7: issue\(number: 7\)/);
+  assert.match(query, /repo_1: repository\(owner: \$owner_1, name: \$name_1\) \{\s+issue_7: issue\(number: 7\)[\s\S]*issue_9: issue\(number: 9\)/);
+  assert.match(query, /^query\(\$owner_0: String!, \$name_0: String!, \$owner_1: String!, \$name_1: String!\)/);
+  assert.deepEqual(variables, { owner_0: 'example-org', name_0: 'example-repo', owner_1: 'example-org', name_1: 'example-lib' });
+});
+
+test('fetchFactsByRepo: er#7 and el#7 each get their own repository\'s facts; an error fails every repository (#56 AC1.d, D6)', () => {
+  const er7 = nodeOf(ER, 7, (n) => {
+    n.labels = { nodes: [{ name: 'slot:e2e' }] };
+    pr(n).comments.nodes = [report(1, 'final-review', 'approval-eligible')];
+  });
+  const el7 = nodeOf(EL, 7, (n) => {
+    n.comments.nodes[0].body = n.comments.nodes[0].body.replace('revision=1', 'revision=2');
+    n.comments.nodes[1].body = n.comments.nodes[1].body.replace('revision=1 state=ready', 'revision=2 state=not-ready');
+    n.body = n.body.replaceAll('/goal Execute', '/goal Run');
+    Object.assign(pr(n), { number: 12, state: 'MERGED', merged: true, mergedAt: '2026-01-03T00:00:00Z' });
+    Object.assign(n, { state: 'CLOSED', stateReason: 'COMPLETED' });
+  });
+  const calls = [];
+  const gh = (args) => { calls.push(args); return { code: 0, stdout: JSON.stringify({ data: { repo_0: { issue_7: er7 }, repo_1: { issue_7: el7 } } }), stderr: '' }; };
+  const raw = fetchFactsByRepo({ groups: [{ repo: ER, issues: [7] }, { repo: EL, issues: [7] }], gh });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].slice(-8), ['-f', 'owner_0=example-org', '-f', 'name_0=example-repo', '-f', 'owner_1=example-org', '-f', 'name_1=example-lib']);
+  const of = (repo) => issueFacts(raw[repo], 7, { repo, login: LOGIN, sessions: [] });
+  const [r, l] = [of(ER), of(EL)];
+  assert.deepEqual([r.closedAs, r.pr.number, r.pr.state, r.labels, r.task.commentId, r.verdict.state, r.pr.evidence.ok], [null, 50, 'OPEN', ['slot:e2e'], 1, 'ready', true]);
+  assert.match(r.goal, /^\/goal Execute from https:\/\/github\.com\/example-org\/example-repo\/issues\/7#issuecomment-1\./);
+  assert.deepEqual([l.closedAs, l.pr.number, l.pr.state, l.labels, l.verdict?.state ?? null, l.pr.evidence.ok], ['completed', 12, 'MERGED', [], 'not-ready', false]);
+  assert.match(l.goal, /^\/goal Run from https:\/\/github\.com\/example-org\/example-lib\/issues\/7#issuecomment-1\./);
+  for (const reply of [{ code: 1, stdout: '', stderr: 'HTTP 502' }, { code: 0, stdout: JSON.stringify({ data: { repo_0: { issue_7: er7 }, repo_1: null }, errors: [{ type: 'NOT_FOUND' }] }), stderr: '' },
+    { code: 0, stdout: JSON.stringify({ data: { repo_0: { issue_7: er7 } } }), stderr: '' }]) {
+    assert.throws(() => fetchFactsByRepo({ groups: [{ repo: ER, issues: [7] }, { repo: EL, issues: [7] }], gh: () => reply }), GithubUnavailable);
+  }
+});
+
+test('trust per repository: a marker or /goal on el#7 by a login with association NONE there does not count, though it is trusted in the source\'s (#56 AC1.e)', () => {
+  const helper = { login: 'helper-user' };
+  const by = (association) => (n) => {
+    for (const c of n.comments.nodes.slice(1)) Object.assign(c, { author: helper, authorAssociation: association }); // the task comment stays the login's
+    Object.assign(n, { authorAssociation: association, editor: helper });
+    n.comments.nodes.push({ databaseId: 3, body: '<!-- dev-batch:owner issue=7 -->\nWhich one?', authorAssociation: association, createdAt: '2026-01-02T00:00:00Z', url: 'u', author: helper });
+    pr(n).comments.nodes = [{ ...report(1, 'final-review', 'approval-eligible'), authorAssociation: association, author: helper }];
+  };
+  const raw = { [ER]: { repo: ER, repository: { issue_7: nodeOf(ER, 7, by('MEMBER')) }, extra: {} }, [EL]: { repo: EL, repository: { issue_7: nodeOf(EL, 7, by('NONE')) }, extra: {} } };
+  const of = (repo) => issueFacts(raw[repo], 7, { repo, login: LOGIN, sessions: [] });
+  const [r, l] = [of(ER), of(EL)];
+  assert.equal(r.verdict?.state, 'ready');
+  assert.ok(r.goal);
+  assert.ok(r.ownerQuestion);
+  assert.equal(l.verdict ?? null, null);
+  assert.equal(l.goal, null);
+  assert.equal(l.ownerQuestion ?? null, null);
+  assert.equal(r.pr.evidence.ok, true);
+  assert.equal(l.pr.evidence.ok, false);
 });
 
 // ---- The ledger's source (R8): issue body, discussion body or issue comment ----

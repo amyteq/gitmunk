@@ -6,7 +6,7 @@ import { resolveSettings } from './config.mjs';
 import { takeLease } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { reconcile, run, tick } from './loop.mjs';
-import { tempDir } from './test-helpers.mjs';
+import { noTable, tempDir } from './test-helpers.mjs';
 
 const REPO = 'example-org/example-repo';
 const LOGIN = 'bot-user';
@@ -21,19 +21,21 @@ const lines = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim().sp
 const row = (n, issue, over = {}) => ({ n, issue, title: `Task ${issue}`, deps: [], batch: 1, status: 'queued', pr: null, head: null, session: null, next: '', ...over });
 
 // The issue as GitHub's facts query returns it: plain, or refined (task comment + verdict), with an optional PR.
-function issueNode(n, { refined = false, verdict = 'ready', pr = null, mention = null, comments = [], closed = null, labels = null } = {}) {
-  const node = JSON.parse(FIXTURE.replaceAll('issues/41', `issues/${n}`).replaceAll('issue=41', `issue=${n}`)).data.repository.issue_41;
+// `repo` (#56): the repository the issue is in, so its links, PR base and review report name it.
+function issueNode(n, { refined = false, verdict = 'ready', pr = null, mention = null, comments = [], closed = null, labels = null, goal = 'Execute' } = {}, repo = REPO) {
+  const node = JSON.parse(FIXTURE.replaceAll('example-org/example-repo', repo).replaceAll('issues/41', `issues/${n}`).replaceAll('issue=41', `issue=${n}`)
+    .replaceAll('/goal Execute', `/goal ${goal}`)).data.repository.issue_41;
   if (!refined) Object.assign(node, { body: 'Plain issue.', comments: { totalCount: 0, nodes: [] } });
   node.comments.nodes[1] &&= { ...node.comments.nodes[1], body: node.comments.nodes[1].body.replace('state=ready', `state=${verdict}`) };
   node.comments.nodes.push(...comments);
   node.comments.totalCount = node.comments.nodes.length;
   const prNode = (p) => ({
     number: p.number, state: p.merged ? 'MERGED' : 'OPEN', merged: !!p.merged, headRefOid: HEAD, author: { login: LOGIN },
-    createdAt: p.createdAt ?? '2026-11-19T10:05:00Z', mergedAt: p.merged ? (p.mergedAt ?? '2026-11-19T10:19:00Z') : null, baseRepository: { nameWithOwner: REPO },
+    createdAt: p.createdAt ?? '2026-11-19T10:05:00Z', mergedAt: p.merged ? (p.mergedAt ?? '2026-11-19T10:19:00Z') : null, baseRepository: { nameWithOwner: repo },
     commits: { nodes: [{ commit: { committedDate: '2026-11-19T10:00:00Z' } }] }, statusCheckRollup: { state: 'SUCCESS' }, reviews: { nodes: [] },
     comments: { nodes: p.approved ? [{
-      body: `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](https://github.com/${REPO}/commit/${HEAD})\nBase: [y](https://github.com/${REPO}/commit/${BASE})\nVerdict: approval-eligible`,
-      authorAssociation: 'OWNER', createdAt: '2026-11-19T10:00:00Z', url: `https://github.com/${REPO}/pull/${p.number}#issuecomment-1`, author: { login: LOGIN },
+      body: `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](https://github.com/${repo}/commit/${HEAD})\nBase: [y](https://github.com/${repo}/commit/${BASE})\nVerdict: approval-eligible`,
+      authorAssociation: 'OWNER', createdAt: '2026-11-19T10:00:00Z', url: `https://github.com/${repo}/pull/${p.number}#issuecomment-1`, author: { login: LOGIN },
     }] : [] },
   });
   node.closedByPullRequestsReferences.nodes = pr ? [prNode(pr)] : [];
@@ -44,30 +46,46 @@ function issueNode(n, { refined = false, verdict = 'ready', pr = null, mention =
 }
 
 // A batch on issue #40 with its state directory, a stub `gh` (source body + facts) and a stub `claude` (agents per account).
-function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40' }) {
+// `v2` (#56): { repos (the legend), checkouts: { [repo]: dir } } makes the region `v=2`; another repository's checkout
+// defaults to `<root>/lib`, created, and `checkouts: { [repo]: null }` records none.
+function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40', v2 = null, authorization = AUTH }) {
   const dir = join(root, 'state', 'example-org', 'example-repo', key);
   mkdirSync(dir, { recursive: true });
+  const checkouts = v2 && Object.fromEntries(v2.repos.filter((r) => !r.source).map((r) => [r.repo, v2.checkouts && Object.hasOwn(v2.checkouts, r.repo) ? v2.checkouts[r.repo] : join(root, 'lib')]));
+  for (const d of Object.values(checkouts ?? {})) if (d && d.startsWith(root)) mkdirSync(d, { recursive: true });
   const accts = accounts.map((alias) => {
     const d = join(root, alias);
     mkdirSync(d);
     writeFileSync(join(d, 'dev-batch-usage.json'), JSON.stringify({ at: 0, five_hour: { used_percentage: 10 }, seven_day: { used_percentage: 10 } }));
     return { alias, dir: d };
   });
-  const settings = { ...resolveSettings({ cap: String(cap) }, { HOME: root }).values, accounts: accts, abbr: 'er', repo: REPO, src: { kind: 'issue', number: 40 }, login: LOGIN, authorization: AUTH, cwd: '/w' };
+  const settings = { ...resolveSettings({ cap: String(cap) }, { HOME: root }).values, accounts: accts, abbr: 'er', repo: REPO, src: { kind: 'issue', number: 40 }, login: LOGIN, authorization, cwd: '/w',
+    ...(v2 && { repos: Object.fromEntries(v2.repos.filter((r) => !r.source).map((r) => [r.repo, { ...(checkouts[r.repo] && { cwd: checkouts[r.repo] }), abbr: r.abbr }])) }) };
   writeFileSync(join(dir, 'settings.json'), JSON.stringify(settings));
-  const region = renderLedger({ header: { coordinator: 'er-i40c', alias: 'A1', loop: 'running', cap, merge: 'auto', changed: '2026-11-19 09:00 UTC', waiting: 0 }, authorization: AUTH, rows, log: [] });
+  const region = renderLedger({ ...(v2 && { version: 2, repos: v2.repos }), header: { coordinator: 'er-i40c', alias: 'A1', loop: 'running', cap, merge: 'auto', changed: '2026-11-19 09:00 UTC', waiting: 0 }, authorization, rows, log: [] });
   writeFileSync(join(dir, 'ledger.last.md'), region);
   let ids = 0;
   const w = {
     root, dir, accts, lock: join(dirname(dir), 'merge.lock'), body: `Intro text.\n\n${region}\n\nOutro text.\n`, issues: {},
     agents: Object.fromEntries(accts.map((a) => [a.dir, []])), records: [], logs: {},
     ghDown: false, writeFails: false, launchFails: false, stopFails: false, hideLaunches: false, unreadable: new Set(), reads: 0, onRead: null, edits: [], claudeCalls: [],
+    checkouts, queries: [], graphqlErrors: null,
   };
+  // #56: `issues` keys another repository's issue as `owner/repo#N`; the source's as its number.
+  const nodes = (repo, text) => Object.fromEntries([...text.matchAll(/issue_(\d+): issue/g)]
+    .map((m) => [`issue_${m[1]}`, issueNode(Number(m[1]), repo === REPO ? w.issues[m[1]] : w.issues[`${repo}#${m[1]}`], repo)]));
   w.gh = (args) => {
     if (w.ghDown) return { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
     if (args[1] === 'graphql') {
-      const issues = [...args.find((a) => a.startsWith('query=')).matchAll(/issue_(\d+): issue/g)].map((m) => Number(m[1]));
-      return ok({ data: { repository: Object.fromEntries(issues.map((n) => [`issue_${n}`, issueNode(n, w.issues[n])])) } });
+      const query = args.find((a) => a.startsWith('query='));
+      w.queries.push(query);
+      if (w.graphqlErrors) return ok({ data: null, errors: w.graphqlErrors });
+      if (!query.includes('repo_0: repository(')) return ok({ data: { repository: nodes(REPO, query) } });
+      const vars = Object.fromEntries(args.filter((a, i) => args[i - 1] === '-f' && !a.startsWith('query=')).map((a) => [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)]));
+      const parts = query.split(/repo_(\d+): repository/);
+      const data = {};
+      for (let i = 1; i < parts.length; i += 2) data[`repo_${parts[i]}`] = nodes(`${vars[`owner_${parts[i]}`]}/${vars[`name_${parts[i]}`]}`, parts[i + 1]);
+      return ok({ data });
     }
     if (args[2] === 'PATCH') {
       if (w.writeFails) return { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
@@ -78,10 +96,10 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
     if (args[1] === `repos/${REPO}/issues/40`) { w.reads++; w.onRead?.(w.reads); return ok({ body: w.body }); }
     throw new Error(`unexpected gh ${args.join(' ')}`);
   };
-  w.claude = (cmd, args, { env }) => {
+  w.claude = (cmd, args, { env, cwd }) => {
     const cfg = env.CLAUDE_CONFIG_DIR;
     const list = w.agents[cfg];
-    w.claudeCalls.push({ cfg, args });
+    w.claudeCalls.push({ cfg, args, cwd });
     if (args[0] === 'agents') return w.unreadable.has(cfg) ? { code: 1, stdout: '', stderr: 'not logged in' } : ok(list);
     if (args[0] === 'auth') return ok({ loggedIn: true });
     if (args[0] === 'logs') return { code: 0, stdout: w.logs[args[1]] ?? '', stderr: '' };
@@ -90,18 +108,18 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
       w.onLaunch?.(args[args.indexOf('--name') + 1]);
       if (w.launchFails) return { code: 1, stdout: '', stderr: 'launch failed' };
       const id = (0xa0000000 + ++ids).toString(16);
-      if (!w.hideLaunches) list.push({ id, sessionId: `session-${id}`, name: args[args.indexOf('--name') + 1], state: 'working', cwd: '/w', startedAt: '' });
+      if (!w.hideLaunches) list.push({ id, sessionId: `session-${id}`, name: args[args.indexOf('--name') + 1], state: 'working', cwd: cwd ?? '/w', startedAt: '' });
       return { code: 0, stdout: `Started background session ${id}\n`, stderr: '' };
     }
     throw new Error(`unexpected claude ${args.join(' ')}`);
   };
   const acct = (alias) => accts.find((a) => a.alias === alias);
   // An agent listed by `claude agents`; `record` also puts it in the batch's sessions.json.
-  w.agent = (name, { alias = 'A1', state = 'done', record = true, stage, issue, pr = null, cwd = '/w' } = {}) => {
+  w.agent = (name, { alias = 'A1', state = 'done', record = true, stage, issue, repo, pr = null, cwd = repo && repo !== REPO ? checkouts[repo] : '/w' } = {}) => {
     const id = (0xb0000000 + ++ids).toString(16);
     w.agents[acct(alias).dir].push({ id, sessionId: `session-${id}`, name, state, cwd, startedAt: '' });
     if (record) {
-      w.records.push({ name, stage, issue, pr, attempt: 1, account: alias, id, sessionId: `session-${id}`, startedAt: new Date(T(10)).toISOString(), endedAt: null, state });
+      w.records.push({ name, stage, issue, ...(repo && { repo }), pr, attempt: 1, account: alias, id, sessionId: `session-${id}`, startedAt: new Date(T(10)).toISOString(), endedAt: null, state });
       writeFileSync(join(dir, 'sessions.json'), JSON.stringify(w.records));
     }
     return id;
@@ -1331,5 +1349,535 @@ test('a merge session that started although its launch reported an error keeps t
     }
     assert.deepEqual(w.sessions().filter((s) => s.name === merge).map((s) => [s.state, s.slots]), [['working', ['e2e']]]); // adopted with its slot
     assert.equal(JSON.parse(readFileSync(w.lock, 'utf8')).issue, 41);
+  }
+});
+
+// ---- #56: ledger v=2, rows from several repositories ----
+
+const LIB = 'example-org/example-lib';
+const LEGEND = [{ abbr: 'er', repo: REPO, source: true }, { abbr: 'el', repo: LIB }];
+const AUTH2 = AUTH.replace('for every task in this ledger,', `for every task in this ledger in ${REPO} and ${LIB},`);
+const AUTH_ER = AUTH.replace('for every task in this ledger,', `for every task in this ledger in ${REPO},`);
+const row2 = (n, repo, issue, over = {}) => ({ ...row(n, issue, over), repo });
+const lib = (n) => `${LIB}#${n}`; // a `w.issues` key of example-lib's issue
+const v2world = (rows, { checkouts, ...opts } = {}) => world({ rows, v2: { repos: LEGEND, checkouts }, authorization: AUTH2, ...opts });
+const at2 = (w) => Object.fromEntries(w.ledger().rows.map((r) => [`${r.repo === LIB ? 'el' : 'er'}#${r.issue}`, [r.status, r.next]]));
+const nameOf = (c) => c.args[c.args.indexOf('--name') + 1];
+const cwdOf = (w) => Object.fromEntries(w.launches().map((c) => [nameOf(c), c.cwd]));
+const promptOf = (w, name) => w.launches().find((c) => nameOf(c) === name).args.at(-1);
+const lockOf = (w, repo) => (repo === REPO ? w.lock : join(w.root, 'state', ...repo.split('/'), 'merge.lock'));
+const lockIn = (w, repo) => (existsSync(lockOf(w, repo)) ? JSON.parse(readFileSync(lockOf(w, repo), 'utf8')) : null);
+const setAuthorization = (w, from, to) => {
+  const path = join(w.dir, 'settings.json');
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), authorization: to }));
+  w.body = w.body.replace(from, to);
+};
+
+test('v=2 facts: one request with one repository alias per repository that has an active row; each row gets its own facts (#56 AC1.d)', () => {
+  const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7), row2(3, LIB, 9)]);
+  w.issues[lib(7)] = { refined: true }; // er#7 is plain: refine; el#7 is refined and ready: implement
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i7r', 'el-i7a', 'el-i9r']);
+  assert.equal(w.queries.length, 1);
+  assert.equal(w.queries[0].match(/: repository\(/g).length, 2);
+  const only = v2world([row2(1, REPO, 7), row2(2, LIB, 9, { status: 'merged', pr: 12 })]);
+  only.tick(T(10));
+  assert.deepEqual([only.queries.length, only.queries[0].match(/: repository\(/g).length], [1, 1]);
+  assert.doesNotMatch(only.queries[0], /issue_9:/);
+});
+
+test('v=2 facts: an error anywhere in the request makes the tick GitHub-unavailable as in v=1 (#56 AC1.d, D6)', () => {
+  const down = (w) => {
+    w.graphqlErrors = [{ type: 'NOT_FOUND', path: ['repo_1'], message: 'Could not resolve to a Repository' }];
+    const before = w.body;
+    const r = w.tick(T(10));
+    return [r.githubDown, r.launched, w.body === before, w.events().map((e) => e.type)];
+  };
+  const v1 = down(world({ rows: [row(1, 7)] }));
+  assert.deepEqual(v1.slice(0, 3), [true, [], true]);
+  assert.deepEqual(down(v2world([row2(1, REPO, 7), row2(2, LIB, 7)])), v1);
+});
+
+test('v=2 launch: each stage session starts in its row\'s checkout and is named with its repository\'s abbreviation (#56 AC1.f)', () => {
+  const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)]);
+  w.tick(T(10));
+  assert.deepEqual(cwdOf(w), { 'er-i7r': '/w', 'el-i7r': w.checkouts[LIB] });
+  assert.equal(w.ledger().header.coordinator, 'er-i40c');
+  const m = v2world([row2(1, LIB, 7, { status: 'implementing', session: 'el-i7a' })]);
+  m.issues[lib(7)] = { refined: true, pr: { number: 12 } };
+  m.agent('el-i7a', { stage: 'implement', issue: 7, repo: LIB });
+  assert.deepEqual(m.tick(T(10)).launched, ['el-pr12']);
+  m.issues[lib(7)].pr.approved = true;
+  m.set('el-pr12', 'done');
+  assert.deepEqual(m.tick(T(10, 5)).launched, ['el-pr12m']);
+  assert.deepEqual(cwdOf(m), { 'el-pr12': m.checkouts[LIB], 'el-pr12m': m.checkouts[LIB] });
+});
+
+test('v=2 binding: a session matched by name binds only inside its row\'s repository\'s checkout (#56 AC1.g)', () => {
+  for (const inLib of [false, true]) {
+    const w = v2world([row2(1, LIB, 7)]);
+    w.agent('el-i7r', { state: 'working', record: false, cwd: inLib ? w.checkouts[LIB] : '/w' });
+    assert.deepEqual(w.tick(T(10)).launched, inLib ? [] : ['el-i7r2']);
+    assert.equal(w.sessions().some((s) => s.name === 'el-i7r'), inLib);
+  }
+});
+
+test('v=2 takeover: a Session cell that is not its row\'s own name is not adopted, even in the row\'s checkout; the tick binds the row\'s own session (#56 F004, AC1.g)', () => {
+  const w = v2world([row2(1, LIB, 7, { status: 'refining', session: 'er-i7r' })]);
+  rmSync(join(w.dir, 'ledger.last.md')); // another machine: nothing local
+  w.agent('er-i7r', { state: 'done', record: false, cwd: w.checkouts[LIB] }); // another batch's finished session in the lib checkout
+  w.agent('el-i7r', { state: 'working', record: false, cwd: w.checkouts[LIB] });
+  const r = reconcile(w.ctx(T(11)));
+  assert.deepEqual([r.adopted, r.unknown, r.launched, r.stopped], [[], [], [], []]);
+  assert.deepEqual(w.sessions().map((x) => [x.name, x.repo, x.state]), [['el-i7r', LIB, 'working']]);
+  w.issues[lib(7)] = { refined: true };
+  w.set('el-i7r', 'done');
+  const next = w.tick(T(11, 5));
+  assert.deepEqual([next.stopped, next.launched], [['el-i7r'], ['el-i7a']]);
+  assert.equal(w.agents[w.accts[0].dir].find((x) => x.name === 'er-i7r').state, 'done'); // never stopped
+});
+
+test('v=2 missing checkout: a row of a repository without one waits with one checkout-missing judgment; the other repository advances (#56 AC1.h)', () => {
+  for (const checkout of [null, '/nonexistent/example-lib']) {
+    const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { checkouts: { [LIB]: checkout } });
+    assert.deepEqual(w.tick(T(10)).launched, ['er-i7r']);
+    assert.deepEqual(at2(w)['el#7'], ['queued', '']);
+    w.tick(T(10, 5));
+    const raised = w.pending().filter((e) => e.type === 'checkout-missing');
+    assert.deepEqual(raised.map((e) => e.repo), [LIB]);
+    assert.match(raised[0].detail, /^example-org\/example-lib: /);
+    assert.doesNotMatch(raised[0].detail, /nonexistent/);
+  }
+});
+
+test('v=2 dependencies: el#9 waits for er#7, not for el#7; one that is not a row counts as met (#56 AC1.j)', () => {
+  const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7, { status: 'merged', pr: 12 }), row2(3, LIB, 9, { deps: [`${REPO}#7`], batch: 2 }), row2(4, LIB, 11, { deps: [lib(99)] })]);
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i7r', 'el-i11r']);
+  assert.deepEqual(at2(w)['el#9'], ['waiting', '']);
+  const done = v2world([row2(1, REPO, 7, { status: 'merged', pr: 12 }), row2(2, LIB, 9, { deps: [`${REPO}#7`], batch: 2 })]);
+  assert.deepEqual(done.tick(T(10)).launched, ['el-i9r']);
+});
+
+test('v=2 end to end: both refine sessions, then both implement sessions with their own /goal lines; cap 1 counts every repository (#56 AC1.k)', () => {
+  const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)]);
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i7r', 'el-i7r']);
+  assert.deepEqual(cwdOf(w), { 'er-i7r': '/w', 'el-i7r': w.checkouts[LIB] });
+  w.issues[7] = { refined: true };
+  w.issues[lib(7)] = { refined: true, goal: 'Build' };
+  w.set('er-i7r', 'done');
+  w.set('el-i7r', 'done');
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['er-i7a', 'el-i7a']);
+  assert.match(promptOf(w, 'er-i7a'), /^\/goal Execute from https:\/\/github\.com\/example-org\/example-repo\/issues\/7#issuecomment-1\./);
+  assert.match(promptOf(w, 'el-i7a'), /^\/goal Build from https:\/\/github\.com\/example-org\/example-lib\/issues\/7#issuecomment-1\./);
+  assert.deepEqual(cwdOf(w)['el-i7a'], w.checkouts[LIB]);
+  const one = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { cap: 1 });
+  assert.deepEqual(one.tick(T(10)).launched, ['er-i7r']);
+  assert.deepEqual(at2(one)['el#7'], ['queued', '']);
+});
+
+test('v=2 authorization: a line naming both repositories launches a row of each, Markdown emphasis or a list without spaces, of names or links, included (#56 AC1.l, F006, F007)', () => {
+  const naming = (names) => AUTH.replace('for every task in this ledger,', `for every task in this ledger in ${names},`);
+  const emphasis = (mark) => naming(`${REPO} and ${mark}${LIB}${mark}`);
+  for (const authorization of [AUTH2, emphasis('_'), emphasis('__'), emphasis('**'), emphasis('`'), naming(`${REPO},${LIB}`), naming(`${REPO};${LIB}`),
+    naming(`[${REPO}](https://github.com/${REPO}),[${LIB}](https://github.com/${LIB})`), naming(`[${REPO}](https://github.com/${REPO}),[${LIB}](https://github.com/${LIB}/tree/feature(parser)/src)`),
+    naming(`${REPO} and [${LIB}][library]`), naming(`${REPO} and [\`${LIB}\`][library]`), naming(`${REPO} and [**${LIB}**][library]`)]) {
+    assert.deepEqual(v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization }).tick(T(10)).launched, ['er-i7r', 'el-i7r'], authorization);
+  }
+});
+
+test('v=2 authorization: a line naming only the source, none, el by its abbreviation, or el only inside a URL or path keeps el\'s row at 👤 with one authorization-missing judgment (#56 AC1.l)', () => {
+  const also = (text) => AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR, ${text}.`);
+  for (const line of [AUTH_ER, AUTH, also('el included'), also(`see https://github.com/${LIB}/issues/9`), also(`see ${LIB}/issues/9`), also(`see git@github.com:${LIB}.git`),
+    also(`see the [library search](https://github.com/search?q=${LIB})`), also(`see https://github.com/search?type=code&q=a,${LIB}`), also(`see example.test/?q=a,${LIB}`),
+    also(`see example-org/search,${LIB}?q=9`), also(`see [search](<https://example.test/search?q=(a) ${LIB}>)`),
+    also(`see docs/<!--comment-->${LIB}`), also(`see https://github.com/<!-- -->${LIB}`), also(`see \`${LIB}][docs/file]\``), also(`see ${LIB}][docs/file]`),
+    also(`see \\[${LIB}][docs/file]`), also(`see [${LIB}]\\[docs/file]`), also(`see &#91;${LIB}][docs/file]`)]) {
+    const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization: line });
+    assert.deepEqual(w.tick(T(10)).launched, ['er-i7r']);
+    assert.deepEqual(at2(w)['el#7'], ['owner', "waiting for the owner's authorization"]);
+    w.tick(T(10, 5));
+    assert.deepEqual(w.pending().filter((e) => e.type === 'authorization-missing').map((e) => [e.task, e.repo, e.detail]), [[7, LIB, `${LIB}#7: the authorization line does not name ${LIB}`]]);
+  }
+});
+
+test('v=2 authorization: merge=auto under a line naming only the source, or el only in a link\'s query, merges er\'s row, not el\'s (#56 AC1.l, F001)', () => {
+  const see = (text) => AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR; see ${text}.`);
+  for (const authorization of [AUTH_ER, see(`the [library search](https://github.com/search?q=${LIB})`), see(`example.test/?q=a,${LIB}`), see(`example-org/search,${LIB}?q=9`),
+    see(`[search](<https://example.test/search?q=(a) ${LIB}>)`), see(`docs/<!--comment-->${LIB}`), see(`docs/![](x.png)${LIB}`),
+    see(`\`${LIB}][docs/file]\``), see(`\\[${LIB}][docs/file]`)]) {
+    const w = v2world([row2(1, REPO, 7, { status: 'reviewing', pr: 12, session: 'er-pr12' }), row2(2, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' })], { authorization });
+    w.issues[7] = { refined: true, pr: { number: 12, approved: true } };
+    w.issues[lib(7)] = { refined: true, pr: { number: 12, approved: true } };
+    w.agent('er-pr12', { stage: 'review', issue: 7, pr: 12 });
+    w.agent('el-pr12', { stage: 'review', issue: 7, repo: LIB, pr: 12 });
+    assert.deepEqual(w.tick(T(10)).launched, ['er-pr12m']);
+    assert.deepEqual(at2(w)['el#7'], ['owner', "waiting for the owner's authorization"]);
+    assert.equal(lockIn(w, LIB), null);
+  }
+});
+
+test('v=2 authorization: once the owner\'s config names both repositories, the next tick launches the waiting el row (#56 AC1.l)', () => {
+  const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization: AUTH_ER });
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i7r']);
+  setAuthorization(w, AUTH_ER, AUTH2);
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['el-i7r']);
+  assert.ok(w.body.includes(AUTH2));
+});
+
+test('v=2 named slots: er-i7a holds e2e, so el#9 labelled in example-lib waits while el#7 without the label launches (#56 AC1.m)', () => {
+  const w = v2world([row2(1, REPO, 7, { status: 'implementing', session: 'er-i7a' }), row2(2, LIB, 9), row2(3, LIB, 7)]);
+  configure(w, { slots: 'e2e=1' });
+  w.issues[7] = { refined: true, labels: ['slot:e2e'] };
+  w.issues[lib(9)] = { refined: true, labels: ['slot:e2e'] };
+  w.issues[lib(7)] = { refined: true };
+  holder(w, 'er-i7a', { stage: 'implement', issue: 7 }); // its record names no repository: the source's
+  assert.deepEqual(w.tick(T(10)).launched, ['el-i7a']);
+  assert.deepEqual(at2(w)['el#9'], ['queued', '']);
+});
+
+test('v=2 named slots: an adopted el-i7a takes its slots from example-lib#7\'s labels, so er#7 launches holding e2e (#56 AC1.m)', () => {
+  const w = v2world([row2(1, LIB, 7, { status: 'implementing', session: 'el-i7a' }), row2(2, REPO, 7)]);
+  configure(w, { slots: 'e2e=1' });
+  w.issues[7] = { refined: true, labels: ['slot:e2e'] };
+  w.issues[lib(7)] = { refined: true };
+  w.agent('el-i7a', { state: 'working', stage: 'implement', issue: 7, repo: LIB });
+  w.records.at(-1).slots = null; // adopted at takeover, before a tick read its labels
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i7a']);
+  assert.deepEqual(w.sessions().map((s) => [s.name, s.slots ?? []]), [['el-i7a', []], ['er-i7a', ['e2e']]]);
+});
+
+test('v=2 records: el#7\'s session record, launch event, metrics record and judgment name example-lib beside issue 7 (#56 AC1.n)', () => {
+  const w = v2world([row2(1, LIB, 7)]);
+  w.tick(T(10));
+  w.issues[lib(7)] = { refined: true };
+  w.set('el-i7r', 'done');
+  w.tick(T(10, 5));
+  const rec = w.sessions().find((s) => s.name === 'el-i7r');
+  assert.deepEqual([rec.issue, rec.repo], [7, LIB]);
+  assert.deepEqual(w.events().filter((e) => e.type === 'launch').map((e) => [e.task, e.repo, e.session]), [[7, LIB, 'el-i7r'], [7, LIB, 'el-i7a']]);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map((m) => [m.name, m.task, m.repo]), [['el-i7r', 7, LIB]]);
+  w.issues[lib(7)] = { refined: true, closed: 'NOT_PLANNED' };
+  w.tick(T(10, 10));
+  const judged = w.pending().filter((e) => e.task === 7);
+  assert.ok(judged.length > 0);
+  assert.ok(judged.every((e) => e.repo === LIB));
+});
+
+test('v=2 cost alert: one judgment for el#7 against the batch median, never a second; er#7 later gets its own (#56 AC1.n)', () => {
+  const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7), row2(3, REPO, 9), row2(4, LIB, 9)]);
+  configure(w, { cost_alert: '2' });
+  const cost = (repo, task, costUsd) => writeFileSync(join(w.dir, 'metrics.jsonl'), `${JSON.stringify({ name: `s${task}`, stage: 'refine', task, ...(repo !== REPO && { repo }), costUsd })}\n`, { flag: 'a' });
+  cost(REPO, 7, 1); cost(LIB, 7, 5); cost(REPO, 9, 1); cost(LIB, 9, 1);
+  w.tick(T(10));
+  const raised = w.pending().filter((e) => e.type === 'cost-alert');
+  assert.deepEqual(raised.map((e) => [e.task, e.repo]), [[7, LIB]]);
+  assert.match(raised[0].detail, /^example-org\/example-lib#7: recorded cost \$5\.00 is above 2× the batch median \$1\.00/);
+  mkdirSync(join(w.dir, 'delivered'), { recursive: true }); // `wait` delivered it
+  for (const n of readdirSync(join(w.dir, 'pending'))) { writeFileSync(join(w.dir, 'delivered', n), readFileSync(join(w.dir, 'pending', n))); rmSync(join(w.dir, 'pending', n)); }
+  w.tick(T(10, 5));
+  assert.deepEqual(alerts(w).map((e) => [e.task, e.repo]), [[7, LIB]]);
+  cost(REPO, 7, 8); // er#7 at $9: costs 9, 5, 1, 1 make the median $3
+  w.tick(T(10, 10));
+  assert.deepEqual(alerts(w).map((e) => [e.task, e.repo]), [[7, LIB], [7, REPO]]);
+});
+
+test('a base settings.json with no repositories loads, and the batch launches in its recorded cwd (#56 AC2.c)', () => {
+  const w = world({ rows: [row(1, 41)] });
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(w.dir, 'settings.json'), 'utf8')), 'repos'), false);
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  assert.deepEqual(cwdOf(w), { 'er-i41r': '/w' });
+});
+
+test('a v=1 batch writes the base\'s fields: no repository in records, events, judgments, metrics or the merge lock (#56 AC2.d)', () => {
+  const w = world({ rows: [row(1, 41), row(2, 43, { status: 'reviewing', pr: 51, session: 'er-pr51' })] });
+  w.issues[43] = { refined: true, pr: { number: 51, approved: true } };
+  w.agent('er-pr51', { stage: 'review', issue: 43, pr: 51 });
+  w.tick(T(10));
+  assert.equal(Object.hasOwn(lockIn(w, REPO), 'home'), false);
+  w.issues[41] = { refined: true };
+  w.set('er-i41r', 'done');
+  w.tick(T(10, 5));
+  w.issues[41] = { refined: true, closed: 'NOT_PLANNED' };
+  w.tick(T(10, 10));
+  const metrics = lines(join(w.dir, 'metrics.jsonl'));
+  assert.ok(w.pending().length > 0 && metrics.length > 0);
+  for (const x of [...w.sessions(), ...w.events(), ...w.pending(), ...metrics]) assert.equal(Object.hasOwn(x, 'repo'), false, JSON.stringify(x));
+});
+
+const reviewed = (w, repo, issue, pr) => {
+  w.issues[repo === REPO ? issue : `${repo}#${issue}`] = { refined: true, pr: { number: pr, approved: true } };
+  w.agent(`${repo === REPO ? 'er' : 'el'}-pr${pr}`, { stage: 'review', issue, ...(repo !== REPO && { repo }), pr });
+};
+
+test('v=2 merge lock: two approval-eligible example-lib rows merge one at a time (#56 AC3.a)', () => {
+  const w = v2world([row2(1, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' }), row2(2, LIB, 9, { status: 'reviewing', pr: 13, session: 'el-pr13' })]);
+  reviewed(w, LIB, 7, 12);
+  reviewed(w, LIB, 9, 13);
+  assert.deepEqual(w.tick(T(10)).launched, ['el-pr12m']);
+  assert.deepEqual(at2(w)['el#9'], ['reviewing', 'waiting for the merge lock']);
+  assert.deepEqual([lockIn(w, LIB).issue, lockIn(w, LIB).home, lockIn(w, REPO)], [7, REPO, null]);
+  w.issues[lib(7)].pr.merged = true;
+  w.set('el-pr12m', 'done');
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['el-pr13m']);
+  assert.equal(lockIn(w, LIB).issue, 9);
+});
+
+const onePerRepo = () => {
+  const w = v2world([row2(1, REPO, 7, { status: 'reviewing', pr: 12, session: 'er-pr12' }), row2(2, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' })]);
+  reviewed(w, REPO, 7, 12);
+  reviewed(w, LIB, 7, 12);
+  return w;
+};
+
+test('v=2 merge lock: one approval-eligible row of each repository merges in the same tick, each under its own lock (#56 AC3.b)', () => {
+  const w = onePerRepo();
+  assert.deepEqual(w.tick(T(10)).launched, ['er-pr12m', 'el-pr12m']);
+  assert.deepEqual([lockIn(w, REPO).issue, lockIn(w, REPO).home, lockIn(w, LIB).issue, lockIn(w, LIB).home], [7, undefined, 7, REPO]);
+  assert.deepEqual(cwdOf(w), { 'er-pr12m': '/w', 'el-pr12m': w.checkouts[LIB] });
+});
+
+test('v=2 merge lock: a merged row releases only its own repository\'s lock (#56 AC3.d)', () => {
+  const w = onePerRepo();
+  w.tick(T(10));
+  w.issues[7].pr.merged = true;
+  w.set('er-pr12m', 'done');
+  w.tick(T(10, 5));
+  assert.deepEqual([lockIn(w, REPO), lockIn(w, LIB)?.issue], [null, 7]);
+  assert.deepEqual(at2(w), { 'er#7': ['merged', ''], 'el#7': ['merging', ''] });
+});
+
+test('v=2 merge lock: el#7 shares example-lib\'s lock with a batch whose source is in example-lib, reclaimed once its merge ends (#56 AC3.c)', () => {
+  const w = v2world([row2(1, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' })]);
+  const other = join(w.root, 'state', 'example-org', 'example-lib', 'i5'); // stopped: no lease
+  mkdirSync(other, { recursive: true });
+  const id = w.agent('el-pr70m', { state: 'working', record: false, cwd: w.checkouts[LIB] });
+  writeFileSync(join(other, 'settings.json'), JSON.stringify({ accounts: w.accts }));
+  writeFileSync(join(other, 'sessions.json'), JSON.stringify([{ name: 'el-pr70m', stage: 'merge', issue: 3, pr: 70, account: 'A1', id, state: 'working' }]));
+  writeFileSync(lockOf(w, LIB), JSON.stringify({ key: 'i5', issue: 3, at: '2026-11-19T10:00:00.000Z' }));
+  reviewed(w, LIB, 7, 12);
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.deepEqual(at2(w)['el#7'], ['reviewing', 'waiting for the merge lock']);
+  assert.equal(lockIn(w, LIB).key, 'i5');
+  w.set('el-pr70m', 'done');
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['el-pr12m']);
+  assert.deepEqual((({ key, home, issue }) => ({ key, home, issue }))(lockIn(w, LIB)), { key: 'i40', home: REPO, issue: 7 });
+});
+
+// AC3.e: slots=e2e=1 held by er-i9a, the implement session of er#9 labelled slot:e2e.
+function slotHeld(rows) {
+  const w = v2world([row2(1, REPO, 9, { status: 'implementing', session: 'er-i9a' }), ...rows]);
+  configure(w, { slots: 'e2e=1' });
+  w.issues[9] = { refined: true, labels: ['slot:e2e'] };
+  holder(w, 'er-i9a', { stage: 'implement', issue: 9 });
+  return w;
+}
+
+test('v=2 slot wait: el#7 waiting for the slot leaves example-lib\'s lock to el#9; er#7 keeps example-repo\'s (#56 AC3.e)', () => {
+  const w = slotHeld([row2(2, REPO, 7, { status: 'reviewing', pr: 12, session: 'er-pr12' }), row2(3, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' }),
+    row2(4, LIB, 9, { status: 'reviewing', pr: 13, session: 'el-pr13' })]);
+  reviewed(w, REPO, 7, 12);
+  reviewed(w, LIB, 7, 12);
+  reviewed(w, LIB, 9, 13);
+  w.issues[lib(7)].labels = ['slot:e2e'];
+  writeFileSync(lockOf(w, REPO), JSON.stringify({ key: 'i40', issue: 7, at: '2026-11-19T09:50:00.000Z' }));
+  mkdirSync(dirname(lockOf(w, LIB)), { recursive: true });
+  writeFileSync(lockOf(w, LIB), JSON.stringify({ key: 'i40', home: REPO, issue: 7, at: '2026-11-19T09:50:00.000Z' }));
+  assert.deepEqual(w.tick(T(10)).launched, ['er-pr12m', 'el-pr13m']);
+  assert.deepEqual([lockIn(w, REPO).issue, lockIn(w, LIB).issue], [7, 9]);
+  assert.deepEqual(at2(w)['el#7'], ['reviewing', '']);
+});
+
+test('v=2 slot wait: a listed merge session keeps el#7\'s lock only when it is el\'s, in el\'s checkout (#56 AC3.e)', () => {
+  for (const [name, cwd, kept] of [['er-pr12m', '/w', false], ['el-pr12m', null, true]]) {
+    const w = slotHeld([row2(2, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' })]);
+    reviewed(w, LIB, 7, 12);
+    w.issues[lib(7)].labels = ['slot:e2e'];
+    mkdirSync(dirname(lockOf(w, LIB)), { recursive: true });
+    writeFileSync(lockOf(w, LIB), JSON.stringify({ key: 'i40', home: REPO, issue: 7, at: '2026-11-19T09:50:00.000Z' }));
+    w.agent(name, { state: 'working', record: false, cwd: cwd ?? w.checkouts[LIB] });
+    assert.deepEqual(w.tick(T(10)).launched, []);
+    assert.equal(lockIn(w, LIB)?.issue ?? null, kept ? 7 : null, name);
+    assert.equal(w.sessions().some((s) => s.name === name), kept, name); // adopted in the same tick
+  }
+});
+
+// ---- #56 AC5 (D12): the owner's extra columns ----
+
+const COLUMNS = ['#', 'Task', 'Owner', 'Deps', 'Batch', 'Status', 'PR · head', 'Session', 'Next', 'Notes'];
+const HEADER = '| # | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |';
+// The owner's extra columns, `Owner` after Task and `Notes` after Next, in the region on GitHub and as the loop last wrote it.
+function extras(w, cells = (r) => ({ Owner: `owner of ${r.issue}`, Notes: `note | ${r.issue}` })) {
+  const { start, end } = findRegion(w.body);
+  const l = w.ledger();
+  l.columns = COLUMNS;
+  for (const r of l.rows) r.extra = cells(r);
+  const text = renderLedger(l, { eol: '\n' });
+  w.body = w.body.slice(0, start) + text + w.body.slice(end);
+  writeFileSync(join(w.dir, 'ledger.last.md'), text);
+}
+// The same rows in a v=1 region, or in a v=2 one where the first row is example-lib's.
+function pair(v2, rows) {
+  const w = v2 ? v2world(rows.map((r, i) => ({ ...r, repo: i ? REPO : LIB }))) : world({ rows });
+  return Object.assign(w, { first: (issue) => (v2 ? lib(issue) : issue), firstRepo: v2 ? { repo: LIB } : {} });
+}
+
+test('extra columns: a tick that changes a row\'s Status, PR · head and Next keeps its Owner and Notes cells (#56 AC5.b)', () => {
+  for (const v2 of [false, true]) {
+    const w = pair(v2, [row(1, 41, { status: 'implementing', session: 'er-i41a', next: 'started at 10:00' }), row(2, 43)]);
+    w.agent('er-i41a', { stage: 'implement', issue: 41, ...w.firstRepo });
+    w.issues[w.first(41)] = { refined: true, pr: { number: 50 } };
+    extras(w);
+    const cellsOf41 = ['|   owner of 41 |', '|  note \\| 41\t|', '|  note \\| 43 \t|']; // the owner's padding, kept byte for byte (#56 F005)
+    w.body = w.body.replace('| owner of 41 |', cellsOf41[0]).replace('| note \\| 41 |', cellsOf41[1]).replace('| note \\| 43 |', '|  note \\| 43 \t'); // 43's row without its trailing pipe
+    w.tick(T(10));
+    const l = w.ledger();
+    assert.deepEqual([l.rows[0].status, l.rows[0].pr, l.rows[0].head, l.rows[0].next], ['reviewing', 50, HEAD.slice(0, 7), '']);
+    assert.deepEqual(l.columns, COLUMNS);
+    assert.deepEqual(l.rows.map((r) => r.extra), [{ Owner: 'owner of 41', Notes: 'note | 41' }, { Owner: 'owner of 43', Notes: 'note | 43' }]);
+    for (const cell of cellsOf41) assert.ok(w.body.includes(cell), cell);
+  }
+});
+
+test('extra columns: an owner\'s edit to an extra cell after the last write survives the next rewrite (#56 AC5.b)', () => {
+  for (const v2 of [false, true]) {
+    const w = pair(v2, [row(1, 41), row(2, 43)]);
+    extras(w);
+    w.edit((l) => { l.rows[1].extra.Notes = 'edited by the owner'; });
+    w.tick(T(10));
+    assert.equal(w.edits.length, 1);
+    assert.deepEqual(w.ledger().rows.map((r) => r.extra.Notes), ['note | 41', 'edited by the owner']);
+  }
+});
+
+test('extra columns: an owner\'s reorder of the rows moves each row\'s extra cells with it (#56 AC5.b)', () => {
+  for (const v2 of [false, true]) {
+    const w = pair(v2, [row(1, 41), row(2, 43)]);
+    extras(w);
+    w.edit((l) => { l.rows.reverse(); });
+    w.tick(T(10));
+    assert.deepEqual(w.ledger().rows.map((r) => [r.issue, r.extra.Owner]), [[43, 'owner of 43'], [41, 'owner of 41']]);
+  }
+});
+
+test('extra columns: a column the owner adds, renames or removes stays so at the next rewrite, with no judgment (#56 AC5.b)', () => {
+  const changes = [
+    [(l) => { l.columns = [...l.columns, 'Size']; for (const r of l.rows) r.extra.Size = 'S'; }, [...COLUMNS, 'Size']],
+    [(l) => { l.columns = l.columns.map((c) => (c === 'Notes' ? 'Remarks' : c)); for (const r of l.rows) { r.extra.Remarks = r.extra.Notes; delete r.extra.Notes; } }, COLUMNS.map((c) => (c === 'Notes' ? 'Remarks' : c))],
+    [(l) => { l.columns = l.columns.filter((c) => c !== 'Owner'); for (const r of l.rows) delete r.extra.Owner; }, COLUMNS.filter((c) => c !== 'Owner')],
+    [(l) => { delete l.columns; for (const r of l.rows) delete r.extra; }, undefined],
+  ];
+  for (const v2 of [false, true]) {
+    for (const [change, columns] of changes) {
+      const w = pair(v2, [row(1, 41), row(2, 43)]);
+      extras(w);
+      w.edit(change);
+      const wanted = w.ledger().rows.map((r) => r.extra);
+      w.tick(T(10));
+      assert.equal(w.edits.length, 1);
+      assert.deepEqual(w.ledger().columns, columns);
+      assert.deepEqual(w.ledger().rows.map((r) => r.extra), wanted);
+      assert.deepEqual([w.pending(), w.events().filter((e) => e.type.startsWith('ledger') && e.type !== 'ledger-write')], [[], []]);
+    }
+  }
+});
+
+test('extra columns: a row add inserts shows — in every extra column, kept so by the next rewrite (#56 AC5.c)', () => {
+  for (const v2 of [false, true]) {
+    const w = pair(v2, [row(1, 41), row(2, 43)]);
+    extras(w);
+    const l = parseLedger(readFileSync(join(w.dir, 'ledger.last.md'), 'utf8')).ledger; // as `add` changes the decided rows
+    l.rows.push({ ...row(3, 44), ...(v2 && { repo: REPO }) });
+    writeFileSync(join(w.dir, 'ledger.next.md'), renderLedger(l));
+    w.tick(T(10));
+    assert.deepEqual(w.ledger().rows.map((r) => r.extra.Owner), ['owner of 41', 'owner of 43', '—']);
+    w.tick(T(10, 5));
+    assert.deepEqual(w.ledger().rows[2].extra, { Owner: '—', Notes: '—' });
+  }
+});
+
+test('extra columns: a row the owner deletes comes back at its place as ⏭️ removed with the extra cells it had at the last write (#56 AC5.c)', () => {
+  for (const v2 of [false, true]) {
+    const w = pair(v2, [row(1, 41), row(2, 43), row(3, 44)]);
+    extras(w);
+    w.edit((l) => { l.rows = l.rows.filter((r) => r.issue !== 43); });
+    w.tick(T(10));
+    const back = w.ledger().rows[1];
+    assert.deepEqual([back.issue, back.status, back.extra], [43, 'removed', { Owner: 'owner of 43', Notes: 'note | 43' }]);
+  }
+});
+
+test('extra cells never decide: #12 and ✅ in them change no Deps, Status, launch or judgment (#56 AC5.d)', () => {
+  const run = (cells) => {
+    const w = world({ rows: [row(1, 12, { status: 'implementing', session: 'er-i12a' }), row(2, 41)] });
+    w.agent('er-i12a', { state: 'working', stage: 'implement', issue: 12 });
+    w.issues[12] = { refined: true };
+    extras(w, (r) => (r.issue === 41 ? cells : { Owner: '—', Notes: '—' }));
+    const r = w.tick(T(10));
+    return [r.launched, w.ledger().rows.map((x) => [x.deps, x.status, x.next, x.session]), w.pending().map((e) => [e.type, e.task])];
+  };
+  const plain = run({ Owner: '—', Notes: '—' });
+  assert.deepEqual(plain[0], ['er-i41r']);
+  assert.deepEqual(run({ Owner: '#12', Notes: '✅' }), plain);
+});
+
+const REFUSED = [
+  ['| # | Task |  | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'has a column with no name'],
+  ['| # | Task | Notes | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the extra column "Notes" twice'],
+  ['| # | Task | Owner | Deps | Size | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "Batch"'],
+  ['| # | Task | Deps | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the fixed column "Deps" twice'],
+  ['| # | Task | Owner | Deps | Status | Batch | PR · head | Session | Next | Notes |', 'puts "Status" before "Batch"'],
+  ['| Row | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "#"'],
+];
+
+test('a refused header: one ledger-region judgment naming the shape, nothing launched, nothing written (#56 AC5.e)', () => {
+  for (const [header, shape] of REFUSED) {
+    const w = world({ rows: [row(1, 41)] });
+    extras(w);
+    w.body = w.body.replace(HEADER, header);
+    const last = readFileSync(join(w.dir, 'ledger.last.md'), 'utf8');
+    assert.deepEqual([w.tick(T(10)).launched, w.tick(T(10, 5)).launched], [[], []]);
+    assert.deepEqual(w.edits, []);
+    assert.equal(readFileSync(join(w.dir, 'ledger.last.md'), 'utf8'), last);
+    assert.equal(existsSync(join(w.dir, 'ledger.next.md')), false);
+    const judged = w.pending().filter((e) => e.type === 'ledger-region');
+    assert.equal(judged.length, 1, shape);
+    assert.ok(judged[0].detail.includes(`the task table header ${shape}`), judged[0].detail);
+  }
+});
+
+test('a ledger region with no task table at all: one ledger-region judgment, no row removed, nothing launched or written, in v=1 and v=2 (#56 D12, F003)', () => {
+  for (const w of [world({ rows: [row(1, 41)] }), v2world([row2(1, REPO, 7), row2(2, LIB, 7)])]) {
+    w.body = noTable(w.body);
+    const last = readFileSync(join(w.dir, 'ledger.last.md'), 'utf8');
+    assert.deepEqual([w.tick(T(10)).launched, w.tick(T(10, 5)).launched], [[], []]);
+    assert.deepEqual(w.edits, []);
+    assert.equal(readFileSync(join(w.dir, 'ledger.last.md'), 'utf8'), last);
+    assert.equal(existsSync(join(w.dir, 'ledger.next.md')), false);
+    const judged = w.pending().filter((e) => e.type === 'ledger-region');
+    assert.equal(judged.length, 1);
+    assert.ok(judged[0].detail.includes('the task table header is missing'), judged[0].detail);
+  }
+});
+
+test('a refused header: reconcile adopts nothing from it (#56 AC5.e)', () => {
+  const w = world({ rows: [row(1, 41, { status: 'refining', session: 'er-i41r' })] });
+  extras(w);
+  w.body = w.body.replace(HEADER, REFUSED[2][0]);
+  rmSync(join(w.dir, 'ledger.last.md')); // another machine: nothing local
+  w.agent('er-i41r', { state: 'working', record: false });
+  const r = reconcile(w.ctx(T(10)));
+  assert.deepEqual([r.adopted, r.unknown, r.launched], [[], [], []]);
+});
+
+test('with Notes after Next, a row of one cell more or fewer keeps its previous row, raises one ledger-unreadable-row event and is written back (#56 AC5.e)', () => {
+  for (const change of [(t) => t.replace('| note \\| 43 |', '| note \\| 43 | stray |'), (t) => t.replace(' note \\| 43 |', '')]) {
+    const w = world({ rows: [row(1, 41, { status: 'hold' }), row(2, 43, { status: 'hold' })] }); // on hold: the tick changes nothing else
+    extras(w);
+    const previous = w.ledger().rows;
+    w.body = change(w.body);
+    assert.notDeepEqual(w.ledger().rows, previous);
+    w.tick(T(10));
+    assert.deepEqual(w.events().filter((e) => e.type === 'ledger-unreadable-row').map((e) => e.detail.replace(/\d+ cells/, 'N cells')), ['row 2: N cells where the header has 10']);
+    assert.deepEqual(w.ledger().rows, previous);
   }
 });

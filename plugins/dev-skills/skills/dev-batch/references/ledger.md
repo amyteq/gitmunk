@@ -37,6 +37,54 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 - **Log**: the last 20 events, folded. The full history is `events.jsonl` in the state directory.
 - Only aliases (A1, A2), session names and GitHub links reach GitHub. Account paths, session ids and the event log stay local.
 
+## Rows from several repositories (`v=2`)
+
+A batch may take issues from other repositories than its source's. The region stays `v=1` while every row is in the source's repository. The first row of another repository, added by `init` or `add`, turns it into `v=2`, and a `v=2` region stays `v=2`.
+
+```markdown
+<!-- dev-batch:ledger v=2 -->
+### Batch ledger
+
+Coordinator: A1 · `er-i40c` · 🟢 running · cap 4 workers · merge auto · changed 2026-11-18 10:12 UTC
+Owner authorization (…): for every task in this ledger in example-org/example-repo and example-org/example-lib, …
+Roll call: 3 tasks · 🔍 1 · 🆕 1 · ⏳ 1 · ❗ 0 events waiting
+Repositories: er example-org/example-repo (source) · el example-org/example-lib
+
+…
+
+| # | Task | Deps | Batch | Status | PR · head | Session | Next |
+|---|---|---|---|---|---|---|---|
+| 1 | example-org/example-repo#7 Export | — | B1 | 🔍 | — | er-i7r | — |
+| 2 | example-org/example-lib#7 Parser | — | B1 | 🆕 | — | — | — |
+| 3 | example-org/example-lib#9 Lexer | example-org/example-repo#7 | B2 | ⏳ | — | — | — |
+```
+
+- **Row key**: a row is its repository and issue number, so `er#7` and `el#7` are two rows. Task and Deps cells hold `owner/repo#N`. A bare `#N` typed by the owner means the source's repository and an issue URL means its own; the loop writes both back as `owner/repo#N`.
+- **Repositories line**: after the roll call, each repository's abbreviation and `owner/repo`, the source marked. Checkout paths never reach GitHub.
+- **Names**: a stage session takes its row's repository's abbreviation (`el-i7r`, `el-pr12m`); the coordinator keeps the source's (`er-i40c`).
+- **Coordinator line and roll call** are those of `v=1`: `cap N workers` counts the worker sessions of every repository together, and the roll call counts every row in one line.
+- **Checkouts**: each repository other than the source's has its own checkout, recorded locally (`settings.json` `repos`). A row's sessions run in its repository's checkout, and a listed session binds to a row only when it runs there. A row whose repository has no recorded checkout, or whose checkout is gone, waits and raises one `checkout-missing` judgment; the other repositories' rows go on.
+- **Dependencies** may name a row of any repository of the batch. One that is not a row counts as met, as in `v=1`.
+- **Facts and trust** are read in each row's own repository, with one GitHub request per tick for every repository; an error anywhere in it makes the tick GitHub-unavailable for all.
+- **Authorization**: the line covers the repositories it names as `owner/repo`, Markdown emphasis, a code span or a link's text (inline or by reference) allowed, never in a URL (with or without a scheme, its query included), a link destination or inside a longer path. A line that names none covers only the source's repository, so a row of a repository the line does not name waits at 👤 "waiting for the owner's authorization", with one `authorization-missing` judgment, until the owner's own `config` names it ([prompts.md](prompts.md#authorization-line)).
+
+## Extra columns
+
+The task table may carry the owner's own columns besides the fixed ones, in `v=1` and `v=2` alike. The table is read by its header row's names, not by position. The fixed columns are `#`, `Task`, `Deps`, `Batch`, `Status`, `PR · head`, `Session` and `Next`: each exactly once, in that order, with `#` first. Every other header cell names an extra column, which may sit anywhere after `#`.
+
+```markdown
+| # | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | #41 Export | design team | — | B1 | 🔍 | — | er-i41r | — | wait for the \| mockups |
+```
+
+- Extra cells belong to the owner. No decision reads them, and no write changes them: each rewrite keeps the header and each row's extra cells as the region read at that rewrite holds them, byte for byte with their padding, keyed by the row. An edit to an extra cell survives the next tick, and a reordered row carries its cells along.
+- `add` gives a new row `—` in every extra column. `rm` and a row the owner deletes turn the row ⏭️ removed with the extra cells it had.
+- `init` writes the fixed columns only. An older region it replaces stays, extra columns included, unchanged in its "Earlier task list" fold.
+- An extra column the owner adds, renames or removes stays so at the next rewrite, with no judgment.
+- Without an extra column after `Next`, `Next` takes the rest of the row, as it always has. With one after it, a row whose cell count differs from the header's is unreadable: it keeps its previous row, extra cells included, and raises a `ledger-unreadable-row` event.
+- **Refused headers**: a header cell with no name, a name used twice, and a fixed column that is missing, doubled or out of order, including a table whose first row is not a header with `#` first and a region with no task table at all, which is never read as every row deleted. The loop treats such a table as a broken region: one `ledger-region` judgment naming the shape, nothing launched, nothing written, until the owner fixes the header. A `takeover` rebuild from it, `launch` and `config --authorization` refuse `ledger-region`. A `v=1` header that renamed or dropped a fixed column, which earlier versions ignored, is now refused this way.
+
 ## Status legend
 
 | Status | Meaning | Set by |
@@ -73,18 +121,19 @@ The loop reads the region at every tick. The owner and the workers usually share
 - **⏸️ back to 🆕**: releases a held row. Follow-ups that `add --hold` added stay ⏸️ until then.
 - **Deleting a row**: the same as `rm`; a running session finishes.
 - **Editing or deleting the authorization line**: nothing new launches until it is restored or the owner runs `config` again.
+- **Extra columns and their cells** ([Extra columns](#extra-columns)): the exception to the overwrite rule below. The loop keeps them as the owner leaves them and never decides from them.
 
 A ⛔ stalled row that the owner sets back to 🆕 while its session is still working stalls again at once. Stop that session first, or wait for it to end.
 
 The loop owns Status for every other transition, and PR · head, Session and Next. Any other change inside the region, by anyone, is overwritten by the next write; `/dev-merge` editing ledger rows of a tracker is one such change. Text outside the region is never touched.
 
-A hand edit from GitHub's web editor is read tolerantly: CRLF line endings, extra spaces, a missing pipe and reordered rows are fine. A row whose Task cell or Status emoji cannot be read keeps its previous value and raises a `ledger-unreadable-row` event; it is never dropped.
+A hand edit from GitHub's web editor is read tolerantly: CRLF line endings, extra spaces, a missing pipe and reordered rows are fine. A row whose Task cell or Status emoji cannot be read, or whose cell count is wrong while an extra column follows `Next`, keeps its previous value and raises a `ledger-unreadable-row` event; it is never dropped.
 
 ## Writes
 
 - The loop writes the region only when its content changes, and `changed` records that time. Each edit fires `issues: edited` or `discussion: edited` workflows, so there is no heartbeat write; the loop's liveness is its local lease.
 - Just before writing, the loop fetches the body again. If the region changed since the tick read it, the write is skipped and the next tick applies the owner's edit on top of the decided rows. GitHub has no conditional write, so a concurrent edit within about a second can still be lost.
-- `init` writes one region. A task list or an older ledger it replaces is kept, folded under `<details>` with the summary "Earlier task list", directly after the region. Otherwise the region is appended. No other text changes.
+- `init` writes one region. A task list or an older ledger it replaces is kept unchanged, extra columns included, folded under `<details>` with the summary "Earlier task list", directly after the region. Otherwise the region is appended. No other text changes.
 - When the source's author is not `OWNER`, `MEMBER` or `COLLABORATOR`, the ledger goes in a new comment by the signed-in account, and that comment becomes the batch's source.
 
 ## Local state
@@ -93,11 +142,11 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 
 | File | What it is for |
 |---|---|
-| `settings.json` | The resolved settings plus `repo`, `src`, `login`, `abbr`, `authorization`, `extra`, `paused`, each setting's source and `cwd`, the checkout (`git rev-parse --show-toplevel`) that the loop and every `claude` call run in. Its presence makes the directory a batch |
+| `settings.json` | The resolved settings plus `repo`, `src`, `login`, `abbr`, `authorization`, `extra`, `paused`, each setting's source and `cwd`, the checkout (`git rev-parse --show-toplevel`) that the loop and every `claude` call run in. A `v=2` batch adds `repos`, `{ "<owner/repo>": { "cwd": "<absolute dir>", "abbr": "el" } }` for each repository other than the source's. Its presence makes the directory a batch |
 | `ledger.last.md` | The region as last written to GitHub |
 | `ledger.next.md` | Decided changes whose GitHub write was skipped or failed. While it is pending, the next tick writes it |
 | `ledger.seen.md` | The region that `ledger.next.md` was decided from. Owner edits are compared with it, so each applies once |
-| `sessions.json` | One record per session the batch launched: name, stage, issue, PR, attempt, account alias, ids, start, end, when it last left `working` (`idleAt`), and state |
+| `sessions.json` | One record per session the batch launched: name, stage, issue, PR, attempt, account alias, ids, start, end, when it last left `working` (`idleAt`), and state. In a `v=2` batch each record also names its row's `repo`; one without it is the source's |
 | `loop.json` | The loop's counters: failed GitHub ticks and launches, cooling accounts, hourly login checks |
 | `events.jsonl` | Every event ([metrics.md](metrics.md#eventsjsonl)) |
 | `pending/` | Judgments not yet delivered to the coordinator |
@@ -107,6 +156,6 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `lease.json` | The loop's lease: pid, host, account alias, coordinator and start time |
 | `loop.log` | The loop's output, one JSON line per tick |
 
-The repository-wide `<owner>/<repo>/merge.lock` admits one merge session at a time across every batch of that repository ([prompts.md](prompts.md#stages)); `merge.lock.guard` exists only while a batch changes it. An unreadable `merge.lock`, or a `merge.lock.guard` a crash left behind, keeps every merge waiting until it is deleted by hand.
+The repository-wide `<owner>/<repo>/merge.lock` admits one merge session at a time across every batch of that repository ([prompts.md](prompts.md#stages)). In a `v=2` batch each row's merge takes its own repository's lock, which batches whose source is in that repository share; such a lock records the batch's source repository as `home`, and merges of different repositories run side by side; `merge.lock.guard` exists only while a batch changes it. An unreadable `merge.lock`, or a `merge.lock.guard` a crash left behind, keeps every merge waiting until it is deleted by hand.
 
 A session record's `state` is `working`, `done`, `blocked` (needs input), `limited` (blocked on a usage limit, see [accounts.md](accounts.md#usage-limits)), `stopped`, `failed`, or `unknown`. A session is `unknown` when its account cannot be read or it ran on another machine; the loop never stops or relaunches over it. A record keeps `limited: true` from its usage limit until `claude agents` lists it working again (a record still within its registration grace does not count), and it is on disk before the loop stops it, so once it has ended its stage relaunches at the same attempt. So does a record without a session id: it was recorded before its launch and never launched or listed, as after a crash in between. A record the loop or `launch` created keeps the `effort` and `autocompact` it launched with.
