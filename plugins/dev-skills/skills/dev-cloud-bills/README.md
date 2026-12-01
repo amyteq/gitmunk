@@ -14,6 +14,8 @@ The BigQuery per-query cap defaults to one billion bytes. Set `CLOUD_BILLS_BQ_MA
 
 The optional local CSV uses one row per month with the header `month,amount,currency,basis`. Use `YYYY-MM`, a decimal amount, an ISO currency and one of `invoice`, `usage report` or `estimate`. Keep source invoices, private scope IDs and destinations outside the plugin.
 
+Shared provider definitions appear above the table. Amounts use `A$` for AUD, `$` for USD and ISO codes for other currencies. Estimates and source-specific tax details stay with the relevant month. Existing ledgers adopt the same display across their history on the next successful update.
+
 ## Update a discussion
 
 Authenticate `gh` with permission to edit the target discussion. The first run appends a marked table. Later runs update the last three closed months inside that table and preserve earlier rows, notes and surrounding prose. Provider cells marked `<!-- dev-cloud-bills:auto -->` are refreshed. To keep a reconciled invoice against later estimates, enter its value and remove that cell’s marker. A missing source row preserves the existing value. An unavailable figure is shown as an em dash. Provider errors go to stderr. If all sources fail, the command exits unsuccessfully before publication.

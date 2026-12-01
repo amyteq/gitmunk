@@ -16,6 +16,12 @@ END = "<!-- dev-cloud-bills:end -->"
 AUTO = "<!-- dev-cloud-bills:auto -->"
 HEADER = "| Month | Google Cloud | AWS | Azure | Notes |"
 DIVIDER = "|---|---:|---:|---:|---|"
+DESCRIPTION = """- **Google Cloud** uses invoice-month export totals after credits. Export coverage can be partial. Other sources and tax details appear in the relevant month.
+- **AWS** shows Cost Explorer unblended cost, including posted taxes, refunds and credits. Provisional months are marked estimated.
+- **Azure (pre-tax)** shows actual cost before sponsorship offsets.
+
+Amounts are in their original currencies. `A$` means AUD, `$` means USD, and a dash (—) means no verified amount."""
+CURRENCY = re.compile(r"\b(AUD|USD) ([+-]?)(?=\d)")
 MONTH = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
 
 def months(today):
@@ -37,9 +43,28 @@ def money(amount, unit):
         raise ValueError("invalid amount")
     return f"{unit} {number:,.2f}"
 
+def format_row(cells):
+    def currency(match):
+        symbol = "A$" if match[1] == "AUD" else "$"
+        return match[2] + symbol
+
+    google, aws, azure, notes = [CURRENCY.sub(currency, cell) for cell in cells]
+
+    def label(cell, old, new=""):
+        value = cell.removesuffix(" " + AUTO)
+        if value.endswith(old):
+            value = value.removesuffix(old) + new
+            return auto(value) if cell.endswith(" " + AUTO) else value
+        return cell
+
+    return [label(google, " (invoice-month export)"),
+            label(label(aws, " (CE reported)"), " (CE estimated)", " (estimated)"),
+            label(azure, " (pre-tax)"), notes]
+
 def render(rows):
-    lines = [START, HEADER, DIVIDER]
-    lines.extend("| " + " | ".join([month, *rows[month]]) + " |" for month in sorted(rows, reverse=True))
+    lines = [START, DESCRIPTION, "", HEADER, DIVIDER]
+    for month in sorted(rows, reverse=True):
+        lines.append("| " + " | ".join([month, *format_row(rows[month])]) + " |")
     return "\n".join([*lines, END])
 
 def merge(body, incoming):
@@ -50,7 +75,8 @@ def merge(body, incoming):
     rows = {}
     if found:
         block, end, suffix = rest.partition(END)
-        lines = block.strip().splitlines()
+        table = block.replace("\r\n", "\n").strip().removeprefix(DESCRIPTION + "\n\n")
+        lines = table.splitlines()
         if not end or lines[:2] != [HEADER, DIVIDER]:
             raise ValueError("unrecognized bill ledger format")
         for line in lines[2:]:
