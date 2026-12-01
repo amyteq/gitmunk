@@ -62,7 +62,7 @@ Owner authorization (<YYYY-MM-DD HH:MM> UTC, coordinator session `<coordinator n
 
 With `merge=off`, end the line after "fix pushes to that PR." A merge needs the clause "squash merge each PR …": under a line without it the loop leaves an approval-eligible row at 👤 "waiting for merge authorization" even with `merge=auto`, and `init`, `config` and `launch --stage merge` refuse `merge=auto` with `merge-not-authorized`. Record it with `init --authorization` or `config --authorization`, and only when the owner's own message invoked that sub-command. Every worker's scope and every merge prompt quote it, so each action traces to one owner instruction.
 
-**Repositories it covers.** The line covers the repositories of the batch it names as `owner/repo`, in any case and as a whole word. A line that names none, as every line written before `v=2` does, covers only the source's repository; an abbreviation names nothing. When the owner's invocation covers rows of several repositories, write their names after "for every task in this ledger":
+**Repositories it covers.** The line covers the repositories of the batch it names as `owner/repo`, in any case and as a whole word, never inside a URL or a longer path such as `https://github.com/owner/repo/issues/9`. A line that names none, as every line written before `v=2` does, covers only the source's repository; an abbreviation names nothing. When the owner's invocation covers rows of several repositories, write their names after "for every task in this ledger":
 
 ```text
 Owner authorization (…): for every task in this ledger in example-org/example-repo and example-org/example-lib, refine the issue …

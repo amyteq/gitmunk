@@ -1421,6 +1421,21 @@ test('v=2 binding: a session matched by name binds only inside its row\'s reposi
   }
 });
 
+test('v=2 takeover: a Session cell that is not its row\'s own name is not adopted, even in the row\'s checkout; the tick binds the row\'s own session (#56 F004, AC1.g)', () => {
+  const w = v2world([row2(1, LIB, 7, { status: 'refining', session: 'er-i7r' })]);
+  rmSync(join(w.dir, 'ledger.last.md')); // another machine: nothing local
+  w.agent('er-i7r', { state: 'done', record: false, cwd: w.checkouts[LIB] }); // another batch's finished session in the lib checkout
+  w.agent('el-i7r', { state: 'working', record: false, cwd: w.checkouts[LIB] });
+  const r = reconcile(w.ctx(T(11)));
+  assert.deepEqual([r.adopted, r.unknown, r.launched, r.stopped], [[], [], [], []]);
+  assert.deepEqual(w.sessions().map((x) => [x.name, x.repo, x.state]), [['el-i7r', LIB, 'working']]);
+  w.issues[lib(7)] = { refined: true };
+  w.set('el-i7r', 'done');
+  const next = w.tick(T(11, 5));
+  assert.deepEqual([next.stopped, next.launched], [['el-i7r'], ['el-i7a']]);
+  assert.equal(w.agents[w.accts[0].dir].find((x) => x.name === 'er-i7r').state, 'done'); // never stopped
+});
+
 test('v=2 missing checkout: a row of a repository without one waits with one checkout-missing judgment; the other repository advances (#56 AC1.h)', () => {
   for (const checkout of [null, '/nonexistent/example-lib']) {
     const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { checkouts: { [LIB]: checkout } });
@@ -1463,8 +1478,9 @@ test('v=2 authorization: a line naming both repositories launches a row of each 
   assert.deepEqual(v2world([row2(1, REPO, 7), row2(2, LIB, 7)]).tick(T(10)).launched, ['er-i7r', 'el-i7r']);
 });
 
-test('v=2 authorization: a line naming only the source, none, or el by its abbreviation keeps el\'s row at 👤 with one authorization-missing judgment (#56 AC1.l)', () => {
-  for (const line of [AUTH_ER, AUTH, AUTH_ER.replace('approval-eligible PR.', 'approval-eligible PR, el included.')]) {
+test('v=2 authorization: a line naming only the source, none, el by its abbreviation, or el only inside a URL or path keeps el\'s row at 👤 with one authorization-missing judgment (#56 AC1.l)', () => {
+  const also = (text) => AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR, ${text}.`);
+  for (const line of [AUTH_ER, AUTH, also('el included'), also(`see https://github.com/${LIB}/issues/9`), also(`see ${LIB}/issues/9`), also(`see git@github.com:${LIB}.git`)]) {
     const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization: line });
     assert.deepEqual(w.tick(T(10)).launched, ['er-i7r']);
     assert.deepEqual(at2(w)['el#7'], ['owner', "waiting for the owner's authorization"]);
@@ -1792,6 +1808,7 @@ const REFUSED = [
   ['| # | Task | Owner | Deps | Size | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "Batch"'],
   ['| # | Task | Deps | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the fixed column "Deps" twice'],
   ['| # | Task | Owner | Deps | Status | Batch | PR · head | Session | Next | Notes |', 'puts "Status" before "Batch"'],
+  ['| Row | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "#"'],
 ];
 
 test('a refused header: one ledger-region judgment naming the shape, nothing launched, nothing written (#56 AC5.e)', () => {

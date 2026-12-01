@@ -1000,6 +1000,7 @@ test('takeover src= refuses ledger-region on a refused task table header and wri
     ['| # | Task | Owner | Deps | Size | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "Batch"'],
     ['| # | Task | Deps | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the fixed column "Deps" twice'],
     ['| # | Task | Owner | Deps | Status | Batch | PR · head | Session | Next | Notes |', 'puts "Status" before "Batch"'],
+    ['| Row | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "#"'],
   ];
   for (const [header, shape] of headers) {
     const w = elsewhere();
@@ -1010,6 +1011,35 @@ test('takeover src= refuses ledger-region on a refused task table header and wri
     assert.ok(r.out.detail.includes(shape), r.out.detail);
     assert.equal(existsSync(join(w.root, 'state')), false);
   }
+});
+
+test('launch and config --authorization refuse ledger-region on a refused task table header and change nothing (#56 AC5.e)', () => {
+  const w = world();
+  w.init();
+  w.cli('pause');
+  addExtras(w);
+  w.set((v) => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace('| # | Task | Owner |', '| Row | Task | Owner |'); });
+  const body = w.body();
+  const settings = readFileSync(w.file('settings.json'), 'utf8');
+  for (const args of [['launch', '--task', '41', '--stage', 'refine'], ['config', '--authorization', AUTH.replace('2026-11-19 09:00 UTC', '2026-11-20 09:00 UTC')]]) {
+    const r = w.cli(...args);
+    assert.deepEqual([r.code, r.out?.error], [1, 'ledger-region'], r.text);
+    assert.match(r.out.detail, /the task table header of the ledger region lacks the fixed column "#"/);
+  }
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  assert.equal(w.body(), body);
+  assert.equal(readFileSync(w.file('settings.json'), 'utf8'), settings);
+  assert.equal(existsSync(w.file('sessions.json')), false); // no session recorded
+});
+
+test('launch --task of an el row refuses not-authorized while the owner\'s line names example-lib only inside a URL (#56 F001, D7)', () => {
+  const w = multi();
+  const line = AUTH.replace('approval-eligible PR.', `approval-eligible PR; see https://github.com/${LIB}/issues/9.`);
+  assert.equal(w.initWith([T41, { ...EL7, deps: [] }], undefined, line).code, 0);
+  w.cli('pause');
+  const r = w.cli('launch', '--task', `${LIB}#7`, '--stage', 'refine');
+  assert.deepEqual([r.code, r.out?.error], [1, 'not-authorized'], r.text);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
 });
 
 // #56 AC2.b: the regions a batch whose rows are all in the source writes, as the base (b621b95) wrote them. The golden file was

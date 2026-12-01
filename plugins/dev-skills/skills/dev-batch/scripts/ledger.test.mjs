@@ -277,6 +277,8 @@ test('refused header shapes (#56 AC5.e)', () => {
     ['| # | Task | Owner | Deps | Size | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "Batch"'],
     ['| # | Task | Deps | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the fixed column "Deps" twice'],
     ['| # | Task | Owner | Deps | Status | Batch | PR · head | Session | Next | Notes |', 'puts "Status" before "Batch"'],
+    ['| Row | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "#"'], // not read as a row
+    ['', 'lacks the fixed column "#"'], // no header row: the first row is not read by the template's positions
   ]) assert.equal(parseLedger(text.replace(header, shape)).refused, refused, shape);
   assert.equal(parseLedger(text).refused, undefined);
 });

@@ -60,6 +60,15 @@ function changeLedger(dir, fn) {
   writeAtomic(join(dir, 'ledger.next.md'), renderLedger(ledger));
 }
 const utc = (d = new Date()) => d.toISOString().slice(0, 16).replace('T', ' ');
+// The source's region as launch and config read it on GitHub: refused when missing or broken, or when its task table
+// header has a refused shape (D12), as the tick handles both.
+function regionOf(body) {
+  const found = findRegion(body);
+  if (!found || found.error) refuse('ledger-region', { detail: `the ledger region is ${found?.error ?? 'missing'}` });
+  const parsed = parseLedger(body.slice(found.start, found.end));
+  if (parsed.refused) refuse('ledger-region', { detail: `the task table header of the ledger region ${parsed.refused}: nothing changed` });
+  return { found, ledger: parsed.ledger };
+}
 
 // ---- GitHub, accounts and the loop's adapters ----
 
@@ -545,10 +554,8 @@ function launchStage(dir, flags) {
     const limited = records.filter((r) => same(r) && r.state === 'limited');
     const running = records.filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r));
     if (running.length >= s.cap) refuse('at-cap', { detail: `cap ${s.cap}: ${running.map((r) => r.name).join(', ')} hold every slot` });
-    const body = readSource({ repo: s.repo, src: s.src, gh }).body;
-    const found = findRegion(body);
-    if (!found || found.error) refuse('ledger-region', { detail: `the ledger region is ${found?.error ?? 'missing'}` });
-    if (!s.authorization || parseLedger(body.slice(found.start, found.end)).ledger.authorization?.trim() !== s.authorization.trim()) {
+    const { ledger: onGithub } = regionOf(readSource({ repo: s.repo, src: s.src, gh }).body);
+    if (!s.authorization || onGithub.authorization?.trim() !== s.authorization.trim()) {
       refuse('not-authorized', { detail: "the region's authorization line is not the one the owner recorded (§11)" });
     }
     // D7 (OD4 = A): the line covers the repositories it names; one that names none covers only the source's.
@@ -751,8 +758,7 @@ function status(dir) {
 // §11: config re-records the owner's authorization and restores it as the region's line; no other text changes.
 function setAuthorizationLine(s) {
   const { body } = readSource({ repo: s.repo, src: s.src, gh });
-  const found = findRegion(body);
-  if (!found || found.error) refuse('ledger-region', { detail: `the ledger region is ${found?.error ?? 'missing'}` });
+  const { found } = regionOf(body);
   const eol = body.includes('\r\n') ? '\r\n' : '\n';
   const lines = body.slice(found.start, found.end).split(eol);
   const at = lines.findIndex((l) => l.startsWith('Owner authorization'));

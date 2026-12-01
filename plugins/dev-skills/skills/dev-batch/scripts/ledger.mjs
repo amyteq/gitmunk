@@ -91,7 +91,6 @@ function readHeader(names) {
   // `strict`: an extra column after Next, so a row's cell count must match; otherwise Next takes the rest of the row.
   return { names, at: Object.fromEntries(names.map((x, i) => [x, i])), extras: names.filter((x) => !FIXED.includes(x)), strict: names.at(-1) !== 'Next' };
 }
-const TEMPLATE = readHeader(FIXED); // a region without a header row is read as the template's
 
 /** → { ledger, problems }, plus `refused` (D12) when the task table's header has a refused shape: nothing else is usable then. */
 export function parseLedger(regionText, { previous } = {}) {
@@ -101,7 +100,7 @@ export function parseLedger(regionText, { previous } = {}) {
   const ledger = { ...(v2 && { version: 2 }), header: { coordinator: null, alias: null, loop: null, cap: null, merge: null, changed: null, waiting: 0 }, authorization: null,
     ...(v2 && { repos: previous?.repos ?? [] }), rows: [], log: [] };
   let inLog = false;
-  let h = TEMPLATE;
+  let h = null; // D12: the task table's first row is its header, whose first cell is `#`
   for (const line of lines) {
     if (line.startsWith('<details')) inLog = true;
     if (line.startsWith('Coordinator:')) {
@@ -123,6 +122,7 @@ export function parseLedger(regionText, { previous } = {}) {
       }
       if (/^:?-+:?$/.test(c[0]) || c[0] === 'Time (UTC)') continue;
       if (inLog) { ledger.log.push({ time: c[0], event: c.slice(1).join(' | ') }); continue; }
+      if (!h) return { ledger, problems, refused: 'lacks the fixed column "#"' }; // renamed, or no header row at all
       const col = (name) => c[h.at[name]] ?? '';
       const n = Number(c[0]);
       const cell = col('Task');

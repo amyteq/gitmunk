@@ -27,11 +27,12 @@ export const DECISION_POLICY =
 // §11: the authorization line's merge clause ("squash merge each PR that …"); a line without it never merges.
 export const grantsMerge = (line) => /\bsquash merge\b/i.test(line ?? '');
 
-// #56, D7 (OD4 = A): the batch's repositories the line names as `owner/repo` (any case, as a whole word); a line that
-// names none, as every line written before `v=2` does, covers only the source's repository. An abbreviation names nothing.
+// #56, D7 (OD4 = A): the batch's repositories the line names as `owner/repo` (any case, as a whole word, never inside a
+// URL or a longer path); a line that names none, as every line written before `v=2` does, covers only the source's
+// repository. An abbreviation names nothing.
 export function coveredRepos(line, repos, source) {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const named = repos.filter((r) => new RegExp(`(?<![\\w.-])${esc(r)}(?![\\w-]|\\.[\\w-])`, 'i').test(line ?? ''));
+  const named = repos.filter((r) => new RegExp(`(?<![\\w./:@-])${esc(r)}(?![\\w/-]|\\.[\\w-])`, 'i').test(line ?? ''));
   return new Set(named.length ? named : [source]);
 }
 

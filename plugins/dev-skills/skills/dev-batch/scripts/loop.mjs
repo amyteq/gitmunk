@@ -665,11 +665,14 @@ export function reconcile(ctx) {
       const stage = STAGE_OF[row.status];
       if (!row.session || !stage || records.some((x) => x.name === row.session)) continue;
       const repo = row.repo ?? s.repo; // #56: a `v=2` row's own repository
+      const firstName = sessionName({ abbr: abbrOf(s, repo), stage, issue: row.issue, pr: row.pr, attempt: 1 });
+      const retry = row.session.startsWith(firstName) ? row.session.slice(firstName.length) : '';
+      // #56 (AC1.g): in `v=2` a Session cell counts only when it names this row's own session, with its repository's
+      // abbreviation; another name is no session of this row, and the tick binds the row's own one by its name.
+      if (row.repo && row.session !== firstName && !/^\d+$/.test(retry)) continue;
       const named = (x) => x.name === row.session && sessions.inCheckout(checkoutOf(s, repo), x); // C29: in this batch's checkout
       const [alias, list] = lists.find(([, l]) => Array.isArray(l) && l.some(named)) ?? [null, null];
       const agent = list?.find(named);
-      const firstName = sessionName({ abbr: abbrOf(s, repo), stage, issue: row.issue, pr: row.pr, attempt: 1 });
-      const retry = row.session.startsWith(firstName) ? row.session.slice(firstName.length) : '';
       records.push({ name: row.session, stage, issue: row.issue, ...(row.repo && { repo }), pr: row.pr, attempt: /^\d+$/.test(retry) ? Number(retry) : 1, account: alias,
         id: agent?.id ?? null, sessionId: agent?.sessionId ?? null, startedAt: iso(now), endedAt: null, state: agent?.state ?? 'unknown', slots: null }); // #58: slots once a tick reads its labels
       (agent ? adopted : unknown).push(row.session);
