@@ -21,6 +21,8 @@ Reading a snapshot: a window whose `resets_at` has passed counts as 0%. Otherwis
 
 ## Account choice
 
+A Codex implement attempt uses the batch cap and any named slots assigned to the issue. Its eligibility is independent of Claude account usage and login. The batch does not collect Codex usage.
+
 Before each launch, skipping accounts that are logged out, unreadable or cooling:
 
 1. the coordinator's own account, when its highest window is below `usage_cap`;

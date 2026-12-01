@@ -156,6 +156,8 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 
 | File | What it is for |
 |---|---|
+| `codex/<attempt-id>.json` | Local process identity, row, worktree, native thread ID when emitted, last activity and terminal status of one Codex implement attempt. The helper records each exit in its own journal |
+| `worktrees/<owner>/<repo>/<issue>/` | The Codex worktree shared by attempts of that issue in this batch |
 | `settings.json` | The resolved settings plus `repo`, `src`, `login`, `abbr`, `authorization`, `extra`, `paused`, each setting's source and `cwd`, the checkout (`git rev-parse --show-toplevel`) that the loop and every `claude` call run in. A `v=2` batch adds `repos`, `{ "<owner/repo>": { "cwd": "<absolute dir>", "abbr": "el" } }` for each repository other than the source's. Its presence makes the directory a batch |
 | `ledger.last.md` | The region as last written to GitHub |
 | `ledger.next.md` | Decided changes whose GitHub write was skipped or failed. While it is pending, the next tick writes it |

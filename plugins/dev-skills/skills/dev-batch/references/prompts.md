@@ -23,9 +23,9 @@ The loop builds every launch itself, so flags never drift. This file says what i
 - **One merge at a time per repository.** A merge launches only after every check on the PR's head has finished, and only while it holds the repository-wide `merge.lock`. A lock stays held while its merge session may still merge: a removed row's merge session keeps it until it ends, and another batch's lock is freed only once that batch's lease is gone and every merge session of the lock's issue that batch records has ended in its own accounts. A session is recorded before it launches, so a crash never leaves one unrecorded. A session those accounts cannot show, or one launched under two minutes ago and not yet listed, keeps the lock. Changes to the lock run one at a time and re-read it first: a merge launch claims the lock, which renews the batch's own, and a release or reclaim removes only the exact lock it judged. A batch that restarts and merges under its lock keeps it. In a `v=2` batch each row's merge holds its own repository's lock, shared with every batch that has rows there, so merges in two repositories run side by side; a row waiting for a named slot leaves its repository's lock to the next row there, and a listed merge session keeps a lock only for a row of its own repository, running in that repository's checkout.
 - **`/dev-merge` outside the region.** Without `tracker=` it may update tracker sections of the source outside the ledger region; that is left as it is. Its edits inside the region are overwritten.
 
-Fixed in v1: the loop ticks every 5 minutes, and early (checked every 15 s) after a settings change or when a batch session leaves `working`. A stage gets 2 attempts. A stall is 4 h without GitHub progress. Three failed launches in a row pause the batch. Remote Control is on, and the permission mode is `auto`.
+Fixed in v1: the loop ticks every 5 minutes, and early (checked every 15 s) after a settings change or when a batch session leaves `working`. A stage gets 2 attempts. A stall is 4 h without GitHub progress. Three failed launches in a row pause the batch. Claude workers use Remote Control and the `auto` permission mode.
 
-## Launch command
+## Claude launch command
 
 The loop spawns `claude` with an argument array, never a shell string, and with `CLAUDE_CONFIG_DIR` set to the chosen account's directory:
 
@@ -41,9 +41,21 @@ claude --bg --name <name> --model <model> --effort <effort> [--autocompact <wind
 - The `launch` event records the full argument list in its `detail`.
 - At handover, the new coordinator gets the same flags with `mcp=inherit`, the coordinator scope, and the prompt `/dev-batch takeover src=<source URL>`.
 
+## Codex implementation
+
+`implement=codex` runs one detached `codex exec --json` for each attempt. Both automatic dispatch and `B launch --stage implement` use the issue's trusted, current Goal and task URL. The helper passes the Goal and appended scope as literal prompt text. Each repository and issue gets a linked Git worktree starting at its recorded checkout's HEAD. Retries reuse that worktree and preserve local edits.
+
+The host needs Linux with procfs, Python 3.11 or newer, Git, and a Codex CLI supporting the sandbox probe, JSON events, `--ignore-user-config` and `--ignore-rules`. The launcher reads the selected `<profile>.config.toml` file or the legacy `[profiles.<name>]` table in the Codex user configuration. It passes the model and provider settings as explicit CLI overrides. Providers can refer to credentials through environment keys. Profiles with unsupported settings or provider definitions are refused.
+
+Codex requires `mcp=none`. The worker ignores user config and exec rules, disables apps, plugins and hooks, and uses `approval_policy="never"`. It runs in `workspace-write` by default and preserves a configured `read-only` sandbox. Extra writable roots, full access, unsupported permission profiles and a worktree that supplies its own Codex configuration cause a launch failure. The helper runs a sandbox probe before starting the worker. GitHub operations need scoped access available under that policy. A successful process exit advances the row only when GitHub also shows its PR.
+
+`B status` shows the attempt ID, native thread ID when emitted, PID, worktree and last activity. The batch keeps exit status and signal in `sessions.json`, with a journal and stderr per attempt in its local `codex/` directory. A restart or takeover on the same host reads those records. A running or unknown attempt holds its cap and named slots. Claude usage limits do not affect its eligibility.
+
+To hold a running row for inspection, use `B pause` and then `B stop --attempt <id>`. Only the process that started that attempt can signal its group. `B rm --task <N> --stop` also removes the row. An unverifiable identity raises `session-unknown` and prevents a stop or duplicate launch. Restore the attempt's local state and check on the original host before recovery. Once it has ended, use `B tick` to reconcile GitHub or `B launch --task <N> --stage implement` to retry a ready task that still needs its PR. Use `B resume` to resume automatic dispatch. The regular two-attempt limit and four-hour GitHub stall judgment apply.
+
 ## Appended scope
 
-Each worker gets these parts, in this order, as its `--append-system-prompt`:
+Claude receives these instructions through `--append-system-prompt`. Codex receives the same text after its Goal.
 
 1. The authorization: `Owner authorization, quoted verbatim: "<the line>". It covers every action of this stage and no other.` Without a recorded line: `No owner authorization is recorded: take no action that needs one.`
 2. The decision policy: `Decision policy: for a decision that can be reversed and stays inside the issue's scope, take the recommended option, record it on the issue as "default in use until the owner changes it", and continue. Stop with state=owner for a decision that deletes data, spends money, touches security or credentials, deploys, or widens the scope.`

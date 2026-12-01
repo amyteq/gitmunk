@@ -57,6 +57,7 @@ export const SETTINGS = [
   { key: 'usage_cap', env: 'DEV_BATCH_USAGE_CAP', default: 80, parse: int('usage_cap', 1, 100) },
   { key: 'accounts', env: 'DEV_BATCH_ACCOUNTS', default: (env) => [{ alias: 'A1', dir: env.CLAUDE_CONFIG_DIR || join(home(env), '.claude') }], parse: parseAccounts },
   { key: 'merge', env: 'DEV_BATCH_MERGE', default: 'auto', parse: oneOf('merge', 'auto', 'off') },
+  { key: 'implement', env: 'DEV_BATCH_IMPLEMENT', default: 'claude', parse: oneOf('implement', 'claude', 'codex') },
   { key: 'reviewer', env: 'DEV_BATCH_REVIEWER', default: 'codex', parse: oneOf('reviewer', 'codex', 'claude') },
   { key: 'writer', env: 'DEV_BATCH_WRITER', default: 'claude', parse: oneOf('writer', 'codex', 'claude') },
   { key: 'rounds', env: 'DEV_BATCH_ROUNDS', default: 10, parse: int('rounds', 1) },
@@ -64,7 +65,7 @@ export const SETTINGS = [
   { key: 'effort', env: 'DEV_BATCH_EFFORT', default: 'xhigh', parse: text('effort') },
   ...['reviewer_model', 'reviewer_effort', 'writer_model', 'writer_effort']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null, parse: text(key) })),
-  ...['reviewer_profile', 'writer_profile'] // #103: a Codex profile for that role's `/dev-review-pr` phases (`launch-phase.mjs --profile`); `none` clears it.
+  ...['implement_profile', 'reviewer_profile', 'writer_profile'] // #103: a Codex profile for that role's `/dev-review-pr` phases (`launch-phase.mjs --profile`); `none` clears it.
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
       parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
   { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: '300k',
@@ -113,7 +114,7 @@ export function resolveSettings(args, env) {
     }
     sources[key] = source;
   }
-  for (const role of ['reviewer', 'writer']) // #103: a profile only for a role on Codex
+  for (const role of ['implement', 'reviewer', 'writer']) // #103: a profile only for a role on Codex
     if (values[`${role}_profile`] && values[role] !== 'codex') fail(`${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
   if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);
   return { values, sources, warnings };
