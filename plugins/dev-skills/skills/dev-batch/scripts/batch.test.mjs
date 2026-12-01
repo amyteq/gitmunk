@@ -47,7 +47,7 @@ else if (q.includes(': repository(owner: $owner_')) {
 }
 else if (q.includes(': issue(number')) out({ data: { repository: Object.fromEntries([...q.matchAll(/issue_(\\d+): issue/g)].map((m) => ['issue_' + m[1], nodeOf(named || w.repo, m[1])])) } });
 else if (argv.includes('POST')) { w.comments.push(body()); save(); out({ id: 900 }); }
-else if (argv.includes('PATCH')) { w.sources[argv[3]].body = body(); save(); out({}); }
+else if (argv.includes('PATCH')) { w.sources[argv[3]].body = body(); w.writes?.push(w.sources[argv[3]].body); save(); out({}); }
 else if (w.sources[argv[1]]) out(w.sources[argv[1]]);
 else { process.stderr.write('unexpected gh ' + argv.join(' ')); process.exitCode = 1; }
 `;
@@ -513,6 +513,72 @@ test('takeover src= on a machine without the state directory rebuilds it from th
   assert.equal(json(w.file('settings.json')).cap, 2);
 });
 
+test('takeover with no local state preserves legacy rows, merge text and every imported event', async (t) => {
+  const w = elsewhere();
+  const clause = 'merge on: /dev-merge once approval-eligible (manual note)';
+  const tasks = ['PR #7 Title', `[#7](https://github.com/${REPO}/pull/7) Title`, '[#7](https://github.com/example-org/example-lib/issues/7) Title'];
+  const unreadable = tasks.map((task, i) => `| ${i + 2} | ${task} |  note ${i}  | — | B1 | 🔄 | #7 | er-pr7 | inspect |`);
+  const entries = Array.from({ length: 35 }, (_, i) => `| 11-18 10:${String(35 - i).padStart(2, '0')} | E${35 - i} |`);
+  const original = w.body();
+  const { start, end } = findRegion(original);
+  const legacy = original.slice(start, end)
+    .replace('merge auto · changed', `${clause} · changed`)
+    .replace('| Task | Deps |', '| Task | Notes | Deps |').replace('|---|', '|---|---|')
+    .replace('| #41 Export |', '| #41 Export | first |')
+    .replace('| 2 | #42 Import |', `${unreadable.join('\n')}\n| 5 | https://github.com/${REPO}/issues/42 Import | last |`)
+    .replace(/<details><summary>Log, newest first<\/summary>[\s\S]*?<\/details>/,
+      ['<details><summary>Log</summary>', '', '| Time (UTC) | Event |', '|---|---|', ...entries, '', '</details>'].join('\n'));
+  w.set((v) => { v.factsDown = false; v.writes = []; v.sources[ISSUE].body = `Before.\n\n${legacy}\n\nAfter.  \n`; });
+  w.env.DEV_BATCH_MERGE = 'auto'; // a default cannot answer the owner's question
+  const r = w.cli('takeover', 'src=40', '--force');
+  assert.equal(r.code, 0, r.text);
+  t.after(() => { try { process.kill(r.out.loop.pid); } catch { /* already stopped */ } });
+  await stopLoopOf(w, w.dir, r);
+  assert.ok(r.out.tick.wrote);
+  assert.match(JSON.stringify(r.out), /merge=auto.*merge=off/);
+  assert.equal(json(w.file('settings.json')).merge, 'off');
+  assert.deepEqual(r.out.adopted, []);
+  assert.deepEqual(r.out.unknown, []);
+  const status = w.cli('status').out;
+  assert.equal(status.rollCall.tasks, 5);
+  const diagnostics = lines(w.file('events.jsonl')).filter((e) => e.type === 'ledger-unreadable-row');
+  for (const n of [2, 3, 4]) assert.ok(diagnostics.some((e) => e.detail.startsWith(`row ${n}: unreadable task cell`)));
+  assert.equal(w.cli('pause').code, 0);
+  assert.equal(w.cli('tick').out.wrote, true);
+  const writes = w.get().writes;
+  for (const body of [writes[0], writes.at(-1)]) {
+    assert.ok(body.startsWith('Before.\n\n') && body.endsWith('\n\nAfter.  \n'));
+    assert.ok(body.includes(` · ${clause} · changed`));
+    const rows = body.split('\n').filter((line) => /^\| \d+ \|/.test(line));
+    assert.equal(rows.length, 5);
+    assert.match(rows[0], /^\| 1 \| #41 Export \| first \|/);
+    assert.deepEqual(rows.slice(1, 4), unreadable);
+    assert.match(rows[4], /^\| 5 \| #42 Import \| last \|/);
+    for (const n of [2, 3, 4]) assert.match(body, new RegExp(`row ${n}: unreadable task cell`));
+    const [active, earlier] = body.split('<details><summary>Earlier log</summary>');
+    const eventRows = (fold) => fold.split('\n').filter((line) => /^\| \d\d-\d\d /.test(line));
+    const recent = eventRows(active);
+    assert.equal(recent.length, 30);
+    assert.ok(recent.some((line) => !entries.includes(line))); // the takeover logs its own events
+    assert.deepEqual([...recent.filter((line) => entries.includes(line)), ...eventRows(earlier)], entries);
+  }
+  const queries = w.calls('gh').flatMap((c) => c.argv.filter((arg) => arg.includes(': issue(number')));
+  const queried = new Set(queries.flatMap((q) => [...q.matchAll(/issue_(\d+): issue/g)].map((m) => m[1])));
+  assert.deepEqual(queried, new Set(['41', '42']));
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  assert.equal(w.cli('launch', '--task', '7', '--stage', 'review').out.error, 'no-such-task');
+  assert.equal(w.cli('add', '--tasks', w.tasks([{ issue: 8, title: 'Inserted' }]), '--pos', '3').code, 0);
+  const inserted = w.cli('status').out.rows;
+  assert.deepEqual(inserted.map((r) => r.issue ?? r.reason), [41, 'unreadable task cell (pull request)', 8,
+    'unreadable task cell (pull request)', 'unreadable task cell (outside the source repository)', 42]);
+  assert.deepEqual(inserted.map((r) => r.n), [1, 2, 3, 4, 5, 6]);
+  assert.equal(w.cli('config', '--authorization', AUTH).code, 0);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'merge').out.error, 'merge-off');
+  assert.equal(w.cli('config', 'merge=auto').code, 0);
+  assert.equal(json(w.file('settings.json')).merge, 'auto');
+  assert.ok(w.body().includes(` · ${clause} · changed`));
+});
+
 test('takeover src= rebuilds only from a trusted source with a valid region, else exits 1 and writes nothing', async (t) => {
   const w = elsewhere();
   const state = join(w.root, 'state');
@@ -908,6 +974,22 @@ test('init with another repository\'s issue records its checkout and abbreviatio
   assert.deepEqual(w.ledger().rows.map((x) => [x.repo, x.issue, x.deps]), [[REPO, 41, []], [LIB, 7, [`${REPO}#41`]]]);
   assert.deepEqual(json(w.file('settings.json')).repos, { [LIB]: { cwd: w.lib, abbr: 'el' } });
   assert.equal(readFileSync(w.file('ledger.last.md'), 'utf8'), region(w.body()));
+});
+
+test('adding a repository keeps imported foreign and PR rows available only for inspection', () => {
+  const w = multi();
+  assert.equal(w.initWith([T41], [], AUTH).code, 0);
+  w.cli('pause');
+  const old = region(w.body());
+  const rows = [`| 2 | https://github.com/${LIB}/issues/7 Title | — | B1 | 🆕 | — | — | — |`,
+    '| 3 | PR #7 Title | — | B1 | 🔄 | #7 | er-pr7 | — |'];
+  const edited = old.replace('\n<details>', `\n${rows.join('\n')}\n\n<details>`);
+  w.set((v) => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(old, edited); });
+  assert.equal(w.cli('tick').code, 0);
+  const r = w.cli('add', '--tasks', w.tasks([EL7]), ...w.checkouts([EL7]));
+  assert.equal(r.code, 0, r.text);
+  assert.equal(w.cli('tick').code, 0);
+  assert.deepEqual(w.cli('status').out.rows.map((r) => r.line ?? `${r.repo}#${r.issue}`), [`${REPO}#41`, ...rows, `${LIB}#7`]);
 });
 
 test('add switches a v=1 region to v=2 and keeps its authorization line, so the new row waits; config --authorization naming both repositories lets the next tick launch it (#56 AC1.i, AC1.l)', () => {

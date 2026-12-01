@@ -2,13 +2,14 @@
 title: "dev-batch: design"
 skill: dev-batch
 plugin: dev-skills
-version: 0.3.1
+version: 0.3.2
 status: implemented
 created: 2026-11-18
 updated: 2026-12-01
 issue: 44
 pr: 45
 history:
+  - "0.3.2 (2026-12-01): preserve unreadable legacy rows, merge text and imported Log entries during a v=1 rebuild (#99)."
   - "0.3.1 (2026-12-01): #100, task revision 2: the ledger keeps one authorization line, replaced in place with no history (§7, §11); the Log keeps the newest 30 rows, newest first under the summary `Log, newest first`, which turns a Log written earlier at its next write (§7, §21.7); the owner's steps for an extra column and the coordinator's rule (§21.8). Owner answers OD1–OD5 = A, D1 = A, D2 = A, D3 = newest first; defaults D4–D7"
   - "0.3.0 (2026-12-01): #56, task revision 4: ledger v=2 with rows from several repositories, and the owner's extra columns in the task table (§21). Owner answers OD2 = B (changed from A on 2026-11-30, gate waived), OD3 = B, OD4 = A; requirements D1–D7, defaults D8–D12"
   - "0.2.1 (2026-11-22): owner comment on PR #45 (Several enhancements): dispatch by issue priority from labels before Batch (§7)"
@@ -196,7 +197,8 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 - **Write only on change.** The loop edits the source only when the region's content changes; `changed` records that time. Each edit fires `issues: edited` / `discussion: edited` workflows, so there is no heartbeat write. The loop's liveness is its local lease (§10).
 - **Machine fields stay local.** Account paths, session ids and the event log live in the state directory; the ledger shows only aliases (A1, A2), session names and GitHub links. That keeps machine paths and account identities off GitHub.
 - **One authorization line.** The region holds at most one "Owner authorization" line and no history of it: `config --authorization` replaces it in place (§11).
-- **The Log** keeps the last 30 events, folded and newest first: a write puts its new rows at the top and drops the oldest at the bottom beyond 30 (20 before 0.3.1). The full history is the local event log. The summary line `<details><summary>Log, newest first</summary>` marks the order; a Log under any other line, such as the `<details><summary>Log</summary>` written before 0.3.1, is read newest last. So a Log written before then turns newest first at its next write with no row dropped, which rewrites each live ledger once even on a tick without events, and a Log kept newest first by hand needs that summary line to be read in its order. The helper keeps the parsed Log oldest first and turns it only where it meets the page.
+- **Legacy Task rows.** In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. Only readable issues enter fact queries and stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
+- **The Log.** The active Log shows the newest 30 events, newest first. In a `v=1` ledger, the helper reads an unmarked `Log` in timestamp order. On the first rewrite it folds imported entries that fall outside the active window into **Earlier log**, including entries displaced by events from the takeover itself. Later writes roll the active window. If the timestamps give conflicting directions, the helper keeps the source intact and asks the owner to put the entries in timestamp order before retrying the import. A `Log, newest first` marker takes precedence over timestamps.
 - **No conditional write exists on GitHub.** The loop re-fetches and splices just before writing, so the window for losing a concurrent edit is about a second. `shortcut: last-writer-wins within ~1 s of a concurrent body edit; add a post-write read-back and retry if lost edits are ever seen.`
 
 A ledger whose rows span several repositories is `v=2` (§21).
@@ -290,6 +292,7 @@ Two Claude Code facts the helper respects: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in 
 - `handover acct=<x>`: an empty, unknown, logged-out or current account warns and changes nothing. Otherwise: pause launches, stop this loop, log the handover in the ledger, then start `<abbr>-<i|d><src>c<k>` in that account with `/dev-batch takeover src=<src>` and Remote Control. Worker sessions keep running in their own accounts; the new loop still sees them through the account list.
 - `takeover`: refuse while the lease holder's pid is alive on this host. A lease from another host cannot be checked, so taking it over needs `force=yes` (several machines running one batch is a non-goal). Then, for each row, compare the ledger with GitHub facts and session states and redo only the missing step: a PR with no review gets a review; an approval with no merge gets a merge; a finished session with no fact becomes an event. Nothing already done is relaunched. Then take the lease, start the loop and arm `wait`.
 - Across machines, `takeover` works from the ledger and GitHub alone; session ids from the other machine are unknown and shown as such. On a machine without the batch's local state, `takeover src=` rebuilds it from the ledger and GitHub and records no authorization: merges wait until the owner runs `config` with the authorization again (§11). It also needs `force=yes`, because the last loop ran on another host. The rebuild records the checkout it runs in, after checking that its `origin` is the batch's repository (else `checkout-missing`).
+- A hand-written `v=1` merge clause stays in the Coordinator line. A local takeover keeps its recorded setting. When rebuilding without an explicit setting, keep merging off and ask the owner to choose `merge=auto` or `merge=off` through `config`. The authorization check still applies.
 - `stop` gives the lease up only after the loop has exited; while a tick is still running it reports `loop-busy`, and the loop stops after that tick.
 
 ## 14. `clear` and memory

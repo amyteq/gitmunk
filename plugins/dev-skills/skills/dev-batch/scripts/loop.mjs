@@ -9,7 +9,7 @@ import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceUrl, writeSource } from './facts.mjs';
-import { LOG_KEEP, findRegion, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
+import { findRegion, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
 import { appendedScope, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -205,10 +205,10 @@ export function tick(ctx) {
   const body = source.value;
   const found = findRegion(body);
   const lastText = read(at('ledger.last.md'));
-  const lastRaw = lastText && parseLedger(lastText).ledger;
-  const parsed = found && !found.error ? parseLedger(body.slice(found.start, found.end), lastRaw ? { previous: lastRaw } : {}) : null;
+  const lastRaw = lastText && parseLedger(lastText, { repo: s.repo }).ledger;
+  const parsed = found && !found.error ? parseLedger(body.slice(found.start, found.end), { repo: s.repo, previous: lastRaw }) : null;
   // D12: a refused task table header hides the owner's edits (a ⏸️ hold, say), so it stops the tick as a broken region does.
-  const problem = !found ? 'missing' : found.error ?? (parsed.refused && `refused: the task table header ${parsed.refused}`);
+  const problem = !found ? 'missing' : found.error ?? parsed.logProblem ?? (parsed.refused && `refused: the task table header ${parsed.refused}`);
   if (problem) {
     if (st.regionProblem !== problem) ev({ type: 'ledger-region', detail: `the ledger region is ${problem}: nothing launches and nothing is written until it is restored`, judgment: true });
     Object.assign(st, { regionProblem: problem, githubFailures: 0 });
@@ -217,7 +217,7 @@ export function tick(ctx) {
   st.regionProblem = null;
   // ledger.next.md holds rows decided but not yet written, so a failed write is never decided (and raised) twice.
   const nextText = read(at('ledger.next.md'));
-  const next = nextText && parseLedger(nextText).ledger;
+  const next = nextText && parseLedger(nextText, { repo: s.repo }).ledger;
   // D1: once `add` turned the decided rows `v=2`, the regions written before and read from GitHub are read as `v=2` too.
   const lift = (l) => (l && next?.version === 2 ? upgradeLedger(l, next.repos) : l);
   const last = lift(lastRaw);
@@ -225,7 +225,7 @@ export function tick(ctx) {
   const base = next || last || current;
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
-  const seen = seenText ? lift(parseLedger(seenText, lastRaw ? { previous: lastRaw } : {}).ledger) : last || current;
+  const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
   for (const p of parsed.problems) ev({ type: 'ledger-unreadable-row', detail: `row ${p.row}: ${p.reason}` });
 
   // #56: a `v=2` batch keys rows, records, events and locks by repository and issue; a record or event that names no
@@ -240,7 +240,8 @@ export function tick(ctx) {
   const lockRepo = (repo) => (repo === s.repo ? undefined : repo);
 
   // 2. Owner edits, and the authorization line as recorded at init or config (§11).
-  const rows = applyOwnerEdits(base.rows, ownerEdits(seen, current), current, ev, { keyOf, tag, ref });
+  const repairs = current.rows.filter((r) => seen.preserved?.some((p) => p.n === r.n) && !base.rows.some((b) => keyOf(b) === keyOf(r)));
+  const rows = applyOwnerEdits([...base.rows, ...repairs], ownerEdits(seen, current), current, ev, { keyOf, tag, ref });
   const lineOk = !!s.authorization && current.authorization?.trim() === s.authorization.trim();
   const covered = coveredRepos(s.authorization, v2 ? base.repos.map((r) => r.repo) : [s.repo], s.repo); // D7
   const authorizedFor = (row) => lineOk && covered.has(repoOf(row));
@@ -546,7 +547,9 @@ export function tick(ctx) {
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
   // accounts list (takeover, no account here) has no metrics this machine can collect, so it does not.
-  const complete = newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status)) && records.every((x) => ENDED.has(x.state) || (!x.account && x.transport !== 'codex'));
+  const preserved = JSON.stringify(current.preserved) === JSON.stringify(seen.preserved) ? base.preserved : current.preserved;
+  const complete = !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
+    && records.every((x) => ENDED.has(x.state) || (!x.account && x.transport !== 'codex'));
   let summary = null;
   let headline = null;
   if (complete) {
@@ -561,18 +564,28 @@ export function tick(ctx) {
   // 9. Write the region only when it changed (or held an unreadable row), spliced into the body fetched again just
   //    now, so text added outside it meanwhile survives (Review Focus 2). 10. Record what was written.
   const extraOf = new Map(current.rows.filter((r) => r.extra).map((r) => [keyOf(r), { extra: r.extra, raw: r.raw }]));
+  const history = current.imported ? current : base;
+  let log = history.log;
+  if (next && current.imported && seen.imported) {
+    // Retry the import from the source plus the events generated by the pending write.
+    const folded = (next.earlierLog?.length ?? 0) - (seen.earlierLog?.length ?? 0);
+    const stillActive = Math.max(0, seen.imported - folded);
+    log = [...log, ...next.log.slice(stillActive)];
+  }
   const ledger = {
+    preserved,
     ...(v2 && { version: 2 }),
-    header: { ...base.header, loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
+    header: { ...base.header, mergeClause: current.header.mergeClause, loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it
     ...(v2 && { repos: base.repos }),
     // D12: the header and each row's extra cells as GitHub has them now, never read for a decision. A row GitHub lacks
     // (added, or deleted by the owner) keeps the decided row's cells, and renders `—` for a column it has none in.
     ...(current.columns && { columns: current.columns }),
     rows: newRows.map(({ extra, raw, ...r }) => (current.columns ? { ...r, ...(extraOf.get(keyOf(r)) ?? { extra: extra ?? {}, raw }) } : r)),
-    log: [...base.log, ...logLines.map((event) => ({ time: iso(now).slice(5, 16).replace('T', ' '), event }))].slice(-LOG_KEEP),
+    earlierLog: history.earlierLog, imported: history.imported,
+    log: [...log, ...logLines.map((event) => ({ time: iso(now).slice(5, 16).replace('T', ' '), event }))],
   };
-  const changed = !!nextText || renderLedger(ledger) !== lastText || parsed.problems.length > 0; // decisions not yet written are always written
+  const changed = !!nextText || renderLedger(ledger) !== lastText || (parsed.problems.length > 0 && body.slice(found.start, found.end).replaceAll('\r\n', '\n') !== lastText); // decisions not yet written are always written
   if (changed) {
     ledger.header.changed = `${iso(now).slice(0, 16).replace('T', ' ')} UTC`;
     const text = renderLedger(ledger);
@@ -673,8 +686,8 @@ export function reconcile(ctx) {
   let body = null;
   try { body = readSource({ repo: s.repo, src: s.src, gh }).body; } catch (e) { if (!(e instanceof GithubUnavailable)) throw e; }
   const found = body == null ? null : findRegion(body);
-  const region = found && !found.error ? parseLedger(body.slice(found.start, found.end)) : null;
-  if (region && !region.refused) { // D12: nothing is adopted from a refused header; the tick raises it
+  const region = found && !found.error ? parseLedger(body.slice(found.start, found.end), { repo: s.repo }) : null;
+  if (region && !region.refused && !region.logProblem) { // D12: nothing is adopted from a refused header; the tick raises it
     const records = codex.records(dir);
     const lists = s.accounts.map((a) => [a.alias, sessions.listAgents({ configDir: a.dir, run: ctx.claude })]);
     for (const row of region.ledger.rows) {
