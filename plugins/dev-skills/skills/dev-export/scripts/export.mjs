@@ -2,8 +2,10 @@
 // dev-export: write one local zip (format dev-export, version 1; see ../references/archive.md) of this account's
 // Claude Code session records. It only reads transcripts and settings files and opens no connection.
 // Usage: export.mjs <session id> [arguments file]. Prints the archive path, a blank line and the report's summary.
+import { readSettings } from '../../../scripts/settings.mjs';
+import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -62,6 +64,15 @@ function parseLabels(text = '') {
     if (i < 1 || !(path || REPO.test(key)) || !NAME.test(label)) throw usage(`DEV_EXPORT_LABELS entry ${n + 1} is not <absolute path or owner/repo>=<label>`);
     return { key: path ? resolve(key) : key, label, path };
   });
+}
+
+export function exportLabels(env, file) {
+  let labels = [];
+  if (file?.labels !== undefined) {
+    try { labels = parseLabels(file.labels); }
+    catch (error) { throw usage(`${env.DEV_SKILLS_CONFIG}: dev-export.labels: ${error.message}`); }
+  }
+  return env.DEV_EXPORT_LABELS === undefined ? labels : parseLabels(env.DEV_EXPORT_LABELS);
 }
 
 // One line per array entry, decoded line by line, so a transcript larger than the biggest string still reads.
@@ -283,12 +294,13 @@ function report({ createdAt, plugin, scope, scopeText, recs, seen, contents, red
 }
 
 function main(sessionId, argsText) {
+  const file = readSettings()['dev-export'] ?? {};
   const a = parseArgs(argsText);
-  const labels = parseLabels(process.env.DEV_EXPORT_LABELS);
+  const labels = exportLabels(process.env, file);
   const configDir = resolve(expand(process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')));
   const now = new Date(), createdAt = now.toISOString();
   const fileName = `dev-export-${createdAt.replace(/[-:]/g, '').replace(/\.\d+/, '')}.zip`;
-  const given = a.out ?? process.env.DEV_EXPORT_OUT;
+  const given = a.out ?? process.env.DEV_EXPORT_OUT ?? file.out;
   let out = resolve(expand(given || join(configDir, 'exports')));
   if (!given || given.endsWith('/') || (existsSync(out) && statSync(out).isDirectory())) out = join(out, fileName);
   if (existsSync(out)) throw usage(`${out} already exists; it is kept unchanged; pass another out= path`);
@@ -369,9 +381,14 @@ function main(sessionId, argsText) {
   }
 }
 
-try {
-  process.stdout.write(main(process.argv[2] ?? '', process.argv[3] ? readFileSync(process.argv[3], 'utf8') : ''));
-} catch (e) {
-  process.stderr.write(`dev-export: ${String(e?.message ?? e).split('\n')[0]}\n`);
-  process.exitCode = e instanceof Stop ? e.code : 1;
+export { checkShape, mainTranscripts, readLines, sessionFacts, within };
+
+const direct = process.argv[1] && existsSync(process.argv[1]) && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+if (direct) {
+  try {
+    process.stdout.write(main(process.argv[2] ?? '', process.argv[3] ? readFileSync(process.argv[3], 'utf8') : ''));
+  } catch (e) {
+    process.stderr.write(`dev-export: ${String(e?.message ?? e).split('\n')[0]}\n`);
+    process.exitCode = e instanceof Stop ? e.code : 1;
+  }
 }

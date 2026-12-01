@@ -1,3 +1,4 @@
+import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fromMarkdown } from 'mdast-util-from-markdown';
@@ -327,6 +328,7 @@ const run = {
 export function main(argv) {
   let proceed, output;
   try {
+    readSettings();
     const { command, ...input } = readInput(argv);
     [proceed, output] = run[command](input);
   } catch (error) {

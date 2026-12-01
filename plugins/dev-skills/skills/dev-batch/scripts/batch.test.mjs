@@ -1288,6 +1288,13 @@ test('after handover the first Log row of the region its tick writes is the hand
 
 test('implement settings use arguments, environment and stored values through the public commands', () => {
   const w = world();
+  const config = join(w.root, 'implement-settings.json');
+  w.env.DEV_SKILLS_CONFIG = config;
+  const file = (values) => writeFileSync(config, JSON.stringify({ 'dev-batch': values }));
+  file({ implement: 'codex', implement_profile: 'file-profile' });
+  const fromFile = w.cli('ask', 'init').out;
+  assert.deepEqual([fromFile.settings.implement, fromFile.settings.implement_profile,
+    fromFile.sources.implement, fromFile.sources.implement_profile], ['codex', 'file-profile', 'file', 'file']);
   w.env.DEV_BATCH_IMPLEMENT = 'codex';
   w.env.DEV_BATCH_IMPLEMENT_PROFILE = 'batch-1';
   for (const [args, expected] of [
@@ -1314,6 +1321,8 @@ test('implement settings use arguments, environment and stored values through th
   writeFileSync(w.file('settings.json'), JSON.stringify(stored));
   assert.equal(w.cli('config').out.settings.implement, 'claude');
   assert.equal(w.cli('config', 'implement_profile=writer').code, 2);
+  file({ implement_profile: 'invalid.profile' });
+  assert.equal(w.cli('ask', 'init', 'implement_profile=none').code, 2);
   assert.equal(w.calls('claude', '--bg').length, 0);
 });
 
@@ -1331,12 +1340,16 @@ function waitForAttempt(w, id, field) {
 function fixtureGit(w, checkout, args) {
   const r = spawnSync('git', args, { cwd: checkout, env: { HOME: w.root, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
 }
 
 const processTest = process.platform === 'linux' ? test : test.skip;
 
 function codexWorld() {
   const w = multi();
+  const fixtureKeys = ['HOME', 'PATH', 'STUB_FIXTURE', 'STUB_LOG', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'DEV_BATCH_ACCOUNTS'];
+  w.env = { ...Object.fromEntries(fixtureKeys.map((key) => [key, w.env[key]])),
+    TMPDIR: w.root, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'file' };
   for (const checkout of [w.checkout, w.lib]) {
     for (const args of [['init', '-q'], ['-c', 'user.name=Example', '-c', 'user.email=bot@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'Fixture']]) {
       fixtureGit(w, checkout, args);
@@ -1360,12 +1373,21 @@ ${GIT}`);
 if (argv[0] === 'sandbox') process.exit(fixture().probeFails ? 1 : 0);
 if (argv[0] !== 'exec') process.exit(2);
 const id = 'thread-' + process.pid;
-fs.writeFileSync(env.STUB_FIXTURE + '.' + id, require('node:child_process').execFileSync('ps', ['-o', 'sid=', '-p', String(process.pid)]));
+fs.writeFileSync(env.STUB_FIXTURE + '.' + id + '.task', fs.readFileSync(0));
+fs.writeFileSync(env.STUB_FIXTURE + '.' + id, require('node:child_process').execFileSync('ps', ['-o', 'sid=', '-p', String(process.pid)], { stdio: ['ignore', 'pipe', 'pipe'] }));
 console.log(JSON.stringify({ type: 'thread.started', thread_id: id }));
 const end = Date.now() + 30000;
 const timer = setInterval(() => {
   const world = fixture();
   if (Date.now() >= end || world.finish?.includes(id)) {
+    if (world.readyForHandoff) {
+      const run = require('node:child_process').spawnSync('python3', ['-I', env.STUB_BOUNDED_EDIT], {
+        env: { HOME: env.HOME, PATH: env.PATH.split(':').slice(1).join(':'), GIT_CONFIG_NOSYSTEM: '1', LC_ALL: 'C' },
+        stdio: ['ignore', 'inherit', 'inherit']
+      });
+      if (run.status !== 0) process.exit(1);
+      fs.writeFileSync(argv[argv.indexOf('-o') + 1], 'READY FOR PR\\nfeature.txt');
+    }
     process.exitCode = world.exitCode ?? 0;
     clearInterval(timer);
   }
@@ -1440,12 +1462,13 @@ processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and
 });
 
 processTest('Codex launches refuse untrusted goals, missing authorization and unavailable bounds', () => {
-  for (const problem of ['goal', 'authorization', 'policy', 'approval', 'project', 'probe', 'mcp']) {
+  for (const problem of ['goal', 'authorization', 'policy', 'read-only', 'approval', 'project', 'probe', 'mcp']) {
     const w = codexWorld();
     assert.equal(w.initWith([T41]).code, 0);
     if (problem === 'goal') w.set((v) => { v.node.authorAssociation = 'NONE'; });
     if (problem === 'authorization') w.set((v) => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(AUTH2, ''); });
     if (problem === 'policy') w.profile('danger-full-access');
+    if (problem === 'read-only') w.profile('read-only');
     if (problem === 'approval') writeFileSync(join(w.env.CODEX_HOME, 'batch.config.toml'), 'approval_policy = "bypass"');
     if (problem === 'project') {
       mkdirSync(join(w.checkout, '.codex'));
@@ -1520,6 +1543,84 @@ processTest('a Codex exit hands a matching open PR to review once', () => {
   w.cli('tick');
   assert.deepEqual(w.calls('claude', '--bg').map((c) => c.argv.at(-1)), ['/dev-review-pr pr=50 10 codex claude']);
   assert.equal(w.calls('codex', 'exec').length, 1);
+});
+
+processTest('bounded edits reach the coordinator for a task-branch commit, push and PR', () => {
+  const w = codexWorld();
+  w.env.STUB_BOUNDED_EDIT = fileURLToPath(new URL('./fixtures/bounded-edit.py', import.meta.url));
+  fixtureGit(w, w.checkout, ['config', 'user.name', 'Fixture']);
+  fixtureGit(w, w.checkout, ['config', 'user.email', 'fixture@example.invalid']);
+  const base = fixtureGit(w, w.checkout, ['branch', '--show-current']);
+  const grant = AUTH2.replace('implement,', 'implement on a task branch, commit, push it and open a PR,');
+  w.set((v) => { v.node.comments.nodes[0].body += '\n' + '例'.repeat(45000); });
+  assert.equal(w.initWith([T41], [], grant).code, 0);
+  assert.equal(w.cli('tick').out.launched.length, 1);
+  const [rec] = json(w.file('sessions.json'));
+  const running = waitForAttempt(w, rec.id, 'sessionId');
+  assert.equal(w.cli('status').out.sessions[0].state, 'working');
+  const [{ argv }] = w.calls('codex', 'exec');
+  const policy = Object.fromEntries(argv.filter((value, i) => argv[i - 1] === '-c').map((value) => {
+    const eq = value.indexOf('=');
+    return [value.slice(0, eq), value.slice(eq + 1)];
+  }));
+  assert.equal(policy.sandbox_mode, '"workspace-write"');
+  assert.equal(policy.approval_policy, '"never"');
+  assert.equal(policy['sandbox_workspace_write.network_access'], 'false');
+  assert.equal(policy['sandbox_workspace_write.exclude_slash_tmp'], 'true');
+  assert.equal(policy['sandbox_workspace_write.exclude_tmpdir_env_var'], 'true');
+  assert.equal(policy['sandbox_workspace_write.writable_roots'], undefined);
+  assert.equal(readFileSync(join(w.root, `world.json.${running.sessionId}.task`), 'utf8'), w.get().node.comments.nodes[0].body);
+  w.set((v) => { v.finish = [running.sessionId]; v.readyForHandoff = true; });
+  const ended = waitForAttempt(w, rec.id, 'endedAt');
+  assert.deepEqual([ended.exitCode, ended.handoff], [0, true], readFileSync(w.file(`codex/${rec.id}.stderr`), 'utf8'));
+  const event = w.cli('tick').out.events.find((e) => e.type === 'implement-handoff');
+  assert.equal(event.task, 41);
+  assert.ok(event.detail.includes(rec.name));
+  assert.ok(w.cli('wait', '--timeout', '1').out.events.some((e) => e.at === event.at && e.type === event.type));
+  assert.deepEqual(w.cli('tick').out.launched, []);
+  assert.equal(w.ledger().rows[0].status, 'implementing');
+  assert.equal(lines(w.file('events.jsonl')).filter((e) => e.type === 'implement-handoff').length, 1);
+  assert.equal(w.calls('codex', 'exec').length, 1);
+
+  // Perform the documented coordinator handoff. Only the two hosting commands are faked.
+  const git = (...args) => fixtureGit(w, rec.worktree, args);
+  assert.equal(readFileSync(join(rec.worktree, '.git'), 'utf8').trimEnd(), 'gitdir: ' + rec.gitDir);
+  assert.equal(readFileSync(join(rec.gitDir, 'gitdir'), 'utf8').trimEnd(), join(rec.worktree, '.git'));
+  assert.equal(git('rev-parse', 'HEAD'), rec.startHead);
+  const branch = 'task-41';
+  git('switch', '-c', branch);
+  git('add', '--', 'feature.txt');
+  git('commit', '-m', 'Implement fixture task');
+  const head = git('rev-parse', 'HEAD');
+  assert.equal(git('show', 'HEAD:feature.txt'), 'ready for review');
+  assert.equal(git('rev-parse', 'HEAD^'), rec.startHead);
+  assert.equal(fixtureGit(w, w.checkout, ['rev-parse', base]), rec.startHead);
+  w.set((v) => { v.expectedPR = refinedNode(REPO, 41); });
+  stubBin(join(w.root, 'bin'), 'git', `
+if (argv[0] === 'push') {
+  require('node:assert/strict').deepEqual(argv, ['push', 'origin', '${head}:refs/heads/${branch}']);
+  const v = fixture(); v.remoteHead = '${head}'; fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(v));
+} else { ${GIT} }`);
+  stubBin(join(w.root, 'bin'), 'gh', `
+if (argv[0] === 'pr') {
+  const v = fixture();
+  require('node:assert/strict').deepEqual(argv, ['pr', 'create', '--repo', '${REPO}', '--base', '${base}', '--head', '${branch}', '--title', 'Fixture', '--body-file', env.STUB_PR_BODY]);
+  require('node:assert/strict').equal(fs.readFileSync(env.STUB_PR_BODY, 'utf8'), 'Closes #41');
+  require('node:assert/strict').equal(v.remoteHead, '${head}');
+  v.node = v.expectedPR; v.node.closedByPullRequestsReferences.nodes[0].headRefOid = v.remoteHead;
+  fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(v));
+} else { ${GH} }`);
+  w.env.STUB_PR_BODY = join(w.root, 'pr.md');
+  writeFileSync(w.env.STUB_PR_BODY, 'Closes #41');
+  const hosting = (cmd, args) => {
+    const r = spawnSync(join(w.root, 'bin', cmd), args, { cwd: rec.worktree, env: w.env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  hosting('git', ['push', 'origin', head + ':refs/heads/' + branch]);
+  hosting('gh', ['pr', 'create', '--repo', REPO, '--base', base, '--head', branch, '--title', 'Fixture', '--body-file', w.env.STUB_PR_BODY]);
+  w.cli('tick');
+  w.cli('tick');
+  assert.deepEqual(w.calls('claude', '--bg').map((c) => c.argv.at(-1)), ['/dev-review-pr pr=50 10 codex claude']);
 });
 
 processTest('a failed Codex executable launch records the existing launch failure', () => {
@@ -1619,4 +1720,37 @@ test('malformed stored implement settings cannot launch a fallback worker', () =
     assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').code, 1);
     assert.equal(w.calls('codex', 'exec').length + w.calls('claude', '--bg').length, 0);
   }
+});
+
+test('shared settings supply stored values and sources but cannot authorize a launch', () => {
+  const w = world();
+  w.env.DEV_SKILLS_CONFIG = fileURLToPath(new URL('../../../tests/settings.json', import.meta.url));
+  const init = (...flags) => w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Example', deps: [] }]),
+    '--settings', '{}', ...flags);
+  const refused = init('--authorization', AUTH.replace(', and squash merge each approval-eligible PR.', '.'));
+  assert.deepEqual([refused.code, refused.out.error], [1, 'merge-not-authorized'], refused.text);
+  assert.equal(w.body(), 'Intro text.\n');
+  assert.equal(existsSync(w.dir), false);
+  const created = init();
+  assert.equal(created.code, 0, created.text);
+  w.env.DEV_BATCH_CAP = '8';
+  const view = w.cli('config');
+  assert.equal(view.code, 0, view.text);
+  assert.deepEqual([view.out.settings.cap, view.out.sources.cap], [3, 'file']);
+  assert.equal(view.out.sources.merge, 'file');
+  const ask = w.cli('ask', 'config');
+  assert.equal(ask.code, 0, ask.text);
+  assert.equal(ask.out.settings.cap, 3);
+  assert.equal(view.out.settings.model, '$(touch sentinel)');
+  assert.equal(existsSync(join(w.root, 'sentinel')), false);
+  const launch = w.cli('launch', '--task', '41', '--stage', 'refine');
+  assert.deepEqual([launch.code, launch.out.error], [1, 'not-authorized'], launch.text);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+
+  assert.equal(w.cli('config', '--authorization', AUTH).code, 0);
+  const started = w.cli('launch', '--task', '41', '--stage', 'refine');
+  assert.equal(started.code, 0, started.text);
+  const [{ argv }] = w.calls('claude', '--bg');
+  assert.equal(argv[argv.indexOf('--model') + 1], '$(touch sentinel)');
+  assert.equal(existsSync(join(w.checkout, 'sentinel')), false);
 });

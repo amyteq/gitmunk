@@ -342,7 +342,7 @@ export function tick(ctx) {
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now) });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
     if ((row.status === 'queued' || row.status === 'waiting') && !dispatchable(row, byKey, merged) && r.status !== 'merged'
-      && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing')) {
+      && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing' || a.kind === 'implement-handoff')) {
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
     }
     // #58: a merge that waits for a full slot leaves the lock, free or its own, to a later row, unless a merge session of its row may still merge (live, or listed for step 7 to adopt).
@@ -492,7 +492,7 @@ export function tick(ctx) {
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded
     let launched;
-    try { launched = onCodex ? codex.launch(dir, home(repo), rec, opts) : sessions.launch({ ...cli(choice.alias), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
+    try { launched = onCodex ? codex.launch(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
     const route = onCodex ? 'codex' : choice.alias;
     if (launched.error) {
       records.splice(records.indexOf(rec), 1);

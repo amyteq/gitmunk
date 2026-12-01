@@ -1,3 +1,4 @@
+import { readSettings } from '../../../scripts/settings.mjs';
 import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -553,9 +554,12 @@ const dotGitAbove = (dir) => existsSync(join(dir, '.git')) ? dir : dirname(dir) 
 // Returns [exit code, the line to print]. Nothing is created before every check that can refuse has passed, except that a
 // shared temporary folder may already hold a parent or run directory someone else made: only a real directory this user
 // owns is accepted there, so another account cannot plant or redirect the run's files.
-async function runDir(args) {
-  const toggle = process.env[RUN_DIR_TOGGLE] ?? '';
-  if (toggle === '0') return [3, `${RUN_DIR_TOGGLE}=0 turns run-dir off; choose the run's scratch directory as SKILL.md step 4 says`];
+async function runDir(args, file) {
+  const toggle = process.env[RUN_DIR_TOGGLE] ?? (file?.run_dir_helper === false ? '0' : '1');
+  if (toggle === '0') {
+    const source = process.env[RUN_DIR_TOGGLE] === undefined ? 'dev-review-pr.run_dir_helper=false' : `${RUN_DIR_TOGGLE}=0`;
+    return [3, `${source} turns run-dir off; choose the run's scratch directory as SKILL.md step 4 says`];
+  }
   if (!['', '1'].includes(toggle)) console.error(`launch-phase: ${RUN_DIR_TOGGLE}=${JSON.stringify(toggle)} is not unset, empty, 1 or 0; using the default (on)`);
   if (args.length !== 2 || args[0] !== '--run-id') return [2, 'usage: node launch-phase.mjs run-dir --run-id RUN_ID'];
   const id = args[1];
@@ -631,13 +635,14 @@ function readInput(argv) {
 const redact = (text, secrets) => secrets.reduce((value, secret) => value.split(secret).join('<redacted>'), text);
 
 async function main(argv) {
-  if (argv[0] === 'run-dir') {
-    const [code, line] = await runDir(argv.slice(1));
-    if (code === 0) console.log(line); else console.error(`launch-phase: ${line}`);
-    return code;
-  }
   let request;
   try {
+    const file = readSettings()['dev-review-pr'];
+    if (argv[0] === 'run-dir') {
+      const [code, line] = await runDir(argv.slice(1), file);
+      if (code === 0) console.log(line); else console.error(`launch-phase: ${line}`);
+      return code;
+    }
     request = readInput(argv);
     if (request.command === 'attribute') {
       const [ok, lines] = await attribute(request);

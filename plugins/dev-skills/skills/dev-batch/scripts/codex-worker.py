@@ -55,8 +55,8 @@ def arguments(request, attempt):
             raise ValueError(f"missing Codex profile {name}")
     cfg = overlay(base, profile)
     mode = cfg.get("sandbox_mode", "workspace-write")
-    if mode not in ("workspace-write", "read-only") or cfg.get("default_permissions"):
-        raise ValueError("Codex implementation needs a bounded workspace-write or read-only policy")
+    if mode != "workspace-write" or cfg.get("default_permissions"):
+        raise ValueError("Codex implementation needs a writable bounded workspace")
     if cfg.get("approval_policy", "never") not in ("never", "on-request", "untrusted", "on-failure"):
         raise ValueError("unsupported unattended approval policy")
     # Pass only route settings. Loading the original config would also start its MCP servers and hooks.
@@ -88,9 +88,15 @@ def arguments(request, attempt):
     def flags(pairs):
         return [part for key, value in pairs.items() for part in ("-c", f"{key}={toml(value)}")]
 
-    return flags(bounds), ["exec", "--json", "--ignore-user-config", "--ignore-rules",
+    message = Path(request["journal"]).with_suffix(".message")
+    prompt = "\n\n".join([request["prompt"], request["scope"],
+        "The selected task comment is supplied on stdin. Edit and test its files in this worktree. "
+        "The coordinator owns branch creation, commit, push and PR. "
+        "End your part of the Goal with READY FOR PR on the first line of your final message only when your edits are ready. "
+        "List the changed paths and check results for the coordinator. Report any blocker in your final message."])
+    return flags(bounds), ["exec", "--json", "-o", str(message), "--ignore-user-config", "--ignore-rules",
                            "--disable", "apps", "--disable", "plugins", "--disable", "hooks", "--disable", "skill_mcp_dependency_install",
-                           *flags(settings), *flags(bounds), "--", request["prompt"] + "\n\n" + request["scope"]]
+                           *flags(settings), *flags(bounds), "--", prompt]
 
 
 def publish(path, record):
@@ -148,6 +154,12 @@ def supervise(child, path, record):
                 continue
             code = child.wait()
             record.update(exitCode=code if code >= 0 else None, signal=-code if code < 0 else None, endedAt=now())
+            if code == 0 and stop_at is None:
+                try:
+                    with path.with_suffix(".message").open("rb") as message:
+                        record["handoff"] = message.readline(64).rstrip(b"\r\n") == b"READY FOR PR"
+                except OSError:
+                    pass
             publish(path, record)
             return
 
@@ -165,7 +177,8 @@ def launch(request):
     namespace = os.readlink("/proc/self/ns/pid")
     cwd = attempt["worktree"]
     with tempfile.TemporaryDirectory() as scratch:
-        probe = subprocess.run([exe, "sandbox", *bounds, "--", "true"], cwd=cwd, timeout=15,
+        probe = subprocess.run([exe, "sandbox", *bounds, "--", sys.executable, "-I", "-c",
+                                "import tempfile; tempfile.NamedTemporaryFile(dir='.').close()"], cwd=cwd, timeout=15,
                                env={**os.environ, "CODEX_HOME": scratch}, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if probe.returncode:
@@ -173,8 +186,10 @@ def launch(request):
     if os.fork():
         return
     os.setsid()
-    with path.with_suffix(".stderr").open("xb") as log:
-        child = subprocess.Popen([exe, *args], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    with tempfile.TemporaryFile() as task, path.with_suffix(".stderr").open("xb") as log:
+        task.write(request["taskBody"].encode("utf-8"))
+        task.seek(0)
+        child = subprocess.Popen([exe, *args], cwd=cwd, stdin=task, stdout=subprocess.PIPE,
                                  stderr=log, start_new_session=True)
     try:
         record = dict(id=attempt["id"], attempt=attempt, pid=child.pid, birth=birth(child.pid), boot=boot, namespace=namespace,

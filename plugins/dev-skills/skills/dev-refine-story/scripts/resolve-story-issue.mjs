@@ -11,6 +11,7 @@
 // CLI:  node resolve-story-issue.mjs <input.json>   (or `-` for stdin)
 //       node resolve-story-issue.mjs authors <lookup.json> STY_<n>   (marker authors, one per line)
 // Exit: 0 for reuse/create/authors, 3 for stop, 2 for malformed input.
+import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
@@ -309,6 +310,7 @@ function decide(input, key, issues) {
 const isEntry = (() => { try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; } catch { return false; } })();
 if (isEntry && process.argv[2] === 'authors') {
   try {
+    readSettings();
     const key = parseStoryKey(process.argv[4]);
     if (!key.ok) throw new Error(`${process.argv[4]} is not a Story key`);
     const authors = markerAuthors(JSON.parse(readFileSync(process.argv[3], 'utf8')), key.key);
@@ -330,6 +332,7 @@ if (isEntry && process.argv[2] === 'authors') {
   };
   let decision;
   try {
+    readSettings();
     decision = resolveStoryIssue(JSON.parse(await read()));
   } catch (e) {
     console.error(`resolve-story-issue: unreadable input (${String(e?.message || e)})`);

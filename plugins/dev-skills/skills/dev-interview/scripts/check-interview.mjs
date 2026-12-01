@@ -1,3 +1,4 @@
+import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fromMarkdown } from 'mdast-util-from-markdown';
@@ -54,7 +55,7 @@ const pending = { value: null, source: 'source' };
  * notes. A language that no argument, variable or (for popups) session text settles is `pending`: the
  * `lang` command decides it from the target's text (popups) or each source's text (notes).
  */
-export function resolveArgs({ repo, text, candidates, askEnv, noteEnv, sessionText }) {
+export function resolveArgs({ repo, text, candidates, askEnv, noteEnv, sessionText }, file = {}) {
   const split = splitInvocation(text, repo, { options: ['type', 'ask-lang', 'note-lang'], flags: FLAGS });
   if (split.action === 'stop') return split;
   const warnings = [];
@@ -64,11 +65,13 @@ export function resolveArgs({ repo, text, candidates, askEnv, noteEnv, sessionTe
   const ask = chain([
     { source: 'argument', name: 'ask-lang', values: split.options['ask-lang'] },
     { source: 'environment', name: 'DEV_INTERVIEW_ASK_LANG', values: askEnv ? [askEnv] : [] },
+    { source: 'file', name: 'dev-interview.ask-lang', values: file['ask-lang'] === undefined ? [] : [file['ask-lang']] },
     { source: 'session', text: sessionText },
   ], warnings) ?? pending;
   const note = chain([
     { source: 'argument', name: 'note-lang', values: split.options['note-lang'] },
     { source: 'environment', name: 'DEV_INTERVIEW_NOTE_LANG', values: noteEnv ? [noteEnv] : [] },
+    { source: 'file', name: 'dev-interview.note-lang', values: file['note-lang'] === undefined ? [] : [file['note-lang']] },
   ], warnings) ?? pending;
   const [linked, dryRun] = FLAGS.map((flag) => split.flags.includes(flag));
   return { action: 'proceed', target, type, linked, dryRun, ask, note, notes: split.notes, warnings };
@@ -94,14 +97,18 @@ const SCHEMAS = {
   lang: { text: isString },
 };
 const RUN = {
-  args: (input) => { const result = resolveArgs(input); return [result.action === 'proceed', result]; },
+  args: (input, file) => { const result = resolveArgs(input, file); return [result.action === 'proceed', result]; },
   lang: ({ text }) => [true, sourceLanguage(text)],
 };
 
 export function main(argv) {
   const [command, flag, file] = argv;
-  let input;
+  let input, settings;
   try {
+    settings = readSettings()['dev-interview'];
+    for (const [key, value] of Object.entries(settings ?? {})) {
+      if (!canonicalLanguage(value)) throw new Error(`${process.env.DEV_SKILLS_CONFIG}: dev-interview.${key} ${REJECTION.lang(value)}`);
+    }
     if (!Object.hasOwn(RUN, command ?? '') || flag !== '--input' || !file || argv.length !== 3) throw new Error('bad arguments');
     input = JSON.parse(readFileSync(file, 'utf8'));
     if (input === null || typeof input !== 'object' || Array.isArray(input)) throw new Error('--input must hold a JSON object');
@@ -112,7 +119,7 @@ export function main(argv) {
     console.error(`check-interview: ${error.message}\nUsage: node check-interview.mjs <args|lang> --input FILE.json`);
     return 2;
   }
-  const [proceed, result] = RUN[command](input);
+  const [proceed, result] = RUN[command](input, settings);
   console.log(JSON.stringify(result));
   return proceed ? 0 : 1;
 }

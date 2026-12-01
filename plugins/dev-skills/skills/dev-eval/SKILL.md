@@ -17,6 +17,8 @@ Report how one skill performs, from session records in archive format `dev-expor
 
 Claude Code only: it reads Claude Code transcripts. Codex session files are not read, so Codex reviewer phases are not counted.
 
+When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+
 ## Inputs
 
 Usage: `/dev-eval <skill> [<source>] [since=YYYY-MM-DD]`.
@@ -27,7 +29,7 @@ Usage: `/dev-eval <skill> [<source>] [since=YYYY-MM-DD]`.
 | `<source>` | A config dir containing `projects/`; a path ending in `.zip`, read as a `/dev-export` archive; or an email address, the account whose `claude auth status --json` reports it | The current config dir: `CLAUDE_CONFIG_DIR`, else `~/.claude` |
 | `since=YYYY-MM-DD` | Keep the sessions whose last timestamp is on or after that UTC date, as `/dev-export since=` does. It bounds a long local read | Every retained session |
 
-Environment: `DEV_EVAL_ACCOUNTS` lists the config dirs an email resolves against, in `dev-batch`'s account format (a JSON array of paths or `{ "alias", "dir" }` objects, or comma-separated paths); without it `DEV_BATCH_ACCOUNTS` supplies the list, and without both the current config dir is the only one. `DEV_EXPORT_LABELS` labels projects as in `/dev-export`. `XDG_STATE_HOME` locates the `dev-batch` state root.
+Environment: `DEV_EVAL_ACCOUNTS` lists the config dirs an email resolves against, in `dev-batch`'s account format (a JSON array of paths or `{ "alias", "dir" }` objects, or comma-separated paths); without it `DEV_BATCH_ACCOUNTS` supplies the list, then JSON `dev-eval.accounts`, then `dev-batch.accounts` supply an account array before the current config dir fallback. `DEV_EXPORT_LABELS`, then the JSON string `dev-export.labels`, labels projects as in `/dev-export`. Select the file with `DEV_SKILLS_CONFIG`. See [shared JSON settings](../../README.md#shared-json-settings). `XDG_STATE_HOME` locates the `dev-batch` state root.
 
 For `dev-batch` with a local source, the result adds a batch view of every batch under `${XDG_STATE_HOME:-~/.local/state}/dev-batch/`, finished or still running, with read-only `gh api` facts for its PRs. An archive source, or any other skill, gives the session view only.
 

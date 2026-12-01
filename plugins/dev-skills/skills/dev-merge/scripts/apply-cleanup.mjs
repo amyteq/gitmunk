@@ -5,6 +5,7 @@
 //
 //   node "${CLAUDE_SKILL_DIR}/scripts/apply-cleanup.mjs" plan  --pr N --mode stale|own|none --out DIR
 //   node "${CLAUDE_SKILL_DIR}/scripts/apply-cleanup.mjs" apply --plan DIR/plan.json
+import { readSettings } from '../../../scripts/settings.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -35,9 +36,11 @@ export function matches(p, entry) {
 
 /** The repository's patterns from DEV_MERGE_REBUILDABLE and DEV_MERGE_SCRATCH; a refused entry is skipped with one warning. */
 export function listsFrom(env = process.env, warn = (line) => console.error(line)) {
-  const read = (name) => {
-    if (!(env[name] ?? '').trim()) return [];
-    return env[name].split(',').map((entry) => entry.trim()).filter((entry) => {
+  const file = readSettings(env)['dev-merge'] ?? {};
+  const read = (name, key) => {
+    const value = env[name] ?? file[key] ?? '';
+    if (!value.trim()) return [];
+    return value.split(',').map((entry) => entry.trim()).filter((entry) => {
       const why = !entry ? 'empty'
         : entry.startsWith('/') ? 'absolute'
         : /\.\.|\*\*|!|\\/.test(entry) ? 'contains .., **, ! or \\'
@@ -47,7 +50,7 @@ export function listsFrom(env = process.env, warn = (line) => console.error(line
       return !why;
     }).map((entry) => pattern(entry));
   };
-  return { rebuildable: read('DEV_MERGE_REBUILDABLE'), scratch: read('DEV_MERGE_SCRATCH') };
+  return { rebuildable: read('DEV_MERGE_REBUILDABLE', 'rebuildable'), scratch: read('DEV_MERGE_SCRATCH', 'scratch') };
 }
 
 const BUILT_IN = {
@@ -331,6 +334,7 @@ if (invoked()) {
   const [command, ...rest] = process.argv.slice(2);
   const flags = Object.fromEntries(rest.flatMap((value, index) => (value.startsWith('--') ? [[value.slice(2), rest[index + 1]]] : [])));
   try {
+    repositoryLists();
     if (command === 'plan' && /^[1-9]\d*$/.test(flags.pr ?? '') && ['stale', 'own', 'none'].includes(flags.mode) && flags.out) {
       const dryRun = rest.includes('--dry-run');
       // Scratch moves into the plan directory, so plan and apply derive the same destinations.

@@ -2,8 +2,8 @@
 // the process that owns the child writes a separate journal for its immutable attempt ID.
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, sep } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const worker = fileURLToPath(new URL('./codex-worker.py', import.meta.url));
@@ -32,7 +32,7 @@ export function attempt(dir, repo, issue, profile) {
     worktree: join(dir, 'worktrees', repo, String(issue)) };
 }
 
-export function launch(dir, checkout, rec, opts) {
+export function launch(dir, checkout, rec, opts, facts) {
   // A repository-local executable must never run as the host launcher.
   const path = (process.env.PATH ?? '').split(delimiter).filter((entry) => isAbsolute(entry) && ![checkout, dir].some((root) => {
     try { const real = realpathSync(entry); return real === root || real.startsWith(root + sep); } catch { return true; }
@@ -48,13 +48,22 @@ export function launch(dir, checkout, rec, opts) {
       mkdirSync(dirname(rec.worktree), { recursive: true });
       git(['worktree', 'add', '--detach', rec.worktree, 'HEAD']);
     }
-    const common = ['rev-parse', '--path-format=absolute', '--git-common-dir'];
-    if (realpathSync(git(common)) !== realpathSync(git(['-C', rec.worktree, ...common]))
-      || realpathSync(git(['-C', rec.worktree, 'rev-parse', '--show-toplevel'])) !== realpathSync(rec.worktree)) {
+    const root = realpathSync(rec.worktree);
+    const dotGit = join(root, '.git');
+    const pointer = lstatSync(dotGit).isFile() && /^gitdir: (.+)\n?$/.exec(readFileSync(dotGit, 'utf8'))?.[1];
+    const admin = pointer && resolve(root, pointer);
+    const common = realpathSync(git(['rev-parse', '--path-format=absolute', '--git-common-dir']));
+    if (root !== join(realpathSync(dir), 'worktrees', rec.repo, String(rec.issue))
+      || !admin || dirname(admin) !== join(common, 'worktrees') || realpathSync(admin) !== admin
+      || resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd()) !== dotGit) {
       return { error: 'the saved Codex worktree does not belong to the row checkout' };
     }
+    rec.startHead = git(['-C', rec.worktree, 'rev-parse', 'HEAD']);
+    rec.gitDir = admin;
+    rec.commentId = facts.task.commentId;
+    rec.revision = facts.task.revision;
     const r = spawnSync('python3', ['-I', worker], { cwd: checkout, env, encoding: 'utf8',
-      input: JSON.stringify({ ...opts, attempt: rec, journal: journal(dir, rec.id) }) });
+      input: JSON.stringify({ ...opts, taskBody: facts.taskBody, attempt: rec, journal: journal(dir, rec.id) }) });
     if (r.error) return { error: r.error.message };
     if (r.status !== 0) return { error: 'Codex launcher requires Linux and Python 3.11 or newer' };
     // A lost acknowledgement cannot establish that nothing started. Reconcile the recorded attempt on the next tick.
@@ -70,8 +79,9 @@ export function observe(dir, rec) {
     const data = JSON.parse(readFileSync(journal(dir, rec.id), 'utf8'));
     if (data.id !== rec.id) return { state: 'unknown' };
     const { pid, lastActivity, sessionId, exitCode, signal, endedAt } = data;
-    const fields = { pid, lastActivity, ...(sessionId && { sessionId }) };
-    if (endedAt) return { ...fields, exitCode, signal, endedAt, state: exitCode === 0 || signal ? 'stopped' : 'failed' };
+    const { commentId, revision, startHead, gitDir } = data.attempt;
+    const fields = { pid, lastActivity, commentId, revision, startHead, gitDir, ...(sessionId && { sessionId }) };
+    if (endedAt) return { ...fields, exitCode, signal, endedAt, handoff: data.handoff === true, state: exitCode === 0 || signal ? 'stopped' : 'failed' };
     const verified = data.boot === readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
       && data.namespace === readlinkSync('/proc/self/ns/pid') && birth(pid) === data.birth
       && birth(data.supervisor) === data.supervisorBirth;
