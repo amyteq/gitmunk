@@ -14,7 +14,7 @@ import { layers } from './advance.mjs';
 import { InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, stateDir } from './config.mjs';
 import * as events from './events.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, foldEarlierList, parseLedger, renderLedger, rowKey, spliceLedger, upgradeLedger } from './ledger.mjs';
+import { findRegion, foldEarlierList, parseLedger, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
 import { appendedScope, coordinatorName, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -51,7 +51,7 @@ const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, nu
 const settingsOf = (dir) => readJson(join(dir, 'settings.json')) ?? refuse('bad-settings', { detail: `${join(dir, 'settings.json')} is unreadable` });
 const saveSettings = (dir, settings) => writeJson(join(dir, 'settings.json'), settings); // the loop applies it within 15 s
 // The rows the loop decides from: decisions not yet written (ledger.next.md), else the region it last wrote.
-const ledgerOf = (dir) => parseLedger(read(join(dir, 'ledger.next.md')) ?? read(join(dir, 'ledger.last.md')) ?? '').ledger;
+const ledgerOf = (dir) => parseLedger(read(join(dir, 'ledger.next.md')) ?? read(join(dir, 'ledger.last.md')) ?? '', { repo: settingsOf(dir).repo }).ledger;
 // Changes those rows; the next tick writes them, applying owner edits made on GitHub since on top (loop.mjs).
 function changeLedger(dir, fn) {
   const ledger = ledgerOf(dir);
@@ -62,10 +62,11 @@ function changeLedger(dir, fn) {
 const utc = (d = new Date()) => d.toISOString().slice(0, 16).replace('T', ' ');
 // The source's region as launch and config read it on GitHub: refused when missing or broken, or when its task table
 // header has a refused shape (D12), as the tick handles both.
-function regionOf(body) {
+function regionOf(body, repo) {
   const found = findRegion(body);
   if (!found || found.error) refuse('ledger-region', { detail: `the ledger region is ${found?.error ?? 'missing'}` });
-  const parsed = parseLedger(body.slice(found.start, found.end));
+  const parsed = parseLedger(body.slice(found.start, found.end), { repo });
+  if (parsed.logProblem) refuse('ledger-region', { detail: parsed.logProblem });
   if (parsed.refused) refuse('ledger-region', { detail: `the task table header of the ledger region ${parsed.refused}: nothing changed` });
   return { found, ledger: parsed.ledger };
 }
@@ -494,7 +495,7 @@ function add(dir, flags) {
     const twice = tasks.filter((t) => l0.rows.some((r) => rowKey(r) === rowKey(t))).map(rowKey);
     if (twice.length) refuse('already-in-ledger', { issues: twice });
     const batches = batchesOf([...l0.rows, ...tasks]);
-    const { rows } = l0;
+    const rows = tableRows(l0);
     const pos = flags.pos === undefined || flags.pos === 'end' ? rows.length : flags.pos === 'top' ? 0 : Number(flags.pos) - 1;
     if (pos < 0 || pos > rows.length) bad(`--pos must be end, top or a row number from 1 to ${rows.length + 1}`);
     const hold = flags.hold === undefined ? null : oneLine(flags.hold); // §11: follow-ups are added on hold, not queued
@@ -502,7 +503,14 @@ function add(dir, flags) {
     changeLedger(dir, (l) => {
       if (joined.v2) Object.assign(l, upgradeLedger(l, joined.repos));
       // D12: no extra cells, so each of the owner's extra columns shows `—` in the new rows
-      l.rows.splice(pos, 0, ...tasks.map((t) => newRow(t, batches.get(rowKey(t)), hold === null ? 'queued' : 'hold', hold ?? '')));
+      const before = (l.preserved ?? []).filter((r) => r.at < pos).length;
+      for (const r of l.preserved ?? []) {
+        if (r.at < pos) continue;
+        r.at += tasks.length;
+        r.n = r.at + 1;
+        r.line = r.line.replace(/^(\s*\|?\s*)\d+/, (_, prefix) => prefix + r.n);
+      }
+      l.rows.splice(pos - before, 0, ...tasks.map((t) => newRow(t, batches.get(rowKey(t)), hold === null ? 'queued' : 'hold', hold ?? '')));
     });
     rmSync(join(dir, 'summary.json'), { force: true }); // with new rows the batch is no longer complete
     return { added: tasks.map(rowKey), tick: tickNow(dir), ...(joined.warnings.length && { warnings: joined.warnings }) };
@@ -565,7 +573,7 @@ function launchStage(dir, flags) {
     const limited = records.filter((r) => same(r) && r.state === 'limited');
     const running = records.filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r));
     if (running.length >= s.cap) refuse('at-cap', { detail: `cap ${s.cap}: ${running.map((r) => r.name).join(', ')} hold every slot` });
-    const { ledger: onGithub } = regionOf(readSource({ repo: s.repo, src: s.src, gh }).body);
+    const { ledger: onGithub } = regionOf(readSource({ repo: s.repo, src: s.src, gh }).body, s.repo);
     if (!s.authorization || onGithub.authorization?.trim() !== s.authorization.trim()) {
       refuse('not-authorized', { detail: "the region's authorization line is not the one the owner recorded (§11)" });
     }
@@ -685,17 +693,17 @@ function rebuild(text, settingWords) {
   if (!TRUSTED.has(source.association) && !(src.kind === 'comment' && source.author === login)) {
     refuse('untrusted-source', { detail: `${sourceUrl(repo, src)} is by ${source.author || 'an unknown author'} (${source.association}): its ledger is not trusted` });
   }
-  const found = findRegion(source.body);
-  if (!found || found.error) refuse('ledger-region', { detail: `the source's ledger region is ${found?.error ?? 'missing'}` });
+  const { found, ledger } = regionOf(source.body, repo);
   const region = source.body.slice(found.start, found.end).replace(/\r\n/g, '\n');
-  const parsed = parseLedger(region);
-  if (parsed.refused) refuse('ledger-region', { detail: `the task table header of the source's ledger region ${parsed.refused}: fix it, then take over again` });
-  const { header, repos } = parsed.ledger;
+  const { header, repos } = ledger;
   const others = (repos ?? []).filter((r) => !r.source);
   const args = settingArgs(settingWords);
   const fromLedger = ['cap', 'merge'].filter((k) => args[k] === undefined && header[k] != null);
   for (const k of fromLedger) args[k] = String(header[k]);
+  const needsMerge = !!header.mergeClause && args.merge === undefined;
+  if (needsMerge) args.merge = 'off';
   const { values, sources } = resolveSettings(args, env);
+  if (needsMerge) sources.merge = 'needs-owner';
   for (const k of fromLedger) sources[k] = 'ledger';
   const dir = stateDir({ owner, repo: name, src }, env);
   mkdirSync(dir, { recursive: true });
@@ -705,6 +713,7 @@ function rebuild(text, settingWords) {
   saveSettings(dir, { ...values, abbr: values.abbr ?? repos?.find((r) => r.source)?.abbr ?? deriveAbbr(name), repo, src, login, authorization: null, extra: null, paused: false, sources, cwd,
     ...(others.length && { repos: Object.fromEntries(others.map((r) => [r.repo, { abbr: r.abbr }])) }) });
   return { rebuilt: dir, authorization: 'needs-owner', extra: 'unrecovered',
+    ...(needsMerge && { merge: 'Choose merge=auto or merge=off with config. Merging is off until then.' }),
     detail: 'rebuilt from the region: the owner restores the authorization with config --authorization; extra could not be recovered',
     ...(others.length && { checkouts: 'needed', repos: others.map((r) => r.repo) }) };
 }
@@ -767,13 +776,15 @@ function status(dir) {
     const metered = alias === l.header.alias ? l.header.metered : isMetered(login[alias], s.first_party_provider);
     return metered ? `${alias} metered` : alias;
   };
-  const rollCall = { tasks: l.rows.length };
+  const table = tableRows(l);
+  const rollCall = { tasks: table.length };
   for (const r of l.rows) rollCall[r.status] = (rollCall[r.status] ?? 0) + 1;
   let lastTick = null;
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
     dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall,
-    rows: l.rows.map(({ n, repo, issue, title, status: st, pr, session, next }) => ({ n, ...(repo && { repo }), issue, title, status: st, pr, session, next })),
+    rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason }) =>
+      line ? { n, line, reason } : { n, ...(repo && { repo }), issue, title, status: st, pr, session, next }),
     sessions: readJson(join(dir, 'sessions.json'), []).filter((r) => !ENDED.has(r.state))
       .map(({ name, stage, repo, issue, account, state, startedAt }) => ({ name, stage, ...(repo && { repo }), issue, account: accountLabel(account), state, startedAt })),
     pending: events.pendingCount(dir),
@@ -785,7 +796,7 @@ function status(dir) {
 // §11: config re-records the owner's authorization and restores it as the region's line; no other text changes.
 function setAuthorizationLine(s) {
   const { body } = readSource({ repo: s.repo, src: s.src, gh });
-  const { found } = regionOf(body);
+  const { found } = regionOf(body, s.repo);
   const eol = body.includes('\r\n') ? '\r\n' : '\n';
   const lines = body.slice(found.start, found.end).split(eol);
   const at = lines.findIndex((l) => l.startsWith('Owner authorization'));
