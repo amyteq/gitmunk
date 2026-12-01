@@ -40,7 +40,7 @@ const STAGE_OF = Object.fromEntries(Object.entries(STATUS_OF).map(([stage, statu
 const RANK = { refine: 0, implement: 1, 'no-goal': 1, owner: 1, 'not-ready': 1, review: 2, checks: 3, merge: 3, merged: 4 };
 const LIVE = new Set(['working', 'blocked', 'limited', 'unknown']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable once the stage's fact is in; never working or unknown
-const JUDGMENT = new Set(['refine-not-ready', 'owner-reply', 'review-blocked', 'review-budget-exhausted', 'stall', 'stage-failed', 'merge-stopped', 'session-blocked', 'issue-closed']);
+const JUDGMENT = new Set(['refine-not-ready', 'owner-reply', 'implement-handoff', 'review-blocked', 'review-budget-exhausted', 'stall', 'stage-failed', 'merge-stopped', 'session-blocked', 'issue-closed']);
 const ATTEMPTS = 2;
 const STALL_MS = 4 * 60 * 60 * 1000;
 
@@ -93,7 +93,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (step === 'not-ready') return halt('blocked', 'refine: not ready', 'refine-not-ready');
     if (step === 'no-goal') return halt('blocked', 'ready verdict without a /goal line', 'stage-failed');
     const s = latest(step);
-    if (s && LIVE.has(s.state)) return inStage(step, s);
+    if (s && (LIVE.has(s.state) || s.handoff)) return inStage(step, s);
     if (step !== 'merge') return launch(step, 1);
     if (settings.merge !== 'auto') return to('owner', WAITING.merge);
     return mergeLock === 'held' ? to('reviewing', WAITING.lock) : launch('merge', 1);
@@ -111,6 +111,9 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     // §11: a worker that needs the owner posts its question and ends.
     if (s && !answered && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
     if (want !== stage || !s) return goTo(want);
+    if (stage === 'implement' && s.handoff && s.commentId === facts.task.commentId && s.revision === facts.task.revision) {
+      return halt('implementing', `coordinator PR handoff for ${s.name}`, 'implement-handoff');
+    }
     if (s.state === 'blocked') return halt('blocked', `${s.name} needs input`, 'session-blocked');
     // §12: a usage limit, even once stopped, is not a failed attempt; nor is a record that never got a session id
     // (recorded before its launch, then never launched or listed: a crash in between).
@@ -135,7 +138,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   let { status, next, actions } = out;
   // §11: without the owner's authorization line nothing new launches, merges included; running sessions go on.
-  if (!authorized && actions.some((a) => a.type === 'launch')) ({ status, next, actions } = halt('owner', WAITING.authorization, 'authorization-missing'));
+  if (!authorized && actions.some((a) => a.type === 'launch' || a.kind === 'implement-handoff')) ({ status, next, actions } = halt('owner', WAITING.authorization, 'authorization-missing'));
   // C24: every merge launch, a limited merge session's replacement included, needs merge=auto under the merge clause.
   if (settings.merge !== 'auto' && actions.some((a) => a.type === 'launch' && a.stage === 'merge')) ({ status, next, actions } = to('owner', WAITING.merge));
   if (status === row.status && next === row.next) actions = actions.filter((a) => a.type !== 'event'); // raised on an earlier tick

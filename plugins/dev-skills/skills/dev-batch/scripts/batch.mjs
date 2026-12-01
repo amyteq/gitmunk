@@ -19,6 +19,7 @@ import { findRegion, foldEarlierList, parseLedger, renderLedger, rowKey, spliceL
 import * as loop from './loop.mjs';
 import { appendedScope, coordinatorName, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
+import * as codex from './codex.mjs';
 import { applySetup, planSetup } from './setup.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -50,7 +51,11 @@ function writeAtomic(path, text) {
   renameSync(tmp, path);
 }
 const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
-const settingsOf = (dir) => readJson(join(dir, 'settings.json')) ?? refuse('bad-settings', { detail: `${join(dir, 'settings.json')} is unreadable` });
+function settingsOf(dir) {
+  const path = join(dir, 'settings.json');
+  const stored = readJson(path) ?? refuse('bad-settings', { detail: `${path} is unreadable` });
+  return { implement: 'claude', ...stored };
+}
 const saveSettings = (dir, settings) => writeJson(join(dir, 'settings.json'), settings); // the loop applies it within 15 s
 // The rows the loop decides from: decisions not yet written (ledger.next.md), else the region it last wrote.
 const ledgerOf = (dir) => parseLedger(read(join(dir, 'ledger.next.md')) ?? read(join(dir, 'ledger.last.md')) ?? '', { repo: settingsOf(dir).repo }).ledger;
@@ -373,7 +378,7 @@ function mergeGate({ merge, authorization }) {
 // ---- Sub-commands ----
 
 // #103: `config` and its ask check a profile against the located batch's stored roles and profiles (an unset one as `none`), not the environment's.
-const storedRoles = (s) => Object.fromEntries(['reviewer', 'writer', 'reviewer_profile', 'writer_profile'].map((k) => [k, String(s[k] ?? 'none')]));
+const storedRoles = (s) => Object.fromEntries(['implement', 'reviewer', 'writer', 'implement_profile', 'reviewer_profile', 'writer_profile'].map((k) => [k, String(s[k] ?? 'none')]));
 function ask(words, flags = {}) {
   const { sub, args, extra } = parseInvocation(words.join(' '));
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
@@ -539,12 +544,13 @@ function rm(dir, flags) {
     const stopped = [];
     const stopFailed = [];
     if (flags.stop) { // without --stop a running session finishes its stage
-      const records = readJson(join(dir, 'sessions.json'), []);
+      const records = codex.records(dir);
       for (const rec of records) {
         if (!same(rec) || ENDED.has(rec.state)) continue;
         const account = s.accounts.find((a) => a.alias === rec.account);
         // By id only (C29). The record stays, without endedAt, so the tick below records its end and metrics (§16).
-        if (account && rec.id && sessions.stop(cli(account), rec.id)) { stopped.push(rec.name); rec.state = 'stopped'; } else stopFailed.push(rec.name);
+        const ok = rec.transport === 'codex' ? codex.stop(dir, rec) : account && rec.id && sessions.stop(cli(account), rec.id);
+        if (ok) { stopped.push(rec.name); rec.state = 'stopped'; } else stopFailed.push(rec.name);
       }
       writeJson(join(dir, 'sessions.json'), records);
     }
@@ -568,7 +574,7 @@ function launchStage(dir, flags) {
   const same = sameTask(pre, task);
   // D8: a row's labels are read in its own repository
   if (Array.isArray(pre.slots) && loopHere(leaseOf(dir), dir) && ledgerOf(dir).rows.some(same)) {
-    slotCheck(pre, readJson(join(dir, 'sessions.json'), []), same, stage, issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { ...pre, repo }).labels);
+    slotCheck(pre, codex.observedRecords(dir), same, stage, issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { ...pre, repo }).labels);
   }
   return underLease(dir, () => {
     const s = settingsOf(dir);
@@ -577,8 +583,11 @@ function launchStage(dir, flags) {
     const row = base.rows.find(same) ?? refuse('no-such-task', { detail: `${ref} is not a row of this ledger` });
     if (stage === 'merge' && s.merge !== 'auto') refuse('merge-off', { detail: 'merge=off: the owner merges by hand' });
     if (stage === 'merge') mergeGate(s);
-    const records = readJson(join(dir, 'sessions.json'), []);
+    const records = codex.observedRecords(dir);
     const old = records.filter((r) => same(r) && r.stage === stage);
+    if (old.some((r) => r.state === 'unknown' && (r.transport === 'codex' || (stage === 'implement' && !r.account)))) {
+      refuse('session-unknown', { detail: 'cannot verify the previous implement worker' });
+    }
     if (old.some((r) => r.state === 'working')) refuse('session-working', { detail: `${old.findLast((r) => r.state === 'working').name} is still working` });
     // §8, §12: the loop's limits. The records this launch retires, and the row's limited sessions it stops, free their slot.
     const limited = records.filter((r) => same(r) && r.state === 'limited');
@@ -605,9 +614,16 @@ function launchStage(dir, flags) {
       prompt = stagePrompt({ stage, issue, pr, goal: facts.goal, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
     } catch (e) { refuse('launch-refused', { detail: e.message }); }
 
+    const onCodex = codex.usesCodex(s, stage);
+    if (onCodex && (facts.pr || facts.verdict?.state !== 'ready' || facts.verdict.revision !== facts.task.revision)) {
+      refuse('launch-refused', { detail: 'Codex implementation needs a current ready task awaiting its PR' });
+    }
     const now = Date.now();
     const lists = new Map(s.accounts.map((a) => [a.alias, sessions.listAgents(cli(a))]));
-    const accounts = s.accounts.map((a) => {
+    const retiring = old.filter((r) => loop.RUNNING.has(r.state) && !limited.includes(r));
+    // Codex needs no Claude account, but a relaunch can retire an earlier Claude worker of the same stage.
+    const toCheck = onCodex ? s.accounts.filter((a) => retiring.some((r) => r.account === a.alias)) : s.accounts;
+    const accounts = toCheck.map((a) => {
       const list = lists.get(a.alias);
       const auth = Array.isArray(list) && sessions.authStatus(cli(a));
       const metered = isMetered(auth, s.first_party_provider);
@@ -615,15 +631,15 @@ function launchStage(dir, flags) {
       return { alias: a.alias, loggedIn: auth?.loggedIn, metered, listedWorker: metered && hasListedWorker(list, stopping) };
     });
     // An explicit relaunch can retire a stuck record. A live metered worker must stop before its slot is reused.
-    const held = old.find((r) => loop.RUNNING.has(r.state) && !limited.includes(r) && accounts.some((a) => a.alias === r.account && a.metered));
+    const held = retiring.find((r) => accounts.some((a) => a.alias === r.account && a.metered));
     if (held) refuse('session-working', { detail: `${held.name} holds its metered account: stop it and tick before relaunching` });
-    const choice = chooseAccount({
+    const choice = onCodex ? { alias: null } : chooseAccount({
       accounts,
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
       cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
       occupied: new Set(running.map((r) => r.account)),
     });
-    const account = s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', { detail: 'every account is at its cap, cooling or logged out', ...choice });
+    const account = onCodex ? null : s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', { detail: 'every account is at its cap, cooling or logged out', ...choice });
     const taken = new Set([...records.map((r) => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
       ...[...lists.values()].flatMap((l) => (Array.isArray(l) ? l.map((x) => x.name) : []))]);
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
@@ -641,11 +657,13 @@ function launchStage(dir, flags) {
       Object.assign(r, { state: 'stopped', limited: true }); // no endedAt yet: the next tick records its end and metrics
     }
     const autocompact = stage === 'merge' ? null : s.autocompact;
-    const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: account.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort: s.effort, autocompact };
+    const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort: s.effort, autocompact };
+    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.implement_profile), { effort: null, autocompact: null });
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
-    const launched = sessions.launch({ ...cli(account), cwd: checkout }, { name, model: s.model, effort: s.effort, autocompact,
-      mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt });
+    const opts = { name, model: s.model, effort: s.effort, autocompact,
+      mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt };
+    const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), cwd: checkout }, opts);
     if (launched.error) {
       writeJson(join(dir, 'sessions.json'), records);
       if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo);
@@ -654,8 +672,8 @@ function launchStage(dir, flags) {
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
       { ...rec, id: launched.id }]);
     changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '' }));
-    events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: account.alias, detail: 'relaunched by the coordinator' }, now);
-    return { launched: name, account: account.alias, tick: tickNow(dir) };
+    events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias, detail: 'relaunched by the coordinator' }, now);
+    return { launched: name, account: choice.alias, tick: tickNow(dir) };
   });
 }
 
@@ -765,7 +783,7 @@ function clear(dir) {
   const key = (x) => (l.version === 2 ? `${x.repo ?? s.repo}#${x.issue}` : x.issue); // #56: a record without `repo` is the source's
   const status = new Map(l.rows.map((r) => [key(r), r.status]));
   const finished = (rec) => status.get(key(rec)) === 'removed' || PIPELINE.indexOf(status.get(key(rec))) > PIPELINE.indexOf(STAGES[rec.stage]);
-  const records = readJson(join(dir, 'sessions.json'), []);
+  const records = codex.records(dir);
   let stopped = 0;
   for (const a of s.accounts) {
     const list = sessions.listAgents(cli(a));
@@ -784,6 +802,7 @@ function status(dir) {
   const lease = leaseOf(dir);
   const login = readJson(join(dir, 'loop.json'), {}).login ?? {};
   const accountLabel = (alias) => {
+    if (alias == null) return alias;
     const metered = alias === l.header.alias ? l.header.metered : isMetered(login[alias], s.first_party_provider);
     return metered ? `${alias} metered` : alias;
   };
@@ -796,8 +815,9 @@ function status(dir) {
     dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall,
     rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason }) =>
       line ? { n, line, reason } : { n, ...(repo && { repo }), issue, title, status: st, pr, session, next }),
-    sessions: readJson(join(dir, 'sessions.json'), []).filter((r) => !ENDED.has(r.state))
-      .map(({ name, stage, repo, issue, account, state, startedAt }) => ({ name, stage, ...(repo && { repo }), issue, account: accountLabel(account), state, startedAt })),
+    sessions: codex.observedRecords(dir)
+      .filter((r) => !ENDED.has(r.state)).map(({ name, stage, repo, issue, account, state, startedAt, transport, id, sessionId, pid, worktree, lastActivity }) =>
+        ({ name, stage, ...(repo && { repo }), issue, account: accountLabel(account), state, startedAt, ...(transport === 'codex' && { transport, id, sessionId, pid, worktree, lastActivity }) })),
     pending: events.pendingCount(dir),
     loop: { pid: lease?.pid ?? null, host: lease?.host ?? null, alive: lease ? (lease.host === HOST ? events.pidAlive(lease.pid) : null) : false,
       lastTick, paused: !!s.paused, complete: !active(dir), unwritten: existsSync(join(dir, 'ledger.next.md')) },
@@ -888,6 +908,14 @@ function start(dir) {
 }
 
 async function stop(dir, flags) {
+  if (flags.attempt !== undefined) return underLease(dir, () => {
+    const records = codex.records(dir);
+    const rec = records.find((r) => r.transport === 'codex' && r.id === flags.attempt) ?? refuse('no-such-attempt');
+    const stopped = codex.stop(dir, rec);
+    writeJson(join(dir, 'sessions.json'), records);
+    if (!stopped) refuse(rec.state === 'unknown' ? 'session-unknown' : 'stop-failed', { session: rec.name });
+    return { stopped: rec.name, id: rec.id };
+  });
   const lease = busyCommand(leaseOf(dir));
   if (!lease) return { stopped: false, detail: 'no loop holds the lease' };
   if (lease.host !== HOST) {
@@ -935,7 +963,7 @@ const M = { type: 'string', multiple: true };
 const FLAGS = {
   ask: {}, init: { src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { force: B },
-  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B }, run: {}, tick: {}, wait: { timeout: S },
+  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), 'model_effort'];
 const WORDS = { config: [...SETTING_WORDS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };

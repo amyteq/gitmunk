@@ -851,6 +851,25 @@ test('explicit launch respects a listed metered worker and reuses its slot after
   assert.equal(w.calls('claude', '--bg').length, 1);
 });
 
+test('switching to Codex keeps a blocked metered implement worker until it stops', () => {
+  const w = world();
+  const dir = w.accts[0].dir;
+  w.set((v) => {
+    v.node = { ...refinedNode(REPO, 41), closedByPullRequestsReferences: { nodes: [] } };
+    v.providers = { [dir]: 'vertex' };
+  });
+  assert.equal(w.init().code, 0);
+  const launch = () => w.cli('launch', '--task', '41', '--stage', 'implement');
+  assert.equal(launch().out.account, 'A1');
+  const [worker] = json(w.file('sessions.json'));
+  w.set((v) => { v.agents[dir] = [{ ...worker, cwd: w.checkout, state: 'blocked' }]; });
+  assert.equal(w.cli('config', 'implement=codex').code, 0);
+  assert.equal(w.cli('tick').code, 0);
+  const refused = launch();
+  assert.deepEqual([refused.code, refused.out.error], [1, 'session-working'], refused.text);
+  assert.deepEqual(w.cli('status').out.sessions.map((r) => [r.name, r.account, r.state]), [[worker.name, 'A1 metered', 'blocked']]);
+});
+
 test('status and ledger identify a metered coordinator and preserve its scheduling alias', () => {
   for (const [provider, label] of [['custom-route', 'A1 metered'], ['firstParty', 'A1']]) {
     const w = world();
@@ -1355,6 +1374,442 @@ test('after handover the first Log row of the region its tick writes is the hand
   assert.equal(w.cli('handover', '--acct', 'A2').code, 0);
   const rows = w.body().split('\n').filter((x) => /^\| \d\d-\d\d \d\d:\d\d \| /.test(x));
   assert.deepEqual(rows.map((x) => /\| ([^|]*) \|$/.exec(x)[1]), ['handover: A1 → A2, coordinator er-i40c2', '#41 refine: er-i41r on A1']);
+});
+
+test('implement settings use arguments, environment and stored values through the public commands', () => {
+  const w = world();
+  const config = join(w.root, 'implement-settings.json');
+  w.env.DEV_SKILLS_CONFIG = config;
+  const file = (values) => writeFileSync(config, JSON.stringify({ 'dev-batch': values }));
+  file({ implement: 'codex', implement_profile: 'file-profile' });
+  const fromFile = w.cli('ask', 'init').out;
+  assert.deepEqual([fromFile.settings.implement, fromFile.settings.implement_profile,
+    fromFile.sources.implement, fromFile.sources.implement_profile], ['codex', 'file-profile', 'file', 'file']);
+  w.env.DEV_BATCH_IMPLEMENT = 'codex';
+  w.env.DEV_BATCH_IMPLEMENT_PROFILE = 'batch-1';
+  for (const [args, expected] of [
+    ['', ['codex', 'batch-1']],
+    ['implement=claude implement_profile=none', ['claude', null]],
+  ]) {
+    const { out } = w.cli('ask', 'init', args);
+    assert.deepEqual([out.settings.implement, out.settings.implement_profile], expected);
+  }
+  assert.equal(w.init().code, 0);
+  for (const value of ['_writer', 'none', 'writer']) {
+    const r = w.cli('config', `implement_profile=${value}`);
+    assert.equal(r.code, 0, r.text);
+    assert.equal(r.out.settings.implement_profile, value === 'none' ? null : value);
+  }
+  const before = readFileSync(w.file('settings.json'), 'utf8');
+  for (const arg of ['implement=other', 'implement_profile=bad.name', 'implement=claude']) {
+    assert.equal(w.cli('config', arg).code, 2);
+    assert.equal(readFileSync(w.file('settings.json'), 'utf8'), before);
+  }
+  const stored = JSON.parse(before);
+  delete stored.implement;
+  delete stored.implement_profile;
+  writeFileSync(w.file('settings.json'), JSON.stringify(stored));
+  assert.equal(w.cli('config').out.settings.implement, 'claude');
+  assert.equal(w.cli('config', 'implement_profile=writer').code, 2);
+  file({ implement_profile: 'invalid.profile' });
+  assert.equal(w.cli('ask', 'init', 'implement_profile=none').code, 2);
+  assert.equal(w.calls('claude', '--bg').length, 0);
+});
+
+function waitForAttempt(w, id, field) {
+  const file = w.file(`codex/${id}.json`);
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const record = json(file);
+    if (record[field]) return record;
+    assert.ok(Date.now() < deadline, `timed out waiting for ${field}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+}
+
+function fixtureGit(w, checkout, args) {
+  const r = spawnSync('git', args, { cwd: checkout, env: { HOME: w.root, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+}
+
+const processTest = process.platform === 'linux' ? test : test.skip;
+
+function codexWorld() {
+  const w = multi();
+  const fixtureKeys = ['HOME', 'PATH', 'STUB_FIXTURE', 'STUB_LOG', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'DEV_BATCH_ACCOUNTS'];
+  w.env = { ...Object.fromEntries(fixtureKeys.map((key) => [key, w.env[key]])),
+    TMPDIR: w.root, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: 'file' };
+  for (const checkout of [w.checkout, w.lib]) {
+    for (const args of [['init', '-q'], ['-c', 'user.name=Example', '-c', 'user.email=bot@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'Fixture']]) {
+      fixtureGit(w, checkout, args);
+    }
+  }
+  stubBin(join(w.root, 'bin'), 'git', `
+if (argv[0] === '-c') {
+  const r = require('node:child_process').spawnSync('git', argv, { stdio: 'inherit', env: { ...env, PATH: env.PATH.split(':').slice(1).join(':') } });
+  process.exit(r.status);
+}
+${GIT}`);
+  const config = join(w.root, 'codex-home');
+  mkdirSync(config);
+  w.env.CODEX_HOME = config;
+  w.env.DEV_BATCH_IMPLEMENT = 'codex';
+  w.env.DEV_BATCH_IMPLEMENT_PROFILE = 'batch';
+  writeFileSync(join(config, 'config.toml'), '[model_providers.test-provider]\nname = "Example"\nbase_url = "https://example.invalid/api"\nenv_key = "TEST_PROVIDER_KEY"\n');
+  w.profile = (mode) => writeFileSync(join(config, 'batch.config.toml'), `model = "test-model"\nmodel_provider = "test-provider"\nsandbox_mode = "${mode}"\n`);
+  w.profile('workspace-write');
+  stubBin(join(w.root, 'bin'), 'codex', `
+if (argv[0] === 'sandbox') process.exit(fixture().probeFails ? 1 : 0);
+if (argv[0] !== 'exec') process.exit(2);
+const id = 'thread-' + process.pid;
+fs.writeFileSync(env.STUB_FIXTURE + '.' + id + '.task', fs.readFileSync(0));
+fs.writeFileSync(env.STUB_FIXTURE + '.' + id, require('node:child_process').execFileSync('ps', ['-o', 'sid=', '-p', String(process.pid)], { stdio: ['ignore', 'pipe', 'pipe'] }));
+console.log(JSON.stringify({ type: 'thread.started', thread_id: id }));
+const end = Date.now() + 30000;
+const timer = setInterval(() => {
+  const world = fixture();
+  if (Date.now() >= end || world.finish?.includes(id)) {
+    if (world.readyForHandoff) {
+      const run = require('node:child_process').spawnSync('python3', ['-I', env.STUB_BOUNDED_EDIT], {
+        env: { HOME: env.HOME, PATH: env.PATH.split(':').slice(1).join(':'), GIT_CONFIG_NOSYSTEM: '1', LC_ALL: 'C' },
+        stdio: ['ignore', 'inherit', 'inherit']
+      });
+      if (run.status !== 0) process.exit(1);
+      fs.writeFileSync(argv[argv.indexOf('-o') + 1], 'READY FOR PR\\nfeature.txt');
+    }
+    process.exitCode = world.exitCode ?? 0;
+    clearInterval(timer);
+  }
+}, 30);
+`);
+  const ready = (repo) => ({ ...refinedNode(repo, 41), closedByPullRequestsReferences: { nodes: [] } });
+  w.set((v) => {
+    v.node = ready(REPO);
+    v.kinds[`${LIB}#41`] = 'Issue';
+    v.nodes[`${LIB}#41`] = ready(LIB);
+  });
+  return w;
+}
+
+processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and stop target one attempt', () => {
+  const w = codexWorld();
+  const libTask = { ...T41, repo: LIB };
+  const init = w.initWith([T41, libTask]);
+  assert.equal(init.code, 0, init.text);
+  assert.equal(w.cli('config', 'cap=1').code, 0);
+  writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: 100 } }));
+  const tick = () => { const r = w.cli('tick'); assert.equal(r.code, 0, r.text); return r.out; };
+  const records = () => json(w.file('sessions.json'));
+  assert.equal(tick().launched.length, 1);
+  waitForAttempt(w, records()[0].id, 'sessionId');
+  assert.equal(tick().launched.length, 0);
+  const [first] = records();
+  const checkLaunch = (rec, call) => {
+    assert.equal(call.cwd, rec.worktree);
+    assert.equal(rec.transport, 'codex');
+    assert.equal(rec.profile, 'batch');
+    assert.ok(call.argv.includes('--json'));
+    assert.ok(call.argv.includes('model="test-model"'));
+    assert.ok(call.argv.includes('model_provider="test-provider"'));
+    assert.ok(call.argv.some((arg) => arg.startsWith('model_providers.test-provider=') && arg.includes('https://example.invalid/api')));
+    assert.equal(Number(readFileSync(join(w.root, `world.json.${rec.sessionId}`), 'utf8')), rec.pid);
+    assert.ok(call.argv.includes('approval_policy="never"'));
+    assert.ok(call.argv.includes('--ignore-user-config') && call.argv.includes('--ignore-rules'));
+    assert.ok(call.argv.at(-1).startsWith(`/goal Execute from https://github.com/${rec.repo}/issues/41#issuecomment-1.`));
+    assert.ok(call.argv.at(-1).includes(AUTH2));
+    assert.match(rec.sessionId, /^thread-\d+$/);
+    assert.ok(Date.parse(rec.lastActivity));
+  };
+  assert.equal(first.repo, REPO);
+  checkLaunch(first, w.calls('codex', 'exec')[0]);
+  const launch = (task) => w.cli('launch', '--task', task, '--stage', 'implement');
+  assert.equal(launch(`${LIB}#41`).out.error, 'at-cap');
+  assert.equal(launch('41').out.error, 'session-working');
+  const stopped = w.cli('rm', '--task', '41', '--stop');
+  assert.deepEqual(stopped.out?.stopped, [first.name], stopped.text);
+  assert.equal(w.calls('codex', 'exec').length, 2);
+  tick();
+  const second = records().at(-1);
+  assert.equal(second.repo, LIB);
+  assert.notEqual(second.worktree, first.worktree);
+  assert.equal(w.calls('codex', 'exec')[1].cwd, second.worktree);
+  w.set((v) => { v.finish = [second.sessionId]; });
+  assert.equal(w.cli('pause').code, 0);
+  waitForAttempt(w, second.id, 'endedAt');
+  const r = launch(`${LIB}#41`);
+  assert.equal(r.code, 0, r.text);
+  tick();
+  const replacement = records().at(-1);
+  const native = waitForAttempt(w, replacement.id, 'sessionId');
+  checkLaunch({ ...replacement, ...native }, w.calls('codex', 'exec')[2]);
+  assert.notEqual(replacement.id, second.id);
+  assert.equal(replacement.worktree, second.worktree);
+  assert.equal(replacement.state, 'working');
+  assert.equal(records().find((x) => x.id === second.id).exitCode, 0);
+  assert.equal(w.calls('codex', 'exec').length, 3);
+  assert.deepEqual(w.cli('rm', '--task', `${LIB}#41`, '--stop').out.stopped, [replacement.name]);
+});
+
+processTest('Codex launches refuse untrusted goals, missing authorization and unavailable bounds', () => {
+  for (const problem of ['goal', 'authorization', 'policy', 'read-only', 'approval', 'project', 'probe', 'mcp']) {
+    const w = codexWorld();
+    assert.equal(w.initWith([T41]).code, 0);
+    if (problem === 'goal') w.set((v) => { v.node.authorAssociation = 'NONE'; });
+    if (problem === 'authorization') w.set((v) => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(AUTH2, ''); });
+    if (problem === 'policy') w.profile('danger-full-access');
+    if (problem === 'read-only') w.profile('read-only');
+    if (problem === 'approval') writeFileSync(join(w.env.CODEX_HOME, 'batch.config.toml'), 'approval_policy = "bypass"');
+    if (problem === 'project') {
+      mkdirSync(join(w.checkout, '.codex'));
+      writeFileSync(join(w.checkout, '.codex', 'config.toml'), '[mcp_servers.example]\ncommand = "example-tool"\n');
+      for (const args of [['add', '.codex/config.toml'], ['-c', 'user.name=Example', '-c', 'user.email=bot@example.invalid', 'commit', '-qm', 'Project tools']]) {
+        fixtureGit(w, w.checkout, args);
+      }
+    }
+    if (problem === 'probe') w.set((v) => { v.probeFails = true; });
+    if (problem === 'mcp') w.cli('config', 'mcp=tools.json');
+    const t = w.cli('tick');
+    assert.deepEqual(t.out.launched, [], problem);
+    const r = w.cli('launch', '--task', '41', '--stage', 'implement');
+    assert.equal(r.code, 1, r.text);
+    assert.equal(w.calls('codex', 'exec').length, 0, problem);
+    assert.equal(w.calls('claude', '--bg').length, 0, problem);
+  }
+});
+
+processTest('an ambiguous Codex worker cannot be signalled or replaced', () => {
+  const w = codexWorld();
+  assert.equal(w.initWith([T41]).code, 0);
+  assert.equal(w.cli('tick').out.launched.length, 1);
+  const [record] = json(w.file('sessions.json'));
+  const file = w.file(`codex/${record.id}.json`);
+  // After the native thread event, the fixture is silent until explicitly finished.
+  const identity = waitForAttempt(w, record.id, 'sessionId');
+  writeFileSync(file, JSON.stringify({ ...identity, birth: 'different-process' }));
+  assert.deepEqual(w.cli('tick').out.launched, []);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').out.error, 'session-unknown');
+  assert.deepEqual(w.cli('rm', '--task', '41', '--stop').out.stopFailed, [record.name]);
+  assert.equal(existsSync(w.file(`codex/${record.id}.stop`)), false);
+  assert.equal(w.calls('codex', 'exec').length, 1);
+  process.kill(identity.pid, 0);
+  writeFileSync(file, JSON.stringify(identity));
+  assert.deepEqual(w.cli('rm', '--task', '41', '--stop').out.stopped, [record.name]);
+});
+
+processTest('Codex exits retry once without a PR, then queue one failure judgment', () => {
+  const w = codexWorld();
+  assert.equal(w.initWith([T41]).code, 0);
+  const tick = () => w.cli('tick').out;
+  const first = tick().launched[0];
+  const finish = (exitCode) => {
+    tick();
+    const record = json(w.file('sessions.json')).at(-1);
+    const running = waitForAttempt(w, record.id, 'sessionId');
+    w.set((v) => { v.finish = [running.sessionId]; v.exitCode = exitCode; });
+    waitForAttempt(w, record.id, 'endedAt');
+    return tick();
+  };
+  const retry = finish(0).launched[0];
+  assert.ok(first && retry && first !== retry);
+  assert.ok(finish(7).events.some((e) => e.type === 'stage-failed'));
+  tick();
+  assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.attempt, x.exitCode]), [[1, 0], [2, 7]]);
+  assert.equal(lines(w.file('events.jsonl')).filter((e) => e.type === 'stage-failed').length, 1);
+  assert.equal(w.calls('claude', '--bg').length, 0);
+});
+
+processTest('a Codex exit hands a matching open PR to review once', () => {
+  const w = codexWorld();
+  assert.equal(w.initWith([T41]).code, 0);
+  assert.equal(w.cli('tick').out.launched.length, 1);
+  w.set((v) => { v.node = refinedNode(REPO, 41); });
+  assert.deepEqual(w.cli('tick').out.launched, []);
+  const [rec] = json(w.file('sessions.json'));
+  const running = waitForAttempt(w, rec.id, 'sessionId');
+  w.set((v) => { v.finish = [running.sessionId]; });
+  waitForAttempt(w, rec.id, 'endedAt');
+  w.cli('tick');
+  w.cli('tick');
+  assert.deepEqual(w.calls('claude', '--bg').map((c) => c.argv.at(-1)), ['/dev-review-pr pr=50 10 codex claude']);
+  assert.equal(w.calls('codex', 'exec').length, 1);
+});
+
+processTest('bounded edits reach the coordinator for a task-branch commit, push and PR', () => {
+  const w = codexWorld();
+  w.env.STUB_BOUNDED_EDIT = fileURLToPath(new URL('./fixtures/bounded-edit.py', import.meta.url));
+  fixtureGit(w, w.checkout, ['config', 'user.name', 'Fixture']);
+  fixtureGit(w, w.checkout, ['config', 'user.email', 'fixture@example.invalid']);
+  const base = fixtureGit(w, w.checkout, ['branch', '--show-current']);
+  const grant = AUTH2.replace('implement,', 'implement on a task branch, commit, push it and open a PR,');
+  w.set((v) => { v.node.comments.nodes[0].body += '\n' + '例'.repeat(45000); });
+  assert.equal(w.initWith([T41], [], grant).code, 0);
+  assert.equal(w.cli('tick').out.launched.length, 1);
+  const [rec] = json(w.file('sessions.json'));
+  const running = waitForAttempt(w, rec.id, 'sessionId');
+  assert.equal(w.cli('status').out.sessions[0].state, 'working');
+  const [{ argv }] = w.calls('codex', 'exec');
+  const policy = Object.fromEntries(argv.filter((value, i) => argv[i - 1] === '-c').map((value) => {
+    const eq = value.indexOf('=');
+    return [value.slice(0, eq), value.slice(eq + 1)];
+  }));
+  assert.equal(policy.sandbox_mode, '"workspace-write"');
+  assert.equal(policy.approval_policy, '"never"');
+  assert.equal(policy['sandbox_workspace_write.network_access'], 'false');
+  assert.equal(policy['sandbox_workspace_write.exclude_slash_tmp'], 'true');
+  assert.equal(policy['sandbox_workspace_write.exclude_tmpdir_env_var'], 'true');
+  assert.equal(policy['sandbox_workspace_write.writable_roots'], undefined);
+  assert.equal(readFileSync(join(w.root, `world.json.${running.sessionId}.task`), 'utf8'), w.get().node.comments.nodes[0].body);
+  w.set((v) => { v.finish = [running.sessionId]; v.readyForHandoff = true; });
+  const ended = waitForAttempt(w, rec.id, 'endedAt');
+  assert.deepEqual([ended.exitCode, ended.handoff], [0, true], readFileSync(w.file(`codex/${rec.id}.stderr`), 'utf8'));
+  const event = w.cli('tick').out.events.find((e) => e.type === 'implement-handoff');
+  assert.equal(event.task, 41);
+  assert.ok(event.detail.includes(rec.name));
+  assert.ok(w.cli('wait', '--timeout', '1').out.events.some((e) => e.at === event.at && e.type === event.type));
+  assert.deepEqual(w.cli('tick').out.launched, []);
+  assert.equal(w.ledger().rows[0].status, 'implementing');
+  assert.equal(lines(w.file('events.jsonl')).filter((e) => e.type === 'implement-handoff').length, 1);
+  assert.equal(w.calls('codex', 'exec').length, 1);
+
+  // Perform the documented coordinator handoff. Only the two hosting commands are faked.
+  const git = (...args) => fixtureGit(w, rec.worktree, args);
+  assert.equal(readFileSync(join(rec.worktree, '.git'), 'utf8').trimEnd(), 'gitdir: ' + rec.gitDir);
+  assert.equal(readFileSync(join(rec.gitDir, 'gitdir'), 'utf8').trimEnd(), join(rec.worktree, '.git'));
+  assert.equal(git('rev-parse', 'HEAD'), rec.startHead);
+  const branch = 'task-41';
+  git('switch', '-c', branch);
+  git('add', '--', 'feature.txt');
+  git('commit', '-m', 'Implement fixture task');
+  const head = git('rev-parse', 'HEAD');
+  assert.equal(git('show', 'HEAD:feature.txt'), 'ready for review');
+  assert.equal(git('rev-parse', 'HEAD^'), rec.startHead);
+  assert.equal(fixtureGit(w, w.checkout, ['rev-parse', base]), rec.startHead);
+  w.set((v) => { v.expectedPR = refinedNode(REPO, 41); });
+  stubBin(join(w.root, 'bin'), 'git', `
+if (argv[0] === 'push') {
+  require('node:assert/strict').deepEqual(argv, ['push', 'origin', '${head}:refs/heads/${branch}']);
+  const v = fixture(); v.remoteHead = '${head}'; fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(v));
+} else { ${GIT} }`);
+  stubBin(join(w.root, 'bin'), 'gh', `
+if (argv[0] === 'pr') {
+  const v = fixture();
+  require('node:assert/strict').deepEqual(argv, ['pr', 'create', '--repo', '${REPO}', '--base', '${base}', '--head', '${branch}', '--title', 'Fixture', '--body-file', env.STUB_PR_BODY]);
+  require('node:assert/strict').equal(fs.readFileSync(env.STUB_PR_BODY, 'utf8'), 'Closes #41');
+  require('node:assert/strict').equal(v.remoteHead, '${head}');
+  v.node = v.expectedPR; v.node.closedByPullRequestsReferences.nodes[0].headRefOid = v.remoteHead;
+  fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(v));
+} else { ${GH} }`);
+  w.env.STUB_PR_BODY = join(w.root, 'pr.md');
+  writeFileSync(w.env.STUB_PR_BODY, 'Closes #41');
+  const hosting = (cmd, args) => {
+    const r = spawnSync(join(w.root, 'bin', cmd), args, { cwd: rec.worktree, env: w.env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  hosting('git', ['push', 'origin', head + ':refs/heads/' + branch]);
+  hosting('gh', ['pr', 'create', '--repo', REPO, '--base', base, '--head', branch, '--title', 'Fixture', '--body-file', w.env.STUB_PR_BODY]);
+  w.cli('tick');
+  w.cli('tick');
+  assert.deepEqual(w.calls('claude', '--bg').map((c) => c.argv.at(-1)), ['/dev-review-pr pr=50 10 codex claude']);
+});
+
+processTest('a failed Codex executable launch records the existing launch failure', () => {
+  const w = codexWorld();
+  stubBin(join(w.root, 'bin'), 'codex', "if (argv[0] === 'sandbox') fs.unlinkSync(process.argv[1]);");
+  assert.equal(w.initWith([T41]).code, 0);
+  const result = w.cli('tick').out;
+  assert.deepEqual(result.launched, []);
+  assert.equal(result.events.filter((e) => e.type === 'launch-failed').length, 1);
+  assert.equal(w.calls('codex', 'exec').length, 0);
+});
+
+processTest('a running Codex attempt with four hours of unchanged GitHub facts raises one stall', async () => {
+  const w = codexWorld();
+  assert.equal(w.initWith([T41]).code, 0);
+  assert.equal(w.cli('tick').out.launched.length, 1);
+  const records = json(w.file('sessions.json'));
+  const start = Date.parse(records[0].startedAt);
+  // Tick at an explicit instant through the normal loop API, using the same fixture gh and Claude adapters.
+  const { tick } = await import('./loop.mjs');
+  const call = (exe, args, options = {}) => {
+    const r = spawnSync(exe, args, { env: { ...w.env, ...options.env, PATH: w.env.PATH }, cwd: w.root, encoding: 'utf8' });
+    return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+  };
+  const ctx = { dir: w.dir, settings: json(w.file('settings.json')), gh: (args) => call('gh', args), claude: call };
+  assert.ok(!tick({ ...ctx, now: start + 4 * 3600_000 - 1 }).events.some((e) => e.type === 'stall'));
+  assert.ok(tick({ ...ctx, now: start + 4 * 3600_000 }).events.some((e) => e.type === 'stall'));
+  assert.ok(!tick({ ...ctx, now: start + 5 * 3600_000 }).events.some((e) => e.type === 'stall'));
+  assert.deepEqual(w.cli('rm', '--task', '41', '--stop').out.stopped, [records[0].name]);
+});
+
+test('Claude remains the default implement worker and handles refine when Codex implements', () => {
+  for (const transport of [undefined, 'claude', 'codex']) {
+    const w = world();
+    assert.equal(w.init().code, 0);
+    const s = json(w.file('settings.json'));
+    if (transport) s.implement = transport;
+    else { delete s.implement; delete s.implement_profile; }
+    writeFileSync(w.file('settings.json'), JSON.stringify(s));
+    if (transport !== 'codex') w.set((v) => { v.node = { ...refinedNode(REPO, 41), closedByPullRequestsReferences: { nodes: [] } }; });
+    const result = w.cli('tick');
+    assert.equal(result.code, 0, result.text);
+    const [call] = w.calls('claude', '--bg');
+    assert.equal(call.cwd, w.checkout);
+    assert.match(call.argv.at(-1), transport === 'codex' ? /^\/dev-refine-issue 41/ : /^\/goal Execute from /);
+  }
+});
+
+processTest('takeover keeps the live Codex attempt and a late stop targets only its original ID', async () => {
+  const w = codexWorld();
+  assert.equal(w.initWith([T41]).code, 0);
+  assert.equal(w.cli('tick').out.launched.length, 1);
+  w.cli('pause');
+  writeFileSync(w.file('sessions.json'), '[]'); // the per-attempt journal still identifies the worker on this host
+  const takeover = w.cli('takeover');
+  assert.equal(takeover.code, 0, takeover.text);
+  await stopLoopOf(w, w.dir, takeover);
+  const [active] = w.cli('status').out.sessions;
+  assert.equal(active.transport, 'codex');
+  assert.match(active.sessionId, /^thread-/);
+  assert.equal(w.calls('codex', 'exec').length, 1);
+  const [beforeExit] = json(w.file('sessions.json'));
+  const retired = w.cli('stop', '--attempt', active.id);
+  assert.equal(retired.code, 0, retired.text);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').code, 0);
+  const [next] = w.cli('status').out.sessions;
+  assert.notEqual(active.id, next.id);
+  // Reconcile the old exit after the replacement started, as with a delayed observation of the first attempt.
+  const index = w.file('sessions.json');
+  writeFileSync(index, JSON.stringify(json(index).map((r) => r.id === active.id ? beforeExit : r)));
+  assert.deepEqual(w.cli('tick').out.launched, []);
+  assert.deepEqual(json(index).map((r) => [r.id, r.state]), [[active.id, 'stopped'], [next.id, 'working']]);
+  assert.equal(w.cli('stop', '--attempt', active.id).code, 0);
+  assert.equal(w.cli('status').out.sessions[0].id, next.id);
+  assert.equal(w.cli('stop', '--attempt', next.id).code, 0);
+});
+
+test('explicit Codex implementation requires a current ready verdict and an issue awaiting its PR', () => {
+  for (const problem of ['stale', 'pr']) {
+    const w = codexWorld();
+    assert.equal(w.initWith([T41]).code, 0);
+    w.set((v) => {
+      if (problem === 'pr') v.node = refinedNode(REPO, 41);
+      else v.node.comments.nodes[1].body = v.node.comments.nodes[1].body.replace('state=ready', 'state=owner');
+    });
+    assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').code, 1, problem);
+    assert.equal(w.calls('codex', 'exec').length, 0);
+  }
+});
+
+test('malformed stored implement settings cannot launch a fallback worker', () => {
+  for (const pair of [{ implement: 'other' }, { implement: 'claude', implement_profile: 'batch' }, { implement_profile: 'not/valid' }]) {
+    const w = codexWorld();
+    assert.equal(w.initWith([T41]).code, 0);
+    writeFileSync(w.file('settings.json'), JSON.stringify({ ...json(w.file('settings.json')), ...pair }));
+    assert.deepEqual(w.cli('tick').out.launched, []);
+    assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').code, 1);
+    assert.equal(w.calls('codex', 'exec').length + w.calls('claude', '--bg').length, 0);
+  }
 });
 
 test('shared settings supply stored values and sources but cannot authorize a launch', () => {

@@ -4,6 +4,8 @@
 
 - `dev-skills` 0.8.0: new `dev-schedule` skill and terminal helper for one-shot local Claude Code prompts (#108). Schedule with a timestamp and UTC offset, worktree, subscription profile, prompt file, and a fresh session name. Existing-session dispatch is blocked because background resume can start a copy. Waiting makes no Claude Code calls. The helper records its delivery state locally and holds an uncertain attempt for inspection.
 
+- `dev-skills` 0.7.6 adds `implement=codex` and `implement_profile` to `dev-batch` (#104). The loop can launch a detached Codex worker in a per-issue worktree, track and stop its attempt across restarts, and ask the coordinator to commit and open the task PR for review. Claude remains the default implement worker.
+
 - `dev-skills` 0.7.5: `dev-batch` schedules available subscriptions before metered fallback, with one worker per metered account (#105). Both launch paths use the account’s reported provider. Set `first_party_provider` or `DEV_BATCH_FIRST_PARTY_PROVIDER` to name the windowed provider. Status and the ledger label metered accounts.
 
 - `dev-skills` 0.7.4 adds an optional JSON settings file selected by `DEV_SKILLS_CONFIG`, including support in the standalone Python cleaner. Arguments and environment variables take precedence. Batch initialization records file-supplied values with their source. [Settings and examples](plugins/dev-skills/README.md#shared-json-settings) (#107).
