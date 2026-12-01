@@ -31,7 +31,7 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 <!-- /dev-batch:ledger -->
 ```
 
-- **Coordinator line**: the coordinator's account alias, its session name, the loop's state (🟢 running, 🟡 paused, 🔴 stopped), `cap N workers`, `merge`, and the time of the last write. `cap` is the most worker sessions (refine, implement, review, merge) running at once; the coordinator and `/dev-review-pr`'s own reviewer and writer phases do not count. A ledger written with the earlier `cap N` form reads the same, and the loop writes the new form at its next ledger write.
+- **Coordinator line**: the coordinator's account alias, a separate `metered` field when applicable, its session name, the loop's state (🟢 running, 🟡 paused, 🔴 stopped), `cap N workers`, `merge`, and the time of the last write. `cap` is the most worker sessions (refine, implement, review, merge) running at once; the coordinator and `/dev-review-pr`'s own reviewer and writer phases do not count. A ledger written with the earlier `cap N` form reads the same, and the loop writes the new form at its next ledger write.
 - **Owner authorization line**: present only when the owner recorded it; the full template is in [prompts.md](prompts.md#authorization-line).
 - **Roll call**: the count per status, and the judgment events waiting for the coordinator (❗).
 - **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head, the latest session, and Next (a review round, a wait reason or a decision link).

@@ -635,6 +635,7 @@ SETTINGS_SCHEMA = {
     "cap": {"type":"integer","min":1},
     "usage_cap": {"type":"integer","min":1,"max":100},
     "accounts": {"type":"accounts"},
+    "first_party_provider": {"pattern":"\\S"},
     "merge": {"enum":["auto","off"]},
     "implement": {"enum":["codex","claude"]},
     "reviewer": {"enum":["codex","claude"]},

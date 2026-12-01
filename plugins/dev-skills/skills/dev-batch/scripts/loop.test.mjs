@@ -68,7 +68,7 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
   let ids = 0;
   const w = {
     root, dir, accts, lock: join(dirname(dir), 'merge.lock'), body: `Intro text.\n\n${region}\n\nOutro text.\n`, issues: {},
-    agents: Object.fromEntries(accts.map((a) => [a.dir, []])), records: [], logs: {},
+    agents: Object.fromEntries(accts.map((a) => [a.dir, []])), records: [], logs: {}, auth: {},
     ghDown: false, writeFails: false, launchFails: false, stopFails: false, hideLaunches: false, unreadable: new Set(), reads: 0, onRead: null, edits: [], claudeCalls: [],
     checkouts, queries: [], graphqlErrors: null,
   };
@@ -102,7 +102,7 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
     const list = w.agents[cfg];
     w.claudeCalls.push({ cfg, args, cwd });
     if (args[0] === 'agents') return w.unreadable.has(cfg) ? { code: 1, stdout: '', stderr: 'not logged in' } : ok(list);
-    if (args[0] === 'auth') return ok({ loggedIn: true });
+    if (args[0] === 'auth') return w.auth[cfg] ?? ok({ loggedIn: true });
     if (args[0] === 'logs') return { code: 0, stdout: w.logs[args[1]] ?? '', stderr: '' };
     if (args[0] === 'stop') { if (w.stopFails) return { code: 1, stdout: '', stderr: 'stop failed' }; const a = list.find((x) => x.id === args[1]); if (a) a.state = 'stopped'; return { code: a ? 0 : 1, stdout: '', stderr: '' }; }
     if (args[0] === '--bg') {
@@ -516,6 +516,104 @@ test('three failed launches pause the batch', () => {
   w.launchFails = false;
   assert.deepEqual(w.tick(T(10, 5)).launched, []);
   assert.equal(w.launches().length, 3);
+});
+
+test('metered accounts reserve one worker each across dispatches and reloads', () => {
+  for (const accounts of [['A1'], ['A1', 'A2']]) {
+    const w = world({ rows: [row(1, 41), row(2, 42), row(3, 43)], accounts, cap: 3 });
+    for (const a of w.accts) w.auth[a.dir] = ok({ loggedIn: true, apiProvider: 'foundry' });
+    // A recent login-only cache from before provider detection.
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ login: { A1: { at: T(10), ok: true } } }));
+    const expected = accounts.length === 1 ? ['er-i41r'] : ['er-i41r', 'er-i42r'];
+    assert.deepEqual(w.tick(T(10)).launched, expected);
+    assert.deepEqual(w.sessions().map((r) => r.account), accounts);
+    assert.equal(w.ledger().rows.filter((r) => r.status === 'queued').length, 3 - accounts.length);
+    assert.deepEqual(w.tick(T(10, 5)).launched, []);
+    w.set('er-i41r', 'stopped');
+    w.issues[41] = { closed: 'NOT_PLANNED' };
+    assert.deepEqual(w.tick(T(10, 10)).launched, [accounts.length === 1 ? 'er-i42r' : 'er-i43r']);
+    assert.equal(w.sessions().at(-1).account, 'A1');
+    assert.equal(w.launches().length, accounts.length + 1);
+  }
+});
+
+test('a listed metered worker holds its slot before its row is adopted', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
+  w.agent('er-i42r', { state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.deepEqual(w.sessions().map((r) => [r.account, r.name]), [['A1', 'er-i42r']]);
+});
+
+test('a free metered account waits for both the batch cap and an applicable named slot', () => {
+  for (const [cap, slots] of [[1, 'none'], [3, 'heavy=1:refine']]) {
+    const w = world({ rows: [row(1, 41), row(2, 42)], accounts: ['A1', 'A2'], cap });
+    for (const a of w.accts) w.auth[a.dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
+    configure(w, { slots });
+    w.issues[41] = w.issues[42] = { labels: ['slot:heavy'] };
+    assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+    assert.equal(w.status()[42], 'queued');
+    configure(w, { cap: '3', slots: 'none' });
+    assert.deepEqual(w.tick(T(10, 5)).launched, ['er-i42r']);
+    assert.equal(w.sessions().at(-1).account, 'A2');
+  }
+});
+
+test('provider selection skips stale metered windows and probes unknown subscriptions first', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42), row(3, 43)], accounts: ['A1', 'A2'] });
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
+  writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: 100 } }));
+  rmSync(join(w.accts[1].dir, 'dev-batch-usage.json'));
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r', 'er-i42r']);
+  assert.deepEqual(w.sessions().map((r) => r.account), ['A2', 'A1']);
+});
+
+test('switching a live subscription account to metered between ticks prevents a second worker', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)], cap: 1 });
+  const dir = w.accts[0].dir;
+  w.auth[dir] = ok({ loggedIn: true, apiProvider: 'firstParty' });
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  w.auth[dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
+  configure(w, { cap: '3' });
+  assert.deepEqual(w.tick(T(10, 5)).launched, []);
+  assert.equal(w.ledger().header.metered, true);
+});
+
+test('the configured first-party provider gets subscription windows and every other provider gets one slot', () => {
+  for (const [provider, args, env, count] of [
+    ['firstParty', {}, {}, 2], ['foundry', {}, {}, 1], ['bedrock', {}, {}, 1], ['vertex', {}, {}, 1],
+    ['custom-route', {}, {}, 1], ['custom-route', {}, { DEV_BATCH_FIRST_PARTY_PROVIDER: 'custom-route' }, 2],
+    ['custom-route', { first_party_provider: 'windowed' }, { DEV_BATCH_FIRST_PARTY_PROVIDER: 'custom-route' }, 1],
+    [undefined, {}, {}, 2],
+  ]) {
+    const w = world({ rows: [row(1, 41), row(2, 42)] });
+    w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: provider });
+    const ctx = w.ctx(T(10));
+    Object.assign(ctx.settings, { first_party_provider: resolveSettings(args, env).values.first_party_provider });
+    assert.equal(tick(ctx).launched.length, count, JSON.stringify([provider, args, env]));
+  }
+});
+
+test('failed, malformed and logged-out auth probes cannot schedule a worker', () => {
+  for (const probe of [{ ...ok({ loggedIn: true, apiProvider: 'foundry' }), code: 1 },
+    { code: 0, stdout: '{' }, ok({ loggedIn: false, apiProvider: 'vertex' })]) {
+    const w = world({ rows: [row(1, 41)] });
+    w.auth[w.accts[0].dir] = probe;
+    assert.deepEqual(w.tick(T(10)).launched, []);
+  }
+});
+
+test('a limit message leaves a metered worker blocked and occupying its account', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42)] });
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'bedrock' });
+  w.issues[41] = { refined: true };
+  const id = w.agent('er-i41a', { state: 'blocked', stage: 'implement', issue: 41 });
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  assert.deepEqual(w.tick(T(12)).launched, []);
+  assert.equal(w.sessions()[0].state, 'blocked');
+  assert.equal(w.status()[41], 'blocked');
+  assert.deepEqual(w.loop().cooling, {});
+  assert.ok(w.pending().some((e) => e.type === 'session-blocked'));
 });
 
 test('a usage-limited session moves to the other account', () => {

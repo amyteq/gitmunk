@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { launch, launchArgs, listAgents, loggedIn, transcriptPath } from './sessions.mjs';
+import { launch, launchArgs, listAgents, authStatus, transcriptPath } from './sessions.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const base = { name: 'repo-i1a', model: 'opus', effort: 'xhigh', autocompact: '300k', mcp: 'none', scope: 'scope text', prompt: '/dev-refine-issue 1' };
@@ -64,11 +64,9 @@ test('listAgents maps states; non-zero exit gives { error }', () => {
   assert.ok(listAgents({ configDir: '/c' }).error);
 });
 
-test('loggedIn reads only the boolean', () => {
-  setup('console.log(JSON.stringify({ loggedIn: true, email: "x" }))');
-  assert.equal(loggedIn({ configDir: '/c' }), true);
-  setup('console.log(JSON.stringify({ loggedIn: false }))');
-  assert.equal(loggedIn({ configDir: '/c' }), false);
+test('authStatus keeps only login and provider from the account probe', () => {
+  const { dir } = setup('console.log(JSON.stringify({ loggedIn: true, apiProvider: "foundry", email: "x" }))');
+  assert.deepEqual(authStatus({ configDir: dir }), { loggedIn: true, apiProvider: 'foundry' });
 });
 
 test('transcriptPath searches projects/*/<sessionId>.jsonl', () => {
