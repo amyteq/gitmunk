@@ -1488,7 +1488,8 @@ test('v=2 authorization: a line naming only the source, none, el by its abbrevia
   const also = (text) => AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR, ${text}.`);
   for (const line of [AUTH_ER, AUTH, also('el included'), also(`see https://github.com/${LIB}/issues/9`), also(`see ${LIB}/issues/9`), also(`see git@github.com:${LIB}.git`),
     also(`see the [library search](https://github.com/search?q=${LIB})`), also(`see https://github.com/search?type=code&q=a,${LIB}`), also(`see example.test/?q=a,${LIB}`),
-    also(`see example-org/search,${LIB}?q=9`), also(`see [search](<https://example.test/search?q=(a) ${LIB}>)`)]) {
+    also(`see example-org/search,${LIB}?q=9`), also(`see [search](<https://example.test/search?q=(a) ${LIB}>)`),
+    also(`see docs/<!--comment-->${LIB}`), also(`see https://github.com/<!-- -->${LIB}`)]) {
     const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization: line });
     assert.deepEqual(w.tick(T(10)).launched, ['er-i7r']);
     assert.deepEqual(at2(w)['el#7'], ['owner', "waiting for the owner's authorization"]);
@@ -1500,7 +1501,7 @@ test('v=2 authorization: a line naming only the source, none, el by its abbrevia
 test('v=2 authorization: merge=auto under a line naming only the source, or el only in a link\'s query, merges er\'s row, not el\'s (#56 AC1.l, F001)', () => {
   const see = (text) => AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR; see ${text}.`);
   for (const authorization of [AUTH_ER, see(`the [library search](https://github.com/search?q=${LIB})`), see(`example.test/?q=a,${LIB}`), see(`example-org/search,${LIB}?q=9`),
-    see(`[search](<https://example.test/search?q=(a) ${LIB}>)`)]) {
+    see(`[search](<https://example.test/search?q=(a) ${LIB}>)`), see(`docs/<!--comment-->${LIB}`), see(`docs/![](x.png)${LIB}`)]) {
     const w = v2world([row2(1, REPO, 7, { status: 'reviewing', pr: 12, session: 'er-pr12' }), row2(2, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' })], { authorization });
     w.issues[7] = { refined: true, pr: { number: 12, approved: true } };
     w.issues[lib(7)] = { refined: true, pr: { number: 12, approved: true } };

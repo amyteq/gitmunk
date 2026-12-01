@@ -28,8 +28,9 @@ export const DECISION_POLICY =
 // §11: the authorization line's merge clause ("squash merge each PR that …"); a line without it never merges.
 export const grantsMerge = (line) => /\bsquash merge\b/i.test(line ?? '');
 
-// The text a Markdown line shows: a link by its label, never its destination; no HTML or image.
-const shown = (n) => (n.type === 'text' || n.type === 'inlineCode' ? n.value : n.type === 'html' || n.type === 'image' ? ' '
+// The text a Markdown line shows: a link by its label, never its destination; no HTML or image, and no word break
+// where one was (`docs/<!-- -->owner/repo` stays one path).
+const shown = (n) => (n.type === 'text' || n.type === 'inlineCode' ? n.value : n.type === 'html' || n.type === 'image' ? ''
   : (n.children ?? []).map(shown).join(n.type === 'root' ? ' ' : ''));
 
 // #56, D7 (OD4 = A): the batch's repositories the line names as `owner/repo`, in any case, in the text it shows as
