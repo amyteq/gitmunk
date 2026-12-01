@@ -103,12 +103,11 @@ export function parseLedger(regionText, { previous } = {}) {
   const ledger = { ...(v2 && { version: 2 }), header: { coordinator: null, alias: null, loop: null, cap: null, merge: null, changed: null, waiting: 0 }, authorization: null,
     ...(v2 && { repos: previous?.repos ?? [] }), rows: [], log: [] };
   let inLog = false;
-  const folds = []; // #100: for each open fold, whether its line holds the Log's marker
-  let newestFirst = null; // set by the innermost open fold at the first Log row, so another fold before, inside or after the Log changes nothing
+  let marked = false; // #100: a `<details` line holding the Log's marker has opened
+  let newestFirst = null; // fixed at the first Log row, so no other fold, before, inside or after the Log, changes it
   let h = null; // D12: the task table's first row is its header, whose first cell is `#`
   for (const line of lines) {
-    if (line.startsWith('<details')) { inLog = true; if (!line.includes('</details>')) folds.push(line.includes(LOG_MARK)); }
-    else if (line.startsWith('</details')) folds.pop();
+    if (line.startsWith('<details')) [inLog, marked] = [true, marked || line.includes(LOG_MARK)];
     if (line.startsWith('Coordinator:')) {
       const [alias, coord, loop, cap, merge, ...changed] = line.slice('Coordinator:'.length).split(' · ').map((s) => s.trim());
       Object.assign(ledger.header, {
@@ -128,7 +127,7 @@ export function parseLedger(regionText, { previous } = {}) {
         continue;
       }
       if (/^:?-+:?$/.test(c[0]) || c[0] === 'Time (UTC)') continue;
-      if (inLog) { newestFirst ??= folds.at(-1) ?? false; ledger.log.push({ time: c[0], event: c.slice(1).join(' | ') }); continue; }
+      if (inLog) { newestFirst ??= marked; ledger.log.push({ time: c[0], event: c.slice(1).join(' | ') }); continue; }
       if (!h) return { ledger, problems, refused: 'lacks the fixed column "#"' }; // renamed, or no header row at all
       const col = (name) => c[h.at[name]] ?? '';
       const n = Number(c[0]);

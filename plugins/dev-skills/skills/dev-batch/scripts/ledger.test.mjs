@@ -365,7 +365,9 @@ test('another fold before, inside or after a Log of 30 rows leaves its order, so
     const before = text.replace(`\n${LOG_LINE}\n`, `\n${notes}\n\n${LOG_LINE}\n`);
     const inside = text.replace(`\n${LOG_LINE}\n`, `\n${LOG_LINE}\n\n${notes}\n`); // nested, closed before the first row
     const insideOneLine = text.replace(`\n${LOG_LINE}\n`, `\n${LOG_LINE}\n\n${oneLine}\n`);
-    for (const t of [after, before, inside, insideOneLine]) {
+    const insideIndented = text.replace(`\n${LOG_LINE}\n`, `\n${LOG_LINE}\n\n  ${notes}\n`); // its opener indented, its close not
+    const insideCloseAfterProse = text.replace(`\n${LOG_LINE}\n`, `\n${LOG_LINE}\n\n${notes.replace('\n\n</details>', ' </details>')}\n`);
+    for (const t of [after, before, inside, insideOneLine, insideIndented, insideCloseAfterProse]) {
       assert.notEqual(t, text);
       const { ledger } = parseLedger(t);
       assert.deepEqual(ledger.log.map((e) => e.event), events(30).map((e) => e.event));
