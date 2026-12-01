@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.8.1 starts Claude reviewer and writer phases in `dev-review-pr` with `--settings '{"disableAllHooks":true}'` (#119). Hooks from the operator's user settings or user-installed plugins such as `dev-hooks` can no longer refuse their Bash calls. Managed hooks still run. An otherwise successful Claude phase ends `blocked` with a `bounded-tools` blocker if every Bash call was refused.
+- `dev-skills` 0.8.2 starts Claude reviewer and writer phases in `dev-review-pr` with `--settings '{"disableAllHooks":true}'` (#119). Hooks from the operator's user settings or user-installed plugins such as `dev-hooks` can no longer refuse their Bash calls. Managed hooks still run. An otherwise successful Claude phase ends `blocked` with a `bounded-tools` blocker if every Bash call was refused.
+
+- `dev-skills` 0.8.1 fixes `dev-schedule` receipts when Claude Code starts the background session under its own ID instead of the requested one (#117). The helper looks up the printed id in `claude agents --json --all` and records `submitted` with that session's `attachId` and `sessionId`. If the listing does not name exactly one matching session, the job stays `uncertain` with the requested ID and the printed `attachId`, and is never sent again. Each dispatched job keeps the launch call's output in a private `launch.json`.
 
 - `dev-skills` 0.8.0: new `dev-schedule` skill and terminal helper for one-shot local Claude Code prompts (#108). Schedule with a timestamp and UTC offset, worktree, subscription profile, prompt file, and a fresh session name. Existing-session dispatch is blocked because background resume can start a copy. Waiting makes no Claude Code calls. The helper records its delivery state locally and holds an uncertain attempt for inspection.
 
