@@ -12,7 +12,7 @@ const cli = fileURLToPath(new URL('./schedule.mjs', import.meta.url));
 const sessionId = '1f0e2c9a-6d0b-4c11-9f39-2a77c1d4e8b5';
 const prompt = '--bg\n$(touch SENTINEL) "quoted" \u{1f407}\r\n\n';
 
-function fixture(t, behavior = 'ok') {
+function fixture(t, behavior = 'ok', input = prompt) {
   const root = mkdtempSync(join(tmpdir(), 'dev-schedule-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const profile = join(root, 'selected profile');
@@ -23,21 +23,20 @@ function fixture(t, behavior = 'ok') {
   mkdirSync(bin);
   mkdirSync(profile);
   mkdirSync(job, { mode: 0o700 });
-  writeFileSync(promptFile, prompt);
+  writeFileSync(promptFile, input);
   assert.equal(spawnSync('git', ['init', '-q', root]).status, 0);
   writeFileSync(join(bin, 'claude'), `#!${process.execPath}
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.CALLS, JSON.stringify({
-  args, cwd: process.cwd(), profile: process.env.CLAUDE_CONFIG_DIR
+  args, time: Date.now(), cwd: process.cwd(), profile: process.env.CLAUDE_CONFIG_DIR
 }) + '\\n');
 if (args[0] === 'auth') {
   console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty' }));
 } else if (args[0] === 'agents') {
-  console.log(JSON.stringify(process.env.BEHAVIOR === 'missing' ? [] : [{
+  console.log(JSON.stringify([{
     id: '${sessionId.slice(0, 8)}', sessionId: '${sessionId}', kind: 'background',
-    state: process.env.BEHAVIOR === 'active' ? 'working' : 'stopped',
-    cwd: process.env.BEHAVIOR === 'wrong' ? process.env.CLAUDE_CONFIG_DIR : process.cwd()
+    state: 'stopped', cwd: process.cwd()
   }]));
 } else if (process.env.BEHAVIOR === 'fork') {
   console.log('note: resumed as a copy\\nbackgrounded · bbbbbbbb');
@@ -47,14 +46,14 @@ if (args[0] === 'auth') {
 } else if (process.env.BEHAVIOR === 'lost') {
   process.exitCode = 2;
 } else {
-  const id = args[args.indexOf(args.includes('--session-id') ? '--session-id' : '--resume') + 1];
+  const id = args[args.indexOf('--session-id') + 1];
   console.log('backgrounded · ' + id.slice(0, 8));
 }
 `, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, XDG_STATE_HOME: join(root, 'state'),
     CLAUDE_CONFIG_DIR: root, CALLS: calls, BEHAVIOR: behavior };
-  const start = (...args) => spawn(process.execPath, [cli, ...args], { cwd: root, env, stdio: ['ignore', 'pipe', 'inherit'] });
-  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: root, env, encoding: 'utf8' });
+  const start = (...args) => spawn(process.execPath, [cli, ...args], { cwd: tmpdir(), env, stdio: ['ignore', 'pipe', 'inherit'] });
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: tmpdir(), env, encoding: 'utf8' });
   const getCalls = () => existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse) : [];
   const schedule = (at, ...target) => ['schedule', '--at', at, '--worktree', root, '--profile', profile,
     '--prompt-file', promptFile, ...target];
@@ -65,6 +64,22 @@ if (args[0] === 'auth') {
     writeFileSync(join(job, 'prompt.txt'), '/rename exact-session\n');
   };
   return { root, profile, job, getCalls, run, start, schedule, seed };
+}
+
+function assertFreshDispatch(f, receipt, name, input) {
+  const calls = f.getCalls();
+  assert.equal(calls.length, 2);
+  const [auth, launch] = calls;
+  assert.deepEqual(auth.args, ['auth', 'status', '--json']);
+  for (const call of calls) {
+    assert.ok(call.time >= Date.parse(receipt.at), 'Claude was invoked before the appointment');
+    assert.equal(call.cwd, f.root);
+    assert.equal(call.profile, f.profile);
+  }
+  assert.equal(receipt.state, 'submitted');
+  assert.match(receipt.sessionId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i);
+  assert.equal(receipt.attachId, receipt.sessionId.slice(0, 8));
+  assert.deepEqual(launch.args, ['--bg', '--name', name, '--session-id', receipt.sessionId, '--', input]);
 }
 
 test('schedule waits before using Claude and dispatches the captured prompt exactly once', async (t) => {
@@ -90,33 +105,22 @@ test('schedule waits before using Claude and dispatches the captured prompt exac
   const [[exit], [otherExit]] = await Promise.all([completed, once(other, 'close')]);
   assert.ok([0, 1].includes(exit));
   assert.ok([0, 1].includes(otherExit));
-  const [auth, call] = f.getCalls();
-  assert.equal(f.getCalls().length, 2);
-  assert.deepEqual(auth.args, ['auth', 'status', '--json']);
-  assert.deepEqual(call.args.slice(-2), ['--', prompt]);
-  assert.equal(call.args[call.args.indexOf('--name') + 1], 'one-shot');
-  assert.equal(call.cwd, f.root);
-  assert.equal(call.profile, f.profile);
-  const status = JSON.parse(f.run('status', waiting.job).stdout);
-  assert.equal(status.state, 'submitted');
-  assert.equal(status.sessionId, call.args[call.args.indexOf('--session-id') + 1]);
-  assert.equal(status.attachId, status.sessionId.slice(0, 8));
+  assert.ok(exit === 0 || otherExit === 0);
+  assertFreshDispatch(f, JSON.parse(f.run('status', waiting.job).stdout), 'one-shot', prompt);
   assert.equal(f.run('wait', waiting.job).status, 0);
   assert.equal(f.getCalls().length, 2);
   assert.equal(existsSync(join(f.root, 'SENTINEL')), false);
 });
 
-test('a stopped session receives a literal slash command in its worktree and profile', {
-  todo: 'Requires a native exact-session send that cannot fork.',
-}, (t) => {
-  const f = fixture(t);
-  f.seed(-10, { session: sessionId });
-  assert.equal(f.run('wait', f.job).status, 0);
-  const send = f.getCalls().find((call) => call.args.includes('/rename exact-session\n'));
-  assert.ok(send?.args.includes(sessionId));
-  assert.equal(send.cwd, f.root);
-  assert.equal(send.profile, f.profile);
-  assert.equal(JSON.parse(f.run('status', f.job).stdout).sessionId, sessionId);
+test('schedule passes a literal slash command to a fresh named session', (t) => {
+  const command = '/rename scheduled-probe';
+  const f = fixture(t, 'ok', command);
+  const at = new Date(Date.now() + 1300).toISOString();
+  const result = f.run(...f.schedule(at, '--name', 'probe-before'));
+  assert.equal(result.status, 0, result.stderr);
+  const [waiting, receipt] = result.stdout.trim().split('\n').map(JSON.parse);
+  assert.equal(waiting.at, at);
+  assertFreshDispatch(f, receipt, 'probe-before', command);
 });
 
 test('scheduling an identified session reports the limitation before creating a job', (t) => {
@@ -128,16 +132,6 @@ test('scheduling an identified session reports the limitation before creating a 
   assert.deepEqual(f.getCalls(), []);
 });
 
-for (const behavior of ['active', 'wrong', 'missing']) {
-  test(`target preflight refuses the ${behavior} case before sending the prompt`, (t) => {
-    const f = fixture(t, behavior);
-    f.seed(-10, { session: sessionId });
-    assert.equal(f.run('wait', f.job).status, 1);
-    assert.equal(JSON.parse(f.run('status', f.job).stdout).state, 'blocked');
-    assert.deepEqual(f.getCalls(), []);
-  });
-}
-
 test('past appointments are rejected and expired records are missed without invoking Claude', (t) => {
   const f = fixture(t);
   const past = f.run(...f.schedule(new Date(Date.now() - 1000).toISOString(), '--name', 'too-late'));
@@ -145,7 +139,9 @@ test('past appointments are rejected and expired records are missed without invo
   assert.match(past.stderr, /future/);
   f.seed(-120000, { name: 'missed' });
   assert.equal(JSON.parse(f.run('status', f.job).stdout).state, 'missed');
-  assert.equal(f.run('wait', f.job).status, 1);
+  const wait = f.run('wait', f.job);
+  assert.equal(wait.status, 1);
+  assert.equal(JSON.parse(wait.stdout).state, 'missed');
   assert.deepEqual(f.getCalls(), []);
 });
 
@@ -154,7 +150,10 @@ test('an ambiguous result or interrupted delivery cannot be retried', (t) => {
   f.seed(-10, { name: 'lost-receipt' });
   assert.equal(f.run('wait', f.job).status, 1);
   for (const label of ['ambiguous response', 'claim without a receipt']) {
-    assert.equal(JSON.parse(f.run('status', f.job).stdout).state, 'uncertain', label);
+    const status = JSON.parse(f.run('status', f.job).stdout);
+    assert.equal(status.state, 'uncertain', label);
+    const launch = f.getCalls()[1];
+    assert.equal(status.expectedSessionId, launch.args[launch.args.indexOf('--session-id') + 1]);
     assert.equal(f.run('wait', f.job).status, 1);
     assert.equal(f.getCalls().length, 2);
     rmSync(join(f.job, 'result.json'), { force: true });

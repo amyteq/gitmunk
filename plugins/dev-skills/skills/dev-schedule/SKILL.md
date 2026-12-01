@@ -21,7 +21,7 @@ From a checkout of this plugin repository, set the helper path with
 From an installed copy, set `SCHEDULER` to the absolute path of
 `skills/dev-schedule/scripts/schedule.mjs` in the plugin directory.
 
-Prepare a UTF-8 prompt file. The following example names a fresh
+Set `PROMPT_FILE` to the path of your UTF-8 prompt file. The example names a fresh
 session. Replace the sample timestamp with a future date and the
 offset in effect at that date. Use `Z` for UTC.
 
@@ -35,13 +35,10 @@ node "$SCHEDULER" schedule \
 ```
 
 The helper rejects `--session` before creating a job. A pending job
-saved with a session UUID reports `blocked` if it reaches dispatch
-within its window. This applies to every existing session, including
-a stopped one. Claude Code 2.1.333 can deliver `--bg --resume` prompts
-to a copy if another client resumes the conversation first. Scheduled
-delivery to an existing session requires a native send that accepts a
-literal prompt and either delivers it to that exact UUID or refuses
-before delivery. [Claude Code background dispatch](https://code.claude.com/docs/en/agent-view#dispatch-an-agent-from-your-shell)
+saved with a session UUID records `blocked` with that UUID and the
+reason if it reaches dispatch within its window. Both refusals happen
+before any Claude Code call. Background resume can send input to a copy
+when another client resumes the session concurrently.
 
 `schedule` prints the job directory in its first JSON line and waits
 in the foreground. Inspect a job from another terminal with
@@ -77,9 +74,8 @@ calls and work while the subscription is rate limited. At dispatch,
 the helper checks the selected profile's subscription and hands the
 prompt to Claude Code. Model work then uses that account's normal
 quota and permissions. The CLI, workspace trust and subscription
-must be available at dispatch. Claude's CLI applies its normal
-interactive command support to slash prompts. Some commands need
-human interaction in the attached terminal.
+must be available at dispatch. For a slash command, check its effect
+in the session after dispatch.
 
 ## Read delivery state
 
@@ -94,8 +90,9 @@ human interaction in the attached terminal.
   unless a waiting job resumes in that window.
 - `uncertain` means the record has a dispatch claim and lacks a
   confirmed result. A concurrent caller can see this state while
-  dispatch is in progress. Check `claude agents --json --all` and the
-  session before creating any replacement. The helper keeps the
+  dispatch is in progress. Run `claude agents --json --all` with
+  `CLAUDE_CONFIG_DIR` set to the job's profile and check the session
+  before creating any replacement. The helper keeps the
   claim and will not send this record again.
 
 Jobs and their prompt copies remain in
@@ -105,12 +102,14 @@ it when you no longer need the evidence.
 
 ## Compare a scheduled slash command with manual entry
 
-On a trusted test worktree and signed-in profile, put
-`/rename scheduled-probe` in a prompt file and schedule it for a
-fresh session named `probe-before`, a few seconds in the future.
-Run the same command manually in a second local Claude Code session
-in that worktree and profile. Compare the names before and after
-with `claude agents --json --all`, checking the scheduled session ID
-from the helper. Record the CLI version, target mode, delivery
-receipt and the observed effect in both sessions. Use separate
-throwaway sessions for the two runs.
+1. In a trusted test worktree, set `CLAUDE_CONFIG_DIR` to the signed-in
+   profile and export it. Record `claude --version`.
+2. Put exactly `/rename scheduled-probe` in a UTF-8 file. Use the
+   terminal example to schedule it a few seconds ahead with
+   `--name probe-before`. Save the job's receipt and session ID.
+3. In the same worktree and profile, start a second fresh session
+   with a distinct name and enter `/rename scheduled-probe` manually.
+4. Record the target mode and the before and after names for both
+   sessions. Inspect `claude agents --json --all` in that profile,
+   matching the scheduled session by its receipt ID. If either effect
+   cannot be observed, record the limitation and leave the comparison open.
