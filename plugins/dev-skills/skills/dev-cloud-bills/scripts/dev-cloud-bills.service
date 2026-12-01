@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the configured monthly cloud bill ledger
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/dev-cloud-bills.env
+ExecStartPre=/usr/bin/test -n ${CLOUD_BILLS_DEST}
+ExecStart=%h/.local/bin/dev-cloud-bills ${CLOUD_BILLS_DEST}
+UMask=0077
