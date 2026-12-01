@@ -304,6 +304,10 @@ test('ask config checks a profile against the batch config targets, passes on a 
   w.env.PATH = withPath(dirname(stubBin(tempDir(), 'gh', 'process.exit(1);')), w.env.PATH); // gh unavailable, as in a sandbox that denies it
   assert.equal(w.cli('ask', 'config src=40 writer_profile=example-p').out?.error, 'github-unavailable');
   assert.equal(w.cli('ask', '--batch', w.dir, 'config writer_profile=example-p').code, 0); // --batch needs no gh
+  for (const argv of [['--batch'], ['--batch', 'config cap=3'], ['--batch', '', 'config cap=3'], ['--batch', w.dir], ['--batch', w.dir, 'takeover src=50']]) {
+    r = w.cli('ask', ...argv); // F007: --batch takes a directory, and only before a config invocation
+    assert.deepEqual([r.code, r.out?.error], [2, 'usage'], argv.join(' '));
+  }
 
   const v = world();
   v.init(); // writer claude, no profiles stored
