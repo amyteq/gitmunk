@@ -28,12 +28,17 @@ export const DECISION_POLICY =
 // §11: the authorization line's merge clause ("squash merge each PR that …"); a line without it never merges.
 export const grantsMerge = (line) => /\bsquash merge\b/i.test(line ?? '');
 
-// The text a Markdown line shows: a link by its label, never its destination (a reference link `[label][ref]`, left as
-// text when the line defines no `ref`, by its `[label]`); no HTML or image, and no word break where one was
-// (`docs/<!-- -->owner/repo` stays one path). A code span shows its bytes as they are.
-const shown = (n) => (n.type === 'text' ? n.value.replace(/\[([^[\]]*)\]\[[^[\]]*\]/g, '[$1]') : n.type === 'inlineCode' ? n.value
-  : n.type === 'html' || n.type === 'image' ? ''
-  : (n.children ?? []).map(shown).join(n.type === 'root' ? ' ' : ''));
+// The text a Markdown node shows: a link by its label, never its destination; no HTML or image, and no word break
+// where one was (`docs/<!-- -->owner/repo` stays one path). A code span shows its bytes as they are.
+const shown = (n) => (n.type === 'text' || n.type === 'inlineCode' ? n.value : n.type === 'html' || n.type.startsWith('image') ? ''
+  : (n.children ?? []).map(shown).join(''));
+
+// A line defines no references, so `[label][ref]` would show as written. Defining each `ref` the line uses, after it,
+// lets the parser read a reference link by its label, while escaped or encoded brackets stay literal text.
+const lineText = (line) => {
+  const refs = [...new Set(Array.from(line.matchAll(/\]\[([^[\]]+)\]/g), (m) => m[1]).filter((r) => /\S/.test(r)))];
+  return shown(fromMarkdown(line + refs.map((r) => `\n\n[${r}]: #`).join('')).children[0] ?? { type: 'text', value: '' });
+};
 
 // #56, D7 (OD4 = A): the batch's repositories the line names as `owner/repo`, in any case, in the text it shows as
 // Markdown (above). A name counts only in a whitespace-delimited word that is wholly a list of `owner/repo` names
@@ -45,7 +50,7 @@ export function coveredRepos(line, repos, source) {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const open = `[([{<"'*_\`\\u0080-\\uffff]*`, shut = `[)\\]}>"'*_\`]*`, sep = `[,;\\u3001\\uff0c\\uff1b]`, other = `[\\w-]+/[\\w.-]+(?:#\\d+)?`;
   const end = `(?:['’]s)?[)\\]}>"'*_\`.,:;!?\\u0080-\\uffff]*(?:\\s|$)`;
-  const text = shown(fromMarkdown(line ?? ''));
+  const text = lineText(line ?? '');
   const named = repos.filter((r) => new RegExp(`(?<=(?:^|\\s)(?:${open}${other}${shut}${sep})*${open})${esc(r)}(?=(?:#\\d+)?(?:${shut}${sep}${open}${other})*${end})`, 'i').test(text));
   return new Set(named.length ? named : [source]);
 }
