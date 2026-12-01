@@ -64,6 +64,9 @@ export const SETTINGS = [
   { key: 'effort', env: 'DEV_BATCH_EFFORT', default: 'xhigh', parse: text('effort') },
   ...['reviewer_model', 'reviewer_effort', 'writer_model', 'writer_effort']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null, parse: text(key) })),
+  ...['reviewer_profile', 'writer_profile'] // #103: a Codex profile for that role's `/dev-review-pr` phases (`launch-phase.mjs --profile`); `none` clears it.
+    .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
+      parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
   { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: '300k',
     parse: (v) => v === 'auto' || (/^\d+k$/.test(v) && parseInt(v, 10) >= 100) ? v : fail(`autocompact must be auto or at least 100k, like 300k: ${v}`) },
   { key: 'abbr', env: 'DEV_BATCH_ABBR', default: null, parse: (v) => /^[a-z0-9]{1,8}$/i.test(v) ? v : fail(`abbr must be 1-8 letters or digits: ${v}`) },
@@ -110,6 +113,8 @@ export function resolveSettings(args, env) {
     }
     sources[key] = source;
   }
+  for (const role of ['reviewer', 'writer']) // #103: a profile only for a role on Codex
+    if (values[`${role}_profile`] && values[role] !== 'codex') fail(`${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
   if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);
   return { values, sources, warnings };
 }

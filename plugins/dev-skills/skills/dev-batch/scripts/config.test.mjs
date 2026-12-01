@@ -120,6 +120,43 @@ test('reviewer and writer model/effort settings default to null and follow the p
   assert.ok(!ask('config').some((q) => keys.includes(q.key)));
 });
 
+// #103: a Codex profile per review role.
+test('reviewer_profile and writer_profile follow the precedence, take none to clear, and need that role on codex (#103 AC1, AC2)', () => {
+  const keys = ['reviewer_profile', 'writer_profile'];
+  const { values, sources } = resolveSettings({}, {});
+  for (const key of keys) { assert.equal(values[key], null); assert.equal(sources[key], 'default'); }
+  const r = resolveSettings({ writer: 'codex', writer_profile: 'azure-x' }, { DEV_BATCH_REVIEWER_PROFILE: 'ro_1', DEV_BATCH_WRITER_PROFILE: 'other' });
+  assert.deepEqual(pick(r.values, keys.join(' ')), { reviewer_profile: 'ro_1', writer_profile: 'azure-x' });
+  assert.deepEqual(keys.map((k) => r.sources[k]), ['environment', 'argument']);
+  assert.equal(resolveSettings({ writer: 'codex', writer_profile: 'none' }, { DEV_BATCH_WRITER_PROFILE: 'x' }).values.writer_profile, null);
+  for (const bad of ['', 'a b', 'a.b', 'x'.repeat(65), '"q"']) assert.throws(() => resolveSettings({ writer: 'codex', writer_profile: bad }, {}), InputError);
+  assert.throws(() => resolveSettings({ writer_profile: 'azure-x' }, {}), /writer_profile needs writer=codex: writer is claude/);
+  assert.throws(() => resolveSettings({ reviewer: 'claude', writer: 'codex' }, { DEV_BATCH_REVIEWER_PROFILE: 'x' }), /reviewer_profile needs reviewer=codex/);
+  assert.deepEqual(parseInvocation('config writer_profile=azure-x').args, { writer_profile: 'azure-x' });
+});
+
+test('every profile name in the contract, keep and a leading _ or - included, resolves for both roles and is one launch-phase.mjs --profile takes, which keeps its earlier names and no others (#103 AC1, AC3, F003, F004, F012)', () => {
+  const lp = new URL('../../dev-review-pr/scripts/launch-phase.mjs', import.meta.url).pathname;
+  const t = tempDir();
+  writeFileSync(join(t, 'p.md'), 'x\n');
+  // --round 0 fails after the --profile check, so a profile the parser takes stops at --round and nothing starts.
+  const parse = (role, name) => spawnSync(process.execPath, [lp, 'run', '--provider', 'codex', '--role', role, '--phase', role === 'writer' ? 'writer' : 'review', '--run-id', 'r1',
+    '--round', '0', '--attempt', '1', '--worktree', t, '--expected-head', 'a'.repeat(40), '--prompt', join(t, 'p.md'), '--output', join(t, 'o'), '--meta', join(t, 'm'),
+    '--record', join(t, 'r'), '--report', join(t, 'rep'), '--timeout', '5', '--profile', name], { encoding: 'utf8' }).stderr;
+  for (const role of ['reviewer', 'writer']) {
+    const key = `${role}_profile`;
+    for (const name of ['azure-x', 'A', 'a_b-C9', '9z', 'x'.repeat(64), '-x', '_x', '-', '_', '__proto__', 'keep', 'Keep', 'NONE', 'null']) {
+      assert.equal(resolveSettings({ [role]: 'codex', [key]: name }, {}).values[key], name, name);
+      assert.equal(resolveSettings({ [role]: 'codex' }, { [`DEV_BATCH_${key.toUpperCase()}`]: name }).values[key], name, name);
+      assert.match(parse(role, name), /--round must be a positive integer/, `${role} ${name}`);
+    }
+    for (const name of ['', 'a.b', '.x', 'x'.repeat(65)]) assert.throws(() => resolveSettings({ [role]: 'codex', [key]: name }, {}), new RegExp(`${key} must be none or 1-64 letters, digits, _ or -`), name);
+  }
+  // F012: the helper keeps its earlier names and takes the contract's, and no other.
+  for (const name of ['.x', '_x.v1', '-x.v1', 'a b']) assert.match(parse('writer', name), /--profile names one existing Codex configuration profile/, name);
+  for (const name of ['ordinary.v1', 'a.b', 'x'.repeat(64)]) assert.match(parse('reviewer', name), /--round must be a positive integer/, name);
+});
+
 // #58: named slots and the cost alert.
 const ALL = ['refine', 'implement', 'review', 'merge'];
 test('slots and cost_alert default to none and off and follow the precedence (AC-3 a)', () => {

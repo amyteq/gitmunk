@@ -347,8 +347,8 @@ const sameTask = (s, task) => (x) => x.issue === task.issue && (x.repo ?? s.repo
 function settingArgs(args) {
   const out = {};
   for (const [key, value] of Object.entries(args)) {
-    const text = typeof value === 'string' ? value : JSON.stringify(value);
-    if (text === 'keep') continue;
+    const text = typeof value === 'string' ? value : key.endsWith('_profile') ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
+    if (text === 'keep' && !key.endsWith('_profile')) continue; // #103: `keep` is a valid Codex profile name
     if (key !== 'model_effort') out[key] = text;
     else {
       const [model, effort] = text.split(/\s+/);
@@ -368,10 +368,14 @@ function mergeGate({ merge, authorization }) {
 
 // ---- Sub-commands ----
 
-function ask(words) {
+// #103: `config` and its ask check a profile against the located batch's stored roles and profiles (an unset one as `none`), not the environment's.
+const storedRoles = (s) => Object.fromEntries(['reviewer', 'writer', 'reviewer_profile', 'writer_profile'].map((k) => [k, String(s[k] ?? 'none')]));
+function ask(words, flags = {}) {
   const { sub, args, extra } = parseInvocation(words.join(' '));
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
-  const resolved = resolveSettings(args, env);
+  const stored = sub === 'config' ? storedRoles(settingsOf(locate(flags, args))) : flags.batch ? bad('ask takes --batch <dir> only before a config invocation') : {};
+  const resolved = resolveSettings({ ...stored, ...args }, env);
+  for (const k of Object.keys(stored)) if (args[k] === undefined) resolved.sources[k] = 'stored';
   const context = { args };
   if (sub === 'handover') {
     context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));
@@ -792,7 +796,7 @@ function config(dir, flags, words) {
     ...(s.repos && { repos: s.repos }) });
   if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
-  const { values } = resolveSettings(args, env);
+  const { values } = resolveSettings({ ...storedRoles(s), ...args }, env);
   s.sources = { ...s.sources };
   for (const k of Object.keys(args)) {
     s[k] = values[k];
@@ -904,7 +908,7 @@ const HANDLERS = {
 
 async function main([sub, ...argv]) {
   if (!Object.hasOwn(FLAGS, sub ?? '')) bad(`expected a sub-command: ${Object.keys(FLAGS).join(', ')}`);
-  if (sub === 'ask') return ask(argv);
+  if (sub === 'ask') return argv[0] === '--batch' ? ask(argv.slice(2), { batch: argv[1] || bad('ask --batch needs a directory') }) : ask(argv);
   const located = Object.hasOwn(HANDLERS, sub);
   let parsed;
   try {
