@@ -49,7 +49,7 @@ export function findRegion(body) {
 const escapeCell = (s) => String(s).replaceAll('|', '\\|');
 // Splits on unescaped `|`, tolerating a missing leading or trailing pipe; each cell keeps its bytes, `cellText` reads it.
 function rawCells(line) {
-  const parts = line.trim().replace(/^\|/, '').split(/(?<!\\)\|/);
+  const parts = line.replace(/^\s*\|?/, '').split(/(?<!\\)\|/);
   if (parts.length > 1 && parts.at(-1).trim() === '') parts.pop();
   return parts;
 }

@@ -27,13 +27,13 @@ export const DECISION_POLICY =
 // §11: the authorization line's merge clause ("squash merge each PR that …"); a line without it never merges.
 export const grantsMerge = (line) => /\bsquash merge\b/i.test(line ?? '');
 
-// #56, D7 (OD4 = A): the batch's repositories the line names as `owner/repo` (any case, as a whole word, Markdown
-// emphasis allowed; never in a URL, its query included, or inside a longer path); a line that names none, as every
-// line written before `v=2` does, covers only the source's repository. An abbreviation names nothing.
+// #56, D7 (OD4 = A): the batch's repositories the line names as `owner/repo`, in any case, as a word of its own: only
+// brackets, quotes, Markdown emphasis or non-ASCII text may precede it within its word, so a name in a URL (with or
+// without a scheme, its query included) or inside a longer path names nothing. A line that names none, as every line
+// written before `v=2` does, covers only the source's repository. An abbreviation names nothing.
 export function coveredRepos(line, repos, source) {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const text = (line ?? '').replace(/[a-z][\w+.-]*:\/\/\S*/gi, ' ');
-  const named = repos.filter((r) => new RegExp(`(?<![a-z0-9./:@=?&%#+~-]_*)${esc(r)}(?!_*(?:[a-z0-9/-]|\\.[\\w-]))`, 'i').test(text));
+  const named = repos.filter((r) => new RegExp(`(?<=(?:^|\\s)[([{<"'*_\`\\u0080-\\uffff]*)${esc(r)}(?!_*(?:[a-z0-9/-]|\\.[\\w-]))`, 'i').test(line ?? ''));
   return new Set(named.length ? named : [source]);
 }
 

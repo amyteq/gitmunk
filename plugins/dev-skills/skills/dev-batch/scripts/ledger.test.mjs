@@ -268,6 +268,9 @@ test('extra columns round-trip byte-identically in v=1 and v=2, and the fixed ce
     // Padding, a tab and a cell without spaces are the owner's bytes too (#56 F005).
     const padded = text.replace('| a-reviewer |', '|   a-reviewer |').replace('| see a \\| b |', '|  see a \\| b\t|').replace('| note 3 |', '|note 3|');
     assert.equal(renderLedger(parseLedger(padded).ledger, { eol: '\n' }), padded);
+    const open = parseLedger(padded.replace('| note 2 |', '|  note 2 \t')); // no trailing pipe: the last cell keeps its padding
+    assert.deepEqual(open.problems, []);
+    assert.equal(renderLedger(open.ledger, { eol: '\n' }), padded.replace('| note 2 |', '|  note 2 \t|'));
   }
 });
 

@@ -1484,7 +1484,7 @@ test('v=2 authorization: a line naming both repositories launches a row of each,
 test('v=2 authorization: a line naming only the source, none, el by its abbreviation, or el only inside a URL or path keeps el\'s row at 👤 with one authorization-missing judgment (#56 AC1.l)', () => {
   const also = (text) => AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR, ${text}.`);
   for (const line of [AUTH_ER, AUTH, also('el included'), also(`see https://github.com/${LIB}/issues/9`), also(`see ${LIB}/issues/9`), also(`see git@github.com:${LIB}.git`),
-    also(`see the [library search](https://github.com/search?q=${LIB})`), also(`see https://github.com/search?type=code&q=a,${LIB}`)]) {
+    also(`see the [library search](https://github.com/search?q=${LIB})`), also(`see https://github.com/search?type=code&q=a,${LIB}`), also(`see example.test/?q=a,${LIB}`)]) {
     const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)], { authorization: line });
     assert.deepEqual(w.tick(T(10)).launched, ['er-i7r']);
     assert.deepEqual(at2(w)['el#7'], ['owner', "waiting for the owner's authorization"]);
@@ -1494,8 +1494,8 @@ test('v=2 authorization: a line naming only the source, none, el by its abbrevia
 });
 
 test('v=2 authorization: merge=auto under a line naming only the source, or el only in a link\'s query, merges er\'s row, not el\'s (#56 AC1.l, F001)', () => {
-  const search = AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR; see the [library search](https://github.com/search?q=${LIB}).`);
-  for (const authorization of [AUTH_ER, search]) {
+  const see = (text) => AUTH_ER.replace('approval-eligible PR.', `approval-eligible PR; see ${text}.`);
+  for (const authorization of [AUTH_ER, see(`the [library search](https://github.com/search?q=${LIB})`), see(`example.test/?q=a,${LIB}`)]) {
     const w = v2world([row2(1, REPO, 7, { status: 'reviewing', pr: 12, session: 'er-pr12' }), row2(2, LIB, 7, { status: 'reviewing', pr: 12, session: 'el-pr12' })], { authorization });
     w.issues[7] = { refined: true, pr: { number: 12, approved: true } };
     w.issues[lib(7)] = { refined: true, pr: { number: 12, approved: true } };
@@ -1719,8 +1719,8 @@ test('extra columns: a tick that changes a row\'s Status, PR · head and Next ke
     w.agent('er-i41a', { stage: 'implement', issue: 41, ...w.firstRepo });
     w.issues[w.first(41)] = { refined: true, pr: { number: 50 } };
     extras(w);
-    const cellsOf41 = ['|   owner of 41 |', '|  note \\| 41\t|']; // the owner's padding, kept byte for byte (#56 F005)
-    w.body = w.body.replace('| owner of 41 |', cellsOf41[0]).replace('| note \\| 41 |', cellsOf41[1]);
+    const cellsOf41 = ['|   owner of 41 |', '|  note \\| 41\t|', '|  note \\| 43 \t|']; // the owner's padding, kept byte for byte (#56 F005)
+    w.body = w.body.replace('| owner of 41 |', cellsOf41[0]).replace('| note \\| 41 |', cellsOf41[1]).replace('| note \\| 43 |', '|  note \\| 43 \t'); // 43's row without its trailing pipe
     w.tick(T(10));
     const l = w.ledger();
     assert.deepEqual([l.rows[0].status, l.rows[0].pr, l.rows[0].head, l.rows[0].next], ['reviewing', 50, HEAD.slice(0, 7), '']);
