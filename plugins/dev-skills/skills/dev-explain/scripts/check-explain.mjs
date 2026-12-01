@@ -1,3 +1,4 @@
+import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -86,26 +87,28 @@ export const REJECTION = {
 
 // The environment value when it is valid, otherwise the built-in default with a warning for a
 // rejected value. An unset or empty variable is silent.
-function fallback(key, envValue, warnings) {
+function fallback(key, envValue, warnings, fileValue) {
+  const chosen = fileValue === undefined ? { value: DEFAULTS[key], source: 'default' }
+    : { value: CANONICAL[key](fileValue), source: 'file' };
   if (envValue !== '') {
     const value = CANONICAL[key](envValue);
     if (value) return { value, source: 'environment' };
-    warnings.push(`${ENV[key]}="${envValue}" ${REJECTION[key](envValue)}; using ${DEFAULTS[key]} (default)`);
+    warnings.push(`${ENV[key]}="${envValue}" ${REJECTION[key](envValue)}; using ${chosen.value} (${chosen.source})`);
   }
-  return { value: DEFAULTS[key], source: 'default' };
+  return chosen;
 }
 
 // A rejected argument falls back exactly as an absent one would, and its warning comes first.
-export function resolveOption(key, given, envValue, warnings) {
-  if (given.length === 0) return fallback(key, envValue, warnings);
+export function resolveOption(key, given, envValue, warnings, fileValue) {
+  if (given.length === 0) return fallback(key, envValue, warnings, fileValue);
   const value = given.length === 1 ? CANONICAL[key](given[0]) : null;
   if (value) return { value, source: 'argument' };
   const envWarnings = [];
-  const chosen = fallback(key, envValue, envWarnings);
+  const chosen = fallback(key, envValue, envWarnings, fileValue);
   const rejected = given.length === 1
     ? `${key}="${given[0]}" ${REJECTION[key](given[0])}`
     : `${key}= was given ${given.length} times (${given.map((v) => `"${v}"`).join(', ')})`;
-  const from = chosen.source === 'environment' ? `from ${ENV[key]}` : '(default)';
+  const from = chosen.source === 'environment' ? `from ${ENV[key]}` : `(${chosen.source})`;
   warnings.push(`${rejected}; using ${chosen.value} ${from}`, ...envWarnings);
   return chosen;
 }
@@ -161,14 +164,14 @@ export function pickTarget(targets, candidates, warnings) {
 }
 
 /** Resolve the invocation text: the target, type= and lang= in any order, then the notes. */
-export function resolveArgs({ repo, text, typeEnv, langEnv, candidates }) {
+export function resolveArgs({ repo, text, typeEnv, langEnv, candidates }, file = {}) {
   const split = splitInvocation(text, repo);
   if (split.action === 'stop') return split;
   const warnings = [];
   const target = pickTarget(split.targets, candidates, warnings);
   if (target.action === 'stop') return target;
-  const type = resolveOption('type', split.options.type, typeEnv, warnings);
-  const lang = resolveOption('lang', split.options.lang, langEnv, warnings);
+  const type = resolveOption('type', split.options.type, typeEnv, warnings, file.type);
+  const lang = resolveOption('lang', split.options.lang, langEnv, warnings, file.lang);
   return { action: 'proceed', target, type, lang, notes: split.notes, warnings };
 }
 
@@ -350,8 +353,8 @@ function branchHelper(value = '') {
 }
 
 const run = {
-  args: (input) => {
-    const result = resolveArgs(input);
+  args: (input, file) => {
+    const result = resolveArgs(input, file);
     return [result.action === 'proceed', JSON.stringify(result)];
   },
   branch: (input) => [true, JSON.stringify(branchCandidates(input))],
@@ -372,18 +375,21 @@ const run = {
 };
 
 export function main(argv) {
-  if (argv[0] === 'branch' && argv[1] === '--dir') {
-    const { use, warning } = branchHelper(process.env.DEV_EXPLAIN_BRANCH_HELPER);
-    if (warning) console.error(`check-explain: ${warning}`);
-    if (!use) {
-      console.error('check-explain: DEV_EXPLAIN_BRANCH_HELPER=0 wrote no candidates; run step 1.3\'s jq recipe instead');
-      return 3;
-    }
-  }
   let proceed, output;
   try {
+    const file = readSettings()['dev-explain'] ?? {};
+    if (file.lang !== undefined && !canonicalLanguage(file.lang)) throw new Error(`${process.env.DEV_SKILLS_CONFIG}: dev-explain.lang ${REJECTION.lang(file.lang)}`);
+    if (argv[0] === 'branch' && argv[1] === '--dir') {
+      const { use, warning } = branchHelper(process.env.DEV_EXPLAIN_BRANCH_HELPER ?? (file.branch_helper === false ? '0' : '1'));
+      if (warning) console.error(`check-explain: ${warning}`);
+      if (!use) {
+        const source = process.env.DEV_EXPLAIN_BRANCH_HELPER === undefined ? 'dev-explain.branch_helper=false' : 'DEV_EXPLAIN_BRANCH_HELPER=0';
+        console.error(`check-explain: ${source} wrote no candidates; run step 1.3's jq recipe instead`);
+        return 3;
+      }
+    }
     const { command, ...input } = readInput(argv);
-    [proceed, output] = run[command](input);
+    [proceed, output] = run[command](input, file);
   } catch (error) {
     console.error(`check-explain: ${error.message}`);
     if (error instanceof InputError) {

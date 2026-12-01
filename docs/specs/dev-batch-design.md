@@ -123,7 +123,7 @@ Node 20+, no new npm dependency. Commands are spawned with argument arrays, neve
 
 ## 6. Sub-commands
 
-Usage: `/dev-batch <sub> [key=value…]` in Claude Code, `$dev-batch …` in Codex. Values with spaces use double quotes. Precedence is invocation argument, then environment variable, then default; the helper carries the default of every setting, so nothing depends on the environment being set. With no sub-command the skill runs `status`. Every sub-command takes `extra="…"`: free-text rules the coordinator keeps in the batch settings and passes to every judgment and every worker's appended scope.
+Usage: `/dev-batch <sub> [key=value…]` in Claude Code, `$dev-batch …` in Codex. Values with spaces use double quotes. At initialization, settings resolve from the invocation argument, then the environment variable, then the `dev-batch` section of the file selected by `DEV_SKILLS_CONFIG`, then the helper default. With no sub-command the skill runs `status`. Every sub-command takes `extra="…"`: free-text rules the coordinator keeps in the batch settings and passes to every judgment and every worker's appended scope.
 
 **Argument hint and one ask round.** The hint lists only the sub-commands: `argument-hint: "[status|init|add|rm|pause|resume|config|clear|handover|takeover|setup] [key=value…]"`. After the sub-command, the skill collects the values that are still missing in **one** round of questions, recommended answer first: `AskUserQuestion` in Claude Code (at most four questions), one plain message in Codex that lists the questions with their defaults (a reply of `ok` takes them all). Values given on the command line are not asked again. `confirm=no` skips the round and uses the defaults; a required value with no default (the source of `init`) then stops with an error.
 
@@ -286,7 +286,7 @@ Two Claude Code facts the helper respects: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in 
 - **Usage source**: each account's status line runs the standalone `statusline.mjs` that `setup` installs (it is copied into the account, because the plugin cache path changes with every version), which reads the status-line JSON from stdin, writes `<config dir>/dev-batch-usage.json` (`at`, and `used_percentage` and `resets_at` for the 5-hour and 7-day windows), and prints a short usage text. `setup` installs it in each account's user settings after one confirmation, chaining an existing status line; `references/accounts.md` gives the snippet for doing it by hand.
 - **Reading a snapshot**: a window whose `resets_at` has passed counts as 0%. Otherwise the last value stands; it can only have risen since, so it is a lower bound. No snapshot at all is unknown.
 - **Choice before each launch**: among available subscriptions, prefer the coordinator below `usage_cap`, then the lowest known usage below the cap, then a single worker on a subscription with unknown usage. Next choose the first free metered account in configured order. Each has one worker slot regardless of windows, coordinator preference or batch cap. The loop and explicit launch both honor the batch cap and named slots. If none is free, the loop raises one `accounts-at-cap` event and retries on later ticks.
-- **Transport**: the account's own routing configuration selects its provider. The `first_party_provider` argument takes precedence over `DEV_BATCH_FIRST_PARTY_PROVIDER` and the default. Each other named provider uses metered fallback automatically. Status and the ledger Coordinator line label metered accounts.
+- **Transport**: the account's own routing configuration selects its provider. The `first_party_provider` setting names the provider with subscription windows and follows the precedence in §6. Each other named provider uses metered fallback automatically. Status and the ledger Coordinator line label metered accounts.
 - **Hitting a limit anyway**: a metered worker stays blocked and holds its account slot. A subscription session whose job turns `blocked` with a usage-limit message in the last 20 lines of `claude logs` marks its account cooling until the last reset time stated there (or one hour), and the task's stage is relaunched in another account under the next session name, continuing from the pushed branch. The limited session is stopped before its replacement launches, since it would resume by itself after the reset; it holds its cap slot until then.
 
 ## 13. Handover and takeover
@@ -338,7 +338,7 @@ The skill records enough for a later evaluation skill to measure each batch with
 
 **Offline tests** (`npm test`, fixtures and stub executables only):
 
-- argument parsing, validation and precedence (argument > environment > default); which values the ask round asks per sub-command, and `confirm=no`;
+- argument parsing, validation and precedence (argument > environment > file > default); which values the ask round asks per sub-command, and `confirm=no`;
 - `setup`: chains an existing status line, keeps a backup, removes nothing, and a second run changes nothing;
 - metrics from a fixture transcript: deduplication by message id, subagents, compactions, `/goal` checks, cost;
 - ledger parse → render round-trip; splicing preserves every byte outside the region; each owner edit in §7;

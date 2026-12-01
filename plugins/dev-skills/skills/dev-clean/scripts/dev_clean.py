@@ -26,6 +26,7 @@ import argparse
 import ctypes
 import getpass
 import glob
+import json
 import math
 import os
 import re
@@ -628,15 +629,151 @@ def port_list(value):
     return found
 
 
+# The timer installs this script alone. The cross-runtime test compares this inventory with the Node reader's.
+SETTINGS_SCHEMA = {
+  "dev-batch": {
+    "cap": {"type":"integer","min":1},
+    "usage_cap": {"type":"integer","min":1,"max":100},
+    "accounts": {"type":"accounts"},
+    "first_party_provider": {"pattern":"\\S"},
+    "merge": {"enum":["auto","off"]},
+    "reviewer": {"enum":["codex","claude"]},
+    "writer": {"enum":["codex","claude"]},
+    "rounds": {"type":"integer","min":1},
+    "model": {"pattern":"\\S"},
+    "effort": {"pattern":"\\S"},
+    "reviewer_model": {"pattern":"\\S"},
+    "reviewer_effort": {"pattern":"\\S"},
+    "writer_model": {"pattern":"\\S"},
+    "writer_effort": {"pattern":"\\S"},
+    "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "writer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "autocompact": {"pattern":"^(auto|0*[1-9][0-9]{2,}k)$"},
+    "abbr": {"pattern":"^[A-Za-z0-9]{1,8}$"},
+    "mcp": {"pattern":"^(none|inherit|(?!.*(?:^|/)\\.\\.(?:/|$)).*\\.json)$"},
+    "slots": {"type":"string"},
+    "cost_alert": {"type":"cost"}
+  },
+  "dev-clean": {
+    "min_age_hours": {"type":"number","min":0},
+    "tmp_names": {"type":"string"},
+    "docker": {"type":"boolean"},
+    "docker_protect": {"type":"string"},
+    "container_age_days": {"type":"number","min":0},
+    "server_ports": {"type":"string"},
+    "server_age_hours": {"type":"number","min":0}
+  },
+  "dev-explain": {
+    "type": {"pattern":"^(?:[Oo][Dd]|[Ss][Dd]|[Aa][Ll][Ll])$"},
+    "lang": {"type":"string"},
+    "branch_helper": {"type":"boolean"}
+  },
+  "dev-interview": {"ask-lang":{"type":"string"}, "note-lang":{"type":"string"}},
+  "dev-merge": {"rebuildable":{"type":"string"}, "scratch":{"type":"string"}},
+  "dev-export": {"out":{"type":"string"}, "labels":{"type":"string"}},
+  "dev-eval": {"accounts":{"type":"accounts"}},
+  "dev-review-pr": {"run_dir_helper":{"type":"boolean"}},
+  "dev-analyse-rp": {"root":{"pattern":"\\S"}},
+  "dev-compact": {"wrap":{"pattern":"^(?:[Ss][Oo][Ff][Tt]|[Kk][Ee][Ee][Pp])$"}, "threshold":{"type":"integer","min":1}},
+  "dev-reply": {"since":{"pattern":"^[1-9][0-9]{0,3}[dh]$"}},
+  "dev-track": {},
+  "dev-refine-story": {},
+  "dev-refine-issue": {}
+}
+
+
+def accounts_valid(value):
+    if not isinstance(value, list) or not value:
+        return False
+    aliases, dirs = set(), set()
+    for i, item in enumerate(value, start=1):
+        entry = {"dir": item} if isinstance(item, str) else item
+        if not isinstance(entry, dict) or entry.keys() - {"dir", "alias"}:
+            return False
+        alias, directory = entry.get("alias", f"A{i}"), entry.get("dir")
+        if not all(isinstance(s, str) and s for s in (alias, directory)) or alias in aliases or directory in dirs:
+            return False
+        aliases.add(alias)
+        dirs.add(directory)
+    return True
+
+
+def valid_setting(rule, value):
+    if "enum" in rule:
+        return value in rule["enum"]
+    if "pattern" in rule:
+        return isinstance(value, str) and re.search(rule["pattern"], value) is not None
+    kind = rule["type"]
+    if kind == "accounts":
+        return accounts_valid(value)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "cost" and value == "off":
+        return True
+    if type(value) not in (float, int) or abs(value) > sys.float_info.max or not math.isfinite(value):
+        return False
+    if kind == "cost":
+        return value > 1
+    if kind == "integer" and (value != int(value) or abs(value) > 2**53 - 1):
+        return False
+    return value >= rule["min"] and ("max" not in rule or value <= rule["max"])
+
+
+def read_settings(path):
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            settings = json.load(f, parse_constant=reject_constant)
+    except FileNotFoundError:
+        return {}
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError(f"{path}: invalid JSON ({exc})") from exc
+    except OSError as exc:
+        raise ValueError(f"{path}: cannot read settings ({exc.strerror})") from exc
+    if not isinstance(settings, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    for skill, section in settings.items():
+        if skill not in SETTINGS_SCHEMA:
+            raise ValueError(f"{path}: unknown section {skill}")
+        if not isinstance(section, dict):
+            raise ValueError(f"{path}: {skill} must be an object")
+        for key, value in section.items():
+            rule = SETTINGS_SCHEMA[skill].get(key)
+            if rule is None:
+                raise ValueError(f"{path}: unknown setting {skill}.{key}")
+            if not valid_setting(rule, value):
+                raise ValueError(f"{path}: {skill}.{key}: expected {rule.get('type') or rule.get('enum') or rule['pattern']}")
+    clean = settings.get("dev-clean", {})
+    for key, parser in (("tmp_names", expressions), ("server_ports", port_list)):
+        if key in clean:
+            try:
+                parser(clean[key])
+            except argparse.ArgumentTypeError as exc:
+                raise ValueError(f"{path}: dev-clean.{key}: {exc}") from exc
+    return clean
+
+
+def reject_constant(token):
+    raise ValueError(f"invalid JSON constant {token}")
+
+
 def parse_args(argv=None, env=None):
-    """Flags win over DEV_CLEAN_<NAME> variables, which win over the defaults. An invalid value exits 2."""
+    """Resolve flags, environment, file and defaults before examining cleanup candidates."""
     env = os.environ if env is None else env
 
     def setting(name, default):
-        return env.get(f"DEV_CLEAN_{name}", default)
+        return env.get(f"DEV_CLEAN_{name}", str(file.get(name.lower(), default)))
+
     ap = argparse.ArgumentParser(
         prog="dev-clean", description=__doc__.splitlines()[0],
         epilog="Each option's default comes from the environment variable in brackets when it is set.")
+    try:
+        file = read_settings(env.get("DEV_SKILLS_CONFIG"))
+    except ValueError as exc:
+        ap.error(str(exc))
     ap.add_argument("--dry-run", action="store_true", help="list what would go and why the rest stays; change nothing")
     ap.add_argument("--min-age-hours", type=amount, default=setting("MIN_AGE_HOURS", "72"),
                     help="idle time before a /tmp entry or worktree is stale (DEV_CLEAN_MIN_AGE_HOURS, default 72)")

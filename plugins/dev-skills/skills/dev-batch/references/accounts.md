@@ -9,7 +9,7 @@
 
 ## Account transport
 
-Claude Code reports the provider selected by each account's own routing configuration. `first_party_provider` sets the windowed provider name. The invocation argument wins over `DEV_BATCH_FIRST_PARTY_PROVIDER`, which wins over the default `firstParty`. Set it at `init` or update a saved batch with `config first_party_provider=<provider>`.
+Claude Code reports the provider selected by each account's own routing configuration. `first_party_provider` names the provider with subscription windows. At `init`, the argument takes precedence over `DEV_BATCH_FIRST_PARTY_PROVIDER`, followed by `first_party_provider` in the `dev-batch` section of the file selected by `DEV_SKILLS_CONFIG`. The default is `firstParty`. To update a saved batch, use `config first_party_provider=<provider>`.
 
 Any other nonempty provider is metered, including `foundry`, `bedrock`, `vertex` and further providers. To switch a fallback account, change its Claude Code routing configuration. The batch reads the new provider before its next scheduling decision. A legacy response without a provider follows the subscription rules.
 

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { readSettings } from '../../../scripts/settings.mjs';
 import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, srcKey, stateDir } from './config.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
@@ -20,6 +21,29 @@ test('argument beats environment beats default', () => {
   const { values, sources } = resolveSettings({ cap: '2' }, { DEV_BATCH_CAP: '6', DEV_BATCH_MODEL: 'claude-opus-5-5' });
   assert.equal(values.cap, 2); assert.equal(sources.cap, 'argument');
   assert.equal(values.model, 'claude-opus-5-5'); assert.equal(sources.model, 'environment');
+});
+
+test('first_party_provider uses argument, environment, shared file, then default', (t) => {
+  const dir = tempDir();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { DEV_SKILLS_CONFIG: join(dir, 'settings.json') };
+  const writeProvider = (value) => writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify({ 'dev-batch': { first_party_provider: value } }));
+  const resolve = (args, vars) => resolveSettings(args, vars, readSettings(vars)['dev-batch']);
+  const overridden = { ...env, DEV_BATCH_FIRST_PARTY_PROVIDER: 'env-route' };
+  writeProvider('file-route');
+  for (const [args, vars, provider, source] of [
+    [{ first_party_provider: 'arg-route' }, overridden, 'arg-route', 'argument'],
+    [{}, overridden, 'env-route', 'environment'],
+    [{}, env, 'file-route', 'file'],
+    [{}, {}, 'firstParty', 'default'],
+  ]) {
+    const { values, sources } = resolve(args, vars);
+    assert.deepEqual([values.first_party_provider, sources.first_party_provider], [provider, source]);
+  }
+  for (const invalid of [42, '   ']) {
+    writeProvider(invalid);
+    assert.throws(() => readSettings(env), /dev-batch\.first_party_provider/);
+  }
 });
 
 test('accounts accept a JSON array or a comma list and default to CLAUDE_CONFIG_DIR, else ~/.claude', () => {

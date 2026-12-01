@@ -1,3 +1,4 @@
+import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fromMarkdown } from 'mdast-util-from-markdown';
@@ -17,10 +18,11 @@ const AGENT_TRIGGER = /^(claude|codex)\b/i;
 
 const stop = (reason, detail) => ({ action: 'stop', reason, detail });
 
-function sinceOf(given, warnings) {
+function sinceOf(given, warnings, fileValue) {
   if (given.length === 1 && SINCE.test(given[0])) return { value: given[0], source: 'argument' };
-  if (given.length) warnings.push(`since= ${given.length > 1 ? `was given ${given.length} times` : `"${given[0]}" is not Nd or Nh`}; using ${DEFAULT_SINCE} (default)`);
-  return { value: DEFAULT_SINCE, source: 'default' };
+  const fallback = fileValue === undefined ? { value: DEFAULT_SINCE, source: 'default' } : { value: fileValue, source: 'file' };
+  if (given.length) warnings.push(`since= ${given.length > 1 ? `was given ${given.length} times` : `"${given[0]}" is not Nd or Nh`}; using ${fallback.value} (${fallback.source})`);
+  return fallback;
 }
 
 const hoursOf = (since) => { const [, n, unit] = SINCE.exec(since); return Number(n) * (unit === 'd' ? 24 : 1); };
@@ -39,7 +41,7 @@ export function parseCc(item, repo) {
  * Resolve the invocation: an optional target, cc=, since= and dry-run in any order, then the notes. No target
  * means every open issue, PR and discussion of the repository. A comment URL narrows the run to that comment.
  */
-export function resolveArgs({ repo, text, now }) {
+export function resolveArgs({ repo, text, now }, file = {}) {
   const split = splitInvocation(text, repo, { options: ['cc', 'since'], flags: ['dry-run'] });
   if (split.action === 'stop') return split;
   const warnings = [];
@@ -70,7 +72,7 @@ export function resolveArgs({ repo, text, now }) {
     if (!parsed) return stop('bad-cc', `cc="${item}" is not #N, N or an issue, PR or discussion URL`);
     if (!cc.some((c) => c.repo.toLowerCase() === parsed.repo.toLowerCase() && c.number === parsed.number)) cc.push(parsed);
   }
-  const since = sinceOf(split.options.since, warnings);
+  const since = sinceOf(split.options.since, warnings, file.since);
   const cutoff = new Date(Date.parse(now) - hoursOf(since.value) * 3600 * 1000).toISOString();
   return { action: 'proceed', target, cc, since, cutoff, dryRun: split.flags.includes('dry-run'), notes: split.notes, warnings };
 }
@@ -218,14 +220,15 @@ const SCHEMAS = {
 };
 const OPTIONAL = new Set(['comment']);
 const RUN = {
-  args: (input) => { const result = resolveArgs(input); return [result.action === 'proceed', result]; },
+  args: (input, file) => { const result = resolveArgs(input, file); return [result.action === 'proceed', result]; },
   scan: (input) => [true, scan(input)],
 };
 
 export function main(argv) {
   const [command, flag, file] = argv;
-  let input;
+  let input, settings;
   try {
+    settings = readSettings()['dev-reply'];
     if (!Object.hasOwn(RUN, command ?? '') || flag !== '--input' || !file || argv.length !== 3) throw new Error('bad arguments');
     input = JSON.parse(readFileSync(file, 'utf8'));
     if (input === null || typeof input !== 'object' || Array.isArray(input)) throw new Error('--input must hold a JSON object');
@@ -238,7 +241,7 @@ export function main(argv) {
     console.error(`check-reply: ${error.message}\nUsage: node check-reply.mjs <args|scan> --input FILE.json`);
     return 2;
   }
-  const [proceed, result] = RUN[command](input);
+  const [proceed, result] = RUN[command](input, settings);
   console.log(JSON.stringify(result));
   return proceed ? 0 : 1;
 }

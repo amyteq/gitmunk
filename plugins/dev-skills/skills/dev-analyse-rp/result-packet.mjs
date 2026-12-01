@@ -11,6 +11,7 @@
 // `node result-packet.mjs manifest --root <dir> --run <run-id> --baseline <sha> --verdict <state>`
 // `node result-packet.mjs drift --root <dir>`
 // Exit 0 = proceed, 1 = stop, 2 = usage, or an unreadable, unparseable or mistyped input.
+import { readSettings, SettingsError } from '../../scripts/settings.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -52,8 +53,9 @@ export function classify({ issue, commit, docs }) {
 // --- root and manifest -------------------------------------------------------
 
 /** AC3.1 and AC3.4: where the packet lives, and how a result cites it without an absolute path. */
-export function resolveRoot({ run, env, top, cwd }) {
+export function resolveRoot({ run, env, top, cwd, fileRoot }) {
   if (isText(env)) return { root: path.resolve(cwd, env, run), cite: `$${ENV}/${run}/` };
+  if (fileRoot) return { root: path.resolve(cwd, fileRoot, run), cite: `dev-analyse-rp.root/${run}/` };
   return { root: path.join(top, DEFAULT_ROOT, run), cite: `${DEFAULT_ROOT}/${run}/` };
 }
 
@@ -132,6 +134,7 @@ function directory(dir) {
 
 /** The one input boundary: argv to a validated command input, or InputError. Nothing downstream re-checks. */
 export function readInput(argv, env = process.env) {
+  const fileRoot = readSettings(env)['dev-analyse-rp']?.root;
   const [command, ...args] = argv;
   const flags = Object.hasOwn(FLAGS, command ?? '') ? FLAGS[command] : fail('unknown or missing command');
   if (args.length !== flags.length * 2) fail(`${command} takes exactly ${flags.map((f) => `--${f} VALUE`).join(' ')}`);
@@ -147,7 +150,7 @@ export function readInput(argv, env = process.env) {
   if (given.verdict !== undefined && !VERDICTS.includes(given.verdict)) fail(`--verdict must be one of ${VERDICTS.join(', ')}`);
   if (given.root !== undefined) given.root = path.resolve(directory(given.root));
   if (command === 'classify') return { command, issue: Number(given.issue), baseline: given.baseline };
-  if (command === 'root') return { command, run: given.run, env: env[ENV] };
+  if (command === 'root') return { command, run: given.run, env: env[ENV], fileRoot };
   if (command === 'manifest') return { command, ...given };
   let proposal;
   try { proposal = JSON.parse(fs.readFileSync(path.join(given.root, 'proposal.json'), 'utf8')); } catch (e) { fail(`cannot read proposal.json: ${e.message}`); }
@@ -165,9 +168,9 @@ const RUN = {
   classify({ issue, baseline }) {
     return classify({ issue, commit: baseline, docs: step('planning docs', () => readDocs(process.cwd(), baseline)) });
   },
-  root({ run, env }) {
+  root({ run, env, fileRoot }) {
     const top = step('toplevel', () => git(['rev-parse', '--show-toplevel']).trim());
-    const { root, cite } = resolveRoot({ run, env, top, cwd: process.cwd() });
+    const { root, cite } = resolveRoot({ run, env, fileRoot, top, cwd: process.cwd() });
     step(`create ${cite}`, () => fs.mkdirSync(root, { recursive: true }));
     step(`write ${cite}`, () => fs.accessSync(root, fs.constants.W_OK));
     const rel = path.relative(top, root);
@@ -204,7 +207,7 @@ export function main(argv, env = process.env) {
     result = RUN[command](input);
   } catch (e) {
     if (e instanceof PacketStop) result = stop('step-failed', e.message);
-    else if (e instanceof InputError) {
+    else if (e instanceof InputError || e instanceof SettingsError) {
       console.error(`result-packet: ${e.message}`);
       console.error(`usage: result-packet.mjs ${Object.entries(FLAGS).map(([c, f]) => `${c} ${f.map((x) => `--${x} VALUE`).join(' ')}`).join(' | ')}`);
       return 2;

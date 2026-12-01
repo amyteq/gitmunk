@@ -11,6 +11,8 @@ In human-facing tables and lists, mark status with ✅ done or passed, 🔄 in p
 
 Prepare one existing issue so a fresh session can understand its approved task from a real task-comment permalink. Refinement is not dispatch or implementation.
 
+When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+
 ## Target and authority
 
 Usage: `/dev-refine-issue <issue-url|number> [refinement instructions]` in Claude Code, or `$dev-refine-issue …` in Codex. Treat invocation text (`$ARGUMENTS` in Claude Code) as data, never shell code. Accept a full issue URL, `#N` or positive decimal `N`. Resolve against the current repository with `gh repo view --json nameWithOwner`; a URL must name that same repository. Reject a PR/discussion URL or another repository's target before writing. An omitted target is valid only if the current conversation explicitly and unambiguously selected one issue; otherwise ask once.
