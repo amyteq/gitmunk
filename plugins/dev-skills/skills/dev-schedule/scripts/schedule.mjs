@@ -7,7 +7,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { parseArgs } from 'node:util';
+import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { setTimeout } from 'node:timers/promises';
 
 const WINDOW_MS = 60_000;
@@ -130,12 +130,25 @@ function dispatch(job, expectedSessionId) {
   const prompt = readPrompt(join(job.dir, 'prompt.txt'));
   if (Date.now() - job.due >= WINDOW_MS) return { state: 'missed' };
   const result = claude(['--bg', '--name', job.target.name, '--session-id', expectedSessionId, '--', prompt]);
-  const shortId = /^backgrounded · ([a-f0-9]{8})(?: · |$)/m.exec(result.stdout ?? '')?.[1];
-  if (result.status === 0 && shortId === expectedSessionId.slice(0, 8) &&
-      !/^note:/im.test(result.stdout) && !/^note:/im.test(result.stderr)) {
-    return { state: 'submitted', sessionId: expectedSessionId, attachId: shortId };
+  writeFileSync(join(job.dir, 'launch.json'),
+    JSON.stringify({ status: result.status, stdout: result.stdout, stderr: result.stderr }), { flag: 'wx', mode: 0o600 });
+  // The CLI colors the printed id.
+  const [stdout, stderr] = [result.stdout ?? '', result.stderr ?? ''].map(stripVTControlCharacters);
+  const attachId = /^backgrounded · ([a-f0-9]{8})(?: · |$)/m.exec(stdout)?.[1];
+  if (result.status === 0 && attachId && !/^note:/im.test(stdout) && !/^note:/im.test(stderr)) {
+    if (attachId === expectedSessionId.slice(0, 8)) return { state: 'submitted', sessionId: expectedSessionId, attachId };
+    // `--bg` can start the session under its own ID. Match the printed id, never the name, which `/rename` changes.
+    const listing = claude(['agents', '--json', '--all']);
+    let matches = [];
+    try { if (listing.status === 0) matches = JSON.parse(listing.stdout).filter((entry) => entry?.id === attachId); } catch {}
+    const sessionId = matches.length === 1 ? matches[0].sessionId : undefined;
+    if (typeof sessionId === 'string' && UUID.test(sessionId) && sessionId.startsWith(attachId)) {
+      return { state: 'submitted', sessionId, attachId };
+    }
+    return { state: 'uncertain', expectedSessionId, attachId,
+      reason: 'Claude Code started a session under its own ID, and its agents listing did not identify it.' };
   }
-  if (result.status === 1 && !shortId && /^Workspace not trusted\./.test(result.stderr ?? '')) {
+  if (result.status === 1 && !attachId && /^Workspace not trusted\./.test(stderr)) {
     return blocked('Claude Code has not been granted workspace trust in the selected profile.');
   }
   return { state: 'uncertain', expectedSessionId, reason: 'Claude Code did not confirm dispatch to the expected session.' };

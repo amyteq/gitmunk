@@ -12,7 +12,7 @@ const cli = fileURLToPath(new URL('./schedule.mjs', import.meta.url));
 const sessionId = '1f0e2c9a-6d0b-4c11-9f39-2a77c1d4e8b5';
 const prompt = '--bg\n$(touch SENTINEL) "quoted" \u{1f407}\r\n\n';
 
-function fixture(t, behavior = 'ok', input = prompt) {
+function fixture(t, behavior = 'ok', input = prompt, listing = 'listed') {
   const root = mkdtempSync(join(tmpdir(), 'dev-schedule-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const profile = join(root, 'selected profile');
@@ -34,10 +34,26 @@ fs.appendFileSync(process.env.CALLS, JSON.stringify({
 if (args[0] === 'auth') {
   console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty' }));
 } else if (args[0] === 'agents') {
-  console.log(JSON.stringify([{
-    id: '${sessionId.slice(0, 8)}', sessionId: '${sessionId}', kind: 'background',
-    state: 'stopped', cwd: process.cwd()
-  }]));
+  const launch = fs.readFileSync(process.env.CALLS, 'utf8').trim().split('\\n').map(JSON.parse)
+    .findLast((call) => call.args[0] === '--bg');
+  const entry = {
+    id: '${sessionId.slice(0, 8)}', sessionId: '${sessionId}', kind: 'background', state: 'stopped',
+    cwd: process.cwd(), name: launch?.args[launch.args.indexOf('--name') + 1]
+  };
+  const other = { ...entry, id: 'bbbbbbbb', sessionId: 'bbbbbbbb' + entry.sessionId.slice(8), name: 'other-session' };
+  const listing = process.env.LISTING;
+  if (listing === 'fail') process.exitCode = 1;
+  if (listing === 'invalid') console.log('[{"id": ');
+  else console.log(JSON.stringify([other,
+    ...listing === 'renamed' ? [{ ...entry, name: 'scheduled-probe' }]
+      : listing === 'none' ? []
+      : listing === 'two' ? [entry, { ...entry, sessionId: entry.id + '-0000-4000-8000-000000000000' }]
+      : listing === 'mismatch' ? [{ ...entry, sessionId: 'cccccccc' + entry.sessionId.slice(8) }]
+      : listing === 'partial' ? [{ ...entry, sessionId: entry.id }]
+      : [entry]]));
+} else if (process.env.BEHAVIOR === 'own-id') {
+  console.log('backgrounded · \\x1b[36m${sessionId.slice(0, 8)}\\x1b[39m · ' + args[args.indexOf('--name') + 1]);
+  console.log('  claude attach ${sessionId.slice(0, 8)}');
 } else if (process.env.BEHAVIOR === 'fork') {
   console.log('note: resumed as a copy\\nbackgrounded · bbbbbbbb');
 } else if (process.env.BEHAVIOR === 'untrusted') {
@@ -51,7 +67,7 @@ if (args[0] === 'auth') {
 }
 `, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, XDG_STATE_HOME: join(root, 'state'),
-    CLAUDE_CONFIG_DIR: root, CALLS: calls, BEHAVIOR: behavior };
+    CLAUDE_CONFIG_DIR: root, CALLS: calls, BEHAVIOR: behavior, LISTING: listing };
   const start = (...args) => spawn(process.execPath, [cli, ...args], { cwd: tmpdir(), env, stdio: ['ignore', 'pipe', 'inherit'] });
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: tmpdir(), env, encoding: 'utf8' });
   const getCalls = () => existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -181,3 +197,53 @@ test('a native workspace trust refusal is reported as blocked', (t) => {
   assert.equal(status.state, 'blocked');
   assert.match(status.reason, /trust/);
 });
+
+// Claude Code ignores --session-id, prints its own short id in color, and the listing decides the receipt.
+function ownIdDispatch(t, listing) {
+  const f = fixture(t, 'own-id', prompt, listing);
+  f.seed(-10, { name: 'own-id' });
+  const exit = f.run('wait', f.job).status;
+  const receipt = JSON.parse(f.run('status', f.job).stdout);
+  const calls = f.getCalls();
+  assert.deepEqual(calls.map((call) => call.args[0]), ['auth', '--bg', 'agents']);
+  const requested = calls[1].args[calls[1].args.indexOf('--session-id') + 1];
+  assert.notEqual(requested.slice(0, 8), sessionId.slice(0, 8));
+  assert.deepEqual(calls[2].args, ['agents', '--json', '--all']);
+  assert.equal(calls[2].cwd, f.root);
+  assert.equal(calls[2].profile, f.profile);
+  assert.equal(statSync(join(f.job, 'launch.json')).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(readFileSync(join(f.job, 'launch.json'), 'utf8')).status, 0);
+  assert.equal(f.run('wait', f.job).status, exit);
+  assert.equal(f.getCalls().length, 3, 'a repeated wait must not launch or list again');
+  return { exit, receipt, requested };
+}
+
+test('a dispatch under Claude Code\'s own session ID names the listed session', (t) => {
+  const { exit, receipt } = ownIdDispatch(t, 'listed');
+  assert.equal(exit, 0);
+  const { state, attachId, expectedSessionId, reason } = receipt;
+  assert.deepEqual({ state, sessionId: receipt.sessionId, attachId, expectedSessionId, reason },
+    { state: 'submitted', sessionId, attachId: sessionId.slice(0, 8), expectedSessionId: undefined, reason: undefined });
+});
+
+test('a session renamed before the lookup is still named by its listed id', (t) => {
+  const { exit, receipt } = ownIdDispatch(t, 'renamed');
+  assert.equal(exit, 0);
+  assert.equal(receipt.state, 'submitted');
+  assert.equal(receipt.sessionId, sessionId);
+  assert.equal(receipt.attachId, sessionId.slice(0, 8));
+});
+
+for (const [listing, shape] of [['fail', 'exits nonzero'], ['invalid', 'prints invalid JSON'],
+  ['none', 'lists no entry with the printed id'], ['two', 'lists two entries with the printed id'],
+  ['mismatch', 'gives the printed id a session ID with another prefix'],
+  ['partial', 'gives the printed id a session ID that is not a UUID']]) {
+  test(`an accepted dispatch stays uncertain when the agents listing ${shape}`, (t) => {
+    const { exit, receipt, requested } = ownIdDispatch(t, listing);
+    assert.equal(exit, 1);
+    assert.equal(receipt.state, 'uncertain');
+    assert.equal(receipt.expectedSessionId, requested);
+    assert.equal(receipt.attachId, sessionId.slice(0, 8));
+    assert.equal(receipt.sessionId, undefined);
+  });
+}

@@ -80,9 +80,15 @@ in the session after dispatch.
 ## Read delivery state
 
 - `waiting` means the dispatch claim has yet to be made.
-- `submitted` means the background CLI acknowledged the expected
-  local session. Check the session for turn completion, a rate limit,
-  a permission request or an error.
+- `submitted` means the background CLI accepted the launch and the
+  receipt names the session that started. `attachId` is the id that
+  `claude --bg` printed and `sessionId` is that session's full ID. In
+  `claude agents --json --all` with the job's profile, they equal one
+  entry's `id` and `sessionId`. Claude Code can start the session
+  under its own ID instead of the requested one. The helper then takes
+  `sessionId` from the single listed entry whose `id` is `attachId`.
+  Check the session for turn completion, a rate limit, a permission
+  request or an error.
 - `blocked` means a preflight check refused dispatch.
 - `missed` means the 60-second dispatch window elapsed. A sleeping
   host can send within that window after waking. A host that is
@@ -90,14 +96,20 @@ in the session after dispatch.
   unless a waiting job resumes in that window.
 - `uncertain` means the record has a dispatch claim and lacks a
   confirmed result. A concurrent caller can see this state while
-  dispatch is in progress. Run `claude agents --json --all` with
-  `CLAUDE_CONFIG_DIR` set to the job's profile and check the session
-  before creating any replacement. The helper keeps the
-  claim and will not send this record again.
+  dispatch is in progress. The receipt keeps `expectedSessionId`, the
+  session ID the helper requested. When Claude Code accepted the
+  launch but its listing did not name exactly one session, the receipt
+  also keeps `attachId`, the id that `claude --bg` printed. Run
+  `claude agents --json --all` with `CLAUDE_CONFIG_DIR` set to the
+  job's profile and look for the entry whose `id` equals `attachId` or
+  whose `sessionId` equals `expectedSessionId` before creating any
+  replacement. The helper keeps the claim and will not send this
+  record again.
 
 Jobs and their prompt copies remain in
-`${XDG_STATE_HOME:-$HOME/.local/state}/dev-schedule`. Keep job records
-private. Retain the record while delivery is uncertain, then remove
+`${XDG_STATE_HOME:-$HOME/.local/state}/dev-schedule`. A dispatched job
+also keeps the launch call's exit status, standard output and standard
+error in `launch.json`. Keep job records private. Retain the record while delivery is uncertain, then remove
 it when you no longer need the evidence.
 
 ## Compare a scheduled slash command with manual entry
@@ -106,10 +118,14 @@ it when you no longer need the evidence.
    profile and export it. Record `claude --version`.
 2. Put exactly `/rename scheduled-probe` in a UTF-8 file. Use the
    terminal example to schedule it a few seconds ahead with
-   `--name probe-before`. Save the job's receipt and session ID.
+   `--name probe-before`. Save the job's receipt with its `attachId`
+   and `sessionId`.
 3. In the same worktree and profile, start a second fresh session
    with a distinct name and enter `/rename scheduled-probe` manually.
 4. Record the target mode and the before and after names for both
-   sessions. Inspect `claude agents --json --all` in that profile,
-   matching the scheduled session by its receipt ID. If either effect
-   cannot be observed, record the limitation and leave the comparison open.
+   sessions. Inspect `claude agents --json --all` in that profile. The
+   scheduled session is the entry whose `id` equals the receipt's
+   `attachId` and whose `sessionId` equals its `sessionId`. Do not
+   match it by name, which the scheduled `/rename` changes. If either
+   effect cannot be observed, record the limitation and leave the
+   comparison open.
