@@ -64,10 +64,10 @@ export const SETTINGS = [
   { key: 'effort', env: 'DEV_BATCH_EFFORT', default: 'xhigh', parse: text('effort') },
   ...['reviewer_model', 'reviewer_effort', 'writer_model', 'writer_effort']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null, parse: text(key) })),
-  // #103: a Codex configuration profile for that role's `/dev-review-pr` phases, passed on as a bare TOML key; `none` clears it.
+  // #103: a Codex profile for that role's `/dev-review-pr` phases, first a letter or digit as `launch-phase.mjs --profile` takes it; `none` clears it, `keep` keeps it.
   ...['reviewer_profile', 'writer_profile']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
-      parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
+      parse: (v) => v === 'none' ? null : /^(?!keep$)[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -, first a letter or digit, not keep: ${v}`) })),
   { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: '300k',
     parse: (v) => v === 'auto' || (/^\d+k$/.test(v) && parseInt(v, 10) >= 100) ? v : fail(`autocompact must be auto or at least 100k, like 300k: ${v}`) },
   { key: 'abbr', env: 'DEV_BATCH_ABBR', default: null, parse: (v) => /^[a-z0-9]{1,8}$/i.test(v) ? v : fail(`abbr must be 1-8 letters or digits: ${v}`) },

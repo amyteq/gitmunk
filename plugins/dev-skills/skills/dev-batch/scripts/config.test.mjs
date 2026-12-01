@@ -135,6 +135,24 @@ test('reviewer_profile and writer_profile follow the precedence, take none to cl
   assert.deepEqual(parseInvocation('config writer_profile=azure-x').args, { writer_profile: 'azure-x' });
 });
 
+test('a profile name dev-batch accepts is one launch-phase.mjs --profile takes; a leading _ or - and keep are refused (#103 F003, F004)', () => {
+  const lp = new URL('../../dev-review-pr/scripts/launch-phase.mjs', import.meta.url).pathname;
+  const t = tempDir();
+  writeFileSync(join(t, 'p.md'), 'x\n');
+  // --round 0 fails after the --profile check, so a profile the parser takes stops at --round and nothing starts.
+  const parse = (name) => spawnSync(process.execPath, [lp, 'run', '--provider', 'codex', '--role', 'writer', '--phase', 'writer', '--run-id', 'r1', '--round', '0',
+    '--attempt', '1', '--worktree', t, '--expected-head', 'a'.repeat(40), '--prompt', join(t, 'p.md'), '--output', join(t, 'o'), '--meta', join(t, 'm'),
+    '--record', join(t, 'r'), '--report', join(t, 'rep'), '--timeout', '5', '--profile', name], { encoding: 'utf8' }).stderr;
+  for (const name of ['azure-x', 'A', 'a_b-C9', '9z', 'x'.repeat(64), 'Keep', 'NONE']) {
+    assert.equal(resolveSettings({ writer: 'codex', writer_profile: name }, {}).values.writer_profile, name);
+    assert.match(parse(name), /--round must be a positive integer/, name);
+  }
+  assert.match(parse('_x'), /--profile names one existing Codex configuration profile/); // the helper's own rule, which dev-batch now matches
+  for (const name of ['-x', '_x', '-', '_', 'keep'])
+    assert.throws(() => resolveSettings({ writer: 'codex', writer_profile: name }, {}), /writer_profile must be none or 1-64 letters, digits, _ or -, first a letter or digit, not keep/, name);
+  assert.throws(() => resolveSettings({ reviewer: 'codex' }, { DEV_BATCH_REVIEWER_PROFILE: 'keep' }), /DEV_BATCH_REVIEWER_PROFILE: reviewer_profile must be/);
+});
+
 // #58: named slots and the cost alert.
 const ALL = ['refine', 'implement', 'review', 'merge'];
 test('slots and cost_alert default to none and off and follow the precedence (AC-3 a)', () => {

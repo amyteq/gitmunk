@@ -368,10 +368,14 @@ function mergeGate({ merge, authorization }) {
 
 // ---- Sub-commands ----
 
+// #103: `config` and its ask round check a profile against the batch's stored roles and profiles (an unset one as `none`), not the environment's.
+const storedRoles = (s) => Object.fromEntries(['reviewer', 'writer', 'reviewer_profile', 'writer_profile'].map((k) => [k, String(s[k] ?? 'none')]));
+const configStored = (words) => { try { return storedRoles(settingsOf(locate({}, words))); } catch (e) { if (e instanceof Exit) return {}; throw e; } };
+
 function ask(words) {
   const { sub, args, extra } = parseInvocation(words.join(' '));
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
-  const resolved = resolveSettings(args, env);
+  const resolved = resolveSettings(sub === 'config' ? { ...configStored(args), ...args } : args, env);
   const context = { args };
   if (sub === 'handover') {
     context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));
@@ -792,9 +796,7 @@ function config(dir, flags, words) {
     ...(s.repos && { repos: s.repos }) });
   if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
-  // #103: the role/profile check sees the batch's stored roles and profiles, not the environment's defaults.
-  const stored = Object.fromEntries(['reviewer', 'writer', 'reviewer_profile', 'writer_profile'].filter((k) => s[k] != null).map((k) => [k, String(s[k])]));
-  const { values } = resolveSettings({ ...stored, ...args }, env);
+  const { values } = resolveSettings({ ...storedRoles(s), ...args }, env);
   s.sources = { ...s.sources };
   for (const k of Object.keys(args)) {
     s[k] = values[k];

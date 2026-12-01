@@ -260,6 +260,39 @@ test('config checks a Codex profile against the batch\'s stored roles, not the e
   assert.deepEqual([r.out.settings.writer, r.out.settings.writer_profile], ['claude', null]);
 });
 
+test('ask config checks a profile as config does, and an unset stored profile is none, not the environment\'s (#103 AC2, F001, F002, F004)', () => {
+  const w = world();
+  assert.equal(w.cli('ask', 'config writer_profile=azure-x').code, 2); // no batch yet: the environment's defaults (writer claude)
+  assert.equal(w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', '{"writer":"codex"}', '--authorization', AUTH).code, 0);
+  w.env.DEV_BATCH_WRITER = 'claude';
+  // The documented flow: ask, then config, against the stored writer=codex.
+  let r = w.cli('ask', 'config writer_profile=azure-x');
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual(r.out.args, { writer_profile: 'azure-x' });
+  assert.equal(w.cli('config', 'writer_profile=azure-x').code, 0);
+  const saved = readFileSync(w.file('settings.json'), 'utf8');
+  r = w.cli('ask', 'config writer=claude'); // the stored writer_profile refuses it before config runs
+  assert.deepEqual([r.code, /writer_profile needs writer=codex/.test(r.text)], [2, true]);
+  r = w.cli('config', 'writer_profile=keep'); // keep changes nothing, as for every setting
+  assert.equal(r.code, 0, r.text);
+  assert.equal(readFileSync(w.file('settings.json'), 'utf8'), saved);
+
+  const v = world();
+  v.init(); // writer claude, no profiles stored
+  Object.assign(v.env, { DEV_BATCH_WRITER_PROFILE: 'env-p', DEV_BATCH_REVIEWER_PROFILE: 'env-p' });
+  assert.equal(v.cli('ask', 'config cap=3').code, 0);
+  assert.equal(v.cli('config', 'cap=3').code, 0);
+  r = v.cli('config', 'reviewer=claude');
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual([r.out.settings.reviewer, r.out.settings.reviewer_profile, r.out.settings.writer_profile], ['claude', null, null]);
+  const p = v.file('settings.json'); // a settings.json written before 0.7.2 has no profile keys
+  const s = json(p); delete s.reviewer_profile; delete s.writer_profile; writeFileSync(p, JSON.stringify(s));
+  assert.equal(v.cli('ask', 'config writer_effort=high').code, 0);
+  r = v.cli('config', 'writer_effort=high');
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual([r.out.settings.writer_effort, r.out.settings.writer_profile], ['high', null]);
+});
+
 test('config, pause and resume record a setting-change event; showing the settings records none (I10)', () => {
   const w = world();
   w.init();
