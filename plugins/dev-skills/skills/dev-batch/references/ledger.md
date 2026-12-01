@@ -35,7 +35,7 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 - **Owner authorization line**: present only when the owner recorded it; the full template is in [prompts.md](prompts.md#authorization-line).
 - **Roll call**: the count per status, and the judgment events waiting for the coordinator (❗).
 - **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head, the latest session, and Next (a review round, a wait reason or a decision link).
-- **Log**: the last 30 events, folded and newest first: each write puts the new rows at the top and drops the oldest at the bottom beyond 30. The full history is `events.jsonl` in the state directory. Its summary line `<details><summary>Log, newest first</summary>` marks the order: a Log under any other line, such as the `<details><summary>Log</summary>` that versions before `dev-skills` 0.7.2 wrote, is read newest last. So a Log written before then turns newest first at its next write, with no row dropped, and a Log kept newest first by hand needs that summary line to be read in its order.
+- **Log.** The active Log shows the newest 30 events, newest first. In a `v=1` ledger, the helper reads an unmarked `Log` in timestamp order. On the first rewrite it folds imported entries that fall outside the active window into **Earlier log**, including entries displaced by events from the takeover itself. Later writes roll the active window. If the timestamps give conflicting directions, the helper keeps the source intact and asks the owner to put the entries in timestamp order before retrying the import. A `Log, newest first` marker takes precedence over timestamps.
 - Only aliases (A1, A2), session names and GitHub links reach GitHub. Account paths, session ids and the event log stay local.
 
 ## Rows from several repositories (`v=2`)
@@ -140,6 +140,8 @@ The loop reads the region at every tick. The owner and the workers usually share
 A ⛔ stalled row that the owner sets back to 🆕 while its session is still working stalls again at once. Stop that session first, or wait for it to end.
 
 The loop owns Status for every other transition, and PR · head, Session and Next. Any other change inside the region, by anyone, is overwritten by the next write; `/dev-merge` editing ledger rows of a tracker is one such change. Text outside the region is never touched.
+
+In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. Only readable issues enter fact queries and stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
 
 A hand edit from GitHub's web editor is read tolerantly: CRLF line endings, extra spaces, a missing pipe and reordered rows are fine. A row whose Task cell or Status emoji cannot be read, or whose cell count is wrong while an extra column follows `Next`, keeps its previous value and raises a `ledger-unreadable-row` event; it is never dropped.
 

@@ -11,8 +11,9 @@ const LEGEND = 'Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refin
 const LOOP = { running: '🟢', paused: '🟡', stopped: '🔴' };
 const ROLL_ORDER = ['merged', 'merging', 'reviewing', 'implementing', 'refining', 'queued', 'waiting', 'owner', 'blocked', 'hold', 'removed'];
 export const LOG_KEEP = 30;
-// #100: the Log runs newest first under this summary; a Log under any other line is read in page order, as before.
+// The marker is authoritative even when events share a timestamp.
 const LOG_MARK = '<summary>Log, newest first</summary>';
+const EARLIER_LOG = '<summary>Earlier log</summary>';
 const bare = (s) => s.replaceAll('️', '');
 const byEmoji = new Map(Object.entries(STATUS).map(([k, v]) => [bare(v), k]));
 
@@ -62,6 +63,7 @@ const dash = (s) => (s === '—' || s === '' ? '' : s);
 // #56: a row's identity, its issue number in a `v=1` region and `owner/repo#N` in a `v=2` one, where Deps hold keys too.
 export const rowKey = (r) => (r.repo ? `${r.repo}#${r.issue}` : r.issue);
 const REPO = '[\\w.-]+/[\\w.-]+';
+const QUALIFIED = new RegExp(`^(${REPO})#(\\d+)$`);
 const LEGEND_ENTRY = new RegExp(`^([a-z0-9]{1,8}) (${REPO})( \\(source\\))?$`, 'i');
 // D3: `Repositories: er example-org/example-repo (source) · el example-org/example-lib` → [{ abbr, repo, source? }], or null.
 function parseRepos(line) {
@@ -72,10 +74,26 @@ function parseRepos(line) {
 /** D2: `owner/repo#N`, an issue URL or a bare `#N` (the source's) → { repo, issue } of a legend repository, else null. */
 export function refOf(text, repos) {
   const named = (name) => repos.find((r) => r.repo.toLowerCase() === name.toLowerCase())?.repo;
-  const m = /^#(\d+)$/.exec(text) ?? new RegExp(`^(${REPO})#(\\d+)$`).exec(text) ?? new RegExp(`^https://github\\.com/(${REPO})/issues/(\\d+)(?:[#?]\\S*)?$`).exec(text);
+  const m = /^#(\d+)$/.exec(text) ?? QUALIFIED.exec(text) ?? new RegExp(`^https://github\\.com/(${REPO})/issues/(\\d+)(?:[#?]\\S*)?$`).exec(text);
   const repo = m && (m.length === 2 ? repos.find((r) => r.source)?.repo : named(m[1]));
   const issue = m && Number(m.at(-1));
   return repo && issue > 0 ? { repo, issue } : null;
+}
+
+// A link's destination supplies the identity. Its numeric label must agree with it.
+function legacyTask(cell, repo) {
+  const bare = /^#?(\d+)(?:\s+(.*))?$/.exec(cell);
+  if (bare && Number.isSafeInteger(Number(bare[1])) && Number(bare[1]) > 0) return { id: { issue: Number(bare[1]) }, title: bare[2] ?? '' };
+  const link = /^\[#?(\d+)\]\(([^)]+)\)\s*(.*)$/.exec(cell);
+  const [, first, rest] = /^(\S*)\s*(.*)$/.exec(cell);
+  const url = link?.[2] ?? first;
+  const target = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull)\/(\d+)\/?(?:[?#]\S*)?$/i.exec(url);
+  if (/^PR\s+#\d+\b/i.test(cell) || target?.[2].toLowerCase() === 'pull') return { reason: 'unreadable task cell (pull request)' };
+  if (!target) return {};
+  if (target[1].toLowerCase() !== repo?.toLowerCase()) return { reason: 'unreadable task cell (outside the source repository)' };
+  const issue = Number(target[3]);
+  if (!Number.isSafeInteger(issue) || !issue || (link && Number(link[1]) !== issue)) return {};
+  return { id: { issue }, title: link?.[3] ?? rest };
 }
 
 // The template's task table columns. D12 (AC5): the table is read by its header's names; any other name is the owner's
@@ -95,24 +113,35 @@ function readHeader(names) {
   return { names, at: Object.fromEntries(names.map((x, i) => [x, i])), extras: names.filter((x) => !FIXED.includes(x)), strict: names.at(-1) !== 'Next' };
 }
 
-/** → { ledger, problems }, plus `refused` (D12) when the task table's header has a refused shape: nothing else is usable then. */
-export function parseLedger(regionText, { previous } = {}) {
+/** Read one region. A refused header or ambiguous legacy Log prevents a rewrite. */
+export function parseLedger(regionText, { repo, previous } = {}) {
   const lines = regionText.split(/\r?\n/);
   const v2 = lines[0]?.trim() === OPEN2;
+  // A v=2 conversion carries legacy inspection rows. A newly listed repository must not activate one by coincidence.
+  const inspected = v2 && new Set([...regionText.matchAll(/^- Inspect row (\d+): /gm)].map((m) => Number(m[1])));
   const problems = [];
   const ledger = { ...(v2 && { version: 2 }), header: { coordinator: null, alias: null, loop: null, cap: null, merge: null, changed: null, waiting: 0 }, authorization: null,
     ...(v2 && { repos: previous?.repos ?? [] }), rows: [], log: [] };
-  let inLog = false;
-  let marked = false; // #100: a `<details` line holding the Log's marker has opened
-  let newestFirst = null; // fixed at the first Log row, so no other fold, before, inside or after the Log, changes it
+  let fold = null;
+  let logOrder = null; // fixed at the first active Log entry
   let h = null; // D12: the task table's first row is its header, whose first cell is `#`
   for (const line of lines) {
-    if (line.startsWith('<details')) [inLog, marked] = [true, marked || line.includes(LOG_MARK)];
+    if (line.startsWith('<details')) {
+      if (line.includes(EARLIER_LOG)) fold = 'earlier';
+      else if (line.includes(LOG_MARK)) fold = 'marked';
+      else if (!v2 && line.includes('<summary>Log</summary>')) fold = 'legacy';
+      else fold ??= 'other';
+    }
     if (line.startsWith('Coordinator:')) {
-      const [alias, coord, loop, cap, merge, ...changed] = line.slice('Coordinator:'.length).split(' · ').map((s) => s.trim());
+      const fields = line.slice('Coordinator:'.length).split(' · ');
+      const [alias, coord, loop, cap] = fields.splice(0, 4).map((s) => s.trim());
+      const changed = fields.length > 1 ? fields.pop().trim() : '';
+      const clause = fields.join(' · ');
+      const manual = clause && !['merge auto', 'merge off'].includes(clause.trim());
       Object.assign(ledger.header, {
         alias, coordinator: coord?.replaceAll('`', ''), loop: /running|paused|stopped/.exec(loop ?? '')?.[0] ?? null,
-        cap: Number(/\d+/.exec(cap ?? '')?.[0]), merge: merge?.replace(/^merge /, ''), changed: changed.join(' · ').replace(/^changed /, ''),
+        cap: Number(/\d+/.exec(cap ?? '')?.[0]), merge: manual ? null : clause.trim().replace(/^merge /, ''),
+        ...(manual && { mergeClause: clause }), changed: changed.replace(/^changed /, ''),
       });
     } else if (line.startsWith('Owner authorization')) ledger.authorization = line;
     else if (line.startsWith('Roll call:')) ledger.header.waiting = Number(/❗ (\d+)/.exec(line)?.[1] ?? 0);
@@ -120,36 +149,49 @@ export function parseLedger(regionText, { previous } = {}) {
     else if (line.includes('|')) { // a row, its leading pipe optional; unreadable cells are reported, never dropped
       const raw = rawCells(line);
       const c = raw.map(cellText);
-      if (c[0] === '#' && !inLog) { // the task table's header row (D12)
+      if (c[0] === '#' && !fold) { // the task table's header row (D12)
         h = readHeader(c);
         if (h.refused) return { ledger, problems, refused: h.refused };
         if (h.extras.length) ledger.columns = h.names;
         continue;
       }
       if (/^:?-+:?$/.test(c[0]) || c[0] === 'Time (UTC)') continue;
-      if (inLog) { newestFirst ??= marked; ledger.log.push({ time: c[0], event: c.slice(1).join(' | ') }); continue; }
+      if (fold) {
+        const entry = { time: c[0], event: c.slice(1).join(' | ') };
+        if (fold === 'earlier') (ledger.earlierLog ??= []).push(entry);
+        else { logOrder ??= fold; ledger.log.push(entry); }
+        continue;
+      }
       if (!h) return { ledger, problems, refused: 'lacks the fixed column "#"' }; // renamed, or no header row at all
       const col = (name) => c[h.at[name]] ?? '';
       const n = Number(c[0]);
       const cell = col('Task');
-      let id, title, deps;
+      let id, title, deps, reason;
+      const retained = v2 && inspected.has(n);
       if (v2) { // `owner/repo#N Title`, an issue URL or `#N Title`; Deps of the same forms
         const [, first, rest] = /^(\S*)\s*(.*)$/.exec(cell);
         [id, title] = [refOf(first, ledger.repos), rest];
+        if (retained && !QUALIFIED.test(first)) {
+          const legacy = legacyTask(cell, repo ?? ledger.repos.find((r) => r.source)?.repo);
+          if (!legacy.id) { id = null; reason = legacy.reason; }
+        }
         const list = dash(col('Deps')).split(/[\s,]+/).filter(Boolean).map((d) => refOf(d, ledger.repos));
         deps = list.every(Boolean) ? list.map(rowKey) : null;
       } else { // `#42 Title`, `42 Title`, `[#42](…/issues/42) Title` or an issues URL.
-        const task = /^\[#?(\d+)\]\([^)]*\)\s*(.*)$/.exec(cell) ?? /^https?:\/\/\S*\/issues\/(\d+)\S*\s*(.*)$/.exec(cell) ?? /^#?(\d+)\s*(.*)$/.exec(cell);
-        [id, title] = task ? [{ issue: Number(task[1]) }, task[2]] : [null, null];
+        ({ id, title, reason } = legacyTask(cell, repo));
         deps = [...col('Deps').matchAll(/#(\d+)/g)].map((m) => Number(m[1]));
       }
       const unreadable = h.strict && c.length !== h.names.length ? `${c.length} cells where the header has ${h.names.length}`
-        : !id || !deps ? `unreadable ${id ? 'deps' : 'task'} cell` : null;
+        : !id || !deps ? reason ?? `unreadable ${id ? 'deps' : 'task'} cell` : null;
       if (unreadable) {
         // Keep the previous row, extra cells included, so a typo is never read as a deletion.
         problems.push({ row: n, reason: unreadable });
         const was = previous?.rows.find((r) => (id ? rowKey(r) === rowKey(id) : r.n === n));
         if (was) ledger.rows.push(structuredClone(was));
+        else if (!v2 || retained) {
+          const kept = ledger.preserved ??= [];
+          kept.push({ at: ledger.rows.length + kept.length, n, line, reason: unreadable });
+        }
         continue;
       }
       const emoji = bare(col('Status'));
@@ -168,7 +210,17 @@ export function parseLedger(regionText, { previous } = {}) {
       });
     }
   }
-  if (newestFirst) ledger.log.reverse(); // #100 D6: the parsed log is oldest first, whatever the page's order
+  if (logOrder === 'legacy') {
+    const times = ledger.log.map((e) => e.time.replace('T', ' ').replace(/(?: UTC|Z)$/, ''));
+    const ascending = times.every((t, i) => !i || t >= times[i - 1]);
+    const descending = times.every((t, i) => !i || t <= times[i - 1]);
+    const comparable = times.every((t) => /^(?:\d{4}-)?\d{2}-\d{2} \d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(t) && t.indexOf(' ') === times[0].indexOf(' '));
+    if (!comparable || (!ascending && !descending)) {
+      return { ledger, problems, logProblem: 'ambiguous Log order: arrange the entries by timestamp and retry the import' };
+    }
+    if (descending && !ascending) ledger.log.reverse();
+    ledger.imported = ledger.log.length;
+  } else if (logOrder === 'marked') ledger.log.reverse(); // #100 D6: the parsed log is oldest first, whatever the page's order
   if (!h) return { ledger, problems, refused: 'is missing' }; // no task table at all: never read as every row deleted
   return { ledger, problems };
 }
@@ -180,8 +232,17 @@ export function upgradeLedger(ledger, repos) {
   return { ...ledger, version: 2, repos, rows: ledger.rows.map(({ n, ...r }) => ({ n, repo: source, ...r, deps: r.deps.map((d) => `${source}#${d}`) })) };
 }
 
+// Preserved lines live outside the scheduler's rows. Put them back at their table positions for display.
+export function tableRows(ledger) {
+  if (!ledger.preserved?.length) return ledger.rows;
+  const rows = [...ledger.rows];
+  for (const r of ledger.preserved) rows.splice(r.at, 0, r);
+  return rows.map((r, i) => r.line ? r : { ...r, n: i + 1 });
+}
+
 export function renderLedger(ledger, { eol = '\n' } = {}) {
   const { header: h, rows } = ledger;
+  const table = tableRows(ledger);
   const v2 = ledger.version === 2;
   const columns = ledger.columns ?? FIXED; // D12: the owner's extra columns in their place; a row without a cell shows `—`
   const fixed = (r) => ({ '#': r.n, Task: `${v2 ? rowKey(r) : `#${r.issue}`} ${escapeCell(r.title)}`, Deps: r.deps.map((d) => (v2 ? d : `#${d}`)).join(', ') || '—',
@@ -191,17 +252,23 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const extra = (r, x) => { const v = r.extra?.[x] ?? '—'; const raw = r.raw?.[x]; return raw != null && cellText(raw) === v ? raw : ` ${escapeCell(v)} `; };
   const row = (r) => { const f = fixed(r); return `|${columns.map((x) => (Object.hasOwn(f, x) ? ` ${f[x]} ` : extra(r, x))).join('|')}|`; };
   const counts = ROLL_ORDER.map((s) => [s, rows.filter((r) => r.status === s).length]).filter(([, n]) => n);
-  const roll = [`${rows.length} tasks`, ...counts.map(([s, n]) => `${STATUS[s]} ${n}`), `❗ ${h.waiting} events waiting`].join(' · ');
+  const roll = [`${table.length} tasks`, ...counts.map(([s, n]) => `${STATUS[s]} ${n}`), `❗ ${h.waiting} events waiting`].join(' · ');
+  const logRow = (e) => `| ${e.time} | ${escapeCell(e.event)} |`;
+  const overflow = Math.max(0, ledger.log.length - LOG_KEEP);
+  const earlier = [...ledger.log.slice(0, Math.min(overflow, ledger.imported ?? 0)).reverse(), ...(ledger.earlierLog ?? [])];
   const out = [
     v2 ? OPEN2 : OPEN, '### Batch ledger', '',
-    `Coordinator: ${h.alias} · \`${h.coordinator}\` · ${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · merge ${h.merge} · changed ${h.changed}`,
+    `Coordinator: ${h.alias} · \`${h.coordinator}\` · ${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · ${h.mergeClause ?? `merge ${h.merge}`} · changed ${h.changed}`,
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
-    ...rows.map(row),
+    ...table.map((r) => r.line ?? row(r)),
+    ...(ledger.preserved?.length ? ['', ...ledger.preserved.map((r) => `- Inspect row ${r.n}: ${r.reason}.`)] : []),
     '', `<details>${LOG_MARK}`, '', '| Time (UTC) | Event |', '|---|---|',
-    ...ledger.log.slice(-LOG_KEEP).reverse().map((e) => `| ${e.time} | ${escapeCell(e.event)} |`), // #100: the newest 30, newest first
-    '', '</details>', CLOSE,
+    ...ledger.log.slice(-LOG_KEEP).reverse().map(logRow), // #100: the newest 30, newest first
+    '', '</details>',
+    ...(earlier.length ? ['', `<details>${EARLIER_LOG}`, '', '| Time (UTC) | Event |', '|---|---|', ...earlier.map(logRow), '', '</details>'] : []),
+    CLOSE,
   ];
   return out.join(eol);
 }

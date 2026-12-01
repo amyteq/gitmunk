@@ -26,6 +26,14 @@ test('round trip', () => {
   assert.deepEqual(ledger, example());
 });
 
+test('canonical merge settings round-trip and hand-written merge text stays verbatim', () => {
+  for (const merge of ['merge auto', 'merge off', 'merge on: /dev-merge once approval-eligible (manual note)', 'merge on: hold ·  manual note']) {
+    const text = renderLedger(example()).replace(' · merge auto · ', ` · ${merge} · `);
+    const { ledger } = parseLedger(text);
+    assert.equal(renderLedger(ledger), text);
+  }
+});
+
 test('the old `cap N` Coordinator line reads as `cap N workers` and renders in the new form', () => {
   const text = renderLedger(example());
   assert.ok(text.includes('· cap 4 workers ·'));
@@ -87,13 +95,25 @@ test('hand-edited table', () => {
   assert.equal(parseLedger(text).ledger.rows[2].status, null);
 });
 
-test('tolerant task cell', () => {
-  const previous = example();
-  const withCell = (cell) => renderLedger(previous, { eol: '\n' }).replace('#41 Export tasks as CSV', cell);
-  for (const cell of ['41 Export tasks as CSV', '[#41](https://example.test/example-org/example-repo/issues/41) Export tasks as CSV', 'https://example.test/example-org/example-repo/issues/41 Export tasks as CSV']) {
-    const { ledger, problems } = parseLedger(withCell(cell), { previous });
+test('v=1 accepts only a local issue in a Task cell', () => {
+  const previous = parseLedger(withExtras(renderLedger(example()))).ledger;
+  const text = renderLedger(previous);
+  const issue = `https://github.com/${ER}/issues/7`;
+  const foreign = `https://github.com/${EL}/issues/7`;
+  const pr = `https://github.com/${ER}/pull/7`;
+  const read = (cell) => parseLedger(text.replace('#42 Import from CSV', `${cell} Title`)
+    .replace('| a-reviewer |', '| changed |').replace('🔄 | #55', '⏸️ | #55'), { repo: ER, previous });
+  for (const cell of ['#7', '7', issue, `[#7](${issue})`]) {
+    const { ledger, problems } = read(cell);
     assert.deepEqual(problems, [], cell);
-    assert.deepEqual([ledger.rows[0].issue, ledger.rows[0].title], [41, 'Export tasks as CSV'], cell);
+    assert.deepEqual([ledger.rows[1].issue, ledger.rows[1].title], [7, 'Title'], cell);
+  }
+  for (const cell of [foreign, `[#7](${foreign})`, pr, `[#7](${pr})`, `[#9](${issue})`]) {
+    const { ledger, problems } = read(cell);
+    assert.equal(problems.length, 1, cell);
+    assert.equal(problems[0].row, 2);
+    assert.match(problems[0].reason, /unreadable task cell/i);
+    assert.deepEqual(ledger.rows, previous.rows);
   }
 });
 
@@ -106,12 +126,12 @@ test('unreadable task cell keeps the previous row', () => {
   assert.deepEqual(ownerEdits(previous, ledger), []);
 });
 
-test('unreadable task cell with no previous row is dropped with a problem', () => {
+test('unreadable task cell with no previous row is kept for inspection', () => {
   const previous = example();
   const text = renderLedger(previous, { eol: '\n' }).replace('| 3 | #43', '| 9 | oops');
   const { ledger, problems } = parseLedger(text, { previous });
   assert.deepEqual(problems, [{ row: 9, reason: 'unreadable task cell' }]);
-  assert.equal(ledger.rows.length, 2);
+  assert.ok(renderLedger(ledger).includes('| 9 | oops Bulk delete'));
 });
 
 test('a row without its leading pipe is read, and any other table line is reported, never dropped', () => {
@@ -346,13 +366,13 @@ test('a Log rendered newest first reads back oldest first and renders the same t
   }
 });
 
-test('a Log reads newest first only under a line holding the marker; the base\'s line and any other read in page order (#100 AC5.c)', () => {
+test('a marked Log and a descending legacy Log read newest first (#100 AC5.c)', () => {
   const text = renderLedger({ ...example(), log: events(3) }); // e3, e2, e1 from the top
   const read = (t) => parseLedger(t).ledger.log.map((e) => e.event);
   assert.deepEqual(read(text), ['e1', 'e2', 'e3']);
   assert.deepEqual(read(text.replace(LOG_LINE, '<details open><summary>Log, newest first</summary>')), ['e1', 'e2', 'e3']);
-  // The base's line: page order, as at the base, although the rows' times run newest first.
-  assert.deepEqual(read(text.replace(LOG_LINE, '<details><summary>Log</summary>')), ['e3', 'e2', 'e1']);
+  // A hand-written v=1 Log carries its order in its timestamps.
+  assert.deepEqual(read(text.replace(LOG_LINE, '<details><summary>Log</summary>')), ['e1', 'e2', 'e3']);
   assert.deepEqual(read(text.replace(LOG_LINE, '<details><summary>Events</summary>')), ['e3', 'e2', 'e1']);
 });
 
@@ -373,6 +393,21 @@ test('another fold before, inside or after a Log of 30 rows leaves its order, so
       assert.deepEqual(ledger.log.map((e) => e.event), events(30).map((e) => e.event));
       ledger.log.push({ time: '11-18 11:00', event: 'new' });
       assert.deepEqual(logEvents(renderLedger(ledger)), ['new', ...events(30).slice(1).reverse().map((e) => e.event)]);
+    }
+  }
+});
+
+test('imported descending Log entries survive two rewrites in the active and Earlier log folds', () => {
+  for (const n of [25, 35]) {
+    const entries = events(n).reverse().map(({ time, event }) => `| ${time} | ${event.toUpperCase()} |`);
+    let text = renderLedger(example()).replace(LOG_LINE, '<details><summary>Log</summary>')
+      .replace('| 11-18 10:05 | #42 review round 1: 3 findings |', entries.join('\n'));
+    for (let i = 0; i < 2; i++) {
+      text = renderLedger(parseLedger(text).ledger);
+      const [active, earlier = ''] = text.split('<details><summary>Earlier log</summary>');
+      const eventLines = (fold) => fold.split('\n').filter((line) => / \| E\d+ \|$/.test(line));
+      assert.deepEqual(eventLines(active), entries.slice(0, 30));
+      assert.deepEqual(eventLines(earlier), entries.slice(30));
     }
   }
 });
