@@ -6,7 +6,7 @@ import { resolveSettings } from './config.mjs';
 import { takeLease } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { reconcile, run, tick } from './loop.mjs';
-import { tempDir } from './test-helpers.mjs';
+import { noTable, tempDir } from './test-helpers.mjs';
 
 const REPO = 'example-org/example-repo';
 const LOGIN = 'bot-user';
@@ -1842,6 +1842,20 @@ test('a refused header: one ledger-region judgment naming the shape, nothing lau
     const judged = w.pending().filter((e) => e.type === 'ledger-region');
     assert.equal(judged.length, 1, shape);
     assert.ok(judged[0].detail.includes(`the task table header ${shape}`), judged[0].detail);
+  }
+});
+
+test('a ledger region with no task table at all: one ledger-region judgment, no row removed, nothing launched or written, in v=1 and v=2 (#56 D12, F003)', () => {
+  for (const w of [world({ rows: [row(1, 41)] }), v2world([row2(1, REPO, 7), row2(2, LIB, 7)])]) {
+    w.body = noTable(w.body);
+    const last = readFileSync(join(w.dir, 'ledger.last.md'), 'utf8');
+    assert.deepEqual([w.tick(T(10)).launched, w.tick(T(10, 5)).launched], [[], []]);
+    assert.deepEqual(w.edits, []);
+    assert.equal(readFileSync(join(w.dir, 'ledger.last.md'), 'utf8'), last);
+    assert.equal(existsSync(join(w.dir, 'ledger.next.md')), false);
+    const judged = w.pending().filter((e) => e.type === 'ledger-region');
+    assert.equal(judged.length, 1);
+    assert.ok(judged[0].detail.includes('the task table header is missing'), judged[0].detail);
   }
 });
 

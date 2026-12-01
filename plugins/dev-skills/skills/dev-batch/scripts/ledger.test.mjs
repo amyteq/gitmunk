@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { STATUS, findRegion, foldEarlierList, ownerEdits, parseLedger, renderLedger, spliceLedger } from './ledger.mjs';
+import { noTable } from './test-helpers.mjs';
 
 const row = (n, issue, over = {}) => ({ n, issue, title: `Task ${issue}`, deps: [], batch: 1, status: 'queued', pr: null, head: null, session: null, next: '', ...over });
 const example = () => ({
@@ -286,6 +287,7 @@ test('refused header shapes (#56 AC5.e)', () => {
     ['| Row | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "#"'], // not read as a row
     ['', 'lacks the fixed column "#"'], // no header row: the first row is not read by the template's positions
   ]) assert.equal(parseLedger(text.replace(header, shape)).refused, refused, shape);
+  assert.equal(parseLedger(noTable(text)).refused, 'is missing'); // no task table at all, not every row deleted (F003)
   assert.equal(parseLedger(text).refused, undefined);
 });
 

@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
-import { stubBin, tempDir, withPath } from './test-helpers.mjs';
+import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const BATCH = fileURLToPath(new URL('./batch.mjs', import.meta.url));
 const REPO = 'example-org/example-repo';
@@ -1001,11 +1001,12 @@ test('takeover src= refuses ledger-region on a refused task table header and wri
     ['| # | Task | Deps | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'names the fixed column "Deps" twice'],
     ['| # | Task | Owner | Deps | Status | Batch | PR · head | Session | Next | Notes |', 'puts "Status" before "Batch"'],
     ['| Row | Task | Owner | Deps | Batch | Status | PR · head | Session | Next | Notes |', 'lacks the fixed column "#"'],
+    [null, 'is missing'], // no task table at all (F003)
   ];
   for (const [header, shape] of headers) {
     const w = elsewhere();
     addExtras(w);
-    w.set((v) => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(`| ${COLUMNS.join(' | ')} |`, header); });
+    w.set((v) => { v.sources[ISSUE].body = header ? v.sources[ISSUE].body.replace(`| ${COLUMNS.join(' | ')} |`, header) : noTable(v.sources[ISSUE].body); });
     const r = w.cli('takeover', 'src=40', '--force');
     assert.deepEqual([r.code, r.out?.error], [1, 'ledger-region'], r.text);
     assert.ok(r.out.detail.includes(shape), r.out.detail);
@@ -1013,23 +1014,25 @@ test('takeover src= refuses ledger-region on a refused task table header and wri
   }
 });
 
-test('launch and config --authorization refuse ledger-region on a refused task table header and change nothing (#56 AC5.e)', () => {
-  const w = world();
-  w.init();
-  w.cli('pause');
-  addExtras(w);
-  w.set((v) => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace('| # | Task | Owner |', '| Row | Task | Owner |'); });
-  const body = w.body();
-  const settings = readFileSync(w.file('settings.json'), 'utf8');
-  for (const args of [['launch', '--task', '41', '--stage', 'refine'], ['config', '--authorization', AUTH.replace('2026-11-19 09:00 UTC', '2026-11-20 09:00 UTC')]]) {
-    const r = w.cli(...args);
-    assert.deepEqual([r.code, r.out?.error], [1, 'ledger-region'], r.text);
-    assert.match(r.out.detail, /the task table header of the ledger region lacks the fixed column "#"/);
+test('launch and config --authorization refuse ledger-region on a refused or missing task table header and change nothing (#56 AC5.e, F003)', () => {
+  for (const [change, shape] of [[(b) => b.replace('| # | Task | Owner |', '| Row | Task | Owner |'), 'lacks the fixed column "#"'], [noTable, 'is missing']]) {
+    const w = world();
+    w.init();
+    w.cli('pause');
+    addExtras(w);
+    w.set((v) => { v.sources[ISSUE].body = change(v.sources[ISSUE].body); });
+    const body = w.body();
+    const settings = readFileSync(w.file('settings.json'), 'utf8');
+    for (const args of [['launch', '--task', '41', '--stage', 'refine'], ['config', '--authorization', AUTH.replace('2026-11-19 09:00 UTC', '2026-11-20 09:00 UTC')]]) {
+      const r = w.cli(...args);
+      assert.deepEqual([r.code, r.out?.error], [1, 'ledger-region'], r.text);
+      assert.ok(r.out.detail.includes(`the task table header of the ledger region ${shape}`), r.out.detail);
+    }
+    assert.deepEqual(w.calls('claude', '--bg'), []);
+    assert.equal(w.body(), body);
+    assert.equal(readFileSync(w.file('settings.json'), 'utf8'), settings);
+    assert.equal(existsSync(w.file('sessions.json')), false); // no session recorded
   }
-  assert.deepEqual(w.calls('claude', '--bg'), []);
-  assert.equal(w.body(), body);
-  assert.equal(readFileSync(w.file('settings.json'), 'utf8'), settings);
-  assert.equal(existsSync(w.file('sessions.json')), false); // no session recorded
 });
 
 test('launch --task of an el row refuses not-authorized while the owner\'s line names example-lib only inside a URL (#56 F001, D7)', () => {

@@ -164,6 +164,7 @@ export function parseLedger(regionText, { previous } = {}) {
       });
     }
   }
+  if (!h) return { ledger, problems, refused: 'is missing' }; // no task table at all: never read as every row deleted
   return { ledger, problems };
 }
 
