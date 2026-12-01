@@ -1,3 +1,4 @@
+import { readSettings } from '../../../scripts/settings.mjs';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -419,6 +420,7 @@ function readArgs([command, ...args]) {
 export function main(argv) {
   let result, ok;
   try {
+    readSettings();
     const args = readArgs(argv);
     if (args.command === 'download') {
       const urls = [...new Set(readText(args.list).split('\n').map((line) => line.trim()).filter(Boolean))];

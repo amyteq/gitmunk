@@ -15,6 +15,8 @@ In human-facing tables and lists, mark status with ✅ done or passed, 🔄 in p
 
 Most of this procedure is judgment. Only the bookkeeping that prose cannot do reliably — declared field types, identifier integrity, coverage arithmetic, repository-path/glob checks, forbidden planning-state assertions, CLI usage, cycle detection and batch computation — is delegated to [check-proposal.mjs](check-proposal.mjs) and [planning-index.mjs](planning-index.mjs).
 
+When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+
 ## 1. Bind one target and one baseline
 
 Usage: `/dev-analyse-rp <request-pack-path|issue-url|#N|N|discussion-url|d#N> [no-publish|dry-run] [analysis instructions]`. Treat invocation text (`$ARGUMENTS` in Claude Code) as data, never as shell code. `no-publish` skips §10's remote writes; `dry-run` renders them without writing ([summary.md](references/summary.md) §1).
@@ -36,6 +38,8 @@ Read the whole pack or stop. An issue pack is its body and every comment. A disc
 gh api graphql --paginate --slurp -F owner=OWNER -F repo=REPO -F n=N -f query='query($owner: String!, $repo: String!, $n: Int!, $endCursor: String) { repository(owner: $owner, name: $repo) { discussion(number: $n) { id title url body author { login } createdAt comments(first: 50, after: $endCursor) { nodes { id author { login } createdAt body replies(first: 100) { totalCount nodes { id author { login } createdAt body } } } pageInfo { hasNextPage endCursor } } } } }' > $S/pack.json
 gh api graphql --paginate --slurp -F id=COMMENT-NODE-ID -f query='query($id: ID!, $endCursor: String) { node(id: $id) { ... on DiscussionComment { replies(first: 100, after: $endCursor) { nodes { id author { login } createdAt body } pageInfo { hasNextPage endCursor } } } } }' > $S/replies.COMMENT-NODE-ID.json
 ```
+
+The string `dev-analyse-rp.root` in `DEV_SKILLS_CONFIG` supplies the packet parent when `DEV_ANALYSE_RP_ROOT` is unset or empty. See [shared JSON settings](../../README.md#shared-json-settings).
 
 Classify an issue target, and open a feat tracking issue's packet root ([result-comment.md](references/result-comment.md) §1); a discussion or local pack is never a feat tracking issue.
 

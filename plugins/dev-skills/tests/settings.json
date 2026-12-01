@@ -1,0 +1,13 @@
+{
+  "dev-batch": { "cap": 3, "reviewer": "codex", "writer": "codex", "reviewer_profile": "review-example", "writer_profile": "write-example", "merge": "auto", "model": "$(touch sentinel)", "accounts": [{"alias": "batch-example", "dir": "batch-records"}] },
+  "dev-clean": { "min_age_hours": 12.5, "container_age_days": 9, "server_age_hours": 2, "server_ports": "8080,8081", "docker": true, "docker_protect": "demo", "tmp_names": "sample-[0-9]+" },
+  "dev-explain": { "type": "SD", "lang": "de", "branch_helper": false },
+  "dev-interview": { "ask-lang": "es", "note-lang": "fr" },
+  "dev-merge": { "rebuildable": "output/", "scratch": "notes/" },
+  "dev-export": { "out": "archive.zip", "labels": "~/project=sample,example-org/example-repo=example" },
+  "dev-eval": { "accounts": [{"alias": "eval-example", "dir": "eval-records"}] },
+  "dev-review-pr": { "run_dir_helper": false },
+  "dev-analyse-rp": { "root": "packets" },
+  "dev-compact": { "wrap": "keep", "threshold": 1000 },
+  "dev-reply": { "since": "7h" }
+}

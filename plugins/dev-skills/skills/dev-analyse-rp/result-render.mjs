@@ -7,6 +7,7 @@
 //
 // `node result-render.mjs render --root <packet-root>`
 // Exit 0 = rendered, 1 = stop (the result cannot post as rendered), 2 = usage, or an unreadable, unparseable or mistyped input.
+import { readSettings, SettingsError } from '../../scripts/settings.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isMainModule, KEY_RES } from './check-proposal.mjs';
@@ -131,7 +132,7 @@ export function readPacket(root) {
   const manifestText = read(root, MANIFEST);
   const manifest = json(manifestText, MANIFEST);
   shape(manifest, { run: text, baseline: text, verdict: text, files: [{ path: text, bytes: count, sha256: text }] }, MANIFEST);
-  if (ctx.root !== `temp/dev-analyse-rp/${ctx.run}/` && ctx.root !== `$DEV_ANALYSE_RP_ROOT/${ctx.run}/`) fail('context.json root must cite the packet root relatively');
+  if (ctx.root !== `temp/dev-analyse-rp/${ctx.run}/` && ctx.root !== `$DEV_ANALYSE_RP_ROOT/${ctx.run}/` && ctx.root !== `dev-analyse-rp.root/${ctx.run}/`) fail('context.json root must cite the packet root relatively');
   if ((kind === 'stop') !== (prose.stop !== null)) fail('prose.json stop must be set exactly when the verdict is analysis_stopped');
   if (kind === 'result' && ctx.previous && prose.changed === null) fail('prose.json changed must say what changed since the previous result');
   if (!ctx.previous && prose.changed !== null) fail('prose.json changed needs a previous result');
@@ -377,6 +378,7 @@ export function main(argv) {
   const root = argv[2];
   let result;
   try {
+    readSettings();
     const input = readPacket(root);
     const { full, parts } = render(input);
     fs.writeFileSync(path.join(root, 'result.full.md'), full);
@@ -384,7 +386,7 @@ export function main(argv) {
     result = { action: 'proceed', kind: input.kind, parts: parts.length, files: parts.map((_, k) => `result.${k + 1}.md`), sizes: parts.map((t) => t.length) };
   } catch (e) {
     if (e instanceof RenderStop) result = { action: 'stop', reason: e.reason, detail: e.message };
-    else if (e instanceof InputError) {
+    else if (e instanceof InputError || e instanceof SettingsError) {
       console.error(`result-render: ${e.message}`);
       return 2;
     } else throw e;

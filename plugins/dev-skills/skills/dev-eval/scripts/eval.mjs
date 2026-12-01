@@ -3,6 +3,7 @@
 // ../references/method.md). A local source goes through dev-export's own extractor; a /dev-export zip is read in memory.
 // For dev-batch with a local source it adds a per-stage view of every batch in the dev-batch state root, with
 // read-only `gh api` facts. It prints one JSON result and writes no file. Usage: eval.mjs <arguments file>
+import { readSettings } from '../../../scripts/settings.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
@@ -13,18 +14,7 @@ import { inflateRawSync } from 'node:zlib';
 import { SETTINGS } from '../../dev-batch/scripts/config.mjs';
 import { batchSummary, summarizeTranscript } from '../../dev-batch/scripts/metrics.mjs';
 
-// dev-export's extractor, run as it is. export.mjs ends by calling its CLI, which writes an archive, and this skill may
-// only add `export` keywords there, so its functions load from its source without that last statement.
-// shortcut: relies on export.mjs ending in `try { process.stdout.write(main(…` ; an import guard there would make this a plain import.
-const X = await (async () => {
-  const src = readFileSync(new URL('../../dev-export/scripts/export.mjs', import.meta.url), 'utf8');
-  const cut = src.search(/\r?\ntry \{\r?\n {2}process\.stdout\.write\(main\(/);
-  const dep = "'../../dev-batch/scripts/metrics.mjs'"; // a data: module resolves only absolute specifiers
-  if (cut < 0 || !src.includes(dep)) throw new Error('dev-export/scripts/export.mjs no longer has the shape dev-eval loads');
-  const body = `${src.slice(0, cut).replace(dep, JSON.stringify(new URL('../../dev-batch/scripts/metrics.mjs', import.meta.url).href))}
-export { checkShape, mainTranscripts, parseLabels, readLines, sessionFacts, within };\n`;
-  return import(`data:text/javascript;base64,${Buffer.from(body).toString('base64')}`);
-})();
+import * as X from '../../dev-export/scripts/export.mjs';
 
 const BASELINES = JSON.parse(readFileSync(new URL('../references/baselines.json', import.meta.url), 'utf8'));
 const UUID = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
@@ -99,7 +89,7 @@ function parseArgs(text) {
 const kindOf = (p) => { try { const s = statSync(p); return s.isFile() ? 'file' : s.isDirectory() ? 'dir' : null; } catch { return null; } };
 
 // D2: absent → the current config dir; `….zip` → an archive; one `@` → an email of a listed account; else a config dir.
-function resolveSource(source, env, run) {
+function resolveSource(source, env, run, file) {
   const home = env.HOME || homedir();
   const expand = (p) => resolve(p === '~' || p.startsWith('~/') ? join(home, p.slice(1)) : p);
   if (source === undefined) return { kind: 'local', via: 'current', dir: expand(env.CLAUDE_CONFIG_DIR || join(home, '.claude')) };
@@ -110,14 +100,16 @@ function resolveSource(source, env, run) {
   if (source.split('@').length === 2) {
     const name = ['DEV_EVAL_ACCOUNTS', 'DEV_BATCH_ACCOUNTS'].find((k) => env[k]);
     const setting = SETTINGS.find((s) => s.key === 'accounts'); // dev-batch's account list format and default
+    const fileAccounts = file['dev-eval']?.accounts ?? file['dev-batch']?.accounts;
+    const raw = name ? env[name] : JSON.stringify(fileAccounts);
     let accounts;
-    try { accounts = name ? setting.parse(env[name]) : setting.default(env); } catch (e) { throw usage(`${name}: ${e.message}`); }
+    try { accounts = raw ? setting.parse(raw) : setting.default(env); } catch (e) { throw usage(`${name ?? env.DEV_SKILLS_CONFIG}: ${e.message}`); }
     const hits = accounts.filter(({ dir }) => {
       let r;
       try { r = run('claude', ['auth', 'status', '--json'], { env: { ...env, CLAUDE_CONFIG_DIR: expand(dir) } }); } catch { return false; }
       try { return r.code === 0 && String(JSON.parse(r.stdout).email ?? '').toLowerCase() === source.toLowerCase(); } catch { return false; }
     });
-    const list = name ?? 'the current config dir';
+    const list = name ?? (fileAccounts ? env.DEV_SKILLS_CONFIG : 'the current config dir');
     if (hits.length !== 1) throw usage(hits.length ? `${hits.length} config dirs of ${list} report that email; list only one` : `no config dir of ${list} reports that email`);
     return { kind: 'local', via: 'email', account: hits[0].alias, dir: expand(hits[0].dir) };
   }
@@ -126,9 +118,9 @@ function resolveSource(source, env, run) {
 }
 
 // OD-3: the records dev-export would write for this config dir (`all`, or `since=`), built by its own functions.
-export function localRecords(configDir, sinceMs, env = process.env) {
+export function localRecords(configDir, sinceMs, env = process.env, file = readSettings(env)) {
   let labels;
-  try { labels = X.parseLabels(env.DEV_EXPORT_LABELS); } catch (e) { throw usage(e.message); }
+  try { labels = X.exportLabels(env, file['dev-export']); } catch (e) { throw usage(e.message); }
   const sessions = [];
   for (const t of X.mainTranscripts(configDir)) { // one transcript at a time, as dev-export reads them
     const main = X.readLines(t.file), subs = t.subs.map((s) => X.readLines(s.file));
@@ -454,10 +446,11 @@ const spawnRun = (cmd, args, { env } = {}) => {
 
 export function evaluate(text, { env = process.env, run = spawnRun } = {}) {
   const a = parseArgs(text);
-  const src = resolveSource(a.source, env, run);
+  const file = readSettings(env);
+  const src = resolveSource(a.source, env, run, file);
   const records = src.kind === 'archive'
     ? readArchive(src.file).filter((r) => a.sinceMs === undefined || Date.parse(r.endedAt) >= a.sinceMs)
-    : localRecords(src.dir, a.sinceMs, env);
+    : localRecords(src.dir, a.sinceMs, env, file);
   const bare = !a.skill.includes(':'); // D4: a bare name also matches <plugin>:<name>
   const view = sessionView(records.filter((r) => Object.keys(r.skills).some((k) => (bare ? k.slice(k.indexOf(':') + 1) : k) === a.skill)));
   const isBatch = a.skill === 'dev-batch' || a.skill === 'dev-skills:dev-batch';

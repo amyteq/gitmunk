@@ -100,13 +100,22 @@ export function parseInvocation(input) {
   return { sub, args, extra };
 }
 
-/** args (strings from the invocation) > env > default. Returns parsed values, where each came from, and warnings. */
-export function resolveSettings(args, env) {
+/** args (strings from the invocation) > env > file > default. Returns parsed values, where each came from, and warnings. */
+export function resolveSettings(args, env, file = {}) {
   const values = {}; const sources = {}; const warnings = [];
   for (const { key, env: name, default: dflt, parse } of SETTINGS) {
-    const [raw, source] = args[key] !== undefined ? [args[key], 'argument'] : env[name] !== undefined && env[name] !== '' ? [env[name], 'environment'] : [undefined, 'default'];
+    let fileValue;
+    if (Object.hasOwn(file, key)) {
+      try { fileValue = parse(key === 'accounts' ? JSON.stringify(file[key]) : String(file[key])); }
+      catch (error) { fail(`${env.DEV_SKILLS_CONFIG}: dev-batch.${key}: ${error.message}`); }
+    }
+    const [raw, source] = args[key] !== undefined ? [args[key], 'argument']
+      : env[name] !== undefined && env[name] !== '' ? [env[name], 'environment']
+      : fileValue !== undefined ? [undefined, 'file'] : [undefined, 'default'];
     try {
-      values[key] = raw === undefined ? (typeof dflt === 'function' ? dflt(env) : dflt) : parse(String(raw));
+      if (source === 'file') values[key] = fileValue;
+      else if (raw !== undefined) values[key] = parse(String(raw));
+      else values[key] = typeof dflt === 'function' ? dflt(env) : dflt;
     } catch (error) {
       if (error instanceof InputError && source === 'environment') error.message = `${name}: ${error.message}`;
       throw error;
@@ -114,7 +123,11 @@ export function resolveSettings(args, env) {
     sources[key] = source;
   }
   for (const role of ['reviewer', 'writer']) // #103: a profile only for a role on Codex
-    if (values[`${role}_profile`] && values[role] !== 'codex') fail(`${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
+    if (values[`${role}_profile`] && values[role] !== 'codex') {
+      const key = [`${role}_profile`, role].find((k) => sources[k] === 'file');
+      const location = key ? `${env.DEV_SKILLS_CONFIG}: dev-batch.${key}: ` : '';
+      fail(`${location}${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
+    }
   if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);
   return { values, sources, warnings };
 }
@@ -153,8 +166,15 @@ export function askQuestions(sub, resolved, context = {}) {
     const settingsText = SETTINGS.filter((s) => !['cap', 'merge', 'model', 'effort'].includes(s.key))
       .map((s) => `${s.key}=${JSON.stringify(values[s.key])} (${sources[s.key]})`).join(', ');
     if (missing('src')) q.push({ key: 'src', question: `Which issue or discussion is the source? Other settings: ${settingsText}`, options: context.candidates ?? [] });
-    if (missing('merge')) q.push({ key: 'merge', question: 'Merge approval-eligible PRs automatically?', options: [opt('auto', 'auto (merge under your authorization)'), opt('off', 'off (you merge by hand)')] });
-    if (missing('cap')) q.push({ key: 'cap', question: 'How many worker sessions at once?', options: ['4', '2', '6'].map((v) => opt(v)) });
+    if (missing('merge')) {
+      const options = [opt('auto', 'auto (merge under your authorization)'), opt('off', 'off (you merge by hand)')];
+      if (sources.merge === 'file' && values.merge === 'off') options.reverse();
+      q.push({ key: 'merge', question: 'Merge approval-eligible PRs automatically?', options });
+    }
+    if (missing('cap')) {
+      const caps = sources.cap === 'file' ? new Set([String(values.cap), '4', '2', '6']) : ['4', '2', '6'];
+      q.push({ key: 'cap', question: 'How many worker sessions at once?', options: [...caps].slice(0, 3).map((v) => opt(v)) });
+    }
     if (missing('model', 'effort')) q.push({ key: 'model_effort', question: 'Model and effort for every session?', options: modelEffort(resolved) });
     if (q.length && q[0].key !== 'src') q[0].question += ` Other settings: ${settingsText}`;
   } else if (sub === 'add') {

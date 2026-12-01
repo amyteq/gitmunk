@@ -24,7 +24,7 @@ For a `feat` target, open the root and move `$S`'s files into it; `$S` now means
 R root --run "$(cat $S/started.run)"
 ```
 
-The root is `$DEV_ANALYSE_RP_ROOT/<run-id>/` when that variable is set, and otherwise `temp/dev-analyse-rp/<run-id>/` under the checkout's top level. The result cites it as the output's `cite`, never an absolute path. Exit `1` means the root cannot be created or written, or sits in the checkout unignored: stop before analysis, naming it, with no tmpfs fallback. Nothing in the root is committed, pushed or uploaded.
+The root is `$DEV_ANALYSE_RP_ROOT/<run-id>/` when that variable is nonempty. Next comes the string `dev-analyse-rp.root` from `DEV_SKILLS_CONFIG`, cited as `dev-analyse-rp.root/<run-id>/`. The default is `temp/dev-analyse-rp/<run-id>/` under the checkout's top level. The result cites it as the output's `cite`, never an absolute path. Exit `1` means the root cannot be created or written, or sits in the checkout unignored: stop before analysis, naming it, with no tmpfs fallback. Nothing in the root is committed, pushed or uploaded.
 
 When the analysis instructions forbid GitHub changes or say "scratch only", quote the phrase in the packet's Binding section. §4 then asks before any write.
 

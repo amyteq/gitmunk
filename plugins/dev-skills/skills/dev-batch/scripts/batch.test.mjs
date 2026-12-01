@@ -1203,3 +1203,36 @@ test('after handover the first Log row of the region its tick writes is the hand
   const rows = w.body().split('\n').filter((x) => /^\| \d\d-\d\d \d\d:\d\d \| /.test(x));
   assert.deepEqual(rows.map((x) => /\| ([^|]*) \|$/.exec(x)[1]), ['handover: A1 → A2, coordinator er-i40c2', '#41 refine: er-i41r on A1']);
 });
+
+test('shared settings supply stored values and sources but cannot authorize a launch', () => {
+  const w = world();
+  w.env.DEV_SKILLS_CONFIG = fileURLToPath(new URL('../../../tests/settings.json', import.meta.url));
+  const init = (...flags) => w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Example', deps: [] }]),
+    '--settings', '{}', ...flags);
+  const refused = init('--authorization', AUTH.replace(', and squash merge each approval-eligible PR.', '.'));
+  assert.deepEqual([refused.code, refused.out.error], [1, 'merge-not-authorized'], refused.text);
+  assert.equal(w.body(), 'Intro text.\n');
+  assert.equal(existsSync(w.dir), false);
+  const created = init();
+  assert.equal(created.code, 0, created.text);
+  w.env.DEV_BATCH_CAP = '8';
+  const view = w.cli('config');
+  assert.equal(view.code, 0, view.text);
+  assert.deepEqual([view.out.settings.cap, view.out.sources.cap], [3, 'file']);
+  assert.equal(view.out.sources.merge, 'file');
+  const ask = w.cli('ask', 'config');
+  assert.equal(ask.code, 0, ask.text);
+  assert.equal(ask.out.settings.cap, 3);
+  assert.equal(view.out.settings.model, '$(touch sentinel)');
+  assert.equal(existsSync(join(w.root, 'sentinel')), false);
+  const launch = w.cli('launch', '--task', '41', '--stage', 'refine');
+  assert.deepEqual([launch.code, launch.out.error], [1, 'not-authorized'], launch.text);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+
+  assert.equal(w.cli('config', '--authorization', AUTH).code, 0);
+  const started = w.cli('launch', '--task', '41', '--stage', 'refine');
+  assert.equal(started.code, 0, started.text);
+  const [{ argv }] = w.calls('claude', '--bg');
+  assert.equal(argv[argv.indexOf('--model') + 1], '$(touch sentinel)');
+  assert.equal(existsSync(join(w.checkout, 'sentinel')), false);
+});
