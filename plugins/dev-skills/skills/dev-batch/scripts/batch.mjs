@@ -3,6 +3,7 @@
 // exactly one JSON object on stdout; diagnostics go to stderr. Exit codes: 0 ok, 1 refused ({ error } or { warning }),
 // 2 bad flags or input, 3 a `wait` timeout. The decisions live in the modules; this file wires them to gh, claude
 // and the batch's state directory.
+import { readSettings, SettingsError } from '../../../scripts/settings.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
@@ -23,6 +24,7 @@ import { applySetup, planSetup } from './setup.mjs';
 const SELF = fileURLToPath(import.meta.url);
 const HOST = hostname();
 const env = process.env;
+let batchFile;
 const STAGES = { refine: 'refining', implement: 'implementing', review: 'reviewing', merge: 'merging' };
 const PIPELINE = ['refining', 'implementing', 'reviewing', 'merging', 'merged'];
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
@@ -374,9 +376,18 @@ const storedRoles = (s) => Object.fromEntries(['reviewer', 'writer', 'reviewer_p
 function ask(words, flags = {}) {
   const { sub, args, extra } = parseInvocation(words.join(' '));
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
-  const stored = sub === 'config' ? storedRoles(settingsOf(locate(flags, args))) : flags.batch ? bad('ask takes --batch <dir> only before a config invocation') : {};
-  const resolved = resolveSettings({ ...stored, ...args }, env);
+  if (sub !== 'config' && flags.batch) bad('ask takes --batch <dir> only before a config invocation');
+  const saved = sub === 'config' ? settingsOf(locate(flags, args)) : null;
+  const stored = saved ? storedRoles(saved) : {};
+  const resolved = resolveSettings({ ...stored, ...args }, env, batchFile);
   for (const k of Object.keys(stored)) if (args[k] === undefined) resolved.sources[k] = 'stored';
+  if (saved) {
+    for (const { key } of SETTINGS) {
+      if (args[key] !== undefined || key in stored || !(saved.sources?.[key] === 'file' || Object.hasOwn(batchFile ?? {}, key))) continue;
+      resolved.values[key] = saved[key];
+      resolved.sources[key] = saved.sources?.[key] ?? 'stored';
+    }
+  }
   const context = { args };
   if (sub === 'handover') {
     context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));
@@ -417,7 +428,7 @@ function init(flags) {
   let args;
   try { args = JSON.parse(flags.settings); } catch (e) { bad(`--settings: ${e.message}`); }
   if (!args || typeof args !== 'object' || Array.isArray(args)) bad('--settings must be a JSON object of the key=value arguments');
-  const { values, sources, warnings } = resolveSettings(settingArgs(args), env);
+  const { values, sources, warnings } = resolveSettings(settingArgs(args), env, batchFile);
   const extra = args.extra ? String(args.extra) : null;
   const authorization = flags.authorization === undefined ? null : authLine(flags.authorization);
   mergeGate({ merge: values.merge, authorization });
@@ -684,7 +695,7 @@ function rebuild(text, settingWords) {
   for (const k of fromLedger) args[k] = String(header[k]);
   const needsMerge = !!header.mergeClause && args.merge === undefined;
   if (needsMerge) args.merge = 'off';
-  const { values, sources } = resolveSettings(args, env);
+  const { values, sources } = resolveSettings(args, env, batchFile);
   if (needsMerge) sources.merge = 'needs-owner';
   for (const k of fromLedger) sources[k] = 'ledger';
   const dir = stateDir({ owner, repo: name, src }, env);
@@ -807,7 +818,7 @@ function config(dir, flags, words) {
     ...(s.repos && { repos: s.repos }) });
   if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
-  const { values } = resolveSettings({ ...storedRoles(s), ...args }, env);
+  const { values } = resolveSettings({ ...storedRoles(s), ...args }, env, batchFile);
   s.sources = { ...s.sources };
   for (const k of Object.keys(args)) {
     s[k] = values[k];
@@ -826,7 +837,7 @@ function config(dir, flags, words) {
 
 function setup(flags, words) {
   const args = settingArgs(words);
-  const { values } = resolveSettings(args, env);
+  const { values } = resolveSettings(args, env, batchFile);
   const chosen = Object.fromEntries(Object.entries(args).map(([k, v]) => [SETTINGS.find((x) => x.key === k).env, v]));
   const picks = flags.acct ?? ['all'];
   const accounts = values.accounts.filter((a) => picks.some((p) => p === 'all' || p === a.alias || resolve(a.dir) === (p === 'this' ? currentDir() : resolve(p))));
@@ -918,6 +929,7 @@ const HANDLERS = {
 };
 
 async function main([sub, ...argv]) {
+  batchFile = readSettings(env)['dev-batch'];
   if (!Object.hasOwn(FLAGS, sub ?? '')) bad(`expected a sub-command: ${Object.keys(FLAGS).join(', ')}`);
   if (sub === 'ask') return argv[0] === '--batch' ? ask(argv.slice(2), { batch: argv[1] || bad('ask --batch needs a directory') }) : ask(argv);
   const located = Object.hasOwn(HANDLERS, sub);
@@ -943,7 +955,7 @@ try {
   print(await main(process.argv.slice(2)));
 } catch (error) {
   const known = error instanceof Exit ? error
-    : error instanceof InputError ? new Exit(2, { error: 'usage', detail: error.message })
+    : error instanceof InputError || error instanceof SettingsError ? new Exit(2, { error: 'usage', detail: error.message })
       : error instanceof GithubUnavailable ? new Exit(1, { error: 'github-unavailable', detail: error.message }) : null;
   if (!known) console.error(error?.stack ?? error);
   print(known?.out ?? { error: 'internal', detail: String(error?.message ?? error) });

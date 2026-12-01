@@ -1249,6 +1249,23 @@ class InstallerTest(unittest.TestCase):
                                             "--user daemon-reload | absent"])
         self.assertFalse(os.path.exists(self.bin) or os.listdir(self.units))
 
+    def test_installed_cleaner_uses_shared_settings_without_node(self):
+        self.assertEqual(self.install().returncode, 0)
+        path = os.path.join(self.home, "python-only")
+        os.mkdir(path)
+        os.symlink(sys.executable, os.path.join(path, "python3"))
+        fixture = os.path.join(SCRIPTS, "..", "..", "..", "tests", "settings.json")
+        root = os.path.join(self.home, "candidates")
+        os.mkdir(root)
+        candidate = make(root, "sample-1")
+        proc = fake_proc(self.home)
+        r = subprocess.run([self.bin, "--dry-run", "--docker", "off", "--root", root, "--proc", proc],
+                           env={"HOME": self.home, "PATH": path, "DEV_SKILLS_CONFIG": fixture},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"kept {candidate}: changed within the idle threshold", r.stdout)
+        self.assertTrue(os.path.isdir(candidate))
+
     def test_failing_step_exits_non_zero_and_names_it(self):  # AC-6 (d)
         r = self.install(fail="--user daemon-reload")
         self.assertNotEqual(r.returncode, 0)

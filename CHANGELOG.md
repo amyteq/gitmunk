@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.7.4 adds an optional JSON settings file selected by `DEV_SKILLS_CONFIG`, including support in the standalone Python cleaner. Arguments and environment variables take precedence. Batch initialization records file-supplied values with their source. [Settings and examples](plugins/dev-skills/README.md#shared-json-settings) (#107).
+
 - `dev-skills` 0.7.3 fixes `dev-batch` rebuilds of hand-edited `v=1` ledgers (#99). Unreadable PR and foreign issue rows stay available for inspection, the owner’s merge clause survives the rewrite, and the first import preserves older log entries in a folded **Earlier log**.
 
 - `dev-skills` 0.7.2: `dev-batch` takes a Codex configuration profile per review role, `reviewer_profile` and `writer_profile` (`DEV_BATCH_REVIEWER_PROFILE`, `DEV_BATCH_WRITER_PROFILE`; 1-64 letters, digits, `_` or `-`; `none` clears one, and `keep` names a profile rather than keeping it) (#103). The review stage passes it to `/dev-review-pr` with the owner's choice, and that skill's helper selects it with `--profile`, which now also takes every name `dev-batch` accepts, one that starts with `_` or `-` included, so a batch's Codex role can use another provider, such as an Azure OpenAI deployment, without changing `config.toml`'s defaults or `CODEX_HOME`. A profile is refused for a role that is not `codex`, and by `init --settings` when it is not a JSON string; `config` and its `ask`, which now takes `config`'s `--batch <dir>` and locates the batch the same way, check it against the batch's stored settings, an unset profile there counting as none. Without a profile the review prompt is unchanged.

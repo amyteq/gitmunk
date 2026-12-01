@@ -9,6 +9,7 @@
 // node run-record.mjs row --cost <cost.json> --input <fields.json>
 // node run-record.mjs append --scan <scan.json> --row <row.md> --footer <footer.txt> --out <planned.md>
 // Exit 0 = proceed, 1 = stop, 2 = did not run (usage or read error); 1 and 2 both block the write.
+import { readSettings, SettingsError } from '../../scripts/settings.mjs';
 import fs from 'node:fs';
 import { isMainModule } from './check-proposal.mjs';
 
@@ -326,9 +327,10 @@ export function readRequest(argv) {
 function main(argv) {
   let request;
   try {
+    readSettings();
     request = readRequest(argv);
   } catch (e) {
-    if (!(e instanceof UsageError)) throw e;
+    if (!(e instanceof UsageError || e instanceof SettingsError)) throw e;
     console.error(e.message);
     return 2;
   }

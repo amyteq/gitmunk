@@ -1,3 +1,4 @@
+import { readSettings } from '../../../scripts/settings.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,7 +64,7 @@ const CANONICAL = {
 };
 
 /** The target comes first; options follow in any order; the first other token starts the notes. */
-export function resolveArgs({ repo, text }) {
+export function resolveArgs({ repo, text }, file = {}) {
   const tokens = [...text.matchAll(/\S+/g)];
   if (tokens.length === 0) return stop('no-target', 'no target was given');
   const { warning, ...target } = parseTarget(tokens[0][0], repo);
@@ -81,10 +82,11 @@ export function resolveArgs({ repo, text }) {
   if (near) warnings.push(`the notes mention "${near[1]}", but only dry-run before the notes selects it, so this run applies`);
   const options = {};
   for (const [key, values] of Object.entries(given)) {
+    const fallback = file[key] === undefined ? DEFAULTS[key] : CANONICAL[key](String(file[key]));
     const value = values.length === 1 ? CANONICAL[key](values[0]) : null;
-    if (values.length > 1) warnings.push(`${key}= was given ${values.length} times; using ${DEFAULTS[key]}`);
-    else if (values.length === 1 && value === null) warnings.push(`${key}="${values[0]}" is not valid; using ${DEFAULTS[key]}`);
-    options[key] = value ?? DEFAULTS[key];
+    if (values.length > 1) warnings.push(`${key}= was given ${values.length} times; using ${fallback}`);
+    else if (values.length === 1 && value === null) warnings.push(`${key}="${values[0]}" is not valid; using ${fallback}`);
+    options[key] = value ?? fallback;
   }
   return { action: 'proceed', target, ...options, dryRun, notes, warnings };
 }
@@ -407,8 +409,9 @@ const run = {
 export function main(argv) {
   let result;
   try {
+    const file = readSettings()['dev-compact'];
     const { command, input, out } = readInput(argv);
-    result = run[command](input, out);
+    result = run[command](input, command === 'args' ? file : out);
   } catch (error) {
     console.error(`check-compact: ${error.message}`);
     if (error instanceof InputError) {

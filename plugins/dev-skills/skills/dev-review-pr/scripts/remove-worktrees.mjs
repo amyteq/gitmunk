@@ -10,13 +10,13 @@ import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { commandText, dirtyOf, ignoredOf, parseWorktrees } from '../../dev-merge/scripts/apply-cleanup.mjs';
+import { commandText, dirtyOf, ignoredOf, listsFrom, parseWorktrees } from '../../dev-merge/scripts/apply-cleanup.mjs';
 
 const run = (cmd, args, options) => spawnSync(cmd, args, { encoding: 'utf8', ...options });
 const real = (path) => { try { return realpathSync(path); } catch { return null; } };
 
 /** Each path's outcome: `removed`, `kept` or `refused` with a reason, or `failed` with the exit code and the owner's command. */
-export function removeWorktrees({ paths, prHead, cwd = process.cwd() }, git = run, lists) {
+export function removeWorktrees({ paths, prHead, cwd = process.cwd() }, git = run, lists = listsFrom()) {
   const listed = git('git', ['-C', cwd, 'worktree', 'list', '--porcelain']);
   if (listed.status !== 0) throw new Error(`git worktree list failed: ${(listed.stderr ?? '').trim()}`);
   const worktrees = parseWorktrees(listed.stdout);
