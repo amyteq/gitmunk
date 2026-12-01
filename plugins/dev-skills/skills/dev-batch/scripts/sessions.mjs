@@ -47,9 +47,15 @@ export function listAgents(ctx) {
 export const stop = (ctx, id) => call(ctx, ['stop', id]).code === 0;
 export const logs = (ctx, id) => call(ctx, ['logs', id]).stdout;
 
-export function loggedIn(ctx) {
+export function authStatus(ctx) {
   const r = call(ctx, ['auth', 'status', '--json']);
-  try { return r.code === 0 && JSON.parse(r.stdout).loggedIn === true; } catch { return false; }
+  if (r.code === 0) {
+    try {
+      const { loggedIn, apiProvider } = JSON.parse(r.stdout);
+      return { loggedIn: loggedIn === true, apiProvider: typeof apiProvider === 'string' ? apiProvider.trim() : null };
+    } catch { /* unreadable auth status */ }
+  }
+  return { loggedIn: false, apiProvider: null };
 }
 
 export function transcriptPath(configDir, sessionId) {

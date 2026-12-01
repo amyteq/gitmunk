@@ -134,7 +134,9 @@ export function parseLedger(regionText, { repo, previous } = {}) {
     }
     if (line.startsWith('Coordinator:')) {
       const fields = line.slice('Coordinator:'.length).split(' · ');
-      const [alias, coord, loop, cap] = fields.splice(0, 4).map((s) => s.trim());
+      const alias = fields.shift().trim();
+      if (fields[0]?.trim() === 'metered') { ledger.header.metered = true; fields.shift(); }
+      const [coord, loop, cap] = fields.splice(0, 3).map((s) => s.trim());
       const changed = fields.length > 1 ? fields.pop().trim() : '';
       const clause = fields.join(' · ');
       const manual = clause && !['merge auto', 'merge off'].includes(clause.trim());
@@ -258,7 +260,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const earlier = [...ledger.log.slice(0, Math.min(overflow, ledger.imported ?? 0)).reverse(), ...(ledger.earlierLog ?? [])];
   const out = [
     v2 ? OPEN2 : OPEN, '### Batch ledger', '',
-    `Coordinator: ${h.alias} · \`${h.coordinator}\` · ${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · ${h.mergeClause ?? `merge ${h.merge}`} · changed ${h.changed}`,
+    `Coordinator: ${h.alias}${h.metered ? ' · metered' : ''} · \`${h.coordinator}\` · ${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · ${h.mergeClause ?? `merge ${h.merge}`} · changed ${h.changed}`,
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,

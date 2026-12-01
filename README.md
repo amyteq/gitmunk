@@ -10,7 +10,7 @@ A pocket-sized toolkit of agent skills, guardrail hooks and GitHub workflows for
 
 | Plugin | What it adds |
 | --- | --- |
-| [`dev-skills`](plugins/dev-skills) | Fourteen agent skills for GitHub work: refine issues into work orders, review and merge PRs, clean up stale worktrees and `/tmp` leftovers, explain pending decisions and interview the owner on them, reply to mentions, compact long threads, track discussion series, plan features and stories, export session records for team review, and evaluate skills from those records. See [Skills](#skills). |
+| [`dev-skills`](plugins/dev-skills) | Fifteen agent skills for GitHub work: refine issues into work orders, review and merge PRs, clean up stale worktrees and `/tmp` leftovers, explain pending decisions and interview the owner on them, reply to mentions, compact long threads, track discussion series, plan features and stories, export session records for team review, and evaluate skills from those records. See [Skills](#skills). |
 | [`dev-hooks`](plugins/dev-hooks) | Guardrail and audit hooks for Claude Code |
 
 GitHub Actions: a reusable "Ask agent" workflow ([`.github/workflows/ask-agent.yml`](.github/workflows/ask-agent.yml)) lets Claude Code or Codex answer mentions in issues, PRs and discussions. Copy the thin callers from [`templates/github/`](templates/github).
