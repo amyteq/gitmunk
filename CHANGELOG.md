@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.8.1 fixes Claude reviewer and writer phases in `dev-review-pr` (#119). Both roles disable user-configured hooks inside the bounded shell. A phase that would otherwise complete reports `blocked` with the refused count when a hook or permission rule refuses every Bash call.
+- `dev-skills` 0.8.1 starts Claude reviewer and writer phases in `dev-review-pr` with `--settings '{"disableAllHooks":true}'` (#119). Hooks from the operator's user settings or user-installed plugins such as `dev-hooks` can no longer refuse their Bash calls. Managed hooks still run. An otherwise successful Claude phase ends `blocked` with a `bounded-tools` blocker if every Bash call was refused.
 
 - `dev-skills` 0.8.0: new `dev-schedule` skill and terminal helper for one-shot local Claude Code prompts (#108). Schedule with a timestamp and UTC offset, worktree, subscription profile, prompt file, and a fresh session name. Existing-session dispatch is blocked because background resume can start a copy. Waiting makes no Claude Code calls. The helper records its delivery state locally and holds an uncertain attempt for inspection.
 

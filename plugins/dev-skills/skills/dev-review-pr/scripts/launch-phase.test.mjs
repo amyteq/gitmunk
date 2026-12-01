@@ -100,6 +100,7 @@ if (cli === 'codex') {
     const event = { type: 'assistant', message: { content } };
     console.log(JSON.stringify(index === 1 && env.STUB_BAD_CALL === 'non-object' ? [event] : event));
   }
+  if (env.STUB_NO_RESULT) return;
   // The CLI keys modelUsage by the requested model and names the canonical one inside that entry.
   const usage = { contextWindow: Number(env.STUB_CONTEXT ?? 1000000), provider: 'firstParty', ...(env.STUB_USAGE ? JSON.parse(env.STUB_USAGE) : {}) };
   if (env.STUB_CANONICAL !== 'omitted') usage.canonicalModel = env.STUB_CANONICAL ?? model;
@@ -186,8 +187,6 @@ test('each supported CLI role receives the quote handoff and uses configured def
       assert.deepEqual(run.record.requested, { model: null, effort: null, profile: null });
       const { argv } = run.exec;
       if (provider === 'codex') {
-        assert.ok(run.log.every((entry) => !entry.argv.includes('--settings')), role);
-        assert.deepEqual(run.record.denied, []);
         // The demonstrated bounded profile: no legacy sandbox flag, no network, a cleared environment, no integrations.
         for (const pair of ['default_permissions="bounded"', 'permissions.bounded.network.enabled=false', 'shell_environment_policy.inherit="none"',
           'approval_policy="never"', 'model="configured-model"']) assert.ok(hasPair(argv, '-c', pair), pair);
@@ -208,6 +207,15 @@ test('each supported CLI role receives the quote handoff and uses configured def
       assert.equal(readFileSync(config, 'utf8'), before);
       assert.deepEqual(readdirSync(join(f.home, '.codex')), ['config.toml']);
     }
+  }
+});
+
+test('Codex reviewer and writer launches omit --settings from every CLI call and report no denials', () => {
+  for (const role of ['reviewer', 'writer']) {
+    const run = launch(fixture(), { provider: 'codex', role });
+    assert.deepEqual([run.code, run.record.status, run.record.denied], [0, 'completed', []], run.recordText);
+    assert.deepEqual(run.log.map(({ argv }) => argv[0]), ['--version', 'sandbox', 'exec']);
+    for (const { argv } of run.log) assert.ok(!argv.includes('--settings'), `${role} ${argv[0]}`);
   }
 });
 
@@ -870,6 +878,16 @@ test('AC1.e a failed or timed-out phase records the usage its output reports, el
     const run = launch(fixture(), { provider, env, flags: { timeout: '2' } });
     assert.deepEqual([run.record.status, run.record.usage?.input ?? null, run.record.usage_reason], [status, usage, usage ? undefined : 'not-reported'],
       `${provider} ${JSON.stringify(env)}: ${run.recordText}`);
+  }
+});
+
+test('a Claude timeout before the result distinguishes unreported usage from malformed stdout', () => {
+  for (const [badCall, reason] of [['', 'not-reported'], ['non-object', 'malformed'], ['oversized', 'malformed']]) {
+    const env = { STUB_NO_RESULT: '1', STUB_SLEEP: '1', STUB_BAD_CALL: badCall };
+    const run = launch(fixture(), { provider: 'claude', env, flags: { timeout: '2' } });
+    assert.match(run.output, /^\{"type":"assistant"/);
+    assert.doesNotMatch(run.output, /^\{"type":"result"/m);
+    assert.deepEqual([run.code, run.record.status, run.record.usage, run.record.usage_reason], [1, 'timeout', null, reason], run.recordText);
   }
 });
 

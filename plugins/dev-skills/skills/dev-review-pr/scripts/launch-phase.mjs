@@ -325,8 +325,8 @@ function codexObserved(events, identity) {
 }
 
 // Claude's input counts cache reads and writes as well, so the record's input adds them; cost is the run's total_cost_usd.
-function claudeUsage(stdout, result) {
-  if (!isTable(result)) return usageOf(stdout.trim() ? null : [], {});
+function claudeUsage(result, malformed) {
+  if (!result) return usageOf(malformed ? null : [], {});
   const entries = isTable(result.modelUsage) ? Object.values(result.modelUsage) : [];
   const keys = ['inputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens', 'outputTokens'];
   if (!entries.some((entry) => keys.some((key) => entry?.[key] !== undefined)) || result.total_cost_usd === undefined) return usageOf([], {});
@@ -344,11 +344,12 @@ function deniedOperation({ tool_name: tool, tool_input: input }) {
 }
 
 function claudeEvents() {
-  const events = { bashCalls: new Set(), result: null };
+  const events = { bashCalls: new Set(), result: null, malformed: false };
   events.line = (line) => {
     const event = streamEvent(line);
-    if (event?.type === 'result') events.result = event;
-    else if (event?.type === 'assistant' && Array.isArray(event.message?.content)) {
+    if (!event) events.malformed = true;
+    else if (event.type === 'result') events.result = event;
+    else if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
       for (const block of event.message.content) {
         if (block?.type === 'tool_use' && block.name === 'Bash' && typeof block.id === 'string' && block.id) events.bashCalls.add(block.id);
       }
@@ -357,7 +358,7 @@ function claudeEvents() {
   return events;
 }
 
-function claudeObserved({ result, bashCalls }, { stdout, stderr }, request) {
+function claudeObserved({ result, bashCalls, malformed }, { stderr }, request) {
   const usage = result?.modelUsage ?? {};
   const names = Object.keys(usage);
   const denials = result?.permission_denials ?? [];
@@ -372,7 +373,7 @@ function claudeObserved({ result, bashCalls }, { stdout, stderr }, request) {
     reported_model: model, context: usage[model]?.contextWindow ?? 'N/A (not emitted)',
     effort: /Unknown --effort value/.test(stderr) ? 'rejected' : request.effort ? `${request.effort} (requested)` : 'N/A (not emitted)',
     session: result?.session_id ?? null, completed: result?.subtype === 'success' && result?.is_error === false,
-    denied: denials.map(deniedOperation), toolBlocker, text: result?.result, tokens: claudeUsage(stdout, result) };
+    denied: denials.map(deniedOperation), toolBlocker, text: result?.result, tokens: claudeUsage(result, malformed) };
 }
 
 // The Codex CLI writes the last message to -o without the newline its human-mode stdout adds, so the report restores it.
