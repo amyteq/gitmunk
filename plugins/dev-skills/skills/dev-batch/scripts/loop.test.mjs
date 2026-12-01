@@ -1913,3 +1913,47 @@ test('a Log the base wrote turns newest first at its next write with no row drop
   r = w.tick(T(10, 5));
   assert.deepEqual([r.wrote, w.edits.length], [false, 1]);
 });
+
+test('a hand-written merge clause keeps the recorded setting and authorization gate', () => {
+  const clause = 'merge on: /dev-merge once approval-eligible (manual note)';
+  for (const [merge, authorization, launches] of [
+    ['auto', AUTH, ['er-pr50m']], ['off', AUTH, []], ['auto', AUTH.replace(', and squash merge each approval-eligible PR.', '.'), []],
+  ]) {
+    const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50 })], authorization });
+    w.body = w.body.replace('merge auto · changed', `${clause} · changed`);
+    const ctx = w.ctx(T(10));
+    ctx.settings.merge = merge;
+    w.issues[41] = { refined: true, pr: { number: 50, approved: true } };
+    assert.deepEqual(reconcile(ctx).launched, launches);
+    assert.ok(w.body.includes(` · ${clause} · changed`));
+  }
+});
+
+test('conflicting legacy Log times keep the source intact and report the ambiguous order', () => {
+  const w = world({ rows: [row(1, 41)], log: [events(3)[1], events(3)[0], events(3)[2]], render: baseRender });
+  const before = w.body;
+  const r = w.tick(T(10));
+  assert.deepEqual([w.body, r.launched], [before, []]);
+  assert.ok(r.events.some((e) => /log.*order/i.test(e.detail)));
+});
+
+test('correcting a preserved legacy Task cell restores that row in place', () => {
+  const w = world({ rows: [row(1, 41), row(2, 7, { pr: 7, status: 'reviewing', session: 'er-pr7' })],
+    render: (l) => renderLedger(l).replace('#7 Task 7', 'PR #7 Title') });
+  const r = reconcile(w.ctx(T(10)));
+  assert.deepEqual([r.launched, r.adopted, r.unknown], [['er-i41r'], [], []]);
+  assert.deepEqual([...w.queries[0].matchAll(/(\w+): issue\(number/g)].map((m) => m[1]), ['issue_41']);
+  w.body = w.body.replace('PR #7 Title', '#9 Corrected');
+  w.tick(T(11));
+  assert.deepEqual(w.ledger().rows.map((r) => [r.issue, r.title]), [[41, 'Task 41'], [9, 'Corrected']]);
+});
+
+test('an import retried after a failed write preserves entries displaced on both ticks', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42, { status: 'hold' })], log: events(35).reverse(), render: baseRender });
+  w.writeFails = true;
+  assert.equal(w.tick(T(10)).wrote, false);
+  w.writeFails = false;
+  w.body = w.body.replace('| #42 Task 42 | — | B1 | ⏸️ |', '| #42 Task 42 | — | B1 | 🆕 |');
+  assert.equal(w.tick(T(11)).wrote, true);
+  assert.deepEqual(logEvents(w.body), ['#42 refine: er-i42r on A1', '#41 refine: er-i41r on A1', ...events(35).reverse().map((e) => e.event)]);
+});
