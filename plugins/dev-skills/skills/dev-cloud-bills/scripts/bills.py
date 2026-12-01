@@ -85,7 +85,7 @@ def merge(body, incoming):
                 raise ValueError("invalid or duplicate monthly bill row")
             rows[cols[1]] = cols[2:-1]
     else:
-        prefix = body.rstrip() + newline * 2 + "## Monthly cloud bills" + newline * 2
+        prefix = body + newline * 2 + "## Monthly cloud bills" + newline * 2
         suffix = newline
     for month, values in incoming.items():
         row = rows.setdefault(month, ["—", "—", "—", ""])
@@ -128,6 +128,7 @@ def azure_cost(start, end):
     query = {"type":"ActualCost", "timeframe":"Custom", "timePeriod":{"from":start+"T00:00:00Z","to":f"{last}T23:59:59Z"},
              "dataset":{"granularity":"Monthly","aggregation":{"amount":{"name":"PreTaxCost","function":"Sum"}}}}
     totals = {}
+    reporting_scopes = {}
     for scope in scopes:
         url = f"https://management.azure.com{scope}/providers/Microsoft.CostManagement/query?api-version=2025-03-01"
         seen = set()
@@ -136,17 +137,20 @@ def azure_cost(start, end):
                 raise ValueError("unexpected Azure pagination")
             seen.add(url)
             data = run_json(["az","rest","--method","post","--url",url,"--body",json.dumps(query),"--output","json"])
-            if not data: break
-            page = data["properties"]
+            page = data.get("properties", {})
+            if not page.get("rows"):
+                return {}
             cols = [c["name"] for c in page["columns"]]
             for raw in page["rows"]:
                 row = dict(zip(cols, raw, strict=True))
                 month = row["BillingMonth"][:7]
+                reporting_scopes.setdefault(month, set()).add(scope)
                 by_currency = totals.setdefault(month, {})
                 currency = row["Currency"]
                 by_currency[currency] = by_currency.get(currency, Decimal(0)) + Decimal(str(row["PreTaxCost"]))
             url = page.get("nextLink")
-    return {m: " + ".join(money(v,c) for c,v in sorted(values.items()))+" (pre-tax)" for m,values in totals.items()}
+    return {m: " + ".join(money(v,c) for c,v in sorted(values.items()))+" (pre-tax)"
+            for m,values in totals.items() if len(reporting_scopes[m]) == len(scopes)}
 
 def discover_export(account):
     if not re.fullmatch(r"[0-9A-Fa-f]{6}(?:-[0-9A-Fa-f]{6}){2}", account):
@@ -231,8 +235,12 @@ def publish(target, data):
     if read()["body"].replace("\r\n","\n") != updated.replace("\r\n","\n"):
         raise ValueError("discussion readback differs; inspect before retrying")
 
+class BillArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("expected a single optional GitHub Discussion URL")
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = BillArgumentParser(prog="dev-cloud-bills", description=__doc__)
     parser.add_argument("dest", nargs="?", help="GitHub Discussion URL, optionally prefixed with dest=")
     args = parser.parse_args()
     target = destination(args.dest.removeprefix("dest=")) if args.dest is not None else None
@@ -245,9 +253,9 @@ def main():
             for month in recent:
                 collected[month][column] = values.get(month)
             if any(month not in values for month in recent):
-                print(f"{name}: no source row for one or more months", file=sys.stderr)
-        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as exc:
-            print(f"{name}: {exc}", file=sys.stderr)
+                print(f"{name}: incomplete coverage for one or more months", file=sys.stderr)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError, csv.Error):
+            print(f"{name}: billing data unavailable. Check source configuration and access.", file=sys.stderr)
     print(render({m:[*[v or "—" for v in vals],""] for m,vals in collected.items()}).split("\n",1)[1].rsplit("\n",1)[0])
     if not any(any(row) for row in collected.values()):
         raise ValueError("all provider amounts unavailable")
@@ -255,4 +263,4 @@ def main():
 
 if __name__ == "__main__":
     try: main()
-    except (OSError, ValueError, KeyError, TypeError) as exc: sys.exit(str(exc))
+    except Exception: sys.exit("Cloud bill run failed. Check the sources and discussion body before retrying.")

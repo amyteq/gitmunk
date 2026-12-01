@@ -10,7 +10,7 @@ A pocket-sized toolkit of agent skills, guardrail hooks and GitHub workflows for
 
 | Plugin | What it adds |
 | --- | --- |
-| [`dev-skills`](plugins/dev-skills) | Fifteen agent skills for GitHub work: refine issues into work orders, review and merge PRs, clean up stale worktrees and `/tmp` leftovers, explain pending decisions and interview the owner on them, reply to mentions, compact long threads, track discussion series, plan features and stories, export session records for team review, and evaluate skills from those records. See [Skills](#skills). |
+| [`dev-skills`](plugins/dev-skills) | Sixteen agent skills for GitHub work: refine issues into work orders, review and merge PRs, clean up stale worktrees and `/tmp` leftovers, explain pending decisions and interview the owner on them, reply to mentions, compact long threads, track discussion series, plan features and stories, export session records for team review, and evaluate skills from those records. See [Skills](#skills). |
 | [`dev-hooks`](plugins/dev-hooks) | Guardrail and audit hooks for Claude Code |
 
 GitHub Actions: a reusable "Ask agent" workflow ([`.github/workflows/ask-agent.yml`](.github/workflows/ask-agent.yml)) lets Claude Code or Codex answer mentions in issues, PRs and discussions. Copy the thin callers from [`templates/github/`](templates/github).
@@ -142,7 +142,7 @@ To pin a commit, use the full 40-character SHA where each tool accepts one:
 | [Install guide](docs/install.md) | Installing, updating and removing gitmunk in Claude Code and Codex: the installer, scopes, channels, templates and troubleshooting |
 | [CHANGELOG.md](CHANGELOG.md) | Changes in each release, with migration notes |
 | [AGENTS.md](AGENTS.md) | Rules for working in this repository |
-| [`dev-skills`](plugins/dev-skills/README.md) | The fifteen skills, their authority and their setup |
+| [`dev-skills`](plugins/dev-skills/README.md) | The sixteen skills, their authority and their setup |
 | [Work model](plugins/dev-skills/references/work-model.md) | The `ft-sty` feat and story model that `dev-analyse-rp` and `dev-refine-story` follow |
 | [`dev-hooks`](plugins/dev-hooks/README.md) | Each hook, what it denies or asks about, and its failure policy |
 | [Ask agent](scripts/github-agent/README.md) | Setting up the Ask workflow in a repository |

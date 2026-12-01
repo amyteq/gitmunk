@@ -1,6 +1,6 @@
 # dev-skills
 
-Fifteen agent skills for development work in Claude Code and Codex.
+Sixteen agent skills for development work in Claude Code and Codex.
 
 | Skill | Use it to |
 | --- | --- |

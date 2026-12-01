@@ -1,7 +1,16 @@
+import contextlib
+import csv
 import datetime as dt
+import io
+import json
+import runpy
+import subprocess
 import sys
+import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import bills
@@ -64,18 +73,154 @@ class LedgerTests(unittest.TestCase):
                      bills.render({}).replace(bills.END, "| prose |\n"+bills.END)]:
             with self.assertRaises(ValueError): bills.merge(body, {})
 
+    def test_first_insert_preserves_entire_unmarked_body(self):
+        for newline in ("\n", "\r\n"):
+            for ending in ("    ", "\t", newline * 3):
+                body = "Example" + newline * 2 + "    record" + ending
+                updated = bills.merge(body, {})
+                self.assertTrue(updated.startswith(body))
+                self.assertIn(bills.START, updated[len(body):])
+
     def test_destination_scope(self):
         self.assertEqual(bills.destination("https://github.com/example-org/example-repo/discussions/8#discussion-123"),
                          ("example-org", "example-repo", 8))
         for url in ["https://example.invalid/a/b/discussions/8", "https://github.com/a/b/discussions/8#discussioncomment-1"]:
             with self.assertRaises(ValueError): bills.destination(url)
 
-from unittest.mock import patch
-from decimal import Decimal
-import contextlib
-import io
+    def test_explicit_destination_updates_and_reads_back_selected_discussion(self):
+        recent = bills.months(dt.date.today())
+        rows = {m: ["—", "—", "—", ""] for m in recent}
+        rows[recent[0]] = [bills.auto("A$9.00"), "$3 (invoice)", "—", "Keep"]
+        initial = "Opening\n" + bills.render(rows) + "\nClosing"
+        body = initial
+        operations = []
+
+        def run_json(cmd, payload=None):
+            nonlocal body
+            if cmd[0] == "bq":
+                return [{"month": recent[0].replace("-", ""), "currency": "AUD", "net": "1.25"}]
+            if cmd[0] == "aws":
+                return {"ResultsByTime": []}
+            if cmd[0] == "az":
+                return {}
+            self.assertEqual(cmd, ["gh", "api", "--hostname", "github.com", "graphql", "--input", "-"])
+            request = json.loads(payload)
+            query, variables = request["query"], request["variables"]
+            if query.startswith("query"):
+                self.assertIn("repository(owner:$o,name:$r){discussion(number:$n){id body}", query)
+                self.assertEqual(variables, {"o": "example-org", "r": "example-repo", "n": 8})
+                operations.append("read")
+                return {"data": {"repository": {"discussion": {"id": "example-discussion", "body": body}}}}
+            self.assertIn("updateDiscussion(input:{discussionId:$id,body:$body})", query)
+            self.assertEqual(variables["id"], "example-discussion")
+            operations.append("write")
+            body = variables["body"]
+            return {"data": {"updateDiscussion": {"discussion": {"id": "example-discussion"}}}}
+
+        env = {"CLOUD_BILLS_GCP_TABLE": "example-project.bills.gcp_billing_export_v1_example",
+               "CLOUD_BILLS_AZURE_SCOPES": "/subscriptions/" + "a" * 36}
+        with patch.dict(bills.os.environ, env, clear=True), patch.object(bills, "run_json", side_effect=run_json), \
+             patch.object(sys, "argv", ["bills", "dest=https://github.com/example-org/example-repo/discussions/8"]), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            bills.main()
+        self.assertEqual(operations, ["read", "read", "write", "read"])
+        self.assertEqual(body, initial.replace(bills.auto("A$9.00"), bills.auto("A$1.25")))
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_argument_errors_hide_program_and_destination(self):
+        dest = "https://github.com/example-org/example-repo/discussions/8"
+        for args in (["--dest=" + dest], [dest, dest], ["--help=" + dest]):
+            err = io.StringIO()
+            with patch.object(sys, "argv", ["example-private-program", *args]), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as stopped:
+                    bills.main()
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("usage:", err.getvalue())
+            self.assertNotIn("example-private-program", err.getvalue())
+            self.assertNotIn(dest, err.getvalue())
+
+    def test_csv_failures_are_private_and_other_providers_still_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            invalid = root / "example-private-file"
+            invalid.write_text("month,amount,currency,basis\n" + "x" * (csv.field_size_limit() + 1), encoding="utf-8")
+            denied = PermissionError(13, "Permission denied", str(invalid))
+            for case, path, opener in (("missing", root / "missing", contextlib.nullcontext()),
+                                       ("directory", root, contextlib.nullcontext()),
+                                       ("unreadable", invalid, patch.object(Path, "open", side_effect=denied)),
+                                       ("parser", invalid, contextlib.nullcontext())):
+                out, err = io.StringIO(), io.StringIO()
+                with self.subTest(case=case), opener, patch.object(sys, "argv", ["bills"]), \
+                     patch.dict(bills.os.environ, {"CLOUD_BILLS_GCP_CSV": str(path)}, clear=True), \
+                     patch.object(bills, "months", return_value=["2026-11"]), \
+                     patch.object(bills, "aws_cost", return_value={"2026-11": "USD 3.00 (CE reported)"}), \
+                     patch.object(bills, "azure_cost", return_value={}), \
+                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    bills.main()
+                    self.assertIn("| — | $3.00 |", out.getvalue())
+                    self.assertIn("Google Cloud", err.getvalue())
+                    self.assertNotIn(str(path), out.getvalue() + err.getvalue())
+
+    def test_terminal_errors_hide_exception_details(self):
+        dest = "https://github.com/example-org/example-repo/discussions/8"
+        for error in (KeyError(dest), RuntimeError(dest)):
+            def run(cmd, **kwargs):
+                if cmd[0] == "gh":
+                    raise error
+                month = bills.months(dt.date.today())[0].replace("-", "")
+                rows = [{"month": month, "currency": "AUD", "net": "1"}] if cmd[0] == "bq" else {}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+
+            env = {"CLOUD_BILLS_GCP_TABLE": "example-project.bills.gcp_billing_export_v1_example"}
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(error=type(error).__name__), patch.object(sys, "argv", ["bills", dest]), \
+                 patch.dict(bills.os.environ, env, clear=True), patch.object(subprocess, "run", side_effect=run) as cli, \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as stopped:
+                    runpy.run_path(bills.__file__, run_name="__main__")
+                self.assertEqual(cli.call_args.args[0][0], "gh")
+                self.assertTrue(stopped.exception.code)
+                diagnostics = str(stopped.exception.code) + err.getvalue() + out.getvalue()
+                self.assertNotIn(dest, diagnostics)
+                self.assertNotIn(bills.__file__, diagnostics)
+
+    def test_provider_errors_redact_external_details(self):
+        detail = "example-private-detail"
+        for error in (ValueError, KeyError, TypeError, ArithmeticError):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(error=error.__name__), patch.object(sys, "argv", ["bills"]), \
+                 patch.object(bills, "months", return_value=["2026-11"]), patch.object(bills, "gcp_cost", return_value={}), \
+                 patch.object(bills, "aws_cost", side_effect=error(detail)), \
+                 patch.object(bills, "azure_cost", return_value={"2026-11": "USD 3.00 (pre-tax)"}), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                bills.main()
+                self.assertIn("AWS:", err.getvalue())
+                self.assertNotIn(detail, err.getvalue() + out.getvalue())
+                self.assertIn("| — | — | $3.00 |", out.getvalue())
+
 
 class ProviderTests(unittest.TestCase):
+    def test_google_query_returns_invoice_month_totals_after_credits_by_currency(self):
+        table = "example-project.bills.gcp_billing_export_v1_example"
+        rows = [{"month": "202611", "net": "-1.25", "currency": "USD"},
+                {"month": "202611", "net": "0", "currency": "AUD"},
+                {"month": "202609", "net": "7.40", "currency": "EUR"}]
+        with patch.dict(bills.os.environ, {"CLOUD_BILLS_GCP_TABLE": table}, clear=True), \
+             patch.object(bills, "run_json", return_value=rows) as query:
+            self.assertEqual(bills.gcp_cost("2026-09-01", "2026-12-01"), {
+                "2026-11": "AUD 0.00 + USD -1.25 (invoice-month export)", "2026-09": "EUR 7.40 (invoice-month export)"})
+        query.assert_called_once()
+        cmd, = query.call_args.args
+        self.assertEqual(cmd[:3], ["bq", "--format=json", "query"])
+        self.assertIn("--parameter=start:STRING:202609", cmd)
+        self.assertIn("--parameter=end:STRING:202612", cmd)
+        sql = " ".join(cmd[-1].split())
+        self.assertIn(f"FROM `{table}`", sql)
+        self.assertIn("invoice.month >= @start AND invoice.month < @end", sql)
+        self.assertIn("GROUP BY month, currency", sql)
+        self.assertIn("SUM(CAST(cost AS NUMERIC) + IFNULL((SELECT SUM(CAST(c.amount AS NUMERIC)) FROM UNNEST(credits) c), 0))", sql)
+
     def test_aws_zero_and_estimated(self):
         result = {"ResultsByTime":[{"TimePeriod":{"Start":"2026-11-01"}, "Estimated":True,
                                    "Total":{"UnblendedCost":{"Amount":"0","Unit":"USD"}}}]}
@@ -88,9 +233,32 @@ class ProviderTests(unittest.TestCase):
                                   "rows":rows,"nextLink":link}}
         env = {"CLOUD_BILLS_AZURE_SCOPES": " ".join("/subscriptions/"+c*36 for c in "ab")}
         pages = [page([["EUR","2026-11-01",Decimal("1.25")]],"https://management.azure.com/next"),
-                 page([["USD","2026-11-01",2]]), page([["EUR","2026-11-01",Decimal("1.75")]])]
+                 page([["USD","2026-11-01",2], ["USD","2026-09-01",40], ["USD","2026-10-01",3]]),
+                 page([["EUR","2026-11-01",Decimal("1.75")], ["USD","2026-10-01",0]])]
         with patch.dict(bills.os.environ,env), patch.object(bills,"run_json",side_effect=pages):
-            self.assertEqual(bills.azure_cost("2026-09-01","2026-12-01"),{"2026-11":"EUR 3.00 + USD 2.00 (pre-tax)"})
+            values = bills.azure_cost("2026-09-01","2026-12-01")
+        self.assertEqual(values, {"2026-11": "EUR 3.00 + USD 2.00 (pre-tax)", "2026-10": "USD 3.00 (pre-tax)"})
+        old = bills.render({"2026-09": ["—", "—", bills.auto("$90.00"), ""]})
+        self.assertEqual(bills.merge(old, {"2026-09": [None, None, values.get("2026-09")]}), old)
+
+    def test_empty_azure_pages_withhold_all_months_and_warn(self):
+        recent = bills.months(dt.date.today())
+        page = {"properties": {"columns": [{"name": n} for n in ("Currency", "BillingMonth", "PreTaxCost")],
+                               "rows": [["USD", m + "-01", 40] for m in recent]}}
+        continued = {"properties": {**page["properties"], "nextLink": "https://management.azure.com/next"}}
+        env = {"CLOUD_BILLS_AZURE_SCOPES": " ".join("/subscriptions/" + c * 36 for c in "ab")}
+        for empty in ({}, {"properties": {}}, {"properties": {"columns": [], "rows": []}}):
+            for start in ([page], [page, continued]):
+                err, out = io.StringIO(), io.StringIO()
+                with self.subTest(continuation=len(start) == 2, empty=empty), patch.dict(bills.os.environ, env, clear=True), \
+                     patch.object(sys, "argv", ["bills"]), patch.object(bills, "run_json", side_effect=[*start, empty]), \
+                     patch.object(bills, "gcp_cost", return_value={m: "USD 1.00 (invoice)" for m in recent}), \
+                     patch.object(bills, "aws_cost", return_value={}), \
+                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    bills.main()
+                    self.assertIn("Azure: incomplete coverage", err.getvalue())
+                    for m in recent:
+                        self.assertIn(f"| {m} | $1.00 (invoice) | — | — |", out.getvalue())
 
     def test_provider_failures_never_replace_existing_values_or_publish_all_missing(self):
         with patch.object(sys, "argv", ["bills","https://github.com/example-org/example-repo/discussions/8"]), \
