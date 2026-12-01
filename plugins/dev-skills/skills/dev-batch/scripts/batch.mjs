@@ -348,7 +348,7 @@ function settingArgs(args) {
   const out = {};
   for (const [key, value] of Object.entries(args)) {
     const text = typeof value === 'string' ? value : JSON.stringify(value);
-    if (text === 'keep') continue;
+    if (text === 'keep' && !key.endsWith('_profile')) continue; // #103: `keep` is a valid Codex profile name
     if (key !== 'model_effort') out[key] = text;
     else {
       const [model, effort] = text.split(/\s+/);
@@ -368,14 +368,13 @@ function mergeGate({ merge, authorization }) {
 
 // ---- Sub-commands ----
 
-// #103: `config` and its ask round check a profile against the batch's stored roles and profiles (an unset one as `none`), not the environment's.
+// #103: `config` checks a profile against the batch's stored roles and profiles (an unset one as `none`), not the environment's.
 const storedRoles = (s) => Object.fromEntries(['reviewer', 'writer', 'reviewer_profile', 'writer_profile'].map((k) => [k, String(s[k] ?? 'none')]));
-const configStored = (words) => { try { return storedRoles(settingsOf(locate({}, words))); } catch (e) { if (e instanceof Exit) return {}; throw e; } };
 
 function ask(words) {
   const { sub, args, extra } = parseInvocation(words.join(' '));
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
-  const resolved = resolveSettings(sub === 'config' ? { ...configStored(args), ...args } : args, env);
+  const resolved = resolveSettings(args, env, sub === 'config');
   const context = { args };
   if (sub === 'handover') {
     context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));

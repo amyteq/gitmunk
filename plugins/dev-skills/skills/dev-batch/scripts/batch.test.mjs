@@ -260,22 +260,34 @@ test('config checks a Codex profile against the batch\'s stored roles, not the e
   assert.deepEqual([r.out.settings.writer, r.out.settings.writer_profile], ['claude', null]);
 });
 
-test('ask config checks a profile as config does, and an unset stored profile is none, not the environment\'s (#103 AC2, F001, F002, F004)', () => {
+test('ask config refuses only a role and profile it names together, config checks the stored ones, and keep names a profile (#103 AC2, F001, F002, F004, F006)', () => {
   const w = world();
-  assert.equal(w.cli('ask', 'config writer_profile=azure-x').code, 2); // no batch yet: the environment's defaults (writer claude)
-  assert.equal(w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', '{"writer":"codex"}', '--authorization', AUTH).code, 0);
+  let r = w.cli('ask', 'config writer_profile=azure-x'); // ask runs in the host's sandbox and cannot see the batch: it judges only its words
+  assert.equal(r.code, 0, r.text);
+  r = w.cli('ask', 'config writer=claude writer_profile=azure-x');
+  assert.deepEqual([r.code, /writer_profile needs writer=codex/.test(r.text)], [2, true]);
+  w.env.DEV_BATCH_WRITER_PROFILE = 'env-p';
+  assert.equal(w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', '{"writer":"codex","writer_profile":"keep"}', '--authorization', AUTH).code, 0);
+  assert.deepEqual([json(w.file('settings.json')).writer_profile, json(w.file('settings.json')).sources.writer_profile], ['keep', 'argument']); // F004: not the environment's
+  delete w.env.DEV_BATCH_WRITER_PROFILE;
   w.env.DEV_BATCH_WRITER = 'claude';
   // The documented flow: ask, then config, against the stored writer=codex.
-  let r = w.cli('ask', 'config writer_profile=azure-x');
+  r = w.cli('ask', 'config writer_profile=azure-x');
   assert.equal(r.code, 0, r.text);
-  assert.deepEqual(r.out.args, { writer_profile: 'azure-x' });
+  assert.deepEqual([r.out.args, r.out.sources.writer, r.out.sources.reviewer_profile], [{ writer_profile: 'azure-x' }, 'environment', 'default']); // F006
   assert.equal(w.cli('config', 'writer_profile=azure-x').code, 0);
   const saved = readFileSync(w.file('settings.json'), 'utf8');
-  r = w.cli('ask', 'config writer=claude'); // the stored writer_profile refuses it before config runs
+  assert.equal(w.cli('ask', 'config writer=claude').code, 0); // the stored profile is config's to check
+  r = w.cli('config', 'writer=claude');
   assert.deepEqual([r.code, /writer_profile needs writer=codex/.test(r.text)], [2, true]);
-  r = w.cli('config', 'writer_profile=keep'); // keep changes nothing, as for every setting
-  assert.equal(r.code, 0, r.text);
   assert.equal(readFileSync(w.file('settings.json'), 'utf8'), saved);
+  for (const name of ['keep', '_x', '-x']) {
+    assert.equal(w.cli('ask', `config writer_profile=${name}`).code, 0, name);
+    r = w.cli('config', `writer_profile=${name}`);
+    assert.deepEqual([r.code, json(w.file('settings.json')).writer_profile], [0, name], r.text);
+  }
+  r = w.cli('config', 'cap=keep'); // keep still keeps every other setting
+  assert.deepEqual([r.code, json(w.file('settings.json')).cap], [0, JSON.parse(saved).cap], r.text);
 
   const v = world();
   v.init(); // writer claude, no profiles stored

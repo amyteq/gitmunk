@@ -64,10 +64,10 @@ export const SETTINGS = [
   { key: 'effort', env: 'DEV_BATCH_EFFORT', default: 'xhigh', parse: text('effort') },
   ...['reviewer_model', 'reviewer_effort', 'writer_model', 'writer_effort']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null, parse: text(key) })),
-  // #103: a Codex profile for that role's `/dev-review-pr` phases, first a letter or digit as `launch-phase.mjs --profile` takes it; `none` clears it, `keep` keeps it.
+  // #103: a Codex profile for that role's `/dev-review-pr` phases (`launch-phase.mjs --profile`); `none` clears it.
   ...['reviewer_profile', 'writer_profile']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
-      parse: (v) => v === 'none' ? null : /^(?!keep$)[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -, first a letter or digit, not keep: ${v}`) })),
+      parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
   { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: '300k',
     parse: (v) => v === 'auto' || (/^\d+k$/.test(v) && parseInt(v, 10) >= 100) ? v : fail(`autocompact must be auto or at least 100k, like 300k: ${v}`) },
   { key: 'abbr', env: 'DEV_BATCH_ABBR', default: null, parse: (v) => /^[a-z0-9]{1,8}$/i.test(v) ? v : fail(`abbr must be 1-8 letters or digits: ${v}`) },
@@ -101,14 +101,8 @@ export function parseInvocation(input) {
   return { sub, args, extra };
 }
 
-/** A Codex profile only for a role that runs on Codex (#103). */
-function checkProfiles(values) {
-  for (const role of ['reviewer', 'writer'])
-    if (values[`${role}_profile`] && values[role] !== 'codex') fail(`${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
-}
-
 /** args (strings from the invocation) > env > default. Returns parsed values, where each came from, and warnings. */
-export function resolveSettings(args, env) {
+export function resolveSettings(args, env, argsOnly = false) {
   const values = {}; const sources = {}; const warnings = [];
   for (const { key, env: name, default: dflt, parse } of SETTINGS) {
     const [raw, source] = args[key] !== undefined ? [args[key], 'argument'] : env[name] !== undefined && env[name] !== '' ? [env[name], 'environment'] : [undefined, 'default'];
@@ -120,7 +114,9 @@ export function resolveSettings(args, env) {
     }
     sources[key] = source;
   }
-  checkProfiles(values);
+  // #103: a profile only for a role on Codex. With argsOnly (`ask config`, which cannot see the batch) only a pair the invocation names; `config` checks the stored ones.
+  for (const role of ['reviewer', 'writer'].filter((r) => !argsOnly || (r in args && `${r}_profile` in args)))
+    if (values[`${role}_profile`] && values[role] !== 'codex') fail(`${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
   if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);
   return { values, sources, warnings };
 }

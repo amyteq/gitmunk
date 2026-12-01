@@ -135,22 +135,35 @@ test('reviewer_profile and writer_profile follow the precedence, take none to cl
   assert.deepEqual(parseInvocation('config writer_profile=azure-x').args, { writer_profile: 'azure-x' });
 });
 
-test('a profile name dev-batch accepts is one launch-phase.mjs --profile takes; a leading _ or - and keep are refused (#103 F003, F004)', () => {
+test('every profile name in the contract, keep and a leading _ or - included, resolves for both roles and is one launch-phase.mjs --profile takes (#103 AC1, AC3, F003, F004)', () => {
   const lp = new URL('../../dev-review-pr/scripts/launch-phase.mjs', import.meta.url).pathname;
   const t = tempDir();
   writeFileSync(join(t, 'p.md'), 'x\n');
   // --round 0 fails after the --profile check, so a profile the parser takes stops at --round and nothing starts.
-  const parse = (name) => spawnSync(process.execPath, [lp, 'run', '--provider', 'codex', '--role', 'writer', '--phase', 'writer', '--run-id', 'r1', '--round', '0',
-    '--attempt', '1', '--worktree', t, '--expected-head', 'a'.repeat(40), '--prompt', join(t, 'p.md'), '--output', join(t, 'o'), '--meta', join(t, 'm'),
+  const parse = (role, name) => spawnSync(process.execPath, [lp, 'run', '--provider', 'codex', '--role', role, '--phase', role === 'writer' ? 'writer' : 'review', '--run-id', 'r1',
+    '--round', '0', '--attempt', '1', '--worktree', t, '--expected-head', 'a'.repeat(40), '--prompt', join(t, 'p.md'), '--output', join(t, 'o'), '--meta', join(t, 'm'),
     '--record', join(t, 'r'), '--report', join(t, 'rep'), '--timeout', '5', '--profile', name], { encoding: 'utf8' }).stderr;
-  for (const name of ['azure-x', 'A', 'a_b-C9', '9z', 'x'.repeat(64), 'Keep', 'NONE']) {
-    assert.equal(resolveSettings({ writer: 'codex', writer_profile: name }, {}).values.writer_profile, name);
-    assert.match(parse(name), /--round must be a positive integer/, name);
+  for (const role of ['reviewer', 'writer']) {
+    const key = `${role}_profile`;
+    for (const name of ['azure-x', 'A', 'a_b-C9', '9z', 'x'.repeat(64), '-x', '_x', '-', '_', '__proto__', 'keep', 'Keep', 'NONE']) {
+      assert.equal(resolveSettings({ [role]: 'codex', [key]: name }, {}).values[key], name, name);
+      assert.equal(resolveSettings({ [role]: 'codex' }, { [`DEV_BATCH_${key.toUpperCase()}`]: name }).values[key], name, name);
+      assert.match(parse(role, name), /--round must be a positive integer/, `${role} ${name}`);
+    }
+    for (const name of ['', 'a.b', '.x', 'x'.repeat(65)]) assert.throws(() => resolveSettings({ [role]: 'codex', [key]: name }, {}), new RegExp(`${key} must be none or 1-64 letters, digits, _ or -`), name);
   }
-  assert.match(parse('_x'), /--profile names one existing Codex configuration profile/); // the helper's own rule, which dev-batch now matches
-  for (const name of ['-x', '_x', '-', '_', 'keep'])
-    assert.throws(() => resolveSettings({ writer: 'codex', writer_profile: name }, {}), /writer_profile must be none or 1-64 letters, digits, _ or -, first a letter or digit, not keep/, name);
-  assert.throws(() => resolveSettings({ reviewer: 'codex' }, { DEV_BATCH_REVIEWER_PROFILE: 'keep' }), /DEV_BATCH_REVIEWER_PROFILE: reviewer_profile must be/);
+  assert.match(parse('writer', '.x'), /--profile names one existing Codex configuration profile/);
+});
+
+test('with argsOnly (ask config) only a role and profile the invocation names together are checked (#103 AC2, F001)', () => {
+  const env = { DEV_BATCH_WRITER: 'claude', DEV_BATCH_REVIEWER_PROFILE: 'env-p' };
+  assert.equal(resolveSettings({ writer_profile: 'azure-x' }, env, true).values.writer_profile, 'azure-x');
+  assert.equal(resolveSettings({ writer: 'claude' }, { DEV_BATCH_WRITER_PROFILE: 'p' }, true).values.writer, 'claude');
+  assert.equal(resolveSettings({ cap: '3' }, { ...env, DEV_BATCH_WRITER_PROFILE: 'p' }, true).values.cap, 3);
+  assert.throws(() => resolveSettings({ writer: 'claude', writer_profile: 'azure-x' }, {}, true), /writer_profile needs writer=codex/);
+  assert.throws(() => resolveSettings({ reviewer: 'claude', reviewer_profile: 'p' }, {}, true), /reviewer_profile needs reviewer=codex/);
+  assert.equal(resolveSettings({ reviewer: 'claude', reviewer_profile: 'none' }, env, true).values.reviewer_profile, null);
+  assert.throws(() => resolveSettings({ writer_profile: 'azure-x' }, env), /writer_profile needs writer=codex: writer is claude/); // without argsOnly, the whole resolution
 });
 
 // #58: named slots and the cost alert.
