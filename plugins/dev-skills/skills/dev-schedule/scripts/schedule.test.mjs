@@ -106,17 +106,26 @@ test('schedule waits before using Claude and dispatches the captured prompt exac
   assert.equal(existsSync(join(f.root, 'SENTINEL')), false);
 });
 
-test('a stopped session is addressed by exact ID and receives an unchanged slash command', (t) => {
+test('a stopped session receives a literal slash command in its worktree and profile', {
+  todo: 'Requires a native exact-session send that cannot fork.',
+}, (t) => {
   const f = fixture(t);
   f.seed(-10, { session: sessionId });
   assert.equal(f.run('wait', f.job).status, 0);
-  const [, list, send] = f.getCalls();
-  assert.deepEqual(list.args, ['agents', '--json', '--all']);
-  assert.equal(list.cwd, f.root);
-  assert.equal(list.profile, f.profile);
-  assert.deepEqual(send.args.slice(-2), ['--', '/rename exact-session\n']);
-  assert.equal(send.args[send.args.indexOf('--resume') + 1], sessionId);
+  const send = f.getCalls().find((call) => call.args.includes('/rename exact-session\n'));
+  assert.ok(send?.args.includes(sessionId));
+  assert.equal(send.cwd, f.root);
+  assert.equal(send.profile, f.profile);
   assert.equal(JSON.parse(f.run('status', f.job).stdout).sessionId, sessionId);
+});
+
+test('scheduling an identified session reports the limitation before creating a job', (t) => {
+  const f = fixture(t);
+  const result = f.run(...f.schedule(new Date(Date.now() + 750).toISOString(), '--session', sessionId));
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /existing-session dispatch is unsupported/i);
+  assert.equal(existsSync(join(f.root, 'state')), false);
+  assert.deepEqual(f.getCalls(), []);
 });
 
 for (const behavior of ['active', 'wrong', 'missing']) {
@@ -125,7 +134,7 @@ for (const behavior of ['active', 'wrong', 'missing']) {
     f.seed(-10, { session: sessionId });
     assert.equal(f.run('wait', f.job).status, 1);
     assert.equal(JSON.parse(f.run('status', f.job).stdout).state, 'blocked');
-    assert.deepEqual(f.getCalls().map((call) => call.args[0]), ['auth', 'agents']);
+    assert.deepEqual(f.getCalls(), []);
   });
 }
 
@@ -152,15 +161,17 @@ test('an ambiguous result or interrupted delivery cannot be retried', (t) => {
   }
 });
 
-test('a native fork receipt is uncertain and cannot trigger another send', (t) => {
+test('a recorded session job cannot send its slash command to a concurrent resume fork', (t) => {
   const f = fixture(t, 'fork');
   f.seed(-10, { session: sessionId });
   assert.equal(f.run('wait', f.job).status, 1);
+  assert.deepEqual(f.getCalls(), [], 'the CLI must never receive the prompt for a fork');
   const status = JSON.parse(f.run('status', f.job).stdout);
-  assert.equal(status.state, 'uncertain');
-  assert.equal(status.expectedSessionId, sessionId);
+  assert.equal(status.state, 'blocked');
+  assert.equal(status.target.session, sessionId);
+  assert.match(status.reason, /existing-session dispatch is unsupported/i);
   assert.equal(f.run('wait', f.job).status, 1);
-  assert.equal(f.getCalls().length, 3);
+  assert.deepEqual(f.getCalls(), []);
 });
 
 test('a native workspace trust refusal is reported as blocked', (t) => {

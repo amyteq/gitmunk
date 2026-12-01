@@ -1,7 +1,7 @@
 ---
 name: dev-schedule
-description: Schedule one literal prompt or slash command for a local Claude Code session at a specific time. Use the terminal helper to schedule while the subscription is rate limited.
-argument-hint: "time=<RFC3339> worktree=<path> profile=<path> prompt-file=<path> name=<name>|session=<uuid>"
+description: Schedule one literal prompt or slash command for a fresh named local Claude Code session at a specific time. Use the terminal helper to schedule while the subscription is rate limited.
+argument-hint: "time=<RFC3339> worktree=<path> profile=<path> prompt-file=<path> name=<name>"
 disable-model-invocation: true
 ---
 
@@ -9,9 +9,8 @@ disable-model-invocation: true
 
 `dev-schedule` accepts one prompt file, an exact time with its UTC
 offset, the root of a Git worktree, the Claude Code subscription's
-config directory, and either a name for a fresh background session or
-the full UUID of a stopped local background session in that worktree
-and profile. The scheduler requires Node.js 20+, Git, and Claude Code
+config directory, and a name for a fresh local background session.
+The scheduler requires Node.js 20+, Git, and Claude Code
 2.1.257 or later with local background sessions available. Run it on
 Linux or macOS.
 
@@ -35,13 +34,14 @@ node "$SCHEDULER" schedule \
   --name 'scheduled-check'
 ```
 
-For a stopped session, replace `--name` with `--session FULL_UUID`.
-Find the UUID in `claude agents --json --all` using the same
-`CLAUDE_CONFIG_DIR`. The helper checks the exact ID, worktree and
-stopped state at dispatch. Leave that conversation stopped while the
-job is pending. Claude's native background resume can start a copy if
-someone opens the conversation concurrently. Keep exclusive use of
-the target until dispatch. A fork receipt is reported as uncertain.
+The helper rejects `--session` before creating a job. A pending job
+saved with a session UUID reports `blocked` if it reaches dispatch
+within its window. This applies to every existing session, including
+a stopped one. Claude Code 2.1.333 can deliver `--bg --resume` prompts
+to a copy if another client resumes the conversation first. Scheduled
+delivery to an existing session requires a native send that accepts a
+literal prompt and either delivers it to that exact UUID or refuses
+before delivery. [Claude Code background dispatch](https://code.claude.com/docs/en/agent-view#dispatch-an-agent-from-your-shell)
 
 `schedule` prints the job directory in its first JSON line and waits
 in the foreground. Inspect a job from another terminal with
@@ -59,8 +59,9 @@ length limit applies.
 
 Read the consuming repository's `AGENTS.md` and `CLAUDE.md`.
 Resolve the user's exact time and offset, worktree, profile, target
-and prompt file. Ask for missing values that change the dispatch. Use
-the prompt file as provided. If the user supplied the prompt in chat,
+and prompt file. If the user names an existing session, report that
+target as unsupported and stop. Ask for missing dispatch details.
+Use the prompt file as provided. If the user supplied the prompt in chat,
 write it literally to a private temporary file with a file-writing
 tool. Check that the requested one-shot dispatch is authorized.
 Invoke the same helper using

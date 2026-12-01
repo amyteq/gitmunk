@@ -16,6 +16,7 @@ const TIME = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,3})?(Z|[+-](?:[01]\d|2[0-
 const jobFile = 'job.json';
 const claimFile = 'claim.json';
 const resultFile = 'result.json';
+const unsupportedSession = 'Existing-session dispatch is unsupported because background resume can send the prompt to a copy.';
 
 function appointment(at) {
   const parts = TIME.exec(at);
@@ -55,8 +56,9 @@ function createJob(args) {
   if (!at || !values.worktree || !values.profile || !values['prompt-file']) {
     throw new Error('Provide --at, --worktree, --profile and --prompt-file.');
   }
-  const target = name === undefined ? { session: session?.toLowerCase() } : { name, session };
-  if (!validTarget(target)) throw new Error('Provide either --name or --session with the full local session UUID.');
+  if (session !== undefined) throw new Error(unsupportedSession);
+  const target = { name };
+  if (!validTarget(target)) throw new Error('Provide a valid --name for a fresh background session.');
   const { due } = appointment(at);
   if (due <= Date.now()) throw new Error('The scheduled time must be in the future.');
   const worktree = directory(values.worktree);
@@ -102,6 +104,7 @@ function status(job) {
 
 function dispatch(job, expectedSessionId) {
   const blocked = (reason) => ({ state: 'blocked', reason });
+  if (job.target.session !== undefined) return blocked(unsupportedSession);
   try {
     if (directory(job.worktree) !== job.worktree || directory(job.profile) !== job.profile) {
       return blocked('The worktree or profile path has changed.');
@@ -124,24 +127,9 @@ function dispatch(job, expectedSessionId) {
   if (!auth?.loggedIn || auth.authMethod !== 'claude.ai' || auth.apiProvider !== 'firstParty') {
     return blocked('The selected profile did not report a first-party Claude subscription login.');
   }
-  const { session, name } = job.target;
-  let destination = ['--name', name, '--session-id', expectedSessionId];
-  if (session) {
-    const listing = claude(['agents', '--json', '--all']);
-    let matches;
-    try {
-      if (listing.status === 0) matches = JSON.parse(listing.stdout).filter((row) => row.sessionId === session);
-    } catch {}
-    const row = matches?.[0];
-    if (matches?.length !== 1 || row.kind !== 'background' || row.state !== 'stopped' || row.cwd !== job.worktree) {
-      return blocked('The exact stopped background session was not found in this profile and worktree.');
-    }
-    // shortcut: Claude Code can fork if another process resumes the target after this check, switch to an exact-target send when the CLI offers one.
-    destination = ['--resume', session];
-  }
   const prompt = readPrompt(join(job.dir, 'prompt.txt'));
   if (Date.now() - job.due >= WINDOW_MS) return { state: 'missed' };
-  const result = claude(['--bg', ...destination, '--', prompt]);
+  const result = claude(['--bg', '--name', job.target.name, '--session-id', expectedSessionId, '--', prompt]);
   const shortId = /^backgrounded · ([a-f0-9]{8})(?: · |$)/m.exec(result.stdout ?? '')?.[1];
   if (result.status === 0 && shortId === expectedSessionId.slice(0, 8) &&
       !/^note:/im.test(result.stdout) && !/^note:/im.test(result.stderr)) {
@@ -200,7 +188,7 @@ try {
       process.exitCode = result.state === 'submitted' ? 0 : 1;
     }
   } else {
-    throw new Error('Usage: schedule --at TIME --worktree DIR --profile DIR --prompt-file FILE (--name NAME | --session UUID) | wait JOB | status JOB');
+    throw new Error('Usage: schedule --at TIME --worktree DIR --profile DIR --prompt-file FILE --name NAME | wait JOB | status JOB');
   }
 } catch (error) {
   console.error(error.message);
