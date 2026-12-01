@@ -20,11 +20,12 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 | 2 | #42 Import from CSV | #41 | B2 | 🔄 | #55 · `9b0e7d3` | er-pr55 | round 2 of 10 |
 | 3 | #43 Bulk delete | — | B1 | 👤 | — | er-i43r | [decision on #43](<link>) |
 
-<details><summary>Log</summary>
+<details><summary>Log, newest first</summary>
 
 | Time (UTC) | Event |
 |---|---|
 | 11-18 10:05 | #42 review: er-pr55 on A1 |
+| 11-18 09:40 | #43 refine: er-i43r on A1 |
 
 </details>
 <!-- /dev-batch:ledger -->
@@ -34,7 +35,7 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 - **Owner authorization line**: present only when the owner recorded it; the full template is in [prompts.md](prompts.md#authorization-line).
 - **Roll call**: the count per status, and the judgment events waiting for the coordinator (❗).
 - **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head, the latest session, and Next (a review round, a wait reason or a decision link).
-- **Log**: the last 20 events, folded. The full history is `events.jsonl` in the state directory.
+- **Log**: the last 30 events, folded and newest first: each write puts the new rows at the top and drops the oldest at the bottom beyond 30. The full history is `events.jsonl` in the state directory. Its summary line `<details><summary>Log, newest first</summary>` marks the order: a Log under any other line, such as the `<details><summary>Log</summary>` that versions before `dev-skills` 0.7.2 wrote, is read newest last. So a Log written before then turns newest first at its next write, with no row dropped, and a Log kept newest first by hand needs that summary line to be read in its order.
 - Only aliases (A1, A2), session names and GitHub links reach GitHub. Account paths, session ids and the event log stay local.
 
 ## Rows from several repositories (`v=2`)
@@ -84,6 +85,19 @@ The task table may carry the owner's own columns besides the fixed ones, in `v=1
 - An extra column the owner adds, renames or removes stays so at the next rewrite, with no judgment.
 - Without an extra column after `Next`, `Next` takes the rest of the row, as it always has. With one after it, a row whose cell count differs from the header's is unreadable: it keeps its previous row, extra cells included, and raises a `ledger-unreadable-row` event.
 - **Refused headers**: a header cell with no name, a name used twice, and a fixed column that is missing, doubled or out of order, including a table whose first row is not a header with `#` first and a region with no task table at all, which is never read as every row deleted. The loop treats such a table as a broken region: one `ledger-region` judgment naming the shape, nothing launched, nothing written, until the owner fixes the header. A `takeover` rebuild from it, `launch` and `config --authorization` refuse `ledger-region`. A `v=1` header that renamed or dropped a fixed column, which earlier versions ignored, is now refused this way.
+
+### Adding an extra column
+
+The owner adds a column in GitHub's editor of the source (the issue or discussion body, or the comment). The coordinator does so only when the owner's own message asks ([SKILL.md](../SKILL.md#authority)).
+
+1. In the header row, add a cell anywhere after `#` without moving a fixed column. Its name must not be empty and must not be the name of another column, fixed or extra.
+2. In the separator row below it, add a `---` cell at the same place.
+3. In every row, add one cell at the same place: its text, or `—` when it is empty.
+4. With the column after `Next`, every row needs exactly as many cells as the header. Without a column after `Next`, a missing cell would shift the cells after it, so count them anyway.
+
+To rename an extra column, change its header cell only, to a name that follows step 1; the cells stay. To remove one, delete its header cell, its separator cell and its cell in every row.
+
+The loop keeps each row's extra cells and never fills them, and a row `add` adds gets `—` in each extra column. A header that breaks step 1 or moves a fixed column is refused as [Refused headers](#extra-columns) says, and nothing is written until it is fixed.
 
 ## Status legend
 

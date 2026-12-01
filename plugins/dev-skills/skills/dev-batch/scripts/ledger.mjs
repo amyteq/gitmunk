@@ -10,7 +10,9 @@ const CLOSE = '<!-- /dev-batch:ledger -->';
 const LEGEND = 'Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ implementing · 🔄 in review · 🔀 merging · ✅ merged · 👤 needs the owner · ⛔ blocked · ⏸️ on hold · ⏭️ removed';
 const LOOP = { running: '🟢', paused: '🟡', stopped: '🔴' };
 const ROLL_ORDER = ['merged', 'merging', 'reviewing', 'implementing', 'refining', 'queued', 'waiting', 'owner', 'blocked', 'hold', 'removed'];
-const LOG_KEEP = 20;
+export const LOG_KEEP = 30;
+// #100: the Log runs newest first under this summary; a Log under any other line is read in page order, as before.
+const LOG_MARK = '<summary>Log, newest first</summary>';
 const bare = (s) => s.replaceAll('️', '');
 const byEmoji = new Map(Object.entries(STATUS).map(([k, v]) => [bare(v), k]));
 
@@ -101,9 +103,11 @@ export function parseLedger(regionText, { previous } = {}) {
   const ledger = { ...(v2 && { version: 2 }), header: { coordinator: null, alias: null, loop: null, cap: null, merge: null, changed: null, waiting: 0 }, authorization: null,
     ...(v2 && { repos: previous?.repos ?? [] }), rows: [], log: [] };
   let inLog = false;
+  let marked = false; // #100: a `<details` line holding the Log's marker has opened
+  let newestFirst = null; // fixed at the first Log row, so no other fold, before, inside or after the Log, changes it
   let h = null; // D12: the task table's first row is its header, whose first cell is `#`
   for (const line of lines) {
-    if (line.startsWith('<details')) inLog = true;
+    if (line.startsWith('<details')) [inLog, marked] = [true, marked || line.includes(LOG_MARK)];
     if (line.startsWith('Coordinator:')) {
       const [alias, coord, loop, cap, merge, ...changed] = line.slice('Coordinator:'.length).split(' · ').map((s) => s.trim());
       Object.assign(ledger.header, {
@@ -123,7 +127,7 @@ export function parseLedger(regionText, { previous } = {}) {
         continue;
       }
       if (/^:?-+:?$/.test(c[0]) || c[0] === 'Time (UTC)') continue;
-      if (inLog) { ledger.log.push({ time: c[0], event: c.slice(1).join(' | ') }); continue; }
+      if (inLog) { newestFirst ??= marked; ledger.log.push({ time: c[0], event: c.slice(1).join(' | ') }); continue; }
       if (!h) return { ledger, problems, refused: 'lacks the fixed column "#"' }; // renamed, or no header row at all
       const col = (name) => c[h.at[name]] ?? '';
       const n = Number(c[0]);
@@ -164,6 +168,7 @@ export function parseLedger(regionText, { previous } = {}) {
       });
     }
   }
+  if (newestFirst) ledger.log.reverse(); // #100 D6: the parsed log is oldest first, whatever the page's order
   if (!h) return { ledger, problems, refused: 'is missing' }; // no task table at all: never read as every row deleted
   return { ledger, problems };
 }
@@ -194,8 +199,8 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
     ...rows.map(row),
-    '', '<details><summary>Log</summary>', '', '| Time (UTC) | Event |', '|---|---|',
-    ...ledger.log.slice(-LOG_KEEP).map((e) => `| ${e.time} | ${escapeCell(e.event)} |`),
+    '', `<details>${LOG_MARK}`, '', '| Time (UTC) | Event |', '|---|---|',
+    ...ledger.log.slice(-LOG_KEEP).reverse().map((e) => `| ${e.time} | ${escapeCell(e.event)} |`), // #100: the newest 30, newest first
     '', '</details>', CLOSE,
   ];
   return out.join(eol);
