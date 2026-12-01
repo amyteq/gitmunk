@@ -1049,6 +1049,7 @@ test('launch --task of an el row refuses not-authorized while the owner\'s line 
 
 // #56 AC2.b: the regions a batch whose rows are all in the source writes, as the base (b621b95) wrote them. The golden file was
 // captured by running this test against the base's batch.mjs with DEV_BATCH_GOLDEN=write; times and dates are masked.
+// #100 AC5.f: its Log lines were then edited by hand to `<details><summary>Log, newest first</summary>`; every other byte is the base's.
 const GOLDEN = fileURLToPath(new URL('./fixtures/golden-v1.json', import.meta.url));
 test('a batch whose rows are all in the source writes the base\'s region bytes at init, add, rm, config and tick (#56 AC2.b)', () => {
   const w = world({ body: 'Intro text.\n\n- [ ] #41 Export\n- [x] #42 Import\n\nOutro.\n' });
@@ -1085,4 +1086,28 @@ test('a takeover rebuild records only the source\'s checkout; config --checkout 
   assert.equal(w.cli('config', '--checkout', `${REPO}=${w.checkout}`).code, 2); // the source's checkout is the recorded cwd
   assert.equal(w.cli('config', '--checkout', `${LIB}=${w.lib}`).code, 0);
   assert.deepEqual(json(w.file('settings.json')).repos, { [LIB]: { abbr: 'el', cwd: w.lib } });
+});
+
+test('config --authorization replaces the one authorization line in place and keeps no earlier line (#100 AC1.a)', () => {
+  const w = world();
+  assert.equal(w.init().code, 0);
+  const before = w.body();
+  const was = findRegion(before);
+  const L2 = AUTH.replace('init src=40', 'config merge=auto');
+  assert.equal(w.cli('config', '--authorization', L2).code, 0);
+  const after = w.body();
+  const now = findRegion(after);
+  const [old, cur] = [before.slice(was.start, was.end).split('\n'), after.slice(now.start, now.end).split('\n')];
+  assert.deepEqual(cur.filter((l) => l.startsWith('Owner authorization')), [L2]);
+  assert.equal(cur.indexOf(L2), old.indexOf(AUTH));
+  assert.deepEqual([after.slice(0, now.start), after.slice(now.end)], [before.slice(0, was.start), before.slice(was.end)]);
+});
+
+test('after handover the first Log row of the region its tick writes is the handover row, above the rows logged before (#100 AC5.e)', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  assert.equal(w.init().code, 0);
+  assert.equal(w.cli('tick').code, 0); // logs "#41 refine: er-i41r on A1"
+  assert.equal(w.cli('handover', '--acct', 'A2').code, 0);
+  const rows = w.body().split('\n').filter((x) => /^\| \d\d-\d\d \d\d:\d\d \| /.test(x));
+  assert.deepEqual(rows.map((x) => /\| ([^|]*) \|$/.exec(x)[1]), ['handover: A1 → A2, coordinator er-i40c2', '#41 refine: er-i41r on A1']);
 });

@@ -9,7 +9,7 @@ import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
+import { LOG_KEEP, findRegion, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
 import { appendedScope, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -555,7 +555,7 @@ export function tick(ctx) {
     // (added, or deleted by the owner) keeps the decided row's cells, and renders `—` for a column it has none in.
     ...(current.columns && { columns: current.columns }),
     rows: newRows.map(({ extra, raw, ...r }) => (current.columns ? { ...r, ...(extraOf.get(keyOf(r)) ?? { extra: extra ?? {}, raw }) } : r)),
-    log: [...base.log, ...logLines.map((event) => ({ time: iso(now).slice(5, 16).replace('T', ' '), event }))].slice(-20),
+    log: [...base.log, ...logLines.map((event) => ({ time: iso(now).slice(5, 16).replace('T', ' '), event }))].slice(-LOG_KEEP),
   };
   const changed = !!nextText || renderLedger(ledger) !== lastText || parsed.problems.length > 0; // decisions not yet written are always written
   if (changed) {

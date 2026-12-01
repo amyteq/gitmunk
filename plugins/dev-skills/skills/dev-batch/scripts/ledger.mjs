@@ -10,7 +10,9 @@ const CLOSE = '<!-- /dev-batch:ledger -->';
 const LEGEND = 'Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ implementing · 🔄 in review · 🔀 merging · ✅ merged · 👤 needs the owner · ⛔ blocked · ⏸️ on hold · ⏭️ removed';
 const LOOP = { running: '🟢', paused: '🟡', stopped: '🔴' };
 const ROLL_ORDER = ['merged', 'merging', 'reviewing', 'implementing', 'refining', 'queued', 'waiting', 'owner', 'blocked', 'hold', 'removed'];
-const LOG_KEEP = 20;
+export const LOG_KEEP = 30;
+// #100: the Log runs newest first under this summary; a Log under any other line is read in page order, as before.
+const LOG_MARK = '<summary>Log, newest first</summary>';
 const bare = (s) => s.replaceAll('️', '');
 const byEmoji = new Map(Object.entries(STATUS).map(([k, v]) => [bare(v), k]));
 
@@ -101,9 +103,10 @@ export function parseLedger(regionText, { previous } = {}) {
   const ledger = { ...(v2 && { version: 2 }), header: { coordinator: null, alias: null, loop: null, cap: null, merge: null, changed: null, waiting: 0 }, authorization: null,
     ...(v2 && { repos: previous?.repos ?? [] }), rows: [], log: [] };
   let inLog = false;
+  let newestFirst = false;
   let h = null; // D12: the task table's first row is its header, whose first cell is `#`
   for (const line of lines) {
-    if (line.startsWith('<details')) inLog = true;
+    if (line.startsWith('<details')) [inLog, newestFirst] = [true, line.includes(LOG_MARK)];
     if (line.startsWith('Coordinator:')) {
       const [alias, coord, loop, cap, merge, ...changed] = line.slice('Coordinator:'.length).split(' · ').map((s) => s.trim());
       Object.assign(ledger.header, {
@@ -164,6 +167,7 @@ export function parseLedger(regionText, { previous } = {}) {
       });
     }
   }
+  if (newestFirst) ledger.log.reverse(); // #100 D6: the parsed log is oldest first, whatever the page's order
   if (!h) return { ledger, problems, refused: 'is missing' }; // no task table at all: never read as every row deleted
   return { ledger, problems };
 }
@@ -194,8 +198,8 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
     ...rows.map(row),
-    '', '<details><summary>Log</summary>', '', '| Time (UTC) | Event |', '|---|---|',
-    ...ledger.log.slice(-LOG_KEEP).map((e) => `| ${e.time} | ${escapeCell(e.event)} |`),
+    '', `<details>${LOG_MARK}`, '', '| Time (UTC) | Event |', '|---|---|',
+    ...ledger.log.slice(-LOG_KEEP).reverse().map((e) => `| ${e.time} | ${escapeCell(e.event)} |`), // #100: the newest 30, newest first
     '', '</details>', CLOSE,
   ];
   return out.join(eol);

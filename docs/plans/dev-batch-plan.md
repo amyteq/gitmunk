@@ -6,7 +6,7 @@ version: 0.2.0
 status: implemented
 created: 2026-11-18
 updated: 2026-12-01
-design: docs/specs/dev-batch-design.md (0.2.0, approved 2026-11-18; 0.3.0 for Tasks 17–19)
+design: docs/specs/dev-batch-design.md (0.2.0, approved 2026-11-18; 0.3.0 for Tasks 17–19; 0.3.1 for #100)
 issue: 44
 pr: 45
 ---
@@ -32,7 +32,7 @@ pr: 45
 - Markers, verbatim: `<!-- dev-batch:ledger v=1 -->` … `<!-- /dev-batch:ledger -->`; `<!-- dev-batch:verdict issue=<N> revision=<R> state=ready|owner|not-ready -->`; `<!-- dev-batch:owner issue=<N> -->`.
 - Trusted author associations: `OWNER`, `MEMBER`, `COLLABORATOR`.
 - Settings, environment variables and defaults exactly as §8, including `cap=4`, `usage_cap=80`, `merge=auto`, `reviewer=codex`, `writer=claude`, `rounds=10`, `model=opus`, `effort=xhigh`, `autocompact=300k`, `mcp=none`. Precedence: invocation argument > `DEV_BATCH_*` environment > default.
-- Fixed values (§8): loop interval 300 s, settings check 15 s, 2 attempts per stage, stall after 4 h without GitHub progress, 3 consecutive failed launches pause the batch, ledger Log keeps 20 rows, Remote Control on, `--permission-mode auto`.
+- Fixed values (§8): loop interval 300 s, settings check 15 s, 2 attempts per stage, stall after 4 h without GitHub progress, 3 consecutive failed launches pause the batch, ledger Log keeps 30 rows, newest first (20, newest last, before #100), Remote Control on, `--permission-mode auto`.
 - Session names (§9): refine `<abbr>-i<N>r`, implement `<abbr>-i<N>a`, review `<abbr>-pr<M>`, merge `<abbr>-pr<M>m`, coordinator `<abbr>-<i|d><src>c`; a retry appends `2`, `3` …; a name is never reused.
 - State directory: `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<owner>/<repo>/<key>/` with `<key>` = `i<N>`, `d<N>` or `c<commentId>`; the repository-wide merge lock is `…/<owner>/<repo>/merge.lock`.
 - Exit codes follow the plugin: `0` proceed, `1` refused or stopped (reason in the JSON output), `2` bad arguments or unreadable input. `wait` adds `3` for a timeout.
@@ -142,7 +142,7 @@ test('CLAUDE_CODE_AUTO_COMPACT_WINDOW in the environment gives a warning');
 **Interfaces:**
 - Produces:
   - `STATUS`: `{ queued:'🆕', waiting:'⏳', refining:'🔍', implementing:'🛠️', reviewing:'🔄', merging:'🔀', merged:'✅', owner:'👤', blocked:'⛔', hold:'⏸️', removed:'⏭️' }`.
-  - Ledger shape: `{ header: { coordinator, alias, loop: 'running'|'paused'|'stopped', cap, merge, changed, waiting }, authorization: string|null, rows: Row[], log: [{ time, event }] }`; `renderLedger` computes the roll call line (task count, count per status, `❗ <waiting> events waiting`) from `rows` and `header.waiting`, where `Row = { n, issue, title, deps: number[], batch: number, status: keyof STATUS, pr: number|null, head: string|null, session: string|null, next: string }`.
+  - Ledger shape: `{ header: { coordinator, alias, loop: 'running'|'paused'|'stopped', cap, merge, changed, waiting }, authorization: string|null, rows: Row[], log: [{ time, event }] }`; `renderLedger` computes the roll call line (task count, count per status, `❗ <waiting> events waiting`) from `rows` and `header.waiting`, where `Row = { n, issue, title, deps: number[], batch: number, status: keyof STATUS, pr: number|null, head: string|null, session: string|null, next: string }`. `log` is oldest first in memory, so the loop and `handover` append to it; `renderLedger` writes its newest 30 (`LOG_KEEP`) newest first under `<details><summary>Log, newest first</summary>`, and `parseLedger` reverses a Log under that summary and reads any other Log in page order (#100).
   - `findRegion(body) → { start, end } | null | { error: 'multiple' | 'unclosed' }`; a marker inside a code fence does not count.
   - `parseLedger(regionText) → { ledger, problems: [{ row, reason }] }`.
   - `renderLedger(ledger, { eol }) → string`, including both markers.
@@ -156,7 +156,7 @@ test('CLAUDE_CODE_AUTO_COMPACT_WINDOW in the environment gives a warning');
   - `a marker in a code fence is not the region`.
   - `hand-edited table` (Review Focus 1): extra spaces, a missing trailing pipe, CRLF, an unknown status `🟣` → the row parses with `status` unchanged from `lastWritten` and one `problems` entry `{ row: 3, reason: 'unknown status 🟣' }`.
   - `owner edits`: a reordered row → `order`; `Deps` changed → `deps`; a status set to ⏸️ → `hold`; 👤 or ⛔ set to 🆕 → `answered`; a deleted row → `deleted`; the authorization line edited or removed → `authorization`. A loop-owned change (PR, Session, Next, any other status change) produces no edit.
-  - `log keeps the last 20 rows`.
+  - `log keeps the last 30 rows` (20 before #100).
 - [ ] **Step 2: Run.** Expected: FAIL.
 - [ ] **Step 3: Implement.** Find the region with a line scan plus the fence detection used by `dev-track` (`fromMarkdown` positions of `code` nodes). Parse table rows by splitting on unescaped `|`.
 - [ ] **Step 4: Run.** Expected: PASS.

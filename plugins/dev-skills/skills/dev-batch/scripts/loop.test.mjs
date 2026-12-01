@@ -47,8 +47,9 @@ function issueNode(n, { refined = false, verdict = 'ready', pr = null, mention =
 
 // A batch on issue #40 with its state directory, a stub `gh` (source body + facts) and a stub `claude` (agents per account).
 // `v2` (#56): { repos (the legend), checkouts: { [repo]: dir } } makes the region `v=2`; another repository's checkout
-// defaults to `<root>/lib`, created, and `checkouts: { [repo]: null }` records none.
-function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40', v2 = null, authorization = AUTH }) {
+// defaults to `<root>/lib`, created, and `checkouts: { [repo]: null }` records none. `log` and `render` (#100): the Log
+// rows of the region and `ledger.last.md`, and the function that renders them.
+function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40', v2 = null, authorization = AUTH, log = [], render = renderLedger }) {
   const dir = join(root, 'state', 'example-org', 'example-repo', key);
   mkdirSync(dir, { recursive: true });
   const checkouts = v2 && Object.fromEntries(v2.repos.filter((r) => !r.source).map((r) => [r.repo, v2.checkouts && Object.hasOwn(v2.checkouts, r.repo) ? v2.checkouts[r.repo] : join(root, 'lib')]));
@@ -62,7 +63,7 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
   const settings = { ...resolveSettings({ cap: String(cap) }, { HOME: root }).values, accounts: accts, abbr: 'er', repo: REPO, src: { kind: 'issue', number: 40 }, login: LOGIN, authorization, cwd: '/w',
     ...(v2 && { repos: Object.fromEntries(v2.repos.filter((r) => !r.source).map((r) => [r.repo, { ...(checkouts[r.repo] && { cwd: checkouts[r.repo] }), abbr: r.abbr }])) }) };
   writeFileSync(join(dir, 'settings.json'), JSON.stringify(settings));
-  const region = renderLedger({ ...(v2 && { version: 2, repos: v2.repos }), header: { coordinator: 'er-i40c', alias: 'A1', loop: 'running', cap, merge: 'auto', changed: '2026-11-19 09:00 UTC', waiting: 0 }, authorization, rows, log: [] });
+  const region = render({ ...(v2 && { version: 2, repos: v2.repos }), header: { coordinator: 'er-i40c', alias: 'A1', loop: 'running', cap, merge: 'auto', changed: '2026-11-19 09:00 UTC', waiting: 0 }, authorization, rows, log });
   writeFileSync(join(dir, 'ledger.last.md'), region);
   let ids = 0;
   const w = {
@@ -1880,4 +1881,35 @@ test('with Notes after Next, a row of one cell more or fewer keeps its previous 
     assert.deepEqual(w.events().filter((e) => e.type === 'ledger-unreadable-row').map((e) => e.detail.replace(/\d+ cells/, 'N cells')), ['row 2: N cells where the header has 10']);
     assert.deepEqual(w.ledger().rows, previous);
   }
+});
+
+// ---- #100: the Log keeps the newest 30 rows, newest first ----
+
+const LOG_LINE = '<details><summary>Log, newest first</summary>';
+const events = (n) => Array.from({ length: n }, (_, i) => ({ time: `11-19 09:${String(i + 1).padStart(2, '0')}`, event: `e${i + 1}` }));
+const logEvents = (text) => text.slice(text.indexOf('<details>')).split('\n').filter((l) => /^\| \d\d-\d\d /.test(l)).map((l) => /^\| [^|]* \| (.*) \|$/.exec(l)[1]);
+// The region as the base (before #100) wrote it: the Log under `<details><summary>Log</summary>`, oldest row first.
+const baseRender = (l) => renderLedger({ ...l, log: [] }).replace(`${LOG_LINE}\n\n| Time (UTC) | Event |\n|---|---|`,
+  ['<details><summary>Log</summary>', '', '| Time (UTC) | Event |', '|---|---|', ...l.log.map((e) => `| ${e.time} | ${e.event} |`)].join('\n'));
+
+test('a tick that logs one line on a Log of 30 rows writes 30: the new one at the top, the oldest dropped at the bottom (#100 AC2.b)', () => {
+  const w = world({ rows: [row(1, 41)], log: events(30) });
+  assert.equal(w.tick(T(10)).wrote, true);
+  assert.deepEqual(logEvents(w.body), ['#41 refine: er-i41r on A1', ...events(30).slice(1).reverse().map((e) => e.event)]);
+});
+
+test('a Log the base wrote turns newest first at its next write with no row dropped; a quiet tick writes it once, the next one nothing (#100 AC5.d)', () => {
+  let w = world({ rows: [row(1, 41), row(2, 42)], log: events(20), render: baseRender });
+  assert.ok(w.body.includes('<details><summary>Log</summary>\n\n| Time (UTC) | Event |\n|---|---|\n| 11-19 09:01 | e1 |\n'));
+  w.tick(T(10)); // logs l1, then l2
+  assert.ok(w.body.includes(`${LOG_LINE}\n\n| Time (UTC) | Event |\n|---|---|\n| 11-19 10:00 | #42 refine: er-i42r on A1 |\n`));
+  assert.deepEqual(logEvents(w.body), ['#42 refine: er-i42r on A1', '#41 refine: er-i41r on A1', ...events(20).reverse().map((e) => e.event)]);
+
+  w = world({ rows: [row(1, 41, { status: 'hold' })], log: events(20), render: baseRender });
+  let r = w.tick(T(10));
+  assert.deepEqual([r.wrote, w.edits.length, w.events().filter((e) => e.type !== 'ledger-write')], [true, 1, []]); // D7: one write, nothing logged
+  assert.ok(w.body.includes(`${LOG_LINE}\n\n| Time (UTC) | Event |\n|---|---|\n| 11-19 09:20 | e20 |\n`));
+  assert.deepEqual(logEvents(w.body), events(20).reverse().map((e) => e.event));
+  r = w.tick(T(10, 5));
+  assert.deepEqual([r.wrote, w.edits.length], [false, 1]);
 });
