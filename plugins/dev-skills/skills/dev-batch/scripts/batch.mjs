@@ -9,7 +9,7 @@ import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { chooseAccount, readSnapshot } from './accounts.mjs';
+import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { layers } from './advance.mjs';
 import { InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, stateDir } from './config.mjs';
 import * as events from './events.mjs';
@@ -347,8 +347,9 @@ const sameTask = (s, task) => (x) => x.issue === task.issue && (x.repo ?? s.repo
 function settingArgs(args) {
   const out = {};
   for (const [key, value] of Object.entries(args)) {
-    const text = typeof value === 'string' ? value : key.endsWith('_profile') ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
-    if (text === 'keep' && !key.endsWith('_profile')) continue; // #103: `keep` is a valid Codex profile name
+    const namedTransport = key.endsWith('_profile') || key === 'first_party_provider';
+    const text = typeof value === 'string' ? value : namedTransport ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
+    if (text === 'keep' && !namedTransport) continue; // Providers and profiles can be named `keep`.
     if (key !== 'model_effort') out[key] = text;
     else {
       const [model, effort] = text.split(/\s+/);
@@ -434,10 +435,16 @@ function init(flags) {
   if (existing.length) refuse('batch-exists', { detail: 'this source already has a batch: use takeover or add', candidates: existing.map(describe) });
   const login = ghJson(['api', 'user']).login;
   warnings.push(...joined.warnings);
-  for (const a of values.accounts) if (!sessions.loggedIn(cli(a))) warnings.push(`account ${a.alias} (${a.dir}) is not logged in`);
+  const coordinator = values.accounts.find((a) => resolve(a.dir) === currentDir());
+  let metered = false;
+  for (const a of values.accounts) {
+    const auth = sessions.authStatus(cli(a));
+    if (!auth.loggedIn) warnings.push(`account ${a.alias} (${a.dir}) is not logged in`);
+    if (a === coordinator) metered = isMetered(auth, values.first_party_provider);
+  }
   const ledger = {
     ...(joined.v2 && { version: 2 }),
-    header: { alias: values.accounts.find((a) => resolve(a.dir) === currentDir())?.alias ?? '—', coordinator: coordinatorName({ abbr, src }),
+    header: { alias: coordinator?.alias ?? '—', metered, coordinator: coordinatorName({ abbr, src }),
       loop: 'running', cap: values.cap, merge: values.merge, changed: `${utc()} UTC`, waiting: 0 },
     authorization, ...(joined.v2 && { repos: joined.repos }), rows: tasks.map((t, i) => ({ ...newRow(t, batches.get(rowKey(t))), n: i + 1 })), log: [],
   };
@@ -581,11 +588,21 @@ function launchStage(dir, flags) {
 
     const now = Date.now();
     const lists = new Map(s.accounts.map((a) => [a.alias, sessions.listAgents(cli(a))]));
+    const accounts = s.accounts.map((a) => {
+      const list = lists.get(a.alias);
+      const auth = Array.isArray(list) && sessions.authStatus(cli(a));
+      const metered = isMetered(auth, s.first_party_provider);
+      const stopping = new Set(limited.filter((r) => r.account === a.alias).map((r) => r.id));
+      return { alias: a.alias, loggedIn: auth?.loggedIn, metered, listedWorker: metered && hasListedWorker(list, stopping) };
+    });
+    // An explicit relaunch can retire a stuck record. A live metered worker must stop before its slot is reused.
+    const held = old.find((r) => loop.RUNNING.has(r.state) && !limited.includes(r) && accounts.some((a) => a.alias === r.account && a.metered));
+    if (held) refuse('session-working', { detail: `${held.name} holds its metered account: stop it and tick before relaunching` });
     const choice = chooseAccount({
-      accounts: s.accounts.map((a) => ({ ...a, loggedIn: Array.isArray(lists.get(a.alias)) && sessions.loggedIn(cli(a)) })),
+      accounts,
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
       cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
-      unknownRunning: new Map(s.accounts.map((a) => [a.alias, running.some((r) => r.account === a.alias)])),
+      occupied: new Set(running.map((r) => r.account)),
     });
     const account = s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', { detail: 'every account is at its cap, cooling or logged out', ...choice });
     const taken = new Set([...records.map((r) => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
@@ -630,7 +647,8 @@ async function handover(dir, flags) {
   if (!flags.acct) warn('handover needs a target account; nothing changed');
   if (!target) warn(`${flags.acct} is not a configured account (${s.accounts.map((a) => a.alias).join(', ')}); nothing changed`);
   if (resolve(target.dir) === currentDir()) warn(`${target.alias} is the current account; nothing changed`);
-  if (!sessions.loggedIn(cli(target))) warn(`${target.alias} is not logged in; nothing changed`);
+  const auth = sessions.authStatus(cli(target));
+  if (!auth.loggedIn) warn(`${target.alias} is not logged in; nothing changed`);
   const listed = new Set(s.accounts.flatMap((a) => { const l = sessions.listAgents(cli(a)); return Array.isArray(l) ? l.map((x) => x.name) : []; }));
   const first = coordinatorName({ abbr: s.abbr, src: s.src });
   const current = ledgerOf(dir).header.coordinator ?? '';
@@ -643,7 +661,7 @@ async function handover(dir, flags) {
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     changeLedger(dir, (l) => {
       l.log.push({ time: utc().slice(5), event: `handover: ${l.header.alias} → ${target.alias}, coordinator ${name}` });
-      Object.assign(l.header, { alias: target.alias, coordinator: name });
+      Object.assign(l.header, { alias: target.alias, metered: isMetered(auth, s.first_party_provider), coordinator: name });
     });
     return { tick: tickNow(dir) };
   }, { restart: false });
@@ -714,7 +732,7 @@ async function takeover(flags, words) {
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };
   }, { restart: false, force: !!flags.force });
   // §12: every account is checked here; the loop's hourly check keeps one that is not logged in from launching.
-  const warnings = settingsOf(dir).accounts.filter((a) => !sessions.loggedIn(cli(a)))
+  const warnings = settingsOf(dir).accounts.filter((a) => !sessions.authStatus(cli(a)).loggedIn)
     .map((a) => `account ${a.alias} (${a.dir}) is not logged in: no session launches in it until it is`);
   return { ...rebuilt, ...out, warnings, loop: startLoop(dir) };
 }
@@ -744,15 +762,20 @@ function status(dir) {
   const s = settingsOf(dir);
   const l = ledgerOf(dir);
   const lease = leaseOf(dir);
+  const login = readJson(join(dir, 'loop.json'), {}).login ?? {};
+  const accountLabel = (alias) => {
+    const metered = alias === l.header.alias ? l.header.metered : isMetered(login[alias], s.first_party_provider);
+    return metered ? `${alias} metered` : alias;
+  };
   const rollCall = { tasks: l.rows.length };
   for (const r of l.rows) rollCall[r.status] = (rollCall[r.status] ?? 0) + 1;
   let lastTick = null;
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
-    dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: l.header.alias, rollCall,
+    dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall,
     rows: l.rows.map(({ n, repo, issue, title, status: st, pr, session, next }) => ({ n, ...(repo && { repo }), issue, title, status: st, pr, session, next })),
     sessions: readJson(join(dir, 'sessions.json'), []).filter((r) => !ENDED.has(r.state))
-      .map(({ name, stage, repo, issue, account, state, startedAt }) => ({ name, stage, ...(repo && { repo }), issue, account, state, startedAt })),
+      .map(({ name, stage, repo, issue, account, state, startedAt }) => ({ name, stage, ...(repo && { repo }), issue, account: accountLabel(account), state, startedAt })),
     pending: events.pendingCount(dir),
     loop: { pid: lease?.pid ?? null, host: lease?.host ?? null, alive: lease ? (lease.host === HOST ? events.pidAlive(lease.pid) : null) : false,
       lastTick, paused: !!s.paused, complete: !active(dir), unwritten: existsSync(join(dir, 'ledger.next.md')) },

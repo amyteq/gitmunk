@@ -51,8 +51,11 @@ const costAlert = (v) => (v === 'off' ? v : /^\d+(\.\d+)?$/.test(v) && Number(v)
 
 const home = (env) => env.HOME || homedir();
 
+export const FIRST_PARTY_PROVIDER = 'firstParty';
+
 /** Every §8 key. `default` may be a function of the environment. */
 export const SETTINGS = [
+  { key: 'first_party_provider', env: 'DEV_BATCH_FIRST_PARTY_PROVIDER', default: FIRST_PARTY_PROVIDER, parse: text('first_party_provider') },
   { key: 'cap', env: 'DEV_BATCH_CAP', default: 4, parse: int('cap', 1) },
   { key: 'usage_cap', env: 'DEV_BATCH_USAGE_CAP', default: 80, parse: int('usage_cap', 1, 100) },
   { key: 'accounts', env: 'DEV_BATCH_ACCOUNTS', default: (env) => [{ alias: 'A1', dir: env.CLAUDE_CONFIG_DIR || join(home(env), '.claude') }], parse: parseAccounts },

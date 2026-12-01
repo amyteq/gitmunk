@@ -63,7 +63,7 @@ else process.exitCode = 128;
 const CLAUDE = `
 const w = fixture();
 const cfg = env.CLAUDE_CONFIG_DIR;
-if (argv[0] === 'auth') process.stdout.write(JSON.stringify({ loggedIn: !w.loggedOut.includes(cfg) }));
+if (argv[0] === 'auth') process.stdout.write(JSON.stringify({ loggedIn: !w.loggedOut.includes(cfg), apiProvider: w.providers?.[cfg] }));
 else if (argv[0] === 'agents') process.stdout.write(JSON.stringify(w.agents[cfg] ?? []));
 else if (argv[0] === 'stop' && w.stopFails) process.exit(1);
 else if (argv[0] === '--bg') {
@@ -728,6 +728,77 @@ test('launch stops the row\'s limited session before it launches, and refuses wh
   assert.deepEqual(w.calls('claude', 'stop').map((c) => c.argv[1]), ['er-i41r', 'er-i41r']);
   // Stopped before `claude --bg` ran, so it can never resume beside its replacement.
   assert.deepEqual(json(join(w.root, 'world.json.launch')).map((x) => [x.name, x.state]), [['er-i41r', 'stopped'], ['er-i41r2', 'working']]);
+});
+
+test('init validates and persists the configured first-party provider', () => {
+  const w = world();
+  w.env.DEV_BATCH_FIRST_PARTY_PROVIDER = 'windowed';
+  w.set((x) => { x.providers = { [w.accts[0].dir]: 'keep' }; });
+  const init = (value) => w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Task', deps: [] }]),
+    '--settings', JSON.stringify({ first_party_provider: value }), '--authorization', AUTH);
+  assert.equal(init({ provider: 'keep' }).code, 2);
+  assert.equal(init('keep').code, 0);
+  assert.equal(json(w.file('settings.json')).first_party_provider, 'keep');
+  assert.equal(w.cli('status').out.account, 'A1');
+  w.cli('config', 'first_party_provider=windowed');
+  w.cli('pause');
+  assert.equal(w.cli('tick').code, 0);
+  assert.equal(w.cli('status').out.account, 'A1 metered');
+});
+
+test('explicit launch selects subscriptions first and reserves a metered slot across CLI calls', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  w.set((x) => { x.providers = { [w.accts[0].dir]: 'foundry', [w.accts[1].dir]: 'firstParty' }; });
+  w.init();
+  w.cli('pause');
+  const launch = (issue) => w.cli('launch', '--task', String(issue), '--stage', 'refine').out;
+  const snapshot = (dir, used_percentage) => writeFileSync(join(dir, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage } }));
+  snapshot(w.accts[0].dir, 10); // old subscription window on the coordinator
+  snapshot(w.accts[1].dir, 20);
+  assert.equal(launch(41).account, 'A2');
+  snapshot(w.accts[1].dir, 80);
+  assert.equal(launch(42).account, 'A1');
+  w.cli('config', 'cap=3');
+  const records = json(w.file('sessions.json'));
+  records[0].state = 'stopped';
+  writeFileSync(w.file('sessions.json'), JSON.stringify(records));
+  assert.equal(launch(41).error, 'no-account');
+  assert.equal(w.calls('claude', '--bg').length, 2);
+  records[1].state = 'stopped';
+  writeFileSync(w.file('sessions.json'), JSON.stringify(records));
+  assert.equal(launch(41).account, 'A1');
+  assert.equal(w.calls('claude', '--bg').length, 3);
+});
+
+test('explicit launch respects a listed metered worker and reuses its slot after it stops', () => {
+  const w = world();
+  const dir = w.accts[0].dir;
+  const worker = { id: '00000041', name: 'er-i41r', state: 'blocked', cwd: w.checkout };
+  w.set((x) => { x.providers = { [dir]: 'vertex' }; x.agents[dir] = [worker]; });
+  w.init();
+  w.cli('pause');
+  const launch = () => w.cli('launch', '--task', '42', '--stage', 'refine').out;
+  assert.equal(launch().error, 'no-account');
+  assert.equal(w.calls('claude', '--bg').length, 0);
+  w.set((x) => { x.agents[dir][0].state = 'stopped'; });
+  assert.equal(launch().account, 'A1');
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
+
+test('status and ledger identify a metered coordinator and preserve its scheduling alias', () => {
+  for (const [provider, label] of [['custom-route', 'A1 metered'], ['firstParty', 'A1']]) {
+    const w = world();
+    w.set((x) => { x.providers = { [w.accts[0].dir]: provider }; });
+    assert.equal(w.init().code, 0);
+    assert.equal(w.cli('status').out.account, label);
+    const line = w.body().split('\n').find((l) => l.startsWith('Coordinator:'));
+    assert.match(line, provider === 'firstParty' ? /A1 ·/ : /A1.*metered/);
+    assert.ok(!line.includes('%'));
+    assert.equal(w.ledger().header.alias, 'A1');
+    w.cli('pause');
+    assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.account, 'A1');
+    assert.equal(w.cli('status').out.sessions.at(-1).account, label);
+  }
 });
 
 test('launch keeps the cap and adds no second session to an account of unknown usage', () => {

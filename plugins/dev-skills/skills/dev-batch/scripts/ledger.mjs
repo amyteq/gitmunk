@@ -109,7 +109,9 @@ export function parseLedger(regionText, { previous } = {}) {
   for (const line of lines) {
     if (line.startsWith('<details')) [inLog, marked] = [true, marked || line.includes(LOG_MARK)];
     if (line.startsWith('Coordinator:')) {
-      const [alias, coord, loop, cap, merge, ...changed] = line.slice('Coordinator:'.length).split(' · ').map((s) => s.trim());
+      const [alias, ...fields] = line.slice('Coordinator:'.length).split(' · ').map((s) => s.trim());
+      if (fields[0] === 'metered') { ledger.header.metered = true; fields.shift(); }
+      const [coord, loop, cap, merge, ...changed] = fields;
       Object.assign(ledger.header, {
         alias, coordinator: coord?.replaceAll('`', ''), loop: /running|paused|stopped/.exec(loop ?? '')?.[0] ?? null,
         cap: Number(/\d+/.exec(cap ?? '')?.[0]), merge: merge?.replace(/^merge /, ''), changed: changed.join(' · ').replace(/^changed /, ''),
@@ -194,7 +196,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const roll = [`${rows.length} tasks`, ...counts.map(([s, n]) => `${STATUS[s]} ${n}`), `❗ ${h.waiting} events waiting`].join(' · ');
   const out = [
     v2 ? OPEN2 : OPEN, '### Batch ledger', '',
-    `Coordinator: ${h.alias} · \`${h.coordinator}\` · ${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · merge ${h.merge} · changed ${h.changed}`,
+    `Coordinator: ${h.alias}${h.metered ? ' · metered' : ''} · \`${h.coordinator}\` · ${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · merge ${h.merge} · changed ${h.changed}`,
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,

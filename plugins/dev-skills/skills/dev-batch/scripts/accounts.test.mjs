@@ -9,7 +9,7 @@ const now = Date.parse('2026-11-19T10:00:00Z');
 const sec = (ms) => Math.floor(ms / 1000);
 const accounts = [{ alias: 'A1', dir: '/a1', loggedIn: true }, { alias: 'A2', dir: '/a2', loggedIn: true }, { alias: 'A3', dir: '/a3', loggedIn: true }];
 const snap = (five, seven = 0, fiveResetsAt = now + 3600_000) => ({ at: now, five, seven, fiveResetsAt, sevenResetsAt: now + 86400_000 });
-const base = { accounts, usageCap: 80, now, cooling: new Map(), unknownRunning: new Map() };
+const base = { accounts, usageCap: 80, now, cooling: new Map() };
 
 test("coordinator's account first when below the cap", () => {
   assert.deepEqual(chooseAccount({ ...base, coordinatorAlias: 'A2', snapshots: { A1: snap(10), A2: snap(50), A3: snap(20) } }), { alias: 'A2' });
@@ -21,9 +21,19 @@ test('an unknown account only when no known one is below the cap, one session at
   const snapshots = { A1: snap(90), A2: snap(85) };
   assert.deepEqual(chooseAccount({ ...base, snapshots }), { alias: 'A3' });
   assert.deepEqual(chooseAccount({ ...base, snapshots: { A1: snap(10) } }), { alias: 'A1' });
-  const busy = chooseAccount({ ...base, snapshots, unknownRunning: new Map([['A3', 1]]) });
+  const busy = chooseAccount({ ...base, snapshots, occupied: new Set(['A3']) });
   assert.ok(busy.waitUntil);
 });
+test('a metered coordinator follows available subscriptions, including when it has an old window', () => {
+  const s = { ...base, accounts: [{ ...accounts[0], metered: true }, accounts[1]], coordinatorAlias: 'A1' };
+  const snapshots = { A1: snap(1), A2: snap(65) };
+  assert.deepEqual(chooseAccount({ ...s, snapshots }), { alias: 'A2' });
+  assert.deepEqual(chooseAccount({ ...s, snapshots, cooling: new Map([['A2', now + 1000]]) }), { alias: 'A1' });
+  snapshots.A2 = snap(80);
+  assert.deepEqual(chooseAccount({ ...s, snapshots }), { alias: 'A1' });
+  assert.deepEqual(chooseAccount({ ...s, snapshots, occupied: new Set(['A1']) }), { waitUntil: now + 3600_000 });
+});
+
 test('all at cap waits until the earliest resets_at', () => {
   const snapshots = { A1: snap(90, 0, now + 7200_000), A2: snap(85, 0, now + 1800_000), A3: snap(99, 0, now + 3600_000) };
   assert.deepEqual(chooseAccount({ ...base, snapshots }), { waitUntil: now + 1800_000 });

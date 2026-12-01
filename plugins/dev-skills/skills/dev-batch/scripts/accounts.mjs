@@ -1,6 +1,7 @@
 // Account choice from usage snapshots and cooling (spec §12).
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { FIRST_PARTY_PROVIDER } from './config.mjs';
 
 const HOUR = 3600_000;
 
@@ -22,18 +23,29 @@ export function readSnapshot(configDir, now) {
 
 const high = (s) => Math.max(s.five ?? 0, s.seven ?? 0);
 
-export function chooseAccount({ accounts, snapshots = {}, cooling = new Map(), usageCap, coordinatorAlias, unknownRunning = new Map(), now }) {
-  const ok = accounts.filter((a) => a.loggedIn && !((cooling.get(a.alias) ?? 0) > now));
-  const known = ok.filter((a) => snapshots[a.alias]);
+export const isMetered = (auth, firstParty = FIRST_PARTY_PROVIDER) => !!auth?.apiProvider && auth.apiProvider !== firstParty;
+
+// A listed batch worker can still be waiting for adoption. Coordinators and interactive sessions use other names.
+export function hasListedWorker(list, accountedIds) {
+  return list.some((x) => (x.state === 'working' || x.state === 'blocked') && !accountedIds.has(x.id)
+    && /^[a-z0-9]+-(?:i\d+[ra]|pr\d+m?)\d*$/i.test(x.name));
+}
+
+export function chooseAccount({ accounts, snapshots = {}, cooling = new Map(), usageCap, coordinatorAlias, occupied = new Set(), now }) {
+  const subscriptions = accounts.filter((a) => a.loggedIn && !a.metered);
+  const available = subscriptions.filter((a) => !(cooling.get(a.alias) > now));
+  const known = available.filter((a) => snapshots[a.alias]);
   const below = known.filter((a) => high(snapshots[a.alias]) < usageCap);
   const coord = below.find((a) => a.alias === coordinatorAlias);
   if (coord) return { alias: coord.alias };
   if (below.length) return { alias: below.reduce((m, a) => (high(snapshots[a.alias]) < high(snapshots[m.alias]) ? a : m)).alias };
-  const unknown = ok.find((a) => !snapshots[a.alias] && !unknownRunning.get(a.alias));
+  const unknown = available.find((a) => !snapshots[a.alias] && !occupied.has(a.alias));
   if (unknown) return { alias: unknown.alias };
+  const fallback = accounts.find((a) => a.loggedIn && a.metered && !occupied.has(a.alias) && !a.listedWorker);
+  if (fallback) return { alias: fallback.alias };
   // Free again when every window at the cap has reset (or cooling ends); wait for the earliest account.
   const times = [];
-  for (const a of accounts.filter((x) => x.loggedIn)) {
+  for (const a of subscriptions) {
     const until = cooling.get(a.alias) ?? 0;
     const s = snapshots[a.alias];
     if (until > now) times.push(until);
