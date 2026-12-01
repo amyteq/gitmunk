@@ -347,7 +347,7 @@ const sameTask = (s, task) => (x) => x.issue === task.issue && (x.repo ?? s.repo
 function settingArgs(args) {
   const out = {};
   for (const [key, value] of Object.entries(args)) {
-    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    const text = typeof value === 'string' ? value : key.endsWith('_profile') ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
     if (text === 'keep' && !key.endsWith('_profile')) continue; // #103: `keep` is a valid Codex profile name
     if (key !== 'model_effort') out[key] = text;
     else {

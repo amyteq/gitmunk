@@ -260,9 +260,19 @@ test('config checks a Codex profile against the batch\'s stored roles, not the e
   assert.deepEqual([r.out.settings.writer, r.out.settings.writer_profile], ['claude', null]);
 });
 
-test('ask config checks a profile against the batch config targets, passes on a lookup failure, and keep names a profile (#103 AC2, F001, F002, F004, F006)', () => {
+test('init refuses an invalid profile; ask config checks a profile against the batch config targets, passes on a lookup failure, and keep names a profile (#103 AC1, AC2, F001, F002, F004, F006, F007, F009, F010)', () => {
   const w = world();
-  let r = w.cli('ask', 'config writer_profile=azure-x'); // no batch: ask exits as config would, not on the environment's defaults
+  let r;
+  // F009, F010: init refuses a profile that is not a JSON string, an invalid name and a profile for a Claude role, with usage and before it writes anything.
+  for (const [role, value] of [['writer', null], ['writer', true], ['writer', 17], ['reviewer', null], ['writer', 'a.b'], ['reviewer', '_x.v1']]) {
+    r = w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', JSON.stringify({ [role]: 'codex', [`${role}_profile`]: value }), '--authorization', AUTH);
+    assert.deepEqual([r.code, r.out?.error, r.text.includes(`${role}_profile`)], [2, 'usage', true], `${role} ${JSON.stringify(value)}`);
+  }
+  for (const settings of [{ writer_profile: 'x' }, { reviewer: 'claude', reviewer_profile: 'x' }]) {
+    r = w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', JSON.stringify(settings), '--authorization', AUTH);
+    assert.deepEqual([r.code, r.out?.error, /_profile needs (writer|reviewer)=codex/.test(r.text)], [2, 'usage', true], JSON.stringify(settings));
+  }
+  r = w.cli('ask', 'config writer_profile=azure-x'); // no batch: nothing was written, and ask exits as config would, not on the environment's defaults
   assert.deepEqual([r.code, r.out?.error], [1, 'no-batch'], r.text);
   w.env.DEV_BATCH_WRITER_PROFILE = 'env-p';
   r = w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', '{"writer":"codex","writer_profile":"keep"}', '--authorization', AUTH);

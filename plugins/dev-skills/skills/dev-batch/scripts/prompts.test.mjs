@@ -35,9 +35,18 @@ test('refine prompt and scope', () => {
   assert.ok(s.includes('<!-- dev-batch:owner issue=41 -->') && s.includes('"go"') && s.includes('default in use until the owner changes it'));
 });
 
-test('review scope names each role\'s Codex profile; without one the sentence is unchanged (#103 AC3)', () => {
+test('review scope names each role\'s Codex profile; without one the whole scope is unchanged (#103 AC3, F010)', () => {
   const before = appendedScope({ stage: 'review', issue: 41, settings, authorization: 'go' });
   assert.ok(before.includes("The owner's choice for the review phases: reviewer codex: model gpt-x; writer claude: effort high."));
+  // F010: the whole no-profile scope is the implement scope plus the sentence develop renders, whether the profiles are unset, null or absent.
+  const base = appendedScope({ stage: 'implement', issue: 41, settings, authorization: 'go' });
+  for (const [extra, sentence] of [[{}, 'reviewer codex: model gpt-x; writer claude: effort high'], [{ reviewer_effort: 'xhigh' }, 'reviewer codex: model gpt-x, effort xhigh; writer claude: effort high'],
+    [{ reviewer_model: null, writer_effort: null }, 'reviewer codex: the CLI defaults; writer claude: the CLI defaults']]) {
+    for (const profiles of [{}, { reviewer_profile: null, writer_profile: null }]) {
+      const got = appendedScope({ stage: 'review', issue: 41, settings: { ...settings, ...extra, ...profiles }, authorization: 'go' });
+      assert.equal(got, `${base}\n\nThe owner's choice for the review phases: ${sentence}.`);
+    }
+  }
   const s = appendedScope({ stage: 'review', issue: 41, settings: { ...settings, writer: 'codex', writer_profile: 'azure-x', writer_effort: null }, authorization: 'go' });
   assert.ok(s.includes("The owner's choice for the review phases: reviewer codex: model gpt-x; writer codex: profile azure-x."));
   const both = appendedScope({ stage: 'review', issue: 41, settings: { ...settings, reviewer_profile: 'ro', reviewer_model: null }, authorization: 'go' });

@@ -135,7 +135,7 @@ test('reviewer_profile and writer_profile follow the precedence, take none to cl
   assert.deepEqual(parseInvocation('config writer_profile=azure-x').args, { writer_profile: 'azure-x' });
 });
 
-test('every profile name in the contract, keep and a leading _ or - included, resolves for both roles and is one launch-phase.mjs --profile takes (#103 AC1, AC3, F003, F004)', () => {
+test('every profile name in the contract, keep and a leading _ or - included, resolves for both roles and is one launch-phase.mjs --profile takes, which keeps its earlier names and no others (#103 AC1, AC3, F003, F004, F012)', () => {
   const lp = new URL('../../dev-review-pr/scripts/launch-phase.mjs', import.meta.url).pathname;
   const t = tempDir();
   writeFileSync(join(t, 'p.md'), 'x\n');
@@ -145,14 +145,16 @@ test('every profile name in the contract, keep and a leading _ or - included, re
     '--record', join(t, 'r'), '--report', join(t, 'rep'), '--timeout', '5', '--profile', name], { encoding: 'utf8' }).stderr;
   for (const role of ['reviewer', 'writer']) {
     const key = `${role}_profile`;
-    for (const name of ['azure-x', 'A', 'a_b-C9', '9z', 'x'.repeat(64), '-x', '_x', '-', '_', '__proto__', 'keep', 'Keep', 'NONE']) {
+    for (const name of ['azure-x', 'A', 'a_b-C9', '9z', 'x'.repeat(64), '-x', '_x', '-', '_', '__proto__', 'keep', 'Keep', 'NONE', 'null']) {
       assert.equal(resolveSettings({ [role]: 'codex', [key]: name }, {}).values[key], name, name);
       assert.equal(resolveSettings({ [role]: 'codex' }, { [`DEV_BATCH_${key.toUpperCase()}`]: name }).values[key], name, name);
       assert.match(parse(role, name), /--round must be a positive integer/, `${role} ${name}`);
     }
     for (const name of ['', 'a.b', '.x', 'x'.repeat(65)]) assert.throws(() => resolveSettings({ [role]: 'codex', [key]: name }, {}), new RegExp(`${key} must be none or 1-64 letters, digits, _ or -`), name);
   }
-  assert.match(parse('writer', '.x'), /--profile names one existing Codex configuration profile/);
+  // F012: the helper keeps its earlier names and takes the contract's, and no other.
+  for (const name of ['.x', '_x.v1', '-x.v1', 'a b']) assert.match(parse('writer', name), /--profile names one existing Codex configuration profile/, name);
+  for (const name of ['ordinary.v1', 'a.b', 'x'.repeat(64)]) assert.match(parse('reviewer', name), /--round must be a positive integer/, name);
 });
 
 // #58: named slots and the cost alert.

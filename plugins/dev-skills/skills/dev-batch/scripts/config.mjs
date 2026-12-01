@@ -64,8 +64,7 @@ export const SETTINGS = [
   { key: 'effort', env: 'DEV_BATCH_EFFORT', default: 'xhigh', parse: text('effort') },
   ...['reviewer_model', 'reviewer_effort', 'writer_model', 'writer_effort']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null, parse: text(key) })),
-  // #103: a Codex profile for that role's `/dev-review-pr` phases (`launch-phase.mjs --profile`); `none` clears it.
-  ...['reviewer_profile', 'writer_profile']
+  ...['reviewer_profile', 'writer_profile'] // #103: a Codex profile for that role's `/dev-review-pr` phases (`launch-phase.mjs --profile`); `none` clears it.
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
       parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
   { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: '300k',
