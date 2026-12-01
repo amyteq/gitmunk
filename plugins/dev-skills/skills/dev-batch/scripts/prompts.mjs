@@ -1,4 +1,5 @@
 // Session names and launch prompts (spec §9, §11). Pure functions.
+import { fromMarkdown } from 'mdast-util-from-markdown';
 
 const SUFFIX = { refine: (n) => `i${n}r`, implement: (n) => `i${n}a`, review: (_, m) => `pr${m}`, merge: (_, m) => `pr${m}m` };
 const tail = (attempt) => (attempt > 1 ? String(attempt) : '');
@@ -27,17 +28,21 @@ export const DECISION_POLICY =
 // §11: the authorization line's merge clause ("squash merge each PR that …"); a line without it never merges.
 export const grantsMerge = (line) => /\bsquash merge\b/i.test(line ?? '');
 
-// #56, D7 (OD4 = A): the batch's repositories the line names as `owner/repo`, in any case. A name counts only in a
-// whitespace-delimited word that is wholly a list of `owner/repo` names joined by `,` or `;`, each with brackets, quotes,
-// Markdown emphasis, `#N` or non-ASCII text around it, and sentence punctuation after the last. So a name in a URL (with
-// or without a scheme, its query included) or inside a longer path names nothing, and a Markdown link names by its text,
-// never by its destination. A line that names none, as every line written before `v=2` does, covers only the source's
-// repository. An abbreviation names nothing.
+// The text a Markdown line shows: a link by its label, never its destination; no HTML or image.
+const shown = (n) => (n.type === 'text' || n.type === 'inlineCode' ? n.value : n.type === 'html' || n.type === 'image' ? ' '
+  : (n.children ?? []).map(shown).join(n.type === 'root' ? ' ' : ''));
+
+// #56, D7 (OD4 = A): the batch's repositories the line names as `owner/repo`, in any case, in the text it shows as
+// Markdown (a reference link `[label][ref]` by its label). A name counts only in a whitespace-delimited word that is
+// wholly a list of `owner/repo` names joined by `,` or `;`, each with brackets, quotes, `#N` or non-ASCII text around
+// it, and sentence punctuation after the last. So a name in a URL (with or without a scheme, its query included), a
+// link destination or a longer path names nothing. A line that names none, as every line written before `v=2` does,
+// covers only the source's repository. An abbreviation names nothing.
 export function coveredRepos(line, repos, source) {
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const open = `[([{<"'*_\`\\u0080-\\uffff]*`, shut = `[)\\]}>"'*_\`]*`, sep = `[,;\\u3001\\uff0c\\uff1b]`, other = `[\\w-]+/[\\w.-]+(?:#\\d+)?`;
   const end = `(?:['’]s)?[)\\]}>"'*_\`.,:;!?\\u0080-\\uffff]*(?:\\s|$)`;
-  const text = (line ?? '').replace(/\]\([^)]*\)/g, ']');
+  const text = shown(fromMarkdown(line ?? '')).replace(/\]\[[^\]]*\]/g, ']');
   const named = repos.filter((r) => new RegExp(`(?<=(?:^|\\s)(?:${open}${other}${shut}${sep})*${open})${esc(r)}(?=(?:#\\d+)?(?:${shut}${sep}${open}${other})*${end})`, 'i').test(text));
   return new Set(named.length ? named : [source]);
 }
