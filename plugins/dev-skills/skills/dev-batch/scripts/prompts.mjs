@@ -1,5 +1,6 @@
 // Session names and launch prompts (spec §9, §11). Pure functions.
 import { resolveSettings } from './config.mjs';
+import { GOAL_LIMIT, goalConditionLength } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 
 const SUFFIX = { refine: (n) => `i${n}r`, implement: (n) => `i${n}a`, review: (_, m) => `pr${m}`, merge: (_, m) => `pr${m}m` };
@@ -56,13 +57,17 @@ export function coveredRepos(line, repos, source) {
   return new Set(named.length ? named : [source]);
 }
 
-export function stagePrompt({ stage, issue, pr, goal, settings = {}, authorization, ledgerUrl }) {
+export function stagePrompt({ stage, issue, pr, goal, codex, settings = {}, authorization, ledgerUrl }) {
   switch (stage) {
     case 'refine': return `/dev-refine-issue ${issue}\n\n${DECISION_POLICY}`;
     case 'implement':
       // A saved batch may predate these keys. Refuse a malformed saved route before either CLI launches.
       resolveSettings({ implement: settings.implement, implement_profile: settings.implement_profile ?? undefined }, {});
       if (typeof goal !== 'string' || !goal.startsWith('/goal ')) throw new Error('the issue has no /goal line to launch');
+      if (!codex) {
+        const length = goalConditionLength(goal);
+        if (length > GOAL_LIMIT) throw new Error(`the /goal condition is ${length} characters; Claude Code takes at most ${GOAL_LIMIT}`);
+      }
       return goal;
     case 'review': return `/dev-review-pr pr=${pr} ${settings.rounds} ${settings.reviewer} ${settings.writer}`;
     case 'merge':

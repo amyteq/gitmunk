@@ -4,7 +4,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { findAutoRegions, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
+import { goalLine, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { reviewEvidence } from '../../dev-merge/scripts/check-merge.mjs';
 
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
@@ -187,27 +187,6 @@ const byTime = (a, b) => (time(a.createdAt) < time(b.createdAt) ? -1 : time(a.cr
 
 const normalizeGql = (c) => ({ id: c.databaseId, author: c.author?.login ?? '', association: c.authorAssociation, createdAt: c.createdAt, body: c.body ?? '', url: c.url });
 const normalizeRest = (c) => ({ id: c.id, author: c.user?.login ?? '', association: c.author_association, createdAt: c.created_at, body: c.body ?? '', url: c.html_url });
-
-// The first `/goal ` line in the fenced block under **Goal prompt** in the AUTO region's `## Execution` section.
-function goalLine(body) {
-  const { regions, problems } = findAutoRegions(body);
-  if (problems.length || regions.length !== 1) return null;
-  const rows = body.slice(regions[0].contentStart, regions[0].contentEnd).split(/\r\n|\n|\r/);
-  let state = 'seek-section';
-  for (const row of rows) {
-    const t = row.trim();
-    if (state === 'seek-section') { if (t === '## Execution') state = 'seek-goal'; continue; }
-    if (state === 'seek-goal') {
-      if (/^#{1,2} /.test(t)) return null;
-      if (t.startsWith('**Goal prompt**')) state = 'seek-fence';
-    } else if (state === 'seek-fence') {
-      if (/^#{1,2} /.test(t)) return null;
-      if (t.startsWith('```')) state = 'in-fence';
-    } else if (t.startsWith('```')) return null;
-    else if (t.startsWith('/goal ')) return t;
-  }
-  return null;
-}
 
 // §9: the issue's priority from its labels, 0 the highest: `P0`–`P9`, `priority:P1`, `priority/high`, `high priority`.
 // Several labels take the highest; none is null, which dispatch ranks as P2. A bare `high` or `low` is not a priority.

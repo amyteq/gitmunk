@@ -851,6 +851,24 @@ test('explicit launch respects a listed metered worker and reuses its slot after
   assert.equal(w.calls('claude', '--bg').length, 1);
 });
 
+test('AC-2 case 3: explicit Claude implement launch refuses a 4001-unit goal before claude --bg', () => {
+  const w = world();
+  const ready = refinedNode(REPO, 41);
+  const original = ready.body.split('\n').find((line) => line.startsWith('/goal '));
+  const line = original.padEnd('/goal '.length + 4001, 'x');
+  ready.body = ready.body.replace(original, line);
+  const condition = ready.body.split('\n').find((row) => row.startsWith('/goal ')).slice('/goal '.length).trim();
+  assert.equal(condition.length, 4001);
+  w.set((v) => { v.node = { ...ready, closedByPullRequestsReferences: { nodes: [] } }; });
+
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  const result = w.cli('launch', '--task', '41', '--stage', 'implement');
+  assert.deepEqual([result.code, result.out?.error], [1, 'launch-refused'], result.text);
+  assert.match(result.out.detail, /\b4001\b/);
+  assert.equal(w.calls('claude', '--bg').length, 0);
+});
+
 test('switching to Codex keeps a blocked metered implement worker until it stops', () => {
   const w = world();
   const dir = w.accts[0].dir;
@@ -1786,6 +1804,28 @@ processTest('takeover keeps the live Codex attempt and a late stop targets only 
   assert.equal(w.cli('stop', '--attempt', active.id).code, 0);
   assert.equal(w.cli('status').out.sessions[0].id, next.id);
   assert.equal(w.cli('stop', '--attempt', next.id).code, 0);
+});
+
+processTest('AC-2 case 3 counterpart: explicit Codex implement launch sends a 4001-unit goal to codex exec', () => {
+  const w = codexWorld();
+  const original = w.get().node.body.split('\n').find((line) => line.startsWith('/goal '));
+  const goal = original.padEnd('/goal '.length + 4001, 'x');
+  assert.equal(goal.slice('/goal '.length).trim().length, 4001);
+  w.set((v) => { v.node.body = v.node.body.replace(original, goal); });
+  const init = w.initWith([T41]);
+  assert.equal(init.code, 0, init.text);
+
+  const result = w.cli('launch', '--task', '41', '--stage', 'implement');
+  assert.equal(result.code, 0, result.text);
+  const [attempt] = json(w.file('sessions.json'));
+  const { sessionId } = waitForAttempt(w, attempt.id, 'sessionId');
+  w.set((v) => { v.finish = [sessionId]; });
+
+  const calls = w.calls('codex', 'exec');
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].argv.at(-1).split('\n').includes(goal));
+  assert.equal(w.calls('claude', '--bg').length, 0);
+  assert.ok(!lines(w.file('events.jsonl')).some((event) => event.type === 'launch-refused'));
 });
 
 test('explicit Codex implementation requires a current ready verdict and an issue awaiting its PR', () => {
