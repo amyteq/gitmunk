@@ -63,6 +63,7 @@ class LedgerTests(unittest.TestCase):
              contextlib.redirect_stdout(out):
             bills.main()
         output = out.getvalue().strip()
+        self.assertIn("Export coverage can be partial.", output.split(bills.HEADER)[0])
         self.assertIn("Azure (pre-tax)", output.split(bills.HEADER)[0])
         self.assertIn("| A$1.00 | $2.40 | A$3.00 |", output)
         published = bills.merge("", {"2026-11": [values["2026-11"], "USD 2.40 (CE reported)", "AUD 3.00 (pre-tax)"]})
