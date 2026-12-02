@@ -57,7 +57,7 @@ GitHub Actions: a reusable "Ask agent" workflow ([`.github/workflows/ask-agent.y
 
 ## Install
 
-Run the installer (Node.js 20 or later). It asks for the channel, the scope and the agents, prints every step and changes nothing until you confirm:
+Run the installer (Node.js 20 or later) and choose the channel, scope and agents. It asks which settings to merge when you select Claude Code and, at project or local scope, whether the project uses Lovable and which Ask workflow callers to copy. It shows every step before you confirm.
 
 ```bash
 npx --allow-git=root github:amyteq/gitmunk

@@ -8,7 +8,12 @@
     "gitmunk": "bin/gitmunk.mjs"
   },
   "files": [
-    "bin/gitmunk.mjs"
+    "bin/gitmunk.mjs",
+    "templates/claude/settings.json",
+    "templates/claude/settings.beta.json",
+    "templates/claude/lovable.json",
+    "templates/github/ask-claude.yml",
+    "templates/github/ask-codex.yml"
   ],
   "engines": {
     "node": ">=20"

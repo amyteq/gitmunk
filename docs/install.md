@@ -14,11 +14,14 @@ npx --allow-git=root github:amyteq/gitmunk
 
 npm 12 runs a package straight from a git repository only with `--allow-git=root`, and otherwise stops with `EALLOWGIT`; npm 11 accepts the flag too. Nothing is published to npm.
 
-It asks three questions. Press Enter to take the default:
+Press Enter at each question to accept its default.
 
 1. **Channel:** `stable` (default) or `beta`.
 2. **Scope:** `user` (default), `project` or `local`, which says where Claude Code records the plugins; see [Scopes](#scopes).
 3. **Agents:** `claude`, `codex` or both. The default is every one of the two CLIs it finds on `PATH`.
+4. **Settings groups.** If you selected Claude Code, enter comma-separated groups or `none` (default). For example, `--settings rules,sandbox` selects the permission rules and sandbox configuration. The [Templates](#templates) table lists all five groups.
+5. **Lovable.** At project or local scope, answer whether the project is Lovable-connected (default no). A yes or `--lovable` adds five Claude Code deny rules for Git pushes targeting `lovable`, including branch names, refspecs and explicit `refs/heads/lovable` references. Any new Ask callers also list `develop` and `lovable` as protected branches. See the [Lovable rules](../templates/claude/lovable.json).
+6. **Ask workflow callers.** At project or local scope, choose `claude`, `codex`, `claude,codex` or `none` (default). The equivalent flag is `--ask-callers`. You can copy a caller independently of the agents you install. See [Ask workflows](#ask-workflows).
 
 It then prints every command and settings change as a numbered plan, asks once (`[Y/n]`) and runs the steps in order. It stops at the first step that fails.
 
@@ -63,14 +66,24 @@ Stable is the marketplace `gitmunk`, at the head of `main`. Beta is the marketpl
 
 ### Templates
 
-For a plugin installation, merge the `extraKnownMarketplaces` and `enabledPlugins` entries from the chosen template into the settings file for your scope.
+The installer can merge groups from the template for your channel into the settings file for your scope. Use `--settings none` (the default) to skip the template merge.
 
 - The [stable template](../templates/claude/settings.json) enables the two `gitmunk` plugins from `main`.
 - The [beta template](../templates/claude/settings.beta.json) enables the two `gitmunk-beta` plugins from `develop` and disables their stable copies.
 
-Both templates enable automatic marketplace updates and `dev-hooks`. Omit the enabled `dev-hooks` entry for a skills-only installation. Teammates are prompted to trust a project's marketplace on first run.
+| Group | Settings it adds |
+| --- | --- |
+| `plugins` | The channel's `extraKnownMarketplaces` entry with `autoUpdate` and the `enabledPlugins` entries for `dev-skills`. Includes `dev-hooks` entries when you select `--with-hooks`. |
+| `rules` | `permissions.deny` and `permissions.ask`. |
+| `mode` | `permissions.defaultMode`. |
+| `sandbox` | The `sandbox` object, including network and filesystem rules. |
+| `profile` | At user scope only, `permissions.allow`, `autoMode`, `model`, `modelSettings`, `cleanupPeriodDays`, `theme`, `autoScrollEnabled`, `remoteControlAtStartup`, `inputNeededNotifEnabled` and `agentPushNotifEnabled`. |
 
-The remaining fields are an optional personal development profile. Review each one before you merge it into your user settings:
+The preview shows each missing setting and its value. The merge adds missing keys, combines objects key by key and appends missing array entries in template order after your existing entries. A `keep` line identifies a conflicting value or type. Other keys stay as they are. The installer checks that the settings file holds a valid JSON object before running commands, then reads it again after plugin installation so newly written settings are preserved. It creates missing folders and writes two-space JSON with a final newline only when the merge adds something.
+
+At project or local scope, the installer skips `profile` and merges any other groups you selected. At user scope, `profile` can append `$defaults` to any `autoMode` list that lacks it. In `allow` this can widen what the classifier permits. In `soft_deny` or `hard_deny` it can restore restrictions and narrow what is permitted. The preview shows each `$defaults` entry before you confirm.
+
+Teammates are prompted to trust a project's marketplace on first run. Review the settings in each group before selecting it.
 
 - **Auto mode.** Sessions start in auto mode. `autoMode.classifyAllShell` suspends shell allow rules there, so a command that a shell allow rule you add would approve goes to the classifier instead. The `autoMode` block keeps the default rules and adds exceptions: work you authorized in the current repository, including task-branch pushes; a `sudo` installation of a system package the task needs; development subagents; and a squash merge you explicitly authorize for a named PR and target branch, only at the head an independent review marked approval-eligible and with required CI passing. The classifier reads `autoMode` from user settings, managed settings and per-invocation configuration (the `--settings` flag or the Agent SDK), not from project settings; see [Claude Code auto mode configuration](https://code.claude.com/docs/en/auto-mode-config#where-the-classifier-reads-configuration).
 - **Shell commands.** The profile has no shell allow rules, so outside auto mode Claude Code asks before each shell command that is not read-only. An allow rule you add for a command that runs project code, such as `make`, a test runner, a package script or an interpreter, also approves everything that code runs, including Git and GitHub operations and deletions that the deny and ask rules stop when Claude runs them directly.
@@ -127,7 +140,9 @@ To move to the other branch, remove the marketplace first, as in [Moving from be
 
 ## Ask workflows
 
-The Ask workflows are not a plugin: a repository copies a thin caller workflow from [`templates/github/`](../templates/github). Each agent stays off until its repository variable, `CLAUDE_ACTION_ENABLED` or `CODEX_ACTION_ENABLED`, is `true` and its secret is set: `CLAUDE_CODE_OAUTH_TOKEN` for Claude Code, and `CODEX_AUTH_JSON` or `OPENAI_API_KEY` for Codex. The steps are in [Set up a repository](../scripts/github-agent/README.md#set-up-a-repository).
+Run the installer from the project root. At project or local scope, `--ask-callers claude,codex` copies both templates into `.github/workflows/ask-claude.yml` and `.github/workflows/ask-codex.yml`. Choose one agent to copy just its caller. With `--lovable`, each new caller enables the template's `protected_branches: develop,lovable` line. This applies even if you install only Codex. Identical callers are skipped. For a different existing caller, the plan prints `keep` and its path. You can also copy the [caller templates](../templates/github) by hand.
+
+Commit the callers to the default branch and set the repository variables and secrets by hand. Each agent stays off until its repository variable, `CLAUDE_ACTION_ENABLED` or `CODEX_ACTION_ENABLED`, is `true` and its secret is set: `CLAUDE_CODE_OAUTH_TOKEN` for Claude Code, and `CODEX_AUTH_JSON` or `OPENAI_API_KEY` for Codex. The steps are in [Set up a repository](../scripts/github-agent/README.md#set-up-a-repository).
 
 ## Updating
 
@@ -137,7 +152,7 @@ An installed plugin updates only when its `version` in `.claude-plugin/plugin.js
 
 Claude Code first refreshes the marketplace, then updates the plugins whose `version` changed.
 
-- **At start-up:** a marketplace entry with `"autoUpdate": true`, as in both templates, is refreshed when Claude Code starts. `claude plugin marketplace add`, and so the installer, records the marketplace without `autoUpdate`; add `"autoUpdate": true` to its entry under `extraKnownMarketplaces` to get the same.
+- **At start-up** Claude Code refreshes a marketplace entry with `"autoUpdate": true`. The installer's `plugins` group adds this setting if it is missing. You can also add it by hand under `extraKnownMarketplaces`.
 - **By hand,** then restart Claude Code:
 
   ```bash
