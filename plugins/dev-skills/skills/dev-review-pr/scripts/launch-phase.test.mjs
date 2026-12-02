@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -83,13 +83,27 @@ if (cli === 'codex') {
   else if (env.STUB_LAST !== 'absent') writeFileSync(after('-o'), env.STUB_LAST ?? 'OK');
   if (env.STUB_EXIT) process.exit(Number(env.STUB_EXIT));
 } else {
+  function sandboxEnabled() {
+    if (env.STUB_SANDBOX_FORCED !== undefined) return true;
+    const flag = JSON.parse(after('--settings') ?? '{}')?.sandbox?.enabled;
+    if (typeof flag === 'boolean') return flag;
+    const dir = env.CLAUDE_CONFIG_DIR || env.HOME + '/.claude';
+    try { return JSON.parse(readFileSync(dir + '/settings.json', 'utf8'))?.sandbox?.enabled === true; }
+    catch { return false; }
+  }
+  const defaultText = sandboxEnabled()
+    ? "bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces. "
+      + "On e.g. debian this can be enabled with 'sysctl kernel.unprivileged_userns_clone=1'."
+    : 'ok';
+  const toolTexts = JSON.parse(env.STUB_TOOL_TEXT ?? '[]');
   const model = env.STUB_MODEL ?? after('--model') ?? 'configured-claude';
   const commands = JSON.parse(env.STUB_BASH ?? '["git status","git push origin HEAD"]');
   const refused = (env.STUB_DENY ?? '').split(',');
   const denials = [];
   for (const [index, command] of commands.entries()) {
     const call = { type: 'tool_use', id: 'call-' + index, name: 'Bash', input: { command } };
-    if (refused.includes(String(index))) denials.push({ tool_name: call.name, tool_use_id: call.id, tool_input: call.input });
+    const denied = refused.includes(String(index));
+    if (denied) denials.push({ tool_name: call.name, tool_use_id: call.id, tool_input: call.input });
     if (after('--output-format') !== 'stream-json') continue;
     const content = [call];
     if (index === 1 && env.STUB_STDOUT_FLOOD) {
@@ -99,6 +113,12 @@ if (cli === 'codex') {
     if (index === 1 && env.STUB_BAD_CALL === 'oversized') content.push({ type: 'text', text: 'x'.repeat(4 << 20) });
     const event = { type: 'assistant', message: { content } };
     console.log(JSON.stringify(index === 1 && env.STUB_BAD_CALL === 'non-object' ? [event] : event));
+    let text = defaultText;
+    if (denied) text = 'Permission to use Bash has been denied.';
+    else if (typeof toolTexts[index] === 'string') text = toolTexts[index];
+    const result = { type: 'tool_result', tool_use_id: call.id, is_error: denied || text.startsWith('bwrap:'),
+      content: env.STUB_TOOL_SHAPE === 'list' ? [{ type: 'text', text }] : text };
+    console.log(JSON.stringify({ type: 'user', message: { role: 'user', content: [result] } }));
   }
   if (env.STUB_NO_RESULT) return;
   // The CLI keys modelUsage by the requested model and names the canonical one inside that entry.
@@ -151,7 +171,7 @@ function launchSpec(f, { provider = 'codex', role = 'reviewer', phase = role ===
   return [[HELPER, 'run', ...Object.entries(args).filter(([, v]) => v !== undefined).flatMap(([k, v]) => [`--${k}`, v])], {
     encoding: 'utf8',
     env: { ...CLEAN_ENV, PATH: `${f.bin}:${process.env.PATH}`, HOME: f.home, CODEX_HOME: join(f.home, '.codex'),
-      STUB_LOG: join(f.root, 'stub.log'), ...env },
+      STUB_LOG: join(f.root, 'stub.log'), DEV_REVIEW_PR_MANAGED_SETTINGS_DIR: join(f.root, 'managed'), ...env },
   }];
 }
 
@@ -558,6 +578,167 @@ test('Claude reads the last Bash call and result beyond the stdout capture cap',
 test('an unreadable Bash call cannot let an entirely refused Claude phase complete', () => {
   for (const STUB_BAD_CALL of ['non-object', 'oversized']) {
     assertAllRefused(launch(fixture(), { provider: 'claude', env: { ...allRefused, STUB_BAD_CALL } }));
+  }
+});
+
+const sandboxOn = '{"sandbox":{"enabled":true}}';
+const sandboxOff = '{"sandbox":{"enabled":false}}';
+const forcedSandbox = { STUB_SANDBOX_FORCED: '1', STUB_BASH: JSON.stringify(['git status', 'git diff']) };
+
+function assertCompleted(run) {
+  assert.deepEqual([run.code, run.record.status, run.record.blockers], [0, 'completed', []], run.recordText);
+}
+
+function assertBoundedBlocker(blockers, ...parts) {
+  assert.equal(blockers.length, 1, JSON.stringify(blockers));
+  assert.match(blockers[0], /^bounded-tools: /);
+  for (const part of parts) assert.ok(blockers[0].includes(part), `missing ${part} in ${blockers[0]}`);
+}
+
+function prepareManagedPath(f, name) {
+  const path = join(f.root, 'managed', name);
+  mkdirSync(dirname(path), { recursive: true });
+  return path;
+}
+
+function assertManagedRefusal(f, path) {
+  const run = launch(f, { provider: 'claude' });
+  assert.deepEqual([run.code, run.record.status, run.record.usage_reason], [1, 'refused', 'not-run'], run.recordText);
+  assert.deepEqual(run.log, [], 'even the CLI version probe must wait for the managed settings check');
+  assertBoundedBlocker(run.record.blockers, path, 'sandbox.enabled');
+}
+
+test('both Claude roles override the user sandbox', async (t) => {
+  for (const role of ['reviewer', 'writer']) await t.test(role, () => {
+    const f = fixture();
+    const dir = join(f.home, '.claude');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'settings.json'), sandboxOn);
+    const run = launch(f, { provider: 'claude', role });
+    assertCompleted(run);
+    assert.match(run.output, /"type":"tool_result"/);
+    assert.doesNotMatch(run.output, /No permissions to create a new namespace/);
+  });
+});
+
+test('Claude accepts missing or empty managed settings folders', () => {
+  for (const folder of [null, 'managed', 'managed/managed-settings.d']) {
+    const f = fixture();
+    if (folder) mkdirSync(join(f.root, folder), { recursive: true });
+    assertCompleted(launch(f, { provider: 'claude' }));
+  }
+});
+
+test('Claude accepts managed documents with sandbox.enabled unset or false', () => {
+  for (const [name, text] of [
+    ['managed-settings.json', '{}'], ['managed-settings.json', '{"sandbox":{}}'], ['managed-settings.json', sandboxOff],
+    ['managed-settings.d/20-hooks.json', '{"disableAllHooks":true}'],
+  ]) {
+    const f = fixture();
+    writeFileSync(prepareManagedPath(f, name), text);
+    assertCompleted(launch(f, { provider: 'claude' }));
+  }
+});
+
+test('Claude refuses a sandbox enabled by any managed document', async (t) => {
+  for (const name of ['managed-settings.json', 'managed-settings.d/50-sandbox.json']) await t.test(name, () => {
+    const f = fixture();
+    if (name !== 'managed-settings.json') writeFileSync(prepareManagedPath(f, 'managed-settings.json'), sandboxOff);
+    const path = prepareManagedPath(f, name);
+    writeFileSync(path, sandboxOn);
+    assertManagedRefusal(f, path);
+  });
+});
+
+test('Claude refuses malformed managed settings', async (t) => {
+  for (const text of ['not json', '[]', 'null', '"x"', '{"sandbox":true}', '{"sandbox":null}', '{"sandbox":[]}',
+    '{"sandbox":{"enabled":"false"}}', '{"sandbox":{"enabled":1}}', '{"sandbox":{"enabled":null}}']) {
+    await t.test(text, () => {
+      const f = fixture();
+      const path = prepareManagedPath(f, 'managed-settings.json');
+      writeFileSync(path, text);
+      assertManagedRefusal(f, path);
+    });
+  }
+});
+
+test('Claude refuses unreadable documents and unlistable drop-in folders', async (t) => {
+  for (const [name, create] of [
+    ['managed-settings.d/50-sandbox.json', (path) => symlinkSync('missing', path)],
+    ['managed-settings.json', (path) => mkdirSync(path)],
+    ['managed-settings.d', (path) => writeFileSync(path, '')],
+  ]) await t.test(name, () => {
+    const f = fixture();
+    const path = prepareManagedPath(f, name);
+    create(path);
+    assertManagedRefusal(f, path);
+  });
+});
+
+test('Claude refuses managed settings it lacks permission to read', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root can read mode 000 files and folders');
+  for (const name of ['managed-settings.json', 'managed-settings.d']) await t.test(name, () => {
+    const f = fixture();
+    const path = prepareManagedPath(f, name);
+    if (name === 'managed-settings.d') mkdirSync(path);
+    else writeFileSync(path, '{}');
+    const { mode } = statSync(path);
+    chmodSync(path, 0o000);
+    try { assertManagedRefusal(f, path); }
+    finally { chmodSync(path, mode); }
+  });
+});
+
+test('Claude ignores hidden and backup drop-ins', () => {
+  const f = fixture();
+  for (const name of ['.hidden.json', '50-sandbox.json.bak']) {
+    writeFileSync(prepareManagedPath(f, join('managed-settings.d', name)), sandboxOn);
+  }
+  assertCompleted(launch(f, { provider: 'claude' }));
+});
+
+test('both Codex roles ignore the managed Claude sandbox', () => {
+  for (const role of ['reviewer', 'writer']) {
+    const f = fixture();
+    writeFileSync(prepareManagedPath(f, 'managed-settings.json'), sandboxOn);
+    assertCompleted(launch(f, { provider: 'codex', role }));
+  }
+});
+
+function assertNamespaceBlocked(run, denied) {
+  assert.deepEqual([run.code, run.record.status, run.record.denied], [1, 'blocked', denied], run.recordText);
+  assertBoundedBlocker(run.record.blockers, '2 of 2 Bash calls', 'No permissions to create a new namespace', 'sandbox.enabled');
+}
+
+test('a namespace failure and a Bash refusal block both Claude roles', async (t) => {
+  for (const role of ['reviewer', 'writer']) await t.test(role, () => {
+    const run = launch(fixture(), { provider: 'claude', role, env: { ...forcedSandbox, STUB_DENY: '1' } });
+    assertNamespaceBlocked(run, ['Bash']);
+  });
+});
+
+test('two namespace failures block Claude with string or list tool results', async (t) => {
+  for (const shape of ['string', 'list']) await t.test(shape, () => {
+    const run = launch(fixture(), { provider: 'claude', env: { ...forcedSandbox, STUB_TOOL_SHAPE: shape } });
+    assertNamespaceBlocked(run, []);
+  });
+});
+
+test('Claude completes when a Bash call runs after a namespace failure', () => {
+  const env = { ...forcedSandbox, STUB_TOOL_TEXT: JSON.stringify([null, 'On branch main']) };
+  assertCompleted(launch(fixture(), { provider: 'claude', env }));
+});
+
+test('other bwrap setup errors leave a Claude phase completed', () => {
+  const error = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
+  const env = { ...forcedSandbox, STUB_TOOL_TEXT: JSON.stringify([error, error]) };
+  assertCompleted(launch(fixture(), { provider: 'claude', env }));
+});
+
+test('Claude failures and timeouts take precedence over namespace failures', () => {
+  for (const [env, status] of [[{ STUB_SUBTYPE: 'error_during_execution' }, 'failed'], [{ STUB_EXIT: '1' }, 'failed'], [{ STUB_SLEEP: '1' }, 'timeout']]) {
+    const run = launch(fixture(), { provider: 'claude', env: { ...forcedSandbox, STUB_DENY: '1', ...env }, flags: { timeout: '2' } });
+    assert.deepEqual([run.code, run.record.status, run.record.denied], [1, status, ['Bash']], run.recordText);
   }
 });
 
