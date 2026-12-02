@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { ignoredEntries, listsFrom } from '../../dev-merge/scripts/apply-cleanup.mjs';
 import { IGNORED_FIXTURES, git, populate, tempRepo } from '../../dev-merge/scripts/ignored-fixtures.mjs';
 import { removeWorktrees } from './remove-worktrees.mjs';
+import { planCleanup } from '../../dev-merge/scripts/check-merge.mjs';
 
 // Every worktree here lives in a temporary repository; the helper is never pointed at this checkout.
 const quiet = () => {};
@@ -130,5 +131,48 @@ test('#87 AC-2j SKILL.md removes the run\'s check and review worktrees once at i
   assert.ok(skill.includes('**End-of-run cleanup.**'));
   for (const text of ['scripts/remove-worktrees.mjs', 'once', 'terminal state', 'after the last phase', 'final report', 'writer worktree', '`/dev-merge`', '`--force`']) {
     assert.ok(step.includes(text), text);
+  }
+});
+
+const NAMES = ['pr<n>-writer', 'pr<n>-check', 'pr<n>-review'];
+const SUFFIX = '-<k>';
+const WORKTREE_DIR = '.claude/worktrees/';
+const paths = [...NAMES, NAMES[2] + SUFFIX].map((name) =>
+  `/repo/${WORKTREE_DIR}${name.replace('<n>', '7').replace('<k>', '2')}`);
+
+test('#123 AC-3 case 1 step 4 states the worktree directory, names and suffix', () => {
+  const skill = readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8');
+  const from = skill.indexOf('4. Use a dedicated worktree');
+  const step = skill.slice(from, skill.indexOf('\n## ', from));
+  assert.ok(from > 0);
+  assert.ok(step.length > 0);
+  for (const text of [WORKTREE_DIR, ...NAMES, SUFFIX]) assert.ok(step.includes(text), text);
+});
+
+function ownReviewPlan(number) {
+  const H = 'a'.repeat(40);
+  return planCleanup({
+    mode: 'own', repo: 'example-org/example-repo', commonDir: '/repo/.git', defaultBranch: 'main',
+    mainCheckout: '/repo', sessionWorktree: null, scratchRoot: '/tmp/claude-1000', processCheck: 'ok',
+    remoteHead: null, prsByName: {}, prsByHead: {}, branches: [], scratch: [],
+    pr: { number, state: 'MERGED', headRefName: 'fix/example', headRefOid: H, sameRepo: true },
+    worktrees: [
+      { path: '/repo', branch: 'main', head: 'c'.repeat(40), dirty: false },
+      ...paths.map((path) => ({ path, branch: null, head: H, dirty: false })),
+    ],
+  });
+}
+
+test('#123 AC-3 case 2 PR 7 removes all four named worktrees', () => {
+  const plan = ownReviewPlan(7);
+  const targets = plan.remove.filter((item) => item.kind === 'worktree').map((item) => item.target);
+  assert.deepEqual(targets, paths);
+});
+
+test('#123 AC-3 case 3 PR 70 ignores the same four worktrees', () => {
+  const plan = ownReviewPlan(70);
+  for (const path of paths) {
+    assert.ok(!plan.remove.some((item) => item.target === path), path);
+    assert.ok(!plan.skip.some((item) => item.target === path), path);
   }
 });
