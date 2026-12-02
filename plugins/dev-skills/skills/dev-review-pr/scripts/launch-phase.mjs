@@ -1,7 +1,7 @@
 import { readSettings } from '../../../scripts/settings.mjs';
 import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+  readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,9 @@ const SESSION_VARIABLE = /^(?:CLAUDE|CODEX_COMPANION_)/;
 // shortcut: keeps only login and CLAUDE_CODE_USE_* provider switches; widen it when another env-configured route needs more.
 const CLAUDE_ROUTE = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_USE_[A-Z0-9_]+)$/;
 // The bounded shell is the command boundary. An operator hook cannot reach its files or log there.
-const CLAUDE_CHILD_SETTINGS = { disableAllHooks: true };
+// Claude Code's sandbox prevents new user namespaces, so the bounded shell's bwrap cannot start inside it.
+const CLAUDE_CHILD_SETTINGS = { disableAllHooks: true, sandbox: { enabled: false } };
+const NAMESPACE_ERROR = 'No permissions to create a new namespace';
 const GRACE_MS = 2000;
 const STREAM_LIMIT = 4 << 20;
 // A detached group survives its launcher, so a signal to the helper stops every group still live.
@@ -249,6 +251,45 @@ function codexSettings(home, request) {
     effort: effort === undefined ? 'N/A (not emitted)' : `${effort} (requested)` } };
 }
 
+function managedSandboxBlocker(dir) {
+  const unchecked = (path, reason) => `bounded-tools: ${path} ${reason}, so sandbox.enabled cannot be shown to be off`;
+  for (const name of ['managed-settings.json', 'managed-settings.d']) {
+    const path = join(dir, name);
+    // A dangling link exists. Only a missing path at lstat can be skipped.
+    try { lstatSync(path); } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') continue;
+      return unchecked(path, `cannot be read (${error.code})`);
+    }
+    let documents = [path];
+    if (name === 'managed-settings.d') {
+      try {
+        documents = readdirSync(path, { withFileTypes: true })
+          .filter((entry) => !entry.name.startsWith('.') && entry.name.endsWith('.json') && (entry.isFile() || entry.isSymbolicLink()))
+          .map((entry) => join(path, entry.name)).sort();
+      } catch (error) { return unchecked(path, `cannot be listed (${error.code})`); }
+    }
+    for (const document of documents) {
+      let settings;
+      try {
+        const fd = openSync(document, constants.O_RDONLY | constants.O_NONBLOCK);
+        try {
+          const stat = fstatSync(fd);
+          if (!stat.isFile()) return unchecked(document, stat.isDirectory() ? 'cannot be read (EISDIR)' : 'does not name a regular file');
+          settings = JSON.parse(readFileSync(fd, 'utf8'));
+        } finally { closeSync(fd); }
+      } catch (error) { return unchecked(document, error instanceof SyntaxError ? 'is not JSON' : `cannot be read (${error.code})`); }
+      if (!isTable(settings)) return unchecked(document, 'is not a JSON object');
+      const { sandbox } = settings;
+      if (sandbox === undefined) continue;
+      if (!isTable(sandbox)) return unchecked(document, `sets sandbox to ${JSON.stringify(sandbox)}`);
+      if (sandbox.enabled === true) return `bounded-tools: ${document} sets sandbox.enabled to true. `
+        + "The phase's --settings value cannot turn off a managed sandbox, and inside it the bounded shell's bwrap cannot start";
+      if (sandbox.enabled !== undefined && sandbox.enabled !== false) return unchecked(document, `sets sandbox.enabled to ${JSON.stringify(sandbox.enabled)}`);
+    }
+  }
+  return null;
+}
+
 // Provider credentials stay in the installed CLI's own process; model-directed tools reach only the bounded worker. Optional
 // model/effort arguments, and a Codex profile's model settings, select existing capabilities without copying configuration.
 function launchCommand(request, bounds, settings = {}) {
@@ -344,7 +385,7 @@ function deniedOperation({ tool_name: tool, tool_input: input }) {
 }
 
 function claudeEvents() {
-  const events = { bashCalls: new Set(), result: null, malformed: false };
+  const events = { bashCalls: new Set(), namespaceFailed: new Set(), result: null, malformed: false };
   events.line = (line) => {
     const event = streamEvent(line);
     if (!event) events.malformed = true;
@@ -353,19 +394,33 @@ function claudeEvents() {
       for (const block of event.message.content) {
         if (block?.type === 'tool_use' && block.name === 'Bash' && typeof block.id === 'string' && block.id) events.bashCalls.add(block.id);
       }
+    } else if (event.type === 'user' && Array.isArray(event.message?.content)) {
+      for (const block of event.message.content) {
+        if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string' || !block.tool_use_id) continue;
+        const text = Array.isArray(block.content)
+          ? block.content.filter((part) => part?.type === 'text' && typeof part.text === 'string').map((part) => part.text).join('')
+          : block.content;
+        if (typeof text === 'string' && text.includes(NAMESPACE_ERROR)) events.namespaceFailed.add(block.tool_use_id);
+      }
     }
   };
   return events;
 }
 
-function claudeObserved({ result, bashCalls, malformed }, { stderr }, request) {
+function claudeObserved({ result, bashCalls, namespaceFailed, malformed }, { stderr }, request) {
   const usage = result?.modelUsage ?? {};
   const names = Object.keys(usage);
   const denials = result?.permission_denials ?? [];
   const refused = new Set(denials.filter((entry) => entry.tool_name === 'Bash').map((entry) => entry.tool_use_id));
   // A denial also identifies a call whose assistant line was unreadable.
-  const toolBlocker = refused.size && [...bashCalls].every((id) => refused.has(id))
+  let toolBlocker = refused.size && [...bashCalls].every((id) => refused.has(id))
     ? `bounded-tools: ${refused.size} of ${refused.size} Bash calls were refused by a hook or permission rule the helper does not control` : null;
+  if (!toolBlocker && namespaceFailed.size && [...bashCalls].every((id) => refused.has(id) || namespaceFailed.has(id))) {
+    const count = new Set([...refused, ...namespaceFailed]).size;
+    toolBlocker = `bounded-tools: ${count} of ${count} Bash calls could not start the bounded shell (bwrap: ${NAMESPACE_ERROR}) or were refused. `
+      + "Claude Code's sandbox was on despite the phase setting sandbox.enabled to false. "
+      + 'Managed or server-side settings, or a settings file the CLI could not read, can keep it on';
+  }
   // A single reported usage entry identifies the model. Keep canonical identity separately
   // when this CLI emits it; do not require a source-machine-specific model or context window.
   const model = names.length === 1 ? names[0] : null;
@@ -464,6 +519,10 @@ async function runPhase(request) {
   if (process.platform !== 'linux') record.blockers.push(`bounded-tools: role tools run only in the Linux bounded worker, not on ${process.platform}`);
   const codex = route.cli === 'codex' ? codexSettings(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), request) : {};
   if (codex.blocker) record.blockers.push(codex.blocker);
+  if (route.cli === 'claude') {
+    const blocker = managedSandboxBlocker(env.DEV_REVIEW_PR_MANAGED_SETTINGS_DIR || '/etc/claude-code');
+    if (blocker) record.blockers.push(blocker);
+  }
   if (!record.blockers.length && request.role === 'writer') record.permissions = await writerPermissions(request, probeSeconds);
   if (record.permissions?.edit === 'not-writable') record.blockers.push('writer-permission: the worktree is not writable, so the phase could produce no change');
   if (timeouts.length || record.blockers.length) return finish('refused');
