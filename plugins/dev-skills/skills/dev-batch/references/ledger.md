@@ -123,7 +123,7 @@ A held row without a recorded PR shows ⏸️ alone. The number in the PR · hea
 
 While the row is held, the loop launches nothing for it, takes no merge lock and stops no session. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the loop cannot find the recorded PR, the PR closed unmerged, or the issue closed without meeting the completion rule, the row keeps its last status.
 
-With `merge=off`, an approval-eligible row that is ready to merge stays 👤 "waiting for merge authorization": the owner merges by hand (the row turns ✅ from the fact) or grants `config merge=auto`.
+With `merge=off`, an approval-eligible row stays 👤 "waiting for merge authorization": the owner merges by hand (the row turns ✅ from the fact) or grants `config merge=auto`.
 
 ## Dispatch order
 

@@ -479,3 +479,13 @@ test('#127 AC-3 case 4: owner edits distinguish releasing a hold from answering 
     [ledger('blocked'), ledger('queued'), 'answered'],
   ]) assert.deepEqual(ownerEdits(last, current), edit ? [{ type: edit, issue: 41 }] : []);
 });
+
+test('#127 AC-3 case 4: ⏸️ added beside progress holds the row, and other held-to-held changes are no edit', () => {
+  const ledger = (status, held) => ({ authorization: null, rows: [row(1, 41, { status, ...(held && { held: true }) })] });
+  for (const [last, current, expected] of [
+    [ledger('reviewing'), ledger('reviewing', true), [{ type: 'hold', issue: 41 }]],
+    [ledger('owner'), ledger('owner', true), [{ type: 'hold', issue: 41 }]],
+    [ledger('reviewing', true), ledger('hold'), []],
+    [ledger('merging', true), ledger('hold'), []],
+  ]) assert.deepEqual(ownerEdits(last, current), expected);
+});

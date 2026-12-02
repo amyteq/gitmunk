@@ -236,6 +236,12 @@ const cases = [
     { row: NEEDS('er-pr55'), facts: { ...prFacts(), ownerQuestion: { url: URL, at: T(9) } }, sessions: [ses('er-pr55', 'review', 'done')] }, reviewBlock],
   ['#127 AC-1 case 4: another working review cannot clear the named blocker',
     { row: NEEDS('er-pr55'), facts: prFacts(), sessions: [ses('er-pr552', 'review', 'working')] }, reviewBlock],
+  ...['blocked', 'stopped', 'failed', 'limited', 'unknown'].map((state) => [
+    `#127 AC-1 case 4: ${state} with a newer unanswered question keeps the blocker`,
+    { row: NEEDS('er-pr55'), facts: { ...prFacts(), ...QUESTION }, sessions: [ses('er-pr55', 'review', state)] }, reviewBlock,
+  ]),
+  ['#127 AC-1 case 4: an answered question keeps the blocker of an ended session',
+    { row: NEEDS('er-pr55'), facts: { ...prFacts(), ...QUESTION, ownerAnswer: { at: T(11) } }, sessions: [ses('er-pr55', 'review', 'done')] }, reviewBlock],
   ...[
     ['er-i41a', 'implement', 1, 'stalled: no GitHub progress for 4 h (er-i41a)', READY],
     ['er-pr55', 'review', 1, 'review ended blocked', prFacts()],
