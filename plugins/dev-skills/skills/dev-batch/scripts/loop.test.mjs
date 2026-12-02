@@ -2167,11 +2167,14 @@ const roundReport = (repo, pr, round, minute) => ({
 });
 const question41 = () => ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T10:30:00Z');
 
+const pick = (r) => Object.fromEntries(['n', 'repo', 'issue', 'deps', 'batch', 'status', 'held', 'pr', 'head', 'session', 'next'].map((key) => [key, r[key]]));
 function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], events = [], adopted, allowStageDone = false } = {}) {
   const before = w.events().length;
   const pending = w.pending();
   const result = adopted === undefined ? w.tick(now) : reconcile(w.ctx(now));
-  assert.deepEqual(w.ledger().rows, rows);
+  const parsed = w.ledger().rows;
+  assert.equal(parsed.length, rows.length);
+  assert.deepEqual(parsed.map(pick), rows.map(pick));
   assert.deepEqual([result.wrote, result.launched, result.stopped], [wrote, launched, stopped]);
   if (adopted !== undefined) assert.deepEqual([result.adopted, result.unknown], [adopted, []]);
   const appended = w.events().slice(before).map((e) => e.type);

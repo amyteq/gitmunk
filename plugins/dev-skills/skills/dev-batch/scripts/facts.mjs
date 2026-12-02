@@ -227,7 +227,7 @@ function prFacts(pr, login) {
 }
 
 /** IssueFacts for one issue of `raw`. `sessions` are the row's session records, `pr` the PR its ledger row names. */
-export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr = null }) {
+export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr = null, held = false }) {
   const node = raw.repository[`issue_${issue}`];
   const rest = raw.extra?.[issue];
   const comments = rest ? rest.map(normalizeRest) : node.comments.nodes.map(normalizeGql);
@@ -271,6 +271,9 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
     .find((p) => ours(p) && p.number === rowPr && p.state !== 'CLOSED');
   const best = closedAs ? completed && closing.find((p) => p.merged) : kept || (closing.length ? closing : refs).sort((x, y) => y.number - x.number)[0];
   const pr = best ? prFacts(best, login) : null;
+  // A held row reads its recorded PR for display only. It never selects the task's PR.
+  const recorded = held && rowPr != null && [...node.closedByPullRequestsReferences.nodes, ...node.timelineItems.nodes.map((t) => t.source)]
+    .find((p) => p?.number === rowPr && p.baseRepository?.nameWithOwner?.toLowerCase() === repo.toLowerCase());
 
   // I3 (§11): the /goal line runs with permission mode auto, so it counts only from a body last written by a trusted
   // hand (a trusted author, or a last editor who is the signed-in login or trusted here), and only when it names the
@@ -284,6 +287,7 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   return {
     task, goal, taskBody: goal ? comments.find((c) => c.id === task.commentId).body : null,
     verdict, ownerQuestion, ownerAnswer, pr, closedAs, priority: priorityOf(labels), labels,
+    ...(held && { recorded: recorded ? prFacts(recorded, login) : null, completed }),
     lastActivity: newest([...comments.map((c) => c.createdAt), pr?.lastActivity]),
   };
 }
