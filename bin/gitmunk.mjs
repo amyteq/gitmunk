@@ -16,6 +16,7 @@ const CHANNELS = ['stable', 'beta'];
 const SCOPES = ['user', 'project', 'local'];
 const AGENTS = ['claude', 'codex'];
 const CALLER_CHOICES = ['claude', 'codex', 'claude,codex', 'none'];
+const CALLER_SCOPES = ['project', 'local'];
 const GROUPS = ['plugins', 'rules', 'mode', 'sandbox', 'profile'];
 const PROFILE_KEYS = ['autoMode', 'model', 'modelSettings', 'cleanupPeriodDays', 'theme', 'autoScrollEnabled',
   'remoteControlAtStartup', 'inputNeededNotifEnabled', 'agentPushNotifEnabled'];
@@ -89,6 +90,10 @@ function agentList(name, value) {
 function settingsGroups(value) {
   if (value === 'none') return [];
   return [...new Set(value.split(',').map((group) => oneOf('--settings', group.trim(), GROUPS)))];
+}
+
+function groupsForScope(groups, scope) {
+  return scope === 'user' ? groups : groups.filter((group) => group !== 'profile');
 }
 
 function callerList(value) {
@@ -207,7 +212,8 @@ export function plan({ channel, scope, agents, withHooks = false, env = {}, cwd 
   const notes = [];
   const plugins = withHooks ? ['dev-skills', 'dev-hooks'] : ['dev-skills'];
   if (agents.includes('claude')) {
-    if (scope !== 'user' && groups.includes('profile')) notes.push('The profile group is written only at user scope.');
+    const selected = groupsForScope(groups, scope);
+    if (selected.length !== groups.length) notes.push('The profile group is written only at user scope.');
     const beta = channel === 'beta';
     const marketplace = beta ? 'gitmunk-beta' : 'gitmunk';
     steps.push({ argv: ['claude', 'plugin', 'marketplace', 'add', beta ? BETA_CATALOG : `${REPO}#main`, '--scope', scope] });
@@ -224,11 +230,10 @@ export function plan({ channel, scope, agents, withHooks = false, env = {}, cwd 
       }
       beforeMerge = { ...settings, enabledPlugins };
     }
-    const selected = groups.filter((group) => group !== 'profile' || scope === 'user');
     if (selected.length || lovable) {
       const additions = settingsAdditions(selected, template, marketplace, plugins, lovableDeny);
       const { added, kept } = mergeSettings(beforeMerge, additions);
-      if (added.length) steps.push({ file, additions, added });
+      if (added.length) steps.push({ file, additions, added, kept });
       notes.push(...kept);
     }
   } else if (groups.length || lovable) {
@@ -245,7 +250,7 @@ export function plan({ channel, scope, agents, withHooks = false, env = {}, cwd 
       if (!codex.root || !codex.hasModules) steps.push({ argv: ['npm', 'ci', '--prefix', codex.root || CODEX_ROOT_LATER] });
     }
   }
-  if (scope === 'user') {
+  if (!CALLER_SCOPES.includes(scope)) {
     if (askCallers.length) notes.push('Ask callers are copied only at project or local scope.');
   } else {
     for (const { file, contents, status } of callerFiles) {
@@ -324,7 +329,10 @@ function runSteps(steps, { env, cwd, out, err }) {
       continue;
     }
     if (step.additions) {
-      const { data, added } = mergeSettings(readSettings(step.file), step.additions);
+      const { data, added, kept } = mergeSettings(readSettings(step.file), step.additions);
+      for (const line of kept) {
+        if (!step.kept.includes(line)) out(line);
+      }
       if (added.length) writeSettings(step.file, data);
       continue;
     }
@@ -393,18 +401,18 @@ export async function main(argv, io = {}) {
       return 1;
     }
     const hasClaude = agents.includes('claude');
-    const offeredGroups = GROUPS.filter((group) => scope === 'user' || group !== 'profile');
     const groups = flags.settings ?? (ask && hasClaude
-      ? settingsGroups(await choose(prompt, 'Settings groups, comma-separated', offeredGroups, 'none')) : []);
+      ? settingsGroups(await choose(prompt, 'Settings groups, comma-separated', groupsForScope(GROUPS, scope), 'none')) : []);
     let lovable = flags.lovable ?? false;
     if (ask && scope !== 'user' && !flags.lovable) {
       const answer = (await prompt('Is this project Lovable-connected? [y/N]: ')).trim().toLowerCase();
       lovable = ['y', 'yes'].includes(oneOf('Lovable answer', answer, ['', 'n', 'no', 'y', 'yes']));
     }
-    const askCallers = flags['ask-callers'] ?? (ask && scope !== 'user'
+    const callersAllowed = CALLER_SCOPES.includes(scope);
+    const askCallers = flags['ask-callers'] ?? (ask && callersAllowed
       ? callerList(await choose(prompt, 'Ask callers', CALLER_CHOICES, 'none')) : []);
-    const callerFiles = scope === 'user' ? [] : askCallers.map((agent) => observeCaller(agent, cwd, lovable));
-    const needsTemplate = hasClaude && groups.some((group) => offeredGroups.includes(group));
+    const callerFiles = callersAllowed ? askCallers.map((agent) => observeCaller(agent, cwd, lovable)) : [];
+    const needsTemplate = hasClaude && groupsForScope(groups, scope).length > 0;
     const template = needsTemplate ? JSON.parse(readTemplate(channel === 'beta' ? 'claude/settings.beta.json' : 'claude/settings.json')) : null;
     const lovableDeny = hasClaude && lovable ? JSON.parse(readTemplate('claude/lovable.json')).permissions.deny : [];
     const settings = hasClaude && (channel === 'beta' || needsTemplate || lovable) ? readSettings(settingsFile(scope, env, cwd)) : {};

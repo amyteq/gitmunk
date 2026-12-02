@@ -598,6 +598,7 @@ test('AC-4.3 merge rereads settings written during plugin install', async () => 
   const data = JSON.parse(readFileSync(file));
   assert.equal(data.fromPluginInstall, true);
   assert.equal(data.model, 'existing');
+  assert.ok(box.output.includes('keep model'));
   assert.deepEqual(data.enabledPlugins, { 'dev-skills@gitmunk': false });
   assert.deepEqual(data.autoMode, channelSettings('beta').autoMode);
 });

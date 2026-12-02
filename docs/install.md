@@ -71,7 +71,7 @@ The installer can merge groups from the template for your channel into the setti
 - The [stable template](../templates/claude/settings.json) enables the two `gitmunk` plugins from `main`.
 - The [beta template](../templates/claude/settings.beta.json) enables the two `gitmunk-beta` plugins from `develop` and disables their stable copies.
 
-Both templates enable automatic marketplace updates and `dev-hooks`. For a skills-only installation, omit the `dev-hooks` entries when merging a template by hand. The installer's `plugins` group adds these entries only with `--with-hooks`.
+Both templates enable automatic marketplace updates and `dev-hooks`. Teammates are prompted to trust a project's marketplace on first run. For a skills-only installation, omit the `dev-hooks` entries when merging a template by hand. The installer's `plugins` group adds these entries only with `--with-hooks`.
 
 | Group | Settings it adds |
 | --- | --- |
@@ -85,7 +85,7 @@ The preview shows each missing setting and its value. The merge adds missing key
 
 At project or local scope, the installer skips `profile` and merges any other groups you selected. At user scope, `profile` can append `$defaults` to any `autoMode` list that lacks it. In `allow` this can widen what the classifier permits. In `soft_deny` or `hard_deny` it can restore restrictions and narrow what is permitted. The preview shows each `$defaults` entry before you confirm.
 
-Teammates are prompted to trust a project's marketplace on first run. Review the settings in each group before selecting it.
+Review the settings in each group before selecting it.
 
 - **Auto mode.** Sessions start in auto mode. `autoMode.classifyAllShell` suspends shell allow rules there, so a command that a shell allow rule you add would approve goes to the classifier instead. The `autoMode` block keeps the default rules and adds exceptions: work you authorized in the current repository, including task-branch pushes; a `sudo` installation of a system package the task needs; development subagents; and a squash merge you explicitly authorize for a named PR and target branch, only at the head an independent review marked approval-eligible and with required CI passing. The classifier reads `autoMode` from user settings, managed settings and per-invocation configuration (the `--settings` flag or the Agent SDK), not from project settings; see [Claude Code auto mode configuration](https://code.claude.com/docs/en/auto-mode-config#where-the-classifier-reads-configuration).
 - **Shell commands.** The profile has no shell allow rules, so outside auto mode Claude Code asks before each shell command that is not read-only. An allow rule you add for a command that runs project code, such as `make`, a test runner, a package script or an interpreter, also approves everything that code runs, including Git and GitHub operations and deletions that the deny and ask rules stop when Claude runs them directly.
