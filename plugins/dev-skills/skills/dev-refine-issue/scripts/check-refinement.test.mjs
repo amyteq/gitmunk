@@ -144,6 +144,75 @@ test('case 4: the plan command exits 1 on a stop and leaves no body at --out', (
   assert.equal(existsSync(out), false);
 });
 
+const paddedCondition = (units) => `Execute from ${URL(10)}. Deliver the change. `.padEnd(units, 'x');
+const goalRegion = (lines) => region(`${pointer(10)}\n\n**Goal prompt**\n\n\`\`\`text\n${lines}\n\`\`\``);
+const goalPlanBodies = { append: HUMAN, replace: refined(pointer(9)) };
+
+function runGoalPlan(name, live, prepared, out) {
+  const input = file(`${name}-live.md`, live);
+  return run('plan', '--snapshot', input, '--live', input, '--region', file(`${name}-region.md`, prepared), '--out', out);
+}
+
+test('AC-1 case 1: plan appends and replaces a region with a 4000-unit /goal condition', () => {
+  const line = `/goal  ${paddedCondition(4000)}\t`;
+  const condition = line.slice('/goal '.length).trim();
+  assert.equal(condition.length, 4000);
+  // A later /goal in the fence is never the line the batch launches.
+  const prepared = goalRegion(`${line}\n/goal ${paddedCondition(4001)}`);
+  const expected = `${HUMAN}\n${prepared}`;
+  for (const [action, live] of Object.entries(goalPlanBodies)) {
+    assert.deepEqual(plan(live, prepared), { action, body: expected });
+    const name = `goal-4000-${action}`;
+    const out = join(scratch, `${name}-out.md`);
+    const result = runGoalPlan(name, live, prepared, out);
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, `${out}: ${action}\n`);
+    assert.equal(readFileSync(out, 'utf8'), expected);
+  }
+});
+
+test('AC-1 case 2: plan refuses 4001 units on append and replace, reports 4001 and 4000 on one line, and removes --out', () => {
+  const line = `/goal ${paddedCondition(4001)}`;
+  const condition = line.slice('/goal '.length).trim();
+  assert.equal(condition.length, 4001);
+  const prepared = goalRegion(line);
+  for (const [action, live] of Object.entries(goalPlanBodies)) {
+    const name = `goal-4001-${action}`;
+    const out = file(`${name}-out.md`, 'A stale plan.\n');
+    const result = runGoalPlan(name, live, prepared, out);
+    const decision = plan(live, prepared);
+    assert.deepEqual([decision.action, decision.reason], ['stop', 'goal-too-long'], action);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stderr, '');
+    const lines = result.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /\b4001\b/);
+    assert.match(lines[0], /\b4000\b/);
+    assert.equal(existsSync(out), false);
+  }
+});
+
+test('AC-1 case 3: plan counts UTF-16 units for accented letters and a surrogate pair', () => {
+  const accented = '\u00e9'.repeat(4000);
+  assert.equal(accented.length, 4000);
+  assert.equal(Buffer.byteLength(accented, 'utf8'), 8000);
+  assert.equal(plan(HUMAN, goalRegion(`/goal ${accented}`)).action, 'append');
+
+  const astral = 'a'.repeat(3999) + '\u{1F600}';
+  assert.equal(astral.length, 4001);
+  assert.equal(plan(HUMAN, goalRegion(`/goal ${astral}`)).action, 'stop');
+});
+
+test('AC-1 case 4: plan preserves append and replace bodies when the Goal prompt has no /goal line', () => {
+  const notes = `## Notes\n\n**Goal prompt** from an earlier draft\n\n\`\`\`text\n/goal ${paddedCondition(4001)}\n\`\`\``;
+  const prepared = region(`${notes}\n\n${pointer(10)}\n\n**Goal prompt**\n\n\`\`\`text\nAwaiting readiness.\n\`\`\``);
+  for (const [action, live] of Object.entries(goalPlanBodies)) {
+    assert.deepEqual(plan(live, prepared), { action, body: `${HUMAN}\n${prepared}` });
+  }
+});
+
 test('case 5: a readback that lost human-owned bytes exits 1', () => {
   const first = file('case5-first.md', HUMAN);
   const repeat = file('case5-repeat.md', `${HUMAN}\n${region('Old.')}Tail.\n`);

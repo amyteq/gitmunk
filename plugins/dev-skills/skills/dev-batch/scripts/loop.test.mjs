@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { resolveSettings } from './config.mjs';
 import { takeLease } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { reconcile, run, tick } from './loop.mjs';
-import { noTable, tempDir } from './test-helpers.mjs';
+import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const REPO = 'example-org/example-repo';
 const LOGIN = 'bot-user';
@@ -185,6 +185,47 @@ test('two dependent issues run to merge', () => {
   assert.equal(existsSync(w.lock), false);
   assert.deepEqual(w.events().filter((e) => e.type === 'stage-done').map((e) => `${e.task} ${e.stage}`), ['41 refine', '41 implement', '41 review', '41 merge']);
   assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map((m) => `${m.name} ${m.outcome}`), ['er-i41r fact reached', 'er-i41a fact reached', 'er-pr50 fact reached', 'er-pr50m fact reached']);
+});
+
+function setReadyGoal(w, units) {
+  const goalLineOf = (node) => node.body.split('\n').find((line) => line.startsWith('/goal '));
+  const ready = issueNode(41, { refined: true });
+  // issueNode substitutes only "Execute", leaving the rest of the fixture line after the padding.
+  const suffix = goalLineOf(ready).slice('/goal Execute'.length);
+  const goal = `Execute from ${ready.comments.nodes[0].url}. Read `.padEnd(units - suffix.length, 'x');
+  w.issues[41] = { refined: true, goal };
+  return goalLineOf(issueNode(41, w.issues[41]));
+}
+
+test('AC-2 case 1: the loop blocks a 4001-unit Claude goal and queues one launch-refused judgment across two ticks', () => {
+  const w = world({ rows: [row(1, 41)] });
+  const line = setReadyGoal(w, 4001);
+  const condition = line.slice('/goal '.length).trim();
+  assert.equal(condition.length, 4001);
+
+  w.tick(T(10));
+  assert.equal(w.launches().length, 0);
+  const [blocked] = w.ledger().rows;
+  assert.equal(blocked.status, 'blocked');
+  assert.match(blocked.next, /\b4001\b/);
+  const pending = w.pending();
+  assert.deepEqual(pending.map((event) => event.type), ['launch-refused']);
+  assert.match(pending[0].detail, /#41\b/);
+  assert.match(pending[0].detail, /\b4001\b/);
+
+  w.tick(T(10, 5));
+  assert.equal(w.launches().length, 0);
+  assert.deepEqual(w.pending(), pending);
+});
+
+test('AC-2 case 2: the loop launches Claude implement with the 4000-unit /goal line verbatim', () => {
+  const w = world({ rows: [row(1, 41)] });
+  const line = setReadyGoal(w, 4000);
+  const condition = line.slice('/goal '.length).trim();
+  assert.equal(condition.length, 4000);
+
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41a']);
+  assert.deepEqual(w.launches().map((call) => call.args.at(-1)), [line]);
 });
 
 test('a merged PR that only mentions the issue never marks its row merged (C1)', () => {
@@ -2023,6 +2064,49 @@ test('selecting Codex for implementation preserves the Claude review roles and m
   assert.equal(review.args.at(-1), '/dev-review-pr pr=50 10 codex claude');
   assert.ok(review.args.at(-2).includes('reviewer codex: profile test-review'));
   assert.match(merge.args.at(-1), /^\/dev-merge pr=51 issues=42 /);
+});
+
+test('AC-2 case 4: the loop launches Codex implement with the 4001-unit /goal line in its prompt', { skip: process.platform !== 'linux' }, async () => {
+  const w = world({ rows: [row(1, 41)] });
+  const line = setReadyGoal(w, 4001);
+  const condition = line.slice('/goal '.length).trim();
+  assert.equal(condition.length, 4001);
+
+  // Give the worker a linked worktree and stub executables so we can inspect the actual codex exec prompt.
+  const checkout = join(realpathSync(w.root), 'checkout');
+  const common = join(checkout, '.git');
+  const admin = join(common, 'worktrees', '41');
+  const worktree = join(realpathSync(w.dir), 'worktrees', REPO, '41');
+  mkdirSync(admin, { recursive: true });
+  mkdirSync(worktree, { recursive: true });
+  writeFileSync(join(worktree, '.git'), `gitdir: ${admin}\n`);
+  writeFileSync(join(admin, 'gitdir'), `${worktree}/.git\n`);
+  const bin = join(w.root, 'bin');
+  mkdirSync(bin);
+  stubBin(bin, 'git', `
+if (argv.at(-1) === '--git-common-dir') console.log(${JSON.stringify(common)});
+else if (argv.at(-1) === 'HEAD') console.log('${HEAD}');
+else process.exitCode = 1;`);
+  stubBin(bin, 'codex');
+  const settings = w.ctx(T(10)).settings;
+  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...settings, implement: 'codex', cwd: checkout }));
+  const log = join(w.root, 'calls.jsonl');
+  const env = process.env;
+  try {
+    process.env = { HOME: w.root, TMPDIR: w.root, PATH: withPath(bin), STUB_LOG: log };
+    const result = w.tick(T(10));
+    assert.deepEqual(result.launched, ['er-i41a'], JSON.stringify(result.events));
+  } finally {
+    process.env = env;
+  }
+  const deadline = Date.now() + 5000;
+  const execCall = () => lines(log).find((call) => call.name === 'codex' && call.argv[0] === 'exec');
+  while (!execCall() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  const call = execCall();
+  assert.ok(call, 'expected a codex exec call');
+  assert.ok(call.argv.at(-1).split('\n').includes(line));
+  assert.equal(w.launches().length, 0);
+  assert.ok(!w.pending().some((event) => event.type === 'launch-refused'));
 });
 
 test('a hand-written merge clause keeps the recorded setting and authorization gate', () => {

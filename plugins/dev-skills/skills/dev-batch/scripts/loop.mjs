@@ -461,7 +461,7 @@ export function tick(ctx) {
     if (fullSlot(s, records, slots, limited)) { keep(); continue; }
     let prompt;
     try {
-      prompt = stagePrompt({ stage, issue, pr, goal: d.facts.goal, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
+      prompt = stagePrompt({ stage, issue, pr, goal: d.facts.goal, codex: onCodex, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
     } catch (e) { // never a launch and never a crash: the row waits for the coordinator
       d.next = { ...d.next, status: 'blocked', next: `${stage} not launched: ${e.message}` };
       ev({ type: 'launch-refused', ...tag(d.row), stage, detail: `${ref(d.row)}: ${e.message}`, judgment: true }, `${ref(d.row)}: ${stage} not launched: ${e.message}`);

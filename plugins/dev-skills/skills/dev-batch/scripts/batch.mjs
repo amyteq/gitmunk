@@ -609,12 +609,12 @@ function launchStage(dir, flags) {
     slotCheck(s, records, same, stage, facts.labels);
     const pr = facts.pr?.number ?? row.pr;
     if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });
+    const onCodex = codex.usesCodex(s, stage);
     let prompt;
     try {
-      prompt = stagePrompt({ stage, issue, pr, goal: facts.goal, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
+      prompt = stagePrompt({ stage, issue, pr, goal: facts.goal, codex: onCodex, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
     } catch (e) { refuse('launch-refused', { detail: e.message }); }
 
-    const onCodex = codex.usesCodex(s, stage);
     if (onCodex && (facts.pr || facts.verdict?.state !== 'ready' || facts.verdict.revision !== facts.task.revision)) {
       refuse('launch-refused', { detail: 'Codex implementation needs a current ready task awaiting its PR' });
     }
