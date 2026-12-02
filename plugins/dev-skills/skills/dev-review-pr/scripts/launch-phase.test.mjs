@@ -1093,7 +1093,7 @@ test('AC2.a AC5.b the Codex exec argv is the earlier one plus --json and -o, and
   }
 });
 
-test('AC5.a both Claude roles disable hooks and request verbose stream-json with the bounded worker environment', () => {
+test('AC5.a both Claude roles disable hooks and the Claude Code sandbox and request verbose stream-json with the bounded worker environment', () => {
   const pinned = { model: 'chosen-model', effort: 'high' };
   for (const [role, flags] of [['reviewer', {}], ['reviewer', pinned], ['writer', pinned]]) {
     const f = fixture();
@@ -1101,9 +1101,9 @@ test('AC5.a both Claude roles disable hooks and request verbose stream-json with
     const run = launch(f, { provider: 'claude', role, flags });
     assert.equal(run.code, 0, run.recordText);
     const settings = run.exec.argv.filter((_, i, argv) => argv[i - 1] === '--settings');
-    assert.deepEqual(settings.map((value) => JSON.parse(value)), [{ disableAllHooks: true }]);
+    assert.deepEqual(settings.map((value) => JSON.parse(value)), [{ disableAllHooks: true, sandbox: { enabled: false } }]);
     assert.deepEqual(run.exec.argv, ['-p', ...(flags.model ? ['--model', 'chosen-model', '--effort', 'high'] : []), '--permission-mode', 'dontAsk',
-      '--allowedTools', 'Bash', '--no-session-persistence', '--setting-sources', 'user', '--settings', '{"disableAllHooks":true}',
+      '--allowedTools', 'Bash', '--no-session-persistence', '--setting-sources', 'user', '--settings', '{"disableAllHooks":true,"sandbox":{"enabled":false}}',
       '--output-format', 'stream-json', '--verbose', '--tools', 'Bash',
       '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']);
     const scratch = run.exec.worker.BOUNDED_SCRATCH;

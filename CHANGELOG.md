@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.1 turns off Claude Code's own sandbox in the `dev-review-pr` reviewer and writer phases with `--settings '{"disableAllHooks":true,"sandbox":{"enabled":false}}'` (#98). Inside that sandbox the bounded shell's `bwrap` cannot create a user namespace. The helper refuses a Claude phase before launch if managed settings in `/etc/claude-code` force the sandbox on or cannot be checked. An otherwise successful Claude phase ends `blocked` with a `bounded-tools` blocker when every Bash call hits the namespace error or is refused.
+
 - `dev-skills` 0.9.0 adds `dev-cloud-bills` and a systemd user timer for monthly Google Cloud, AWS and Azure billing ledgers (#115). Each ledger explains the billing basis above the table and uses `A$` for AUD and `$` for USD.
 
 - `dev-skills` 0.8.2 starts Claude reviewer and writer phases in `dev-review-pr` with `--settings '{"disableAllHooks":true}'` (#119). Hooks from the operator's user settings or user-installed plugins such as `dev-hooks` can no longer refuse their Bash calls. Managed hooks still run. An otherwise successful Claude phase ends `blocked` with a `bounded-tools` blocker if every Bash call was refused.
