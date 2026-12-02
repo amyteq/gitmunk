@@ -1370,6 +1370,48 @@ test('a takeover rebuild records only the source\'s checkout; config --checkout 
   assert.deepEqual(json(w.file('settings.json')).repos, { [LIB]: { abbr: 'el', cwd: w.lib } });
 });
 
+// ---- #128: PR · head cells of other repositories ----
+
+const SOURCE20 = '#20 · `abc1234`';
+const LIB20_HEAD = '[example-org/example-lib#20](https://github.com/example-org/example-lib/issues/20) · `abc1234`';
+const rowLine = (text, n) => text.split('\n').find((line) => line.startsWith(`| ${n} | `));
+const cellsOf = (line) => line.slice(2, -2).split(' | ');
+const prCellOf = (text, n) => cellsOf(rowLine(text, n))[5];
+function withPrCell(text, n, cell) {
+  const line = rowLine(text, n);
+  const cells = cellsOf(line);
+  cells[5] = cell;
+  return text.replace(line, `| ${cells.join(' | ')} |`);
+}
+
+test('#128 AC-4 case 4 rebuilds both repositories\' PR cells from the source on takeover', async (t) => {
+  const w = multi();
+  w.set((v) => { v.kinds[7] = 'Issue'; });
+  const init = w.initWith([{ issue: 7, title: 'Export', deps: [] }, { repo: LIB, issue: 7, title: 'Parser', deps: [] }]);
+  assert.equal(init.code, 0, init.text);
+  w.set((v) => {
+    const body = v.sources[ISSUE].body;
+    const before = region(body);
+    v.sources[ISSUE].body = body.replace(before, withPrCell(withPrCell(before, 1, SOURCE20), 2, LIB20_HEAD));
+  });
+  rmSync(join(w.root, 'state'), { recursive: true, force: true });
+  w.set((v) => { v.factsDown = true; });
+  const r = w.cli('takeover', 'src=40', '--force');
+  assert.equal(r.code, 0, r.text);
+  t.after(() => { try { process.kill(r.out.loop.pid); } catch { /* already gone */ } });
+  await stopLoopOf(w, w.dir, r);
+
+  const text = readFileSync(w.file('ledger.last.md'), 'utf8');
+  const { ledger, problems } = parseLedger(text);
+  assert.deepEqual(problems, []);
+  for (const [repo, cell] of [[REPO, SOURCE20], [LIB, LIB20_HEAD]]) {
+    const row = ledger.rows.find((r) => r.repo === repo && r.issue === 7);
+    assert.ok(row, `${repo}#7`);
+    assert.equal(prCellOf(text, row.n), cell);
+    assert.deepEqual([row.pr, row.head], [20, 'abc1234'], repo);
+  }
+});
+
 test('config --authorization replaces the one authorization line in place and keeps no earlier line (#100 AC1.a)', () => {
   const w = world();
   assert.equal(w.init().code, 0);

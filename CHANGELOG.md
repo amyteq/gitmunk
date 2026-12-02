@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.5 shows a PR from another repository in a `dev-batch` `v=2` ledger as `[owner/repo#N](https://github.com/owner/repo/issues/N)`, followed by its head when known (#128). Source rows and `v=1` ledgers keep `#N`. The parser accepts a link only when its label and destination name the row's repository and the same PR number. It still reads an older numeric cell as the row's own PR. The first tick that successfully writes the upgrade converts all affected cells in one edit. For a ledger in an issue or discussion body, this fires one `issues: edited` or `discussion: edited` event. A ledger in a comment produces the corresponding comment edit event.
+
 - `dev-skills` 0.9.4 shows progress for a held row's recorded PR as 🔄 ⏸️, 👤 ⏸️ or 🔀 ⏸️ in `dev-batch` and still launches nothing for that row (#127). Once its issue is closed as completed and the recorded PR has merged, the row turns ✅. A ⛔ "needs input" row returns to its stage under the usual stall check when the same session works again, or turns 👤 when that session is listed done with an unanswered owner question posted after it started. Other ⛔ rows, rule C1 for the task's PR, authorization and the merge clause keep their existing behavior.
 
 - `dev-skills` 0.9.3 names the worktrees that `dev-review-pr` creates `.claude/worktrees/pr<n>-writer`, `pr<n>-check` and `pr<n>-review` in the main checkout, so `/dev-merge cleanup=own` removes the writer worktree it leaves and any check or review worktree its end-of-run cleanup keeps, under `dev-merge`'s unchanged guards (#123). Worktrees that earlier runs left under other names stay for `cleanup=stale`, `/dev-clean` or the owner.
