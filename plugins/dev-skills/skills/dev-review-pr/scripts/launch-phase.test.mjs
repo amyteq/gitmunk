@@ -601,11 +601,11 @@ function prepareManagedPath(f, name) {
   return path;
 }
 
-function assertManagedRefusal(f, path) {
+function assertManagedRefusal(f, path, ...parts) {
   const run = launch(f, { provider: 'claude' });
   assert.deepEqual([run.code, run.record.status, run.record.usage_reason], [1, 'refused', 'not-run'], run.recordText);
   assert.deepEqual(run.log, [], 'even the CLI version probe must wait for the managed settings check');
-  assertBoundedBlocker(run.record.blockers, path, 'sandbox.enabled');
+  assertBoundedBlocker(run.record.blockers, path, 'sandbox.enabled', ...parts);
 }
 
 test('both Claude roles override the user sandbox', async (t) => {
@@ -627,6 +627,9 @@ test('Claude accepts missing or empty managed settings folders', () => {
     if (folder) mkdirSync(join(f.root, folder), { recursive: true });
     assertCompleted(launch(f, { provider: 'claude' }));
   }
+  const f = fixture();
+  writeFileSync(join(f.root, 'managed'), '');
+  assertCompleted(launch(f, { provider: 'claude' }));
 });
 
 test('Claude accepts managed documents with sandbox.enabled unset or false', () => {
@@ -643,10 +646,13 @@ test('Claude accepts managed documents with sandbox.enabled unset or false', () 
 test('Claude refuses a sandbox enabled by any managed document', async (t) => {
   for (const name of ['managed-settings.json', 'managed-settings.d/50-sandbox.json']) await t.test(name, () => {
     const f = fixture();
-    if (name !== 'managed-settings.json') writeFileSync(prepareManagedPath(f, 'managed-settings.json'), sandboxOff);
+    if (name !== 'managed-settings.json') {
+      writeFileSync(prepareManagedPath(f, 'managed-settings.json'), sandboxOff);
+      writeFileSync(prepareManagedPath(f, 'managed-settings.d/10-hooks.json'), '{"disableAllHooks":true}');
+    }
     const path = prepareManagedPath(f, name);
     writeFileSync(path, sandboxOn);
-    assertManagedRefusal(f, path);
+    assertManagedRefusal(f, path, '--settings');
   });
 });
 
@@ -677,14 +683,14 @@ test('Claude refuses unreadable documents and unlistable drop-in folders', async
 
 test('Claude refuses managed settings it lacks permission to read', async (t) => {
   if (process.getuid?.() === 0) return t.skip('root can read mode 000 files and folders');
-  for (const name of ['managed-settings.json', 'managed-settings.d']) await t.test(name, () => {
+  for (const name of ['managed-settings.json', 'managed-settings.d', '.']) await t.test(name, () => {
     const f = fixture();
     const path = prepareManagedPath(f, name);
-    if (name === 'managed-settings.d') mkdirSync(path);
-    else writeFileSync(path, '{}');
+    if (name === 'managed-settings.json') writeFileSync(path, '{}');
+    else mkdirSync(path);
     const { mode } = statSync(path);
     chmodSync(path, 0o000);
-    try { assertManagedRefusal(f, path); }
+    try { assertManagedRefusal(f, name === '.' ? join(path, 'managed-settings.json') : path); }
     finally { chmodSync(path, mode); }
   });
 });
@@ -694,6 +700,7 @@ test('Claude ignores hidden and backup drop-ins', () => {
   for (const name of ['.hidden.json', '50-sandbox.json.bak']) {
     writeFileSync(prepareManagedPath(f, join('managed-settings.d', name)), sandboxOn);
   }
+  mkdirSync(prepareManagedPath(f, 'managed-settings.d/50-sandbox.json'));
   assertCompleted(launch(f, { provider: 'claude' }));
 });
 
