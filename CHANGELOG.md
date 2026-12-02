@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.4 shows progress for a held row's recorded PR as 🔄 ⏸️, 👤 ⏸️ or 🔀 ⏸️ in `dev-batch` and still launches nothing for that row (#127). Once its issue is closed as completed and the recorded PR has merged, the row turns ✅. A ⛔ "needs input" row returns to its stage under the usual stall check when the same session works again, or turns 👤 when that session is listed done with an unanswered owner question posted after it started. Other ⛔ rows, rule C1 for the task's PR, authorization and the merge clause keep their existing behavior.
+
 - `dev-skills` 0.9.3 names the worktrees that `dev-review-pr` creates `.claude/worktrees/pr<n>-writer`, `pr<n>-check` and `pr<n>-review` in the main checkout, so `/dev-merge cleanup=own` removes the writer worktree it leaves and any check or review worktree its end-of-run cleanup keeps, under `dev-merge`'s unchanged guards (#123). Worktrees that earlier runs left under other names stay for `cleanup=stale`, `/dev-clean` or the owner.
 
 - `dev-skills` 0.9.2 checks Claude Code's 4000-character `/goal` condition limit before `dev-refine-issue` publishes a task comment and before `dev-batch` launches a Claude implement session (#121).

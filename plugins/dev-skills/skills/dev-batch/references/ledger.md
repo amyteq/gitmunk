@@ -115,6 +115,14 @@ The loop keeps each row's extra cells and never fills them, and a row `add` adds
 | ⏸️ on hold | Not dispatched; follow-ups start here | The owner, `add --hold` |
 | ⏭️ removed | Out of the batch; a running session finishes | `rm`, the owner deleting the row |
 
+A held row without a recorded PR shows ⏸️ alone. The number in the PR · head cell identifies the recorded PR. When the loop finds that PR among the issue's references with the row's repository as its base, the row shows its progress beside the hold.
+
+- `🔄 ⏸️` while the issue and PR are open.
+- `👤 ⏸️` while both are open and a trusted owner question on the issue waits for an answer. The question must be newer than the row's latest session start unless the row has no session record.
+- `🔀 ⏸️` once the PR merges and the issue is still open.
+
+While the row is held, the loop launches nothing for it, takes no merge lock and stops no session. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the loop cannot find the recorded PR, the PR closed unmerged, or the issue closed without meeting the completion rule, the row keeps its last status.
+
 With `merge=off`, an approval-eligible row stays 👤 "waiting for merge authorization": the owner merges by hand (the row turns ✅ from the fact) or grants `config merge=auto`.
 
 ## Dispatch order
@@ -130,9 +138,9 @@ A row is dispatchable when every dependency that is a row of this ledger is merg
 The loop reads the region at every tick. The owner and the workers usually share one GitHub login, so it recognises an owner edit by what changed, not by who changed it.
 
 - **Row order**, **Deps** and **Batch**.
-- **⏸️ hold**: setting a row to ⏸️ keeps it from starting.
-- **👤 or ⛔ back to 🆕**: answered or unblocked. The loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine. Only a row that its refine verdict stopped is refined again, now with the answer.
-- **⏸️ back to 🆕**: releases a held row. Follow-ups that `add --hold` added stay ⏸️ until then.
+- **⏸️ holds any row**, alone or beside its progress emoji. Deleting only the ⏸️ beside a progress emoji does not release the row. The loop puts it back at the next write.
+- **👤 or ⛔ back to 🆕** on a row without a hold means answered or unblocked. The loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine. Only a row that its refine verdict stopped is refined again, now with the answer.
+- **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. The loop reads a held row's recorded PR for display only, whoever opened it. After release the normal rules apply again, including rule C1 for the task's PR.
 - **Deleting a row**: the same as `rm`; a running session finishes.
 - **Editing or deleting the authorization line**: nothing new launches until it is restored or the owner runs `config` again.
 - **Extra columns and their cells** ([Extra columns](#extra-columns)): the exception to the overwrite rule below. The loop keeps them as the owner leaves them and never decides from them.
