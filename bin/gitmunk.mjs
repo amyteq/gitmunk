@@ -330,6 +330,9 @@ function runSteps(steps, { env, cwd, out, err }) {
     }
     if (step.additions) {
       const { data, added, kept } = mergeSettings(readSettings(step.file), step.additions);
+      for (const line of added) {
+        if (!step.added.includes(line)) out(line);
+      }
       for (const line of kept) {
         if (!step.kept.includes(line)) out(line);
       }

@@ -603,6 +603,20 @@ test('AC-4.3 merge rereads settings written during plugin install', async () => 
   assert.deepEqual(data.autoMode, channelSettings('beta').autoMode);
 });
 
+test('AC-4.3 merge reports additions first seen after the preview', async () => {
+  const box = sandbox();
+  const file = settingsFile('user', box.env, box.cwd);
+  putFile(file, JSON.stringify({ model: 'mine' }));
+  const prompt = () => {
+    assert.ok(box.output.includes('keep model'));
+    writeFileSync(file, '{}');
+    return 'y';
+  };
+  assert.equal(await box.run([...claude, '--channel', 'stable', '--scope', 'user', '--settings', 'profile'], { prompt }), 0);
+  assert.deepEqual(box.output.filter((line) => line.startsWith('add ')), ['add model = "opus"']);
+  assert.equal(JSON.parse(readFileSync(file)).model, 'opus');
+});
+
 test('AC-4.4 a repeated settings selection has no merge step', async () => {
   const box = sandbox();
   const flags = [...claude, '--yes', '--settings', allGroups.join(',')];
