@@ -1841,6 +1841,62 @@ test('v=2 slot wait: a listed merge session keeps el#7\'s lock only when it is e
   }
 });
 
+// ---- #128: PR · head cells of other repositories ----
+
+const PR128 = () => [
+  row2(1, REPO, 7, { status: 'merged', pr: 20, head: 'abc1234' }),
+  row2(2, LIB, 7, { status: 'merged', pr: 20, head: 'abc1234' }),
+  row2(3, LIB, 9, { status: 'merged', pr: 21 }),
+  row2(4, LIB, 11, { status: 'merged' }),
+];
+const SOURCE20 = '#20 · `abc1234`';
+const LIB20_HEAD = '[example-org/example-lib#20](https://github.com/example-org/example-lib/issues/20) · `abc1234`';
+const LIB21 = '[example-org/example-lib#21](https://github.com/example-org/example-lib/issues/21)';
+const rowLine = (text, n) => text.split('\n').find((line) => line.startsWith(`| ${n} | `));
+const cellsOf = (line) => line.slice(2, -2).split(' | ');
+const prCellOf = (text, n) => cellsOf(rowLine(text, n))[5];
+function withPrCell(text, n, cell) {
+  const line = rowLine(text, n);
+  const cells = cellsOf(line);
+  cells[5] = cell;
+  return text.replace(line, `| ${cells.join(' | ')} |`);
+}
+
+function kept128(w) {
+  const { start, end } = findRegion(w.body);
+  for (const text of [w.body.slice(start, end), readFileSync(join(w.dir, 'ledger.last.md'), 'utf8')]) {
+    assert.deepEqual([1, 2, 3, 4].map((n) => prCellOf(text, n)), [SOURCE20, LIB20_HEAD, LIB21, '—']);
+  }
+  assert.deepEqual(w.ledger().rows.map((r) => [r.repo, r.issue, r.pr, r.head]), [
+    [REPO, 7, 20, 'abc1234'], [LIB, 7, 20, 'abc1234'], [LIB, 9, 21, null], [LIB, 11, null, null],
+  ]);
+}
+
+test('#128 AC-4 case 1 keeps qualified PR cells at the next tick', () => {
+  const w = v2world(PR128());
+  w.tick(T(10));
+  kept128(w);
+});
+
+test('#128 AC-4 case 2 upgrades numeric library PR cells at the next tick', () => {
+  const w = v2world(PR128());
+  const legacy = (text) => withPrCell(withPrCell(text, 2, SOURCE20), 3, '#21');
+  w.body = legacy(w.body);
+  const last = join(w.dir, 'ledger.last.md');
+  writeFileSync(last, legacy(readFileSync(last, 'utf8')));
+  w.tick(T(10));
+  kept128(w);
+  assert.equal(prCellOf(w.body, 1), SOURCE20);
+  assert.doesNotMatch(rowLine(w.body, 3), /\| #21 \|/);
+});
+
+test('#128 AC-4 case 3 keeps qualified PR cells after losing the local ledger', () => {
+  const w = v2world(PR128());
+  rmSync(join(w.dir, 'ledger.last.md'));
+  w.tick(T(10));
+  kept128(w);
+});
+
 // ---- #56 AC5 (D12): the owner's extra columns ----
 
 const COLUMNS = ['#', 'Task', 'Owner', 'Deps', 'Batch', 'Status', 'PR · head', 'Session', 'Next', 'Notes'];

@@ -411,3 +411,144 @@ test('imported descending Log entries survive two rewrites in the active and Ear
     }
   }
 });
+
+// ---- #128: PR · head cells of other repositories ----
+
+const SOURCE20 = '#20 · `abc1234`';
+const LIB20 = '[example-org/example-lib#20](https://github.com/example-org/example-lib/issues/20)';
+const LIB20_HEAD = LIB20 + ' · `abc1234`';
+const LIB21 = '[example-org/example-lib#21](https://github.com/example-org/example-lib/issues/21)';
+const SOURCE20_LINK = '[example-org/example-repo#20](https://github.com/example-org/example-repo/issues/20) · `abc1234`';
+const example128 = () => ({
+  ...example2(),
+  rows: [
+    row2(1, ER, 7, { status: 'merged', pr: 20, head: 'abc1234' }),
+    row2(2, EL, 7, { status: 'merged', pr: 20, head: 'abc1234' }),
+    row2(3, EL, 9, { status: 'merged', pr: 21 }),
+    row2(4, ER, 11),
+    row2(5, EL, 11),
+  ],
+});
+const region128 = () => renderLedger(example128(), { eol: '\n' });
+const rowLine = (text, n) => text.split('\n').find((line) => line.startsWith(`| ${n} | `));
+const cellsOf = (line) => line.slice(2, -2).split(' | ');
+const prCellOf = (text, n) => cellsOf(rowLine(text, n))[5];
+function withCells(text, n, edits) {
+  const columns = cellsOf(rowLine(text, '#'));
+  const line = rowLine(text, n);
+  const cells = cellsOf(line);
+  for (const [name, value] of Object.entries(edits)) cells[columns.indexOf(name)] = value;
+  return text.replace(line, `| ${cells.join(' | ')} |`);
+}
+const withPrCell = (text, n, cell) => withCells(text, n, { 'PR · head': cell });
+
+test('#128 AC-1 case 1 renders the source PR with its head', () => {
+  assert.equal(prCellOf(region128(), 1), SOURCE20);
+});
+
+test('#128 AC-1 case 2 links the library PR with its head', () => {
+  assert.equal(prCellOf(region128(), 2), LIB20_HEAD);
+});
+
+test('#128 AC-1 case 3 links the library PR without a head', () => {
+  assert.equal(prCellOf(region128(), 3), LIB21);
+});
+
+test('#128 AC-1 case 4 renders a dash for either repository without a PR', () => {
+  const text = region128();
+  assert.equal(prCellOf(text, 4), '—');
+  assert.equal(prCellOf(text, 5), '—');
+});
+
+test('#128 AC-2 case 1 round-trips qualified PR cells twice', () => {
+  const text = region128();
+  const { ledger, problems } = parseLedger(text);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(ledger, example128());
+  const rendered = renderLedger(ledger);
+  assert.equal(rendered, text);
+  assert.equal(prCellOf(rendered, 2), LIB20_HEAD);
+  assert.equal(prCellOf(rendered, 3), LIB21);
+  assert.equal(renderLedger(parseLedger(rendered).ledger), text);
+});
+
+test('#128 AC-2 case 2 upgrades numeric library PR cells', () => {
+  const text = region128();
+  const old = withPrCell(withPrCell(text, 2, SOURCE20), 3, '#21');
+  const { ledger, problems } = parseLedger(old);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(ledger.rows.slice(1, 3).map((r) => [r.pr, r.head]), [[20, 'abc1234'], [21, null]]);
+  const rendered = renderLedger(ledger);
+  assert.equal(prCellOf(rendered, 2), LIB20_HEAD);
+  assert.equal(prCellOf(rendered, 3), LIB21);
+  assert.equal(rendered, text);
+});
+
+test('#128 AC-2 case 3 normalizes hand-edited links to the row\'s own PR', () => {
+  for (const [n, cell, pr, head, rendered] of [
+    [2, '[example-org/example-lib#20](https://github.com/example-org/example-lib/pull/20) · `abc1234`', 20, 'abc1234', LIB20_HEAD],
+    [2, '[EXAMPLE-ORG/Example-Lib#20](https://github.com/example-org/example-lib/issues/20)', 20, null, LIB20],
+    [1, SOURCE20_LINK, 20, 'abc1234', SOURCE20],
+  ]) {
+    const { ledger, problems } = parseLedger(withPrCell(region128(), n, cell));
+    assert.deepEqual(problems, [], cell);
+    const row = ledger.rows[n - 1];
+    assert.deepEqual([row.pr, row.head], [pr, head], cell);
+    assert.equal(prCellOf(renderLedger(ledger), n), rendered, cell);
+  }
+});
+
+test('#128 AC-2 case 4 reads dashes and empty PR cells in both repositories', () => {
+  for (const cell of ['—', '']) {
+    const { ledger, problems } = parseLedger(withPrCell(withPrCell(region128(), 4, cell), 5, cell));
+    assert.deepEqual(problems, []);
+    const rendered = renderLedger(ledger);
+    for (const n of [4, 5]) {
+      const row = ledger.rows[n - 1];
+      assert.deepEqual([row.pr, row.head], [null, null]);
+      assert.equal(prCellOf(rendered, n), '—');
+    }
+  }
+});
+
+for (const [label, n, cell] of [
+  ['case 1 rejects the source PR on a library row', 2, SOURCE20_LINK],
+  ['case 2 rejects the library PR on a source row', 1, LIB20_HEAD],
+  ['case 3 rejects a PR outside the legend', 2, '[example-org/other#20](https://github.com/example-org/other/pull/20)'],
+  ['case 4 rejects mismatched repositories', 2, '[example-org/example-lib#20](https://github.com/example-org/example-repo/issues/20)'],
+  ['case 4 rejects mismatched numbers', 2, '[example-org/example-lib#20](https://github.com/example-org/example-lib/issues/21)'],
+  ['case 5 rejects plain qualified text', 2, 'example-org/example-repo#20'],
+  ['case 5 rejects a path after the PR number', 2, '[example-org/example-lib#20](https://github.com/example-org/example-lib/pull/20/files)'],
+]) {
+  test(`#128 AC-3 ${label}`, () => {
+    const { ledger, problems } = parseLedger(withPrCell(region128(), n, cell));
+    assert.deepEqual(problems, []);
+    const expected = example128().rows;
+    Object.assign(expected[n - 1], { pr: null, head: null });
+    assert.deepEqual(ledger.rows, expected);
+    assert.equal(prCellOf(renderLedger(ledger), n), '—');
+  });
+}
+
+test('#128 AC-3 case 6 keeps links in Next and Notes separate from the PR cell', () => {
+  const link = '[example-org/example-repo#30](https://github.com/example-org/example-repo/pull/30)';
+  const text = withCells(withExtras(region128()), 2, { 'PR · head': SOURCE20, Next: link, Notes: link });
+  const { ledger, problems } = parseLedger(text);
+  assert.deepEqual(problems, []);
+  const row = ledger.rows[1];
+  assert.deepEqual([row.pr, row.head, row.next], [20, 'abc1234', link]);
+  assert.equal(row.raw.Notes, ` ${link} `);
+  const rendered = renderLedger(ledger);
+  assert.ok(rowLine(rendered, 2).endsWith(` ${link} |`));
+  assert.equal(parseLedger(rendered).ledger.rows[1].raw.Notes, row.raw.Notes);
+});
+
+test('#128 AC-3 case 7 keeps v=1 numeric PR parsing', () => {
+  const v1 = renderLedger(example(), { eol: '\n' });
+  for (const [cell, pr, head] of [[LIB20, null, null], [SOURCE20, 20, 'abc1234']]) {
+    const { ledger, problems } = parseLedger(withPrCell(v1, 2, cell), { repo: ER });
+    assert.deepEqual(problems, []);
+    const row = ledger.rows[1];
+    assert.deepEqual([row.pr, row.head], [pr, head], cell);
+  }
+});
