@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ACTION_PATTERNS, LABELS, RULESETS, covers, main, parseGhOutput, writable } from './github-setup.mjs';
+import { ACTION_PATTERNS, ASK_ACTIONS, LABELS, RULESETS, covers, main, parseGhOutput, writable } from './github-setup.mjs';
 
 const REPO = 'example-org/example-repo';
 const BASE = `/repos/${REPO}`;
@@ -196,8 +196,8 @@ test('AC-2 case 1: a plan run prints a numbered plan with group, current and pro
   assert.deepEqual(human.writes, []);
   const { plan: p } = plan(base(), ALL);
   assert.deepEqual(ids(p), [
-    'repo.has_discussions', 'repo.has_wiki', 'repo.allow_rebase_merge', 'repo.delete_branch_on_merge', 'repo.allow_update_branch',
-    'ruleset.pull-requests', 'ruleset.deletion',
+    'repo.has_discussions', 'repo.has_wiki', 'repo.allow_rebase_merge', 'repo.allow_update_branch',
+    'ruleset.pull-requests', 'ruleset.deletion', 'repo.delete_branch_on_merge',
     'var.CLAUDE_ACTION_ENABLED', 'var.CODEX_ACTION_ENABLED', 'actions.selected', 'actions.workflow',
     'label.feat', 'label.story', 'label.task', 'label.ready', 'label.blocked', 'label.tracking',
   ]);
@@ -331,8 +331,8 @@ test('AC-4 case 4: an existing skill ruleset with the target gets no step, and o
   const p = plan(t, ['--preset', 'lovable']).plan;
   const rulesetSteps = p.steps.filter((x) => x.group === 'group 2');
   assert.deepEqual(rulesetSteps.map((x) => [x.id, x.writes.map((w) => `${w.method} ${w.path}`)]),
-    [['ruleset.pull-requests', [`PUT ${BASE}/rulesets/1`]]]);
-  const r = run(t, ['--preset', 'lovable', '--apply', 'ruleset.pull-requests']);
+    [['ruleset.pull-requests@1', [`PUT ${BASE}/rulesets/1`]]]);
+  const r = run(t, ['--preset', 'lovable', '--apply', 'ruleset.pull-requests@1']);
   assert.equal(r.code, 0, r.text);
   assert.deepEqual(r.writes.map((w) => `${w.method} ${w.path}`), [`PUT ${BASE}/rulesets/1`]);
   assert.deepEqual(includes(t.rulesets[0]), ['refs/heads/develop', 'refs/heads/main']);
@@ -398,7 +398,7 @@ test('AC-5 case 4: TRUE, 1, yes and on already count as on; another value is upd
   }
   const s = base();
   s.variables.CLAUDE_ACTION_ENABLED = 'false';
-  assert.deepEqual(step(plan(s, ['--agents', 'claude']).plan, 'var.CLAUDE_ACTION_ENABLED').writes,
+  assert.deepEqual(step(plan(s, ['--agents', 'claude']).plan, 'var.CLAUDE_ACTION_ENABLED@update').writes,
     [{ method: 'PATCH', path: `${BASE}/actions/variables/CLAUDE_ACTION_ENABLED`, body: { name: 'CLAUDE_ACTION_ENABLED', value: 'true' } }]);
 });
 
@@ -443,7 +443,7 @@ test('AC-6 case 3: local_only or disabled Actions get one step that enables sele
     assert.match(steps[0].note, /widens what may run/);
     assert.deepEqual(steps[0].writes, [
       { method: 'PUT', path: `${BASE}/actions/permissions`, body: { enabled: true, allowed_actions: 'selected' } },
-      { method: 'PUT', path: `${BASE}/actions/permissions/selected-actions`, body: { github_owned_allowed: true, verified_allowed: false, patterns_allowed: ACTION_PATTERNS } },
+      { method: 'PUT', path: `${BASE}/actions/permissions/selected-actions`, merge: true, body: { github_owned_allowed: true, verified_allowed: false, patterns_allowed: ACTION_PATTERNS } },
     ]);
   }
 });
@@ -454,9 +454,17 @@ test('AC-6 case 4: can_approve_pull_request_reviews false gets one step; default
   const p = plan(s, ['--agents', 'claude']).plan;
   const w = step(p, 'actions.workflow');
   assert.match(w.note, /draft PRs/);
-  assert.deepEqual(w.writes, [{ method: 'PUT', path: `${BASE}/actions/permissions/workflow`,
-    body: { default_workflow_permissions: 'write', can_approve_pull_request_reviews: true } }]);
+  assert.deepEqual(w.writes, [{ method: 'PUT', path: `${BASE}/actions/permissions/workflow`, body: { can_approve_pull_request_reviews: true } }]);
   assert.ok(p.reports.some((line) => line.includes('default_workflow_permissions') && line.includes('write')), p.reports.join('\n'));
+  // The write leaves default_workflow_permissions out, so either starting value, or one changed after the re-read, survives.
+  for (const start of ['read', 'write']) {
+    const t = base();
+    t.workflow.default_workflow_permissions = start;
+    const r = run(t, ['--agents', 'claude', '--apply', 'actions.workflow']);
+    assert.equal(r.code, 0, r.text);
+    assert.deepEqual(r.writes.map((x) => x.body), [{ can_approve_pull_request_reviews: true }]);
+    assert.deepEqual(t.workflow, { default_workflow_permissions: start, can_approve_pull_request_reviews: true });
+  }
 });
 
 test('AC-6 case 5: no agent chosen means no Actions permissions step and no Actions permissions read', () => {
@@ -570,4 +578,218 @@ test('AC-8 case 4: the skill files never set a secret, and the helper refuses ev
   assert.equal(writable('PATCH', BASE, { has_wiki: true }), true);
   assert.equal(writable('PATCH', BASE, { default_branch: 'x' }), false);
   assert.equal(writable('POST', `${BASE}/actions/variables`, { name: 'CODEX_ACTION_ENABLED', value: 'true' }), true);
+});
+
+// Regression tests for the round 1 review of PR #132.
+
+test('the checkout repository is used only when its URL is on github.com; another host stops before any request', () => {
+  for (const [url, code] of [['https://ghes.example.com/example-org/example-repo', 2], ['', 2], [`https://github.com/${REPO}`, 0]]) {
+    const gh = fakeGitHub(base());
+    const lines = [];
+    const got = main(['--json'], { api: gh.api, out: (l) => lines.push(l), err: (l) => lines.push(l), repoOf: () => url });
+    assert.equal(got, code, `${url}: ${lines.join('\n')}`);
+    if (code) {
+      assert.deepEqual(gh.requests, [], url);
+      assert.match(lines.join('\n'), url ? /not on github\.com/ : /could not be read/);
+    } else assert.equal(JSON.parse(lines.join('\n')).repo, REPO);
+  }
+  // The default lookup asks gh for the URL, host included, never for the host-less owner/repo.
+  const source = readFileSync(join(SKILL_DIR, 'scripts/github-setup.mjs'), 'utf8');
+  assert.match(source, /spawnSync\('gh', \['repo', 'view', '--json', 'url', '--jq', '\.url'\]/);
+  assert.ok(!source.includes('nameWithOwner'));
+});
+
+test('a switch variable value that is not on is never printed, in text or JSON', () => {
+  const marker = 'SYNTHETIC-CREDENTIAL-MARKER-7f3a';
+  for (const agents of ['claude', 'none']) {
+    const s = base();
+    s.variables.CLAUDE_ACTION_ENABLED = marker;
+    for (const extra of [[], ['--json']]) {
+      const r = run(s, ['--agents', agents, ...extra]);
+      assert.equal(r.code, 0, r.text);
+      assert.ok(!r.text.includes(marker), `${agents} ${extra}`);
+    }
+  }
+  const s = base();
+  s.variables.CLAUDE_ACTION_ENABLED = marker;
+  assert.equal(step(plan(s, ['--agents', 'claude']).plan, 'var.CLAUDE_ACTION_ENABLED@update').current, 'set, not on (value not shown)');
+});
+
+test('an approved create that has become an update, or another operation, is shown and not written', () => {
+  // Same apply run: a same-named ruleset appears on the re-read.
+  let reads = 0;
+  const onGet = (p, s) => { if (p === `${BASE}/rulesets` && ++reads === 2) s.rulesets.push(ownRuleset(5, RULESETS['pull-requests'], ['refs/heads/x'], [prRule])); };
+  const r = run(base(), ['--apply', 'ruleset.pull-requests'], { onGet });
+  assert.notEqual(r.code, 0);
+  assert.deepEqual(r.writes, []);
+  assert.match(r.text, /changed since the plan, now \d+\. \[group 2\] ruleset\.pull-requests@5: .* -> update ruleset 5/);
+  // Between the shown plan and the apply command: the approved create or the approved variable create is no longer planned.
+  const t = base();
+  t.rulesets.push(ownRuleset(5, RULESETS['pull-requests'], ['refs/heads/x'], [prRule]));
+  t.variables.CLAUDE_ACTION_ENABLED = 'false';
+  for (const id of ['ruleset.pull-requests', 'var.CLAUDE_ACTION_ENABLED', 'ruleset.pull-requests@6']) {
+    const q = run(t, ['--agents', 'claude', '--apply', id]);
+    assert.equal(q.code, 2, id);
+    assert.deepEqual(q.writes, [], id);
+    assert.match(q.text, /Not in the current plan/);
+  }
+});
+
+test('a step approved from the shown plan that reached its target before apply is already set, and the run goes on', () => {
+  const s = base();
+  s.repo.has_discussions = true;
+  s.labels = [{ name: 'READY', color: '000000', description: '' }];
+  const r = run(s, ['--labels', 'yes', '--apply', 'repo.has_discussions,repo.has_wiki,label.ready']);
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual(r.writes.map((w) => w.body), [{ has_wiki: true }]);
+  assert.match(r.text, /repo\.has_discussions: already set; no write/);
+  assert.match(r.text, /label\.ready: already set; no write/);
+  assert.equal(s.repo.has_wiki, true);
+  // A step the plan cannot verify, such as the wiki of a private repository, is still refused.
+  const t = base();
+  t.repo.private = true;
+  assert.equal(run(t, ['--apply', 'repo.has_wiki,repo.has_discussions']).writes.length, 0);
+});
+
+test('a refused group 3 read blocks every group 3 step, in the plan and in the re-read before a write', () => {
+  for (const path of ['/actions/secrets', '/actions/organization-secrets', '/contents/.github/workflows', '/actions/permissions',
+    '/actions/permissions/workflow', '/actions/variables/CODEX_ACTION_ENABLED']) {
+    const r = run(base(), [...ALL, '--json'], { failRead: { [`${BASE}${path}`]: 403 } });
+    assert.equal(r.code, 0, r.text);
+    const p = JSON.parse(r.text);
+    assert.deepEqual(p.blocked.map((b) => b.group), ['group 3'], path);
+    assert.deepEqual([...new Set(p.steps.map((s) => s.group))], ['group 1', 'group 2', 'labels'], path);
+  }
+  const failRead = {};
+  const onGet = (p) => { if (p === `${BASE}/actions/permissions` && !failRead.armed) failRead.armed = failRead[`${BASE}/actions/secrets`] = 403; };
+  const r = run(base(), ['--agents', 'claude', '--apply', 'var.CLAUDE_ACTION_ENABLED'], { failRead, onGet });
+  assert.notEqual(r.code, 0);
+  assert.deepEqual(r.writes, []);
+  assert.match(r.text, /refused while re-reading: GET \S+\/actions\/secrets\S* answered 403/);
+});
+
+test('losing admin access before a write stops the run without writing', () => {
+  let reads = 0;
+  const onGet = (p, s) => { if (p === BASE && ++reads === 2) s.repo.permissions.admin = false; };
+  const r = run(base(), ['--labels', 'yes', '--apply', 'label.ready'], { onGet });
+  assert.notEqual(r.code, 0);
+  assert.deepEqual(r.writes, []);
+  assert.match(r.text, /needs admin access/);
+});
+
+test('in the lovable preset the deletion ruleset comes before auto-delete, and auto-delete alone says what it deletes', () => {
+  const s = base();
+  const r = run(s, ['--preset', 'lovable', '--apply', 'repo.delete_branch_on_merge,ruleset.deletion'], { failWrite: { 1: 403 } });
+  assert.notEqual(r.code, 0);
+  assert.deepEqual(r.writes.map((w) => `${w.method} ${w.path}`), [`POST ${BASE}/rulesets`]);
+  assert.equal(s.repo.delete_branch_on_merge, false);
+  assert.match(step(plan(base(), ['--preset', 'lovable']).plan, 'repo.delete_branch_on_merge').note, /deletes its head branch/);
+  const t = settled();
+  t.repo.delete_branch_on_merge = false;
+  assert.equal(step(plan(t, ['--preset', 'lovable']).plan, 'repo.delete_branch_on_merge').note, undefined);
+});
+
+test('a ruleset update keeps the rules, conditions and pull_request parameters dev-github does not own, and shows exclusions', () => {
+  const t = settled();
+  const kept = { dismiss_stale_reviews_on_push: true, require_code_owner_review: true, require_last_push_approval: true, required_review_thread_resolution: true };
+  t.rulesets[0].rules = [{ type: 'pull_request', parameters: { ...prRule.parameters, ...kept, required_approving_review_count: 2 } }, { type: 'required_linear_history' }];
+  t.rulesets[0].conditions.ref_name = { include: ['refs/heads/main'], exclude: ['refs/heads/main-old'] };
+  const shown = step(plan(structuredClone(t), ['--preset', 'lovable']).plan, 'ruleset.pull-requests@1');
+  const r = run(t, ['--preset', 'lovable', '--apply', 'ruleset.pull-requests@1']);
+  assert.equal(r.code, 0, r.text);
+  const pr = t.rulesets[0].rules.find((x) => x.type === 'pull_request');
+  assert.deepEqual(pr.parameters, { ...prRule.parameters, ...kept, required_approving_review_count: 0 });
+  assert.ok(t.rulesets[0].rules.some((x) => x.type === 'required_linear_history'));
+  assert.deepEqual(t.rulesets[0].conditions.ref_name, { include: ['refs/heads/develop', 'refs/heads/main'], exclude: [] });
+  assert.deepEqual(plan(t, ['--preset', 'lovable']).plan.steps.filter((x) => x.group === 'group 2'), []);
+  assert.match(shown.current, /^branch active, .* except refs\/heads\/main-old,/);
+});
+
+test('only drifted bypass actors, or only drifted enforcement, of a skill ruleset get one update by id', () => {
+  for (const change of [(r) => { r.bypass_actors = [{ actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' }]; }, (r) => { r.enforcement = 'evaluate'; }]) {
+    const t = settled();
+    change(t.rulesets[1]);
+    const p = plan(t, ['--preset', 'lovable']).plan;
+    assert.deepEqual(p.steps.filter((x) => x.group === 'group 2').map((x) => [x.id, x.writes.map((w) => `${w.method} ${w.path}`)]),
+      [['ruleset.deletion@2', [`PUT ${BASE}/rulesets/2`]]]);
+    assert.equal(run(t, ['--preset', 'lovable', '--apply', 'ruleset.deletion@2']).code, 0);
+    assert.deepEqual([t.rulesets[1].enforcement, t.rulesets[1].bypass_actors], ['active', []]);
+  }
+});
+
+test('re-enabling Actions keeps a saved selected-actions policy, and a refused second write says the first succeeded', () => {
+  for (const actions of [{ enabled: false }, { enabled: true, allowed_actions: 'local_only' }]) {
+    const s = base();
+    s.actions = actions;
+    s.selected = { github_owned_allowed: false, verified_allowed: true, patterns_allowed: ['example-org/*'] };
+    const r = run(s, ['--agents', 'claude', '--apply', 'actions.permissions']);
+    assert.equal(r.code, 0, r.text);
+    assert.deepEqual(s.selected, { github_owned_allowed: true, verified_allowed: true, patterns_allowed: ['example-org/*', ...ACTION_PATTERNS] });
+  }
+  const t = base();
+  t.actions = { enabled: true, allowed_actions: 'local_only' };
+  const q = run(t, ['--agents', 'claude', '--apply', 'actions.permissions'], { failWrite: { 2: 403 } });
+  assert.notEqual(q.code, 0);
+  assert.match(q.text, /selected-actions answered 403: fake refusal 403; this step's first write already succeeded/);
+});
+
+test('selected patterns that already allow the exact action commits Ask uses get no step', () => {
+  const s = base();
+  const uses = [...readFileSync(join(ROOT, '.github/workflows/ask-agent.yml'), 'utf8').matchAll(/uses:\s*((?:pnpm|oven-sh)\/[^\s#]+)/g)].map((m) => m[1]);
+  s.selected = { github_owned_allowed: true, verified_allowed: false, patterns_allowed: [ACTION_PATTERNS[0], ...uses] };
+  assert.deepEqual(uses, ASK_ACTIONS.slice(1).map(([, need]) => need));
+  assert.deepEqual(actionSteps(plan(s, ['--agents', 'claude']).plan), []);
+});
+
+test('only github_owned_allowed false gets one write that enables it and keeps the patterns', () => {
+  const s = base();
+  s.selected = { github_owned_allowed: false, verified_allowed: true, patterns_allowed: ['example-org/*', ...ACTION_PATTERNS] };
+  const steps = actionSteps(plan(s, ['--agents', 'codex']).plan);
+  assert.deepEqual(steps.map((x) => x.writes), [[{ method: 'PUT', path: `${BASE}/actions/permissions/selected-actions`,
+    body: { github_owned_allowed: true, verified_allowed: true, patterns_allowed: ['example-org/*', ...ACTION_PATTERNS] } }]]);
+});
+
+test('a missing secret gets a repository-qualified command for the user to run, and the form', () => {
+  const p = plan(base(), ['--agents', 'claude,codex']).plan;
+  assert.ok(p.manual.some((line) => line.includes(`\`gh secret set CLAUDE_CODE_OAUTH_TOKEN --repo ${REPO}\``)
+    && line.includes(`https://github.com/${REPO}/settings/secrets/actions/new`)), p.manual.join('\n'));
+  assert.ok(p.manual.some((line) => line.includes(`\`gh secret set CODEX_AUTH_JSON --repo ${REPO}\` or \`gh secret set OPENAI_API_KEY --repo ${REPO}\``)), p.manual.join('\n'));
+});
+
+test('with no agent chosen and a switch already on, the plan does not also say both stay off', () => {
+  const s = base();
+  s.variables.CODEX_ACTION_ENABLED = 'on';
+  const p = plan(s).plan;
+  assert.ok(!p.reports.some((line) => /both stay off/.test(line)), p.reports.join('\n'));
+  assert.ok(p.reports.some((line) => /sets no switch variable/.test(line) && /0\.3\.0/.test(line)), p.reports.join('\n'));
+});
+
+test('classic protection on the preset branches is reported and never written', () => {
+  const s = base();
+  s.protection.main = { required_status_checks: { strict: true } };
+  const p = plan(s).plan;
+  assert.ok(p.reports.some((line) => /Classic branch protection is on `main`/.test(line)), p.reports.join('\n'));
+  const t = base();
+  t.protection.develop = { enforce_admins: { enabled: true } };
+  const q = plan(t, ['--preset', 'lovable']).plan;
+  assert.ok(q.reports.some((line) => /Classic branch protection is on `develop`/.test(line)), q.reports.join('\n'));
+  assert.ok(!stepWrites(q).some((w) => w.path.includes('/protection')));
+});
+
+test('apply refuses a write outside the closed list before it reaches the transport', () => {
+  const s = base();
+  s.rulesets = [ownRuleset('1x', RULESETS['pull-requests'], ['refs/heads/main'], [prRule])];
+  const gh = fakeGitHub(s);
+  const api = (method, path, body) => (method === 'GET' && path === `${BASE}/rulesets/1x` ? { status: 200, data: structuredClone(s.rulesets[0]) } : gh.api(method, path, body));
+  const lines = [];
+  assert.throws(() => main(['--repo', REPO, '--apply', 'ruleset.pull-requests@1x'], { api, out: (l) => lines.push(l), err: (l) => lines.push(l) }),
+    /outside the closed list: PUT \S+\/rulesets\/1x/);
+  assert.deepEqual(gh.requests.filter((x) => x.method !== 'GET'), []);
+});
+
+test('one valid and one unknown step id exit nonzero with no write', () => {
+  const r = run(base(), ['--apply', 'repo.has_wiki,repo.has_wikki']);
+  assert.equal(r.code, 2);
+  assert.deepEqual(r.writes, []);
+  assert.match(r.text, /Not in the current plan: repo\.has_wikki/);
 });
