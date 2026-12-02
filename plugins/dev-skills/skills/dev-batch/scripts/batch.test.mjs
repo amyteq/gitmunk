@@ -851,6 +851,24 @@ test('explicit launch respects a listed metered worker and reuses its slot after
   assert.equal(w.calls('claude', '--bg').length, 1);
 });
 
+test('AC-2 case 3: explicit Claude implement launch refuses a 4001-unit goal before claude --bg', () => {
+  const w = world();
+  const ready = refinedNode(REPO, 41);
+  const original = ready.body.split('\n').find((line) => line.startsWith('/goal '));
+  const line = original.padEnd('/goal '.length + 4001, 'x');
+  ready.body = ready.body.replace(original, line);
+  const condition = ready.body.split('\n').find((row) => row.startsWith('/goal ')).slice('/goal '.length).trim();
+  assert.equal(condition.length, 4001);
+  w.set((v) => { v.node = { ...ready, closedByPullRequestsReferences: { nodes: [] } }; });
+
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  const result = w.cli('launch', '--task', '41', '--stage', 'implement');
+  assert.deepEqual([result.code, result.out?.error], [1, 'launch-refused'], result.text);
+  assert.match(result.out.detail, /\b4001\b/);
+  assert.equal(w.calls('claude', '--bg').length, 0);
+});
+
 test('switching to Codex keeps a blocked metered implement worker until it stops', () => {
   const w = world();
   const dir = w.accts[0].dir;
