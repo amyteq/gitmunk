@@ -10,7 +10,7 @@ A pocket-sized toolkit of agent skills, guardrail hooks and GitHub workflows for
 
 | Plugin | What it adds |
 | --- | --- |
-| [`dev-skills`](plugins/dev-skills) | Sixteen agent skills for GitHub work: refine issues into work orders, review and merge PRs, clean up stale worktrees and `/tmp` leftovers, explain pending decisions and interview the owner on them, reply to mentions, compact long threads, track discussion series, plan features and stories, export session records for team review, and evaluate skills from those records. See [Skills](#skills). |
+| [`dev-skills`](plugins/dev-skills) | Seventeen agent skills for GitHub work: refine issues into work orders, review and merge PRs, clean up stale worktrees and `/tmp` leftovers, explain pending decisions and interview the owner on them, reply to mentions, compact long threads, track discussion series, plan features and stories, set up a repository's GitHub settings, export session records for team review, and evaluate skills from those records. See [Skills](#skills). |
 | [`dev-hooks`](plugins/dev-hooks) | Guardrail and audit hooks for Claude Code |
 
 GitHub Actions: a reusable "Ask agent" workflow ([`.github/workflows/ask-agent.yml`](.github/workflows/ask-agent.yml)) lets Claude Code or Codex answer mentions in issues, PRs and discussions. Copy the thin callers from [`templates/github/`](templates/github).
@@ -54,6 +54,7 @@ GitHub Actions: a reusable "Ask agent" workflow ([`.github/workflows/ask-agent.y
 | [`dev-eval`](plugins/dev-skills/skills/dev-eval/SKILL.md) | Evaluates how one skill performs from its session records, read from local transcripts or a `/dev-export` zip: goal met, tokens, cost, time, approvals and errors per session, and for `dev-batch` a per-stage view of each batch next to anonymised baselines. Offline; it writes no report and posts or uploads nothing. |
 | [`dev-cloud-bills`](plugins/dev-skills/skills/dev-cloud-bills/SKILL.md) | Prints three months of cloud bills or updates a discussion ledger. Includes a monthly systemd timer. |
 | [`dev-schedule`](plugins/dev-skills/skills/dev-schedule/SKILL.md) | Schedules one literal Claude Code prompt for a fresh named local session. The terminal helper waits without using model quota. |
+| [`dev-github`](plugins/dev-skills/skills/dev-github/SKILL.md) | Plans one repository's GitHub setup (features and merge settings, rulesets, the Ask workflow's switches and Actions permissions, and the labels the skills use) and applies only the steps you approve. It never reads, prints or sets a secret value. |
 
 ## Install
 
@@ -142,7 +143,7 @@ To pin a commit, use the full 40-character SHA where each tool accepts one:
 | [Install guide](docs/install.md) | Installing, updating and removing gitmunk in Claude Code and Codex: the installer, scopes, channels, templates and troubleshooting |
 | [CHANGELOG.md](CHANGELOG.md) | Changes in each release, with migration notes |
 | [AGENTS.md](AGENTS.md) | Rules for working in this repository |
-| [`dev-skills`](plugins/dev-skills/README.md) | The sixteen skills, their authority and their setup |
+| [`dev-skills`](plugins/dev-skills/README.md) | The seventeen skills, their authority and their setup |
 | [Work model](plugins/dev-skills/references/work-model.md) | The `ft-sty` feat and story model that `dev-analyse-rp` and `dev-refine-story` follow |
 | [`dev-hooks`](plugins/dev-hooks/README.md) | Each hook, what it denies or asks about, and its failure policy |
 | [Ask agent](scripts/github-agent/README.md) | Setting up the Ask workflow in a repository |
