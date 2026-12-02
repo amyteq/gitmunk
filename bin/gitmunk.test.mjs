@@ -428,11 +428,14 @@ test('AC-1.3 invalid settings exit 2 with usage before any command', async () =>
 });
 
 test('AC-1.4 settings without Claude produce one scope-independent Claude Code note', async () => {
-  const box = sandbox();
-  assert.equal(await box.run(['--agents', 'codex', '--scope', 'project', '--settings', 'rules', '--yes']), 0);
-  assert.deepEqual(mergeSteps(box), []);
-  assert.equal(box.output.filter((line) => /settings groups.*Claude Code/i.test(line)).length, 1);
-  assert.deepEqual(box.calls(), []);
+  for (const group of ['rules', 'profile']) {
+    const box = sandbox();
+    assert.equal(await box.run(['--agents', 'codex', '--scope', 'project', '--settings', group, '--yes']), 0);
+    assert.deepEqual(mergeSteps(box), []);
+    assert.equal(box.output.filter((line) => /settings groups.*Claude Code/i.test(line)).length, 1);
+    assert.doesNotMatch(box.output.join('\n'), /profile.*only at user scope/i);
+    assert.deepEqual(box.calls(), []);
+  }
 });
 
 test('AC-1.5 project and local skip profile and still merge the other groups', async () => {

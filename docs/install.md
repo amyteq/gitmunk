@@ -71,6 +71,8 @@ The installer can merge groups from the template for your channel into the setti
 - The [stable template](../templates/claude/settings.json) enables the two `gitmunk` plugins from `main`.
 - The [beta template](../templates/claude/settings.beta.json) enables the two `gitmunk-beta` plugins from `develop` and disables their stable copies.
 
+Both templates enable automatic marketplace updates and `dev-hooks`. For a skills-only installation, omit the `dev-hooks` entries when merging a template by hand. The installer's `plugins` group adds these entries only with `--with-hooks`.
+
 | Group | Settings it adds |
 | --- | --- |
 | `plugins` | The channel's `extraKnownMarketplaces` entry with `autoUpdate` and the `enabledPlugins` entries for `dev-skills`. Includes `dev-hooks` entries when you select `--with-hooks`. |
@@ -152,7 +154,7 @@ An installed plugin updates only when its `version` in `.claude-plugin/plugin.js
 
 Claude Code first refreshes the marketplace, then updates the plugins whose `version` changed.
 
-- **At start-up** Claude Code refreshes a marketplace entry with `"autoUpdate": true`. The installer's `plugins` group adds this setting if it is missing. You can also add it by hand under `extraKnownMarketplaces`.
+- **At start-up:** Claude Code refreshes marketplace entries with `"autoUpdate": true`, as in both templates. The `claude plugin marketplace add` command records the marketplace without `autoUpdate`. The installer's `plugins` group adds the setting if it is missing, or you can add `"autoUpdate": true` to the entry under `extraKnownMarketplaces` by hand.
 - **By hand,** then restart Claude Code:
 
   ```bash

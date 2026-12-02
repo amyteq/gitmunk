@@ -206,8 +206,8 @@ export function plan({ channel, scope, agents, withHooks = false, env = {}, cwd 
   const steps = [];
   const notes = [];
   const plugins = withHooks ? ['dev-skills', 'dev-hooks'] : ['dev-skills'];
-  if (scope !== 'user' && groups.includes('profile')) notes.push('The profile group is written only at user scope.');
   if (agents.includes('claude')) {
+    if (scope !== 'user' && groups.includes('profile')) notes.push('The profile group is written only at user scope.');
     const beta = channel === 'beta';
     const marketplace = beta ? 'gitmunk-beta' : 'gitmunk';
     steps.push({ argv: ['claude', 'plugin', 'marketplace', 'add', beta ? BETA_CATALOG : `${REPO}#main`, '--scope', scope] });
