@@ -521,6 +521,8 @@ for (const [label, n, cell] of [
   ['case 4 rejects mismatched numbers', 2, '[example-org/example-lib#20](https://github.com/example-org/example-lib/issues/21)'],
   ['case 5 rejects plain qualified text', 2, 'example-org/example-repo#20'],
   ['case 5 rejects a path after the PR number', 2, '[example-org/example-lib#20](https://github.com/example-org/example-lib/pull/20/files)'],
+  ['rejects text before the link', 2, 'see ' + LIB20],
+  ['rejects a link to another host', 2, LIB20.replace('github.com', 'ghe.example.test')],
 ]) {
   test(`#128 AC-3 ${label}`, () => {
     const { ledger, problems } = parseLedger(withPrCell(region128(), n, cell));
