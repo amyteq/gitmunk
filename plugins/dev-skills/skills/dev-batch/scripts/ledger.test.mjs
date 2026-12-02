@@ -412,6 +412,83 @@ test('imported descending Log entries survive two rewrites in the active and Ear
   }
 });
 
+test('#127 AC-3 case 1: the Status cell carries the hold and the roll call counts progress once', () => {
+  const ledger = example();
+  ledger.rows = [
+    row(1, 41, { status: 'reviewing', held: true, pr: 50 }),
+    row(2, 42, { status: 'owner', held: true, pr: 51 }),
+    row(3, 43, { status: 'merging', held: true, pr: 52 }),
+    row(4, 44, { status: 'hold' }),
+  ];
+  const lines = renderLedger(ledger).split('\n');
+  const cells = lines.filter((line) => /^\| \d+ \|/.test(line)).map((line) => line.split('|')[5]);
+  assert.deepEqual(cells, [' 🔄 ⏸️ ', ' 👤 ⏸️ ', ' 🔀 ⏸️ ', ' ⏸️ ']);
+  assert.equal(lines.find((line) => line.startsWith('Roll call:')), 'Roll call: 4 tasks · 🔀 1 · 🔄 1 · 👤 1 · ⏸️ 1 · ❗ 0 events waiting');
+});
+
+test('#127 AC-3 case 2: held Status cells parse and render canonically in both ledger versions', () => {
+  for (const ledger of [example(), example2()]) {
+    ledger.rows = [ledger.version === 2 ? row2(1, LEGEND2[1].repo, 41) : row(1, 41)];
+    const text = renderLedger(ledger);
+    for (const [cell, status, held, canonical] of [
+      ['🔄 ⏸️', 'reviewing', true, '🔄 ⏸️'],
+      ['🔄  ⏸️', 'reviewing', true, '🔄 ⏸️'],
+      ['🔄⏸️', 'reviewing', true, '🔄 ⏸️'],
+      ['👤 ⏸️', 'owner', true, '👤 ⏸️'],
+      ['🔀 ⏸️', 'merging', true, '🔀 ⏸️'],
+      ['⏸️', 'hold', undefined, '⏸️'],
+    ]) {
+      const parsed = parseLedger(text.replace('| 🆕 |', `| ${cell} |`));
+      assert.deepEqual(parsed.problems, [], cell);
+      const [r] = parsed.ledger.rows;
+      assert.deepEqual([r.status, r.held], [status, held], cell);
+      assert.equal(Object.hasOwn(r, 'held'), held === true, cell);
+      const rendered = renderLedger(parsed.ledger);
+      assert.equal(rendered.split('\n').find((line) => line.startsWith('| 1 |')).split('|')[5], ` ${canonical} `, cell);
+      const again = parseLedger(rendered);
+      assert.deepEqual(again.problems, [], cell);
+      assert.equal(renderLedger(again.ledger), rendered, cell);
+    }
+  }
+});
+
+test('#127 AC-3 case 3: an unreadable Status keeps the previous progress and hold', () => {
+  const text = renderLedger({ ...example(), rows: [row(1, 41, { pr: 50 })] });
+  const { ledger: previous } = parseLedger(text.replace('| 🆕 |', '| 🔄  ⏸️ |'));
+  for (const cell of ['⏸️ 🔄', '✅ ⏸️', '🆕 ⏸️', '🔄 🔀', '⏸️ ⏸️', '⛔ ⏸️', '🛠️ ⏸️', '🔄 ⏸️ x', '⛔ 🔄 ⏸️']) {
+    const { ledger, problems } = parseLedger(text.replace('| 🆕 |', `| ${cell} |`), { previous });
+    assert.equal(problems.length, 1, cell);
+    assert.equal(problems[0].row, 1, cell);
+    assert.match(problems[0].reason, /^unknown status/, cell);
+    assert.deepEqual([ledger.rows[0].status, ledger.rows[0].held], ['reviewing', true], cell);
+  }
+});
+
+test('#127 AC-3 case 4: owner edits distinguish releasing a hold from answering a decision', () => {
+  const ledger = (status, held) => ({ authorization: null, rows: [row(1, 41, { status, ...(held && { held: true }) })] });
+  for (const [last, current, edit] of [
+    [ledger('reviewing', true), ledger('queued'), 'release'],
+    [ledger('owner', true), ledger('queued'), 'release'],
+    [ledger('reviewing'), ledger('hold'), 'hold'],
+    [ledger('reviewing', true), ledger('reviewing'), null],
+    [ledger('reviewing', true), ledger('owner', true), null],
+    [ledger('hold'), ledger('reviewing', true), null],
+    [ledger('hold'), ledger('queued'), 'release'],
+    [ledger('owner'), ledger('queued'), 'answered'],
+    [ledger('blocked'), ledger('queued'), 'answered'],
+  ]) assert.deepEqual(ownerEdits(last, current), edit ? [{ type: edit, issue: 41 }] : []);
+});
+
+test('#127 AC-3 case 4: ⏸️ added beside progress holds the row, and other held-to-held changes are no edit', () => {
+  const ledger = (status, held) => ({ authorization: null, rows: [row(1, 41, { status, ...(held && { held: true }) })] });
+  for (const [last, current, expected] of [
+    [ledger('reviewing'), ledger('reviewing', true), [{ type: 'hold', issue: 41 }]],
+    [ledger('owner'), ledger('owner', true), [{ type: 'hold', issue: 41 }]],
+    [ledger('reviewing', true), ledger('hold'), []],
+    [ledger('merging', true), ledger('hold'), []],
+  ]) assert.deepEqual(ownerEdits(last, current), expected);
+});
+
 // ---- #128: PR · head cells of other repositories ----
 
 const SOURCE20 = '#20 · `abc1234`';

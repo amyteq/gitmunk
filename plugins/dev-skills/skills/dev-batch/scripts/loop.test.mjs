@@ -29,15 +29,19 @@ function issueNode(n, { refined = false, verdict = 'ready', pr = null, mention =
   node.comments.nodes[1] &&= { ...node.comments.nodes[1], body: node.comments.nodes[1].body.replace('state=ready', `state=${verdict}`) };
   node.comments.nodes.push(...comments);
   node.comments.totalCount = node.comments.nodes.length;
-  const prNode = (p) => ({
-    number: p.number, state: p.merged ? 'MERGED' : 'OPEN', merged: !!p.merged, headRefOid: HEAD, author: { login: LOGIN },
-    createdAt: p.createdAt ?? '2026-11-19T10:05:00Z', mergedAt: p.merged ? (p.mergedAt ?? '2026-11-19T10:19:00Z') : null, baseRepository: { nameWithOwner: repo },
-    commits: { nodes: [{ commit: { committedDate: '2026-11-19T10:00:00Z' } }] }, statusCheckRollup: { state: 'SUCCESS' }, reviews: { nodes: [] },
-    comments: { nodes: p.approved ? [{
-      body: `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](https://github.com/${repo}/commit/${HEAD})\nBase: [y](https://github.com/${repo}/commit/${BASE})\nVerdict: approval-eligible`,
+  const prNode = ({ author = LOGIN, head = HEAD, closed = false, base = repo, reports = [], ...p }) => {
+    const merged = !closed && !!p.merged;
+    const approval = p.approved ? [{
+      body: `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](https://github.com/${repo}/commit/${head})\nBase: [y](https://github.com/${repo}/commit/${BASE})\nVerdict: approval-eligible`,
       authorAssociation: 'OWNER', createdAt: '2026-11-19T10:00:00Z', url: `https://github.com/${repo}/pull/${p.number}#issuecomment-1`, author: { login: LOGIN },
-    }] : [] },
-  });
+    }] : [];
+    return {
+      number: p.number, state: closed ? 'CLOSED' : merged ? 'MERGED' : 'OPEN', merged, headRefOid: head, author: { login: author },
+      createdAt: p.createdAt ?? '2026-11-19T10:05:00Z', mergedAt: merged ? (p.mergedAt ?? '2026-11-19T10:19:00Z') : null, baseRepository: { nameWithOwner: base },
+      commits: { nodes: [{ commit: { committedDate: '2026-11-19T10:00:00Z' } }] }, statusCheckRollup: { state: 'SUCCESS' }, reviews: { nodes: [] },
+      comments: { nodes: [...approval, ...reports] },
+    };
+  };
   node.closedByPullRequestsReferences.nodes = pr ? [prNode(pr)] : [];
   node.timelineItems.nodes = mention ? [{ willCloseTarget: false, source: prNode(mention) }] : []; // a PR that only mentions #n
   if (closed) Object.assign(node, { state: 'CLOSED', stateReason: closed });
@@ -2207,4 +2211,259 @@ test('an import retried after a failed write preserves entries displaced on both
   w.body = w.body.replace('| #42 Task 42 | — | B1 | ⏸️ |', '| #42 Task 42 | — | B1 | 🆕 |');
   assert.equal(w.tick(T(11)).wrote, true);
   assert.deepEqual(logEvents(w.body), ['#42 refine: er-i42r on A1', '#41 refine: er-i41r on A1', ...events(35).reverse().map((e) => e.event)]);
+});
+
+const head55 = 'd'.repeat(40);
+const head20 = 'c'.repeat(40);
+const head21 = 'e'.repeat(40);
+const roundReport = (repo, pr, round, minute) => ({
+  body: `<!-- dev-review-pr: RUN${round} round=${round} phase=review -->`,
+  authorAssociation: 'OWNER', author: { login: LOGIN }, createdAt: new Date(T(10, minute)).toISOString(),
+  url: `https://github.com/${repo}/pull/${pr}#issuecomment-${round}`,
+});
+const question41 = () => ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T10:30:00Z');
+
+const pick = (r) => Object.fromEntries(['n', 'repo', 'issue', 'deps', 'batch', 'status', 'held', 'pr', 'head', 'session', 'next'].map((key) => [key, r[key]]));
+function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], events = [], adopted, allowStageDone = false } = {}) {
+  const before = w.events().length;
+  const pending = w.pending();
+  const result = adopted === undefined ? w.tick(now) : reconcile(w.ctx(now));
+  const parsed = w.ledger().rows;
+  assert.equal(parsed.length, rows.length);
+  assert.deepEqual(parsed.map(pick), rows.map(pick));
+  assert.deepEqual([result.wrote, result.launched, result.stopped], [wrote, launched, stopped]);
+  if (adopted !== undefined) assert.deepEqual([result.adopted, result.unknown], [adopted, []]);
+  const appended = w.events().slice(before).map((e) => e.type);
+  const types = allowStageDone ? appended.filter((type) => type !== 'stage-done') : appended;
+  assert.deepEqual(types.sort(), [...events, ...(wrote ? ['ledger-write'] : [])].sort());
+  assert.deepEqual(w.pending(), pending);
+}
+
+const blocked55 = row(1, 41, { status: 'blocked', pr: 55, head: 'bbbbbbb', session: 'er-pr55', next: 'er-pr55 needs input' });
+const reviewing55 = { ...blocked55, status: 'reviewing', head: head55.slice(0, 7), next: 'round 2 of 10' };
+function needsInputWorld(state = 'working') {
+  const w = world({ rows: [blocked55] });
+  w.issues[41] = { refined: true, comments: [], pr: { number: 55, head: head55, reports: [
+    roundReport(REPO, 55, 1, 10), roundReport(REPO, 55, 2, 40),
+  ] } };
+  w.agent('er-pr55', { state, stage: 'review', issue: 41, pr: 55 });
+  return w;
+}
+
+test('#127 AC-2 case 1: the resumed review writes its new head and latest round together', () => {
+  checkTick(needsInputWorld(), T(11), [reviewing55]);
+});
+
+test('#127 AC-2 case 2: the second tick leaves the resumed review alone', () => {
+  const w = needsInputWorld();
+  checkTick(w, T(11), [reviewing55]);
+  checkTick(w, T(11, 1), [reviewing55], { wrote: false });
+});
+
+test('#127 AC-2 case 3: takeover keeps the recorded resumed review', () => {
+  const w = needsInputWorld();
+  checkTick(w, T(11), [reviewing55]);
+  checkTick(w, T(11, 1), [reviewing55], { adopted: [], wrote: false });
+});
+
+test('#127 AC-2 case 4: later activity cannot clear a session still listed blocked', () => {
+  const w = needsInputWorld('blocked');
+  w.issues[41].pr.reports.push(roundReport(REPO, 55, 3, 45));
+  w.issues[41].comments.push({ ...ask('New activity.', '2026-11-19T10:50:00Z'), authorAssociation: 'NONE', author: { login: 'other-dev' } });
+  const rows = [{ ...blocked55, head: head55.slice(0, 7) }];
+  checkTick(w, T(11), rows);
+  checkTick(w, T(11, 1), rows, { wrote: false });
+  assert.deepEqual(w.pending(), []);
+});
+
+test('#127 AC-2 case 5: the resumed review ends with one owner question and one stop', () => {
+  const w = needsInputWorld();
+  checkTick(w, T(11), [reviewing55]);
+  const q = question41();
+  w.issues[41].comments.push(q);
+  w.set('er-pr55', 'done');
+  const rows = [{ ...reviewing55, status: 'owner', next: `[decision on #41](${q.url})` }];
+  checkTick(w, T(11, 1), rows, { stopped: ['er-pr55'], events: ['stop', 'owner-question'] });
+  checkTick(w, T(11, 2), rows, { wrote: false });
+});
+
+const sourceHold = row2(2, REPO, 7, { status: 'hold' });
+const dependent = row2(3, REPO, 9, { status: 'waiting', deps: [lib(7)], batch: 2 });
+const libReview = row2(1, LIB, 7, { status: 'reviewing', held: true, pr: 20, head: head20.slice(0, 7) });
+const openDependencyRows = [libReview, sourceHold, dependent];
+const mergedDependencyRows = [{ ...libReview, status: 'merging', next: 'merged; waiting for the issue to close' }, sourceHold, dependent];
+const completedDependencyRows = [
+  row2(1, LIB, 7, { status: 'merged', pr: 20, head: head20.slice(0, 7) }), sourceHold,
+  { ...dependent, status: 'refining', session: 'er-i9r' },
+];
+function heldDependencyWorld() {
+  const w = v2world([row2(1, LIB, 7, { status: 'hold', pr: 20 }), sourceHold, dependent]);
+  w.issues[lib(7)] = { mention: { number: 20, author: 'other-dev', head: head20 } };
+  w.issues[7] = { pr: { number: 20 } };
+  return w;
+}
+
+const dependencySteps = [
+  (w) => checkTick(w, T(11), openDependencyRows),
+  (w) => {
+    w.issues[lib(7)].mention.merged = true;
+    checkTick(w, T(11, 10), mergedDependencyRows, { allowStageDone: true });
+  },
+  (w) => {
+    w.issues[lib(7)].closed = 'COMPLETED';
+    checkTick(w, T(11, 20), completedDependencyRows, { launched: ['er-i9r'], events: ['launch'], allowStageDone: true });
+  },
+];
+
+for (const [i, name] of [
+  '#127 AC-5 case 1: only the held row with the recorded cross-reference shows review',
+  '#127 AC-5 case 2: the merged cross-reference waits for its own issue',
+  '#127 AC-5 case 3: issue completion releases the dependent in the same tick',
+].entries()) {
+  test(name, () => {
+    const w = heldDependencyWorld();
+    for (const step of dependencySteps.slice(0, i + 1)) step(w);
+  });
+}
+
+test('#127 AC-5 case 4: repeating each dependency transition leaves the ledger and events alone', () => {
+  const w = heldDependencyWorld();
+  const rows = [openDependencyRows, mergedDependencyRows, completedDependencyRows];
+  for (const [i, step] of dependencySteps.entries()) {
+    step(w);
+    checkTick(w, T(11, i * 10 + 1), rows[i], { wrote: false });
+  }
+});
+
+function forgetRowsAndSessions(w) {
+  rmSync(join(w.dir, 'ledger.last.md'));
+  rmSync(join(w.dir, 'sessions.json'));
+}
+
+test('#127 AC-5 case 5: takeover preserves an open or merged held cross-reference after a rebuild', () => {
+  for (const [i, rows] of [openDependencyRows, mergedDependencyRows].entries()) {
+    const w = heldDependencyWorld();
+    for (const step of dependencySteps.slice(0, i + 1)) step(w);
+    checkTick(w, T(11, 21), rows, { adopted: [], wrote: false });
+    forgetRowsAndSessions(w);
+    checkTick(w, T(11, 22), rows, { adopted: [], wrote: true });
+  }
+});
+
+const botReview = row2(1, LIB, 7, {
+  status: 'reviewing', held: true, pr: 21, head: head21.slice(0, 7), session: 'el-pr21', next: 'round 1 of 10',
+});
+const libComment = (body, at) => {
+  const c = ask(body, at);
+  return { ...c, url: `https://github.com/${LIB}/issues/7#issuecomment-${c.databaseId}` };
+};
+const botQuestion = libComment('<!-- dev-batch:owner issue=7 -->\nWhich format?', '2026-11-19T10:30:00Z');
+const botDecision = { ...botReview, status: 'owner', next: `[decision on ${lib(7)}](${botQuestion.url})` };
+function heldBotWorld() {
+  const w = v2world([row2(1, LIB, 7, { status: 'hold', pr: 21, session: 'el-pr21' })]);
+  w.issues[lib(7)] = { comments: [], pr: { number: 21, author: 'example-bot[bot]', head: head21, reports: [roundReport(LIB, 21, 1, 10)] } };
+  w.agent('el-pr21', { state: 'working', stage: 'review', issue: 7, repo: LIB, pr: 21 });
+  return w;
+}
+
+const botSteps = [
+  (w) => checkTick(w, T(10, 20), [botReview]),
+  (w) => {
+    w.issues[lib(7)].comments.push(botQuestion);
+    w.set('el-pr21', 'done');
+    checkTick(w, T(10, 35), [botDecision], { events: ['owner-question'] });
+    assert.deepEqual(w.claudeCalls.filter((c) => c.args[0] === 'stop'), []);
+  },
+  (w) => {
+    w.issues[lib(7)].comments.push(libComment('Use CSV.', '2026-11-19T10:40:00Z'));
+    checkTick(w, T(10, 45), [botReview]);
+    assert.deepEqual(w.pending().filter((e) => e.type === 'owner-reply'), []);
+  },
+  (w) => {
+    // The final round-one report now supplies the approval at this head.
+    Object.assign(w.issues[lib(7)].pr, { approved: true, reports: [] });
+    checkTick(w, T(10, 55), [botReview], { wrote: false });
+    assert.equal(existsSync(lockOf(w, LIB)), false);
+  },
+];
+
+for (const [i, name] of [
+  '#127 AC-6 case 1: a held bot PR shows its head and round and keeps its review session',
+  '#127 AC-6 case 2: the held decision raises one question and keeps its idle asker',
+  '#127 AC-6 case 3: the owner answer restores held review progress without a judgment',
+  '#127 AC-6 case 4: approval of the held bot PR takes no merge lock',
+].entries()) {
+  test(name, () => {
+    const w = heldBotWorld();
+    for (const step of botSteps.slice(0, i + 1)) step(w);
+  });
+}
+
+test('#127 AC-6 case 5: the next tick at each held review transition is silent', () => {
+  const w = heldBotWorld();
+  const repeats = [[21, botReview], [36, botDecision], [46, botReview], [56, botReview]];
+  for (const [i, step] of botSteps.entries()) {
+    step(w);
+    const [minute, expected] = repeats[i];
+    checkTick(w, T(10, minute), [expected], { wrote: false });
+  }
+});
+
+test('#127 AC-6 case 6: rebuild adopts the held review session only while the row shows review', () => {
+  for (const [i, expected] of [botReview, botDecision].entries()) {
+    const w = heldBotWorld();
+    for (const step of botSteps.slice(0, i + 1)) step(w);
+    checkTick(w, T(11), [expected], { adopted: [], wrote: false });
+    forgetRowsAndSessions(w);
+    checkTick(w, T(11, 1), [expected], { adopted: i === 0 ? ['el-pr21'] : [], wrote: true });
+  }
+});
+
+test('#127 AC-7 case 1: a new head, report and agent or untrusted comments cannot answer a decision', () => {
+  const q = question41();
+  const owner = row(1, 41, { status: 'owner', pr: 55, head: 'aaaaaaa', next: `[decision on #41](${q.url})` });
+  const w = world({ rows: [owner] });
+  w.issues[41] = { refined: true, pr: { number: 55, head: head55, reports: [roundReport(REPO, 55, 2, 40)] }, comments: [
+    q,
+    { ...ask('Use CSV.', '2026-11-19T10:45:00Z'), authorAssociation: 'NONE', author: { login: 'other-dev' } },
+    ask('<!-- dev-review-pr: RUN2 round=2 phase=review -->\nReview update.', '2026-11-19T10:50:00Z'),
+  ] };
+  checkTick(w, T(11), [{ ...owner, head: head55.slice(0, 7) }]);
+  assert.deepEqual(w.pending().filter((e) => e.type === 'owner-reply'), []);
+});
+
+test('#127 AC-7 case 2: holding a review suppresses a retry until the owner releases it', () => {
+  const review = row(1, 41, { status: 'reviewing', pr: 55, head: 'aaaaaaa', session: 'er-pr55' });
+  const w = world({ rows: [review] });
+  w.issues[41] = { refined: true, pr: { number: 55 } };
+  w.agent('er-pr55', { state: 'working', stage: 'review', issue: 41, pr: 55 });
+  w.edit((l) => { l.rows[0].status = 'hold'; });
+  const held = [{ ...review, held: true }];
+  checkTick(w, T(11), held, { events: ['owner-edit'] });
+  const editDetails = () => w.events().filter((e) => e.type === 'owner-edit').map((e) => e.detail);
+  assert.deepEqual(editDetails(), ['hold #41']);
+  w.set('er-pr55', 'done');
+  checkTick(w, T(11, 5), held, { wrote: false });
+
+  w.edit((l) => { l.rows[0].status = 'queued'; delete l.rows[0].held; });
+  const before = w.events().length;
+  const released = w.tick(T(11, 10));
+  assert.equal(released.launched.length, 1);
+  const [name] = released.launched;
+  assert.match(name, /^er-pr55/);
+  assert.equal(w.sessions().find((s) => s.name === name).stage, 'review');
+  assert.deepEqual([released.wrote, released.stopped, w.ledger().rows], [true, [], [{ ...review, session: name }]]);
+  assert.deepEqual(w.events().slice(before).map((e) => e.type).sort(), ['launch', 'ledger-write', 'owner-edit']);
+  assert.deepEqual(editDetails(), ['hold #41', 'release #41']);
+  assert.deepEqual(w.pending(), []);
+});
+
+test('#127 AC-7 case 3: held and resumed progress still update when authorization is removed', () => {
+  for (const [make, rows] of [[heldDependencyWorld, openDependencyRows], [needsInputWorld, [reviewing55]]]) {
+    const w = make();
+    w.edit((l) => { l.authorization = null; });
+    checkTick(w, T(11), rows, { events: ['owner-edit'] });
+    assert.deepEqual(w.events().filter((e) => e.type === 'authorization-missing'), []);
+    assert.deepEqual(w.pending(), []);
+  }
 });

@@ -9,7 +9,7 @@ import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot }
 import { deriveAbbr } from './config.mjs';
 import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
+import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
 import { appendedScope, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -142,9 +142,13 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
     if (e.issue !== undefined && !r) continue;
     if (e.type === 'deps') r.deps = e.value;
     else if (e.type === 'batch') r.batch = e.value;
-    else if (e.type === 'hold') r.status = 'hold';
-    else if (e.type === 'deleted') r.status = 'removed'; // same as rm: a running session finishes
-    else if (e.type === 'answered' || e.type === 'release') Object.assign(r, { status: 'queued', next: '' });
+    else if (e.type === 'hold' || e.type === 'deleted') {
+      r.status = e.type === 'hold' ? 'hold' : 'removed';
+      delete r.held;
+    } else if (e.type === 'answered' || e.type === 'release') {
+      Object.assign(r, { status: 'queued', next: '' });
+      delete r.held;
+    }
     ev({ type: 'owner-edit', ...(e.issue !== undefined && tag(e)), detail: `${e.type}${e.issue ? ` ${ref(e)}` : ''}${e.value === undefined ? '' : ` ${JSON.stringify(e.value)}`}` });
     if (e.type === 'answered') ev({ type: 'owner-reply', ...tag(e), detail: `${ref(e)}: the owner set the row back to queued`, judgment: true }, `${ref(e)}: the owner answered`);
   }
@@ -248,7 +252,7 @@ export function tick(ctx) {
   const decide = grantsMerge(s.authorization) ? s : { ...s, merge: 'off' }; // I1: merge=auto only under the line's merge clause
 
   // 3. Facts of every active row, one query (D6: an error anywhere aborts the tick for every repository).
-  const active = rows.filter((r) => !FINISHED.has(r.status) && r.status !== 'hold');
+  const active = rows.filter((r) => !FINISHED.has(r.status) && (r.status !== 'hold' || r.pr != null));
   const groups = [...new Set(active.map(repoOf))].map((repo) => ({ repo, issues: active.filter((r) => repoOf(r) === repo).map((r) => r.issue) }));
   const fetched = guard(() => (!active.length ? null : v2 ? fetchFactsByRepo({ groups, gh }) : fetchFacts({ repo: s.repo, issues: active.map((r) => r.issue), gh })));
   if (fetched.down) return fetched.down;
@@ -337,11 +341,14 @@ export function tick(ctx) {
     holders.set(repo, h);
   }
   const byKey = new Map(rows.map((r) => [keyOf(r), r]));
-  const facts = new Map(active.map((r) => [keyOf(r), issueFacts(rawOf(r), r.issue, { repo: repoOf(r), login: s.login, pr: r.pr,
+  const facts = new Map(active.map((r) => [keyOf(r), issueFacts(rawOf(r), r.issue, { repo: repoOf(r), login: s.login, pr: r.pr, held: isHeld(r),
     sessions: records.filter((x) => keyOf(x) === keyOf(r)) })]));
   // #58: a session adopted at takeover gets the slots its stage needs once its issue's labels are read.
   for (const x of records) if (x.slots === null && facts.has(keyOf(x))) x.slots = slotsNeeded(s, facts.get(keyOf(x)).labels, x.stage);
-  const merged = new Set(rows.filter((r) => r.status === 'merged' || facts.get(keyOf(r))?.pr?.merged).map(keyOf));
+  const merged = new Set(rows.filter((r) => {
+    const f = facts.get(keyOf(r));
+    return isHeld(r) ? f?.completed && f.recorded?.merged : r.status === 'merged' || f?.pr?.merged;
+  }).map(keyOf));
   // An unrecorded merge session of the row's PR in the row's checkout, named with its repository's abbreviation in `v=2` (AC3.e).
   const listedMerge = (repo, pr) => Object.values(agents).some((l) => l?.some((x) => (x.state === 'working' || x.state === 'blocked') && inRepo(repo, x)
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
@@ -365,8 +372,10 @@ export function tick(ctx) {
     if (mergeLock === 'mine' && slotWait) r.actions.push({ type: 'unlock' }); // released below, and on disk in step 6
     if (!holder && !slotWait && r.actions.some((a) => a.type === 'lock')) holders.set(repo, { key, ...(lr && { home: homeOf(dir) }), issue: row.issue });
     if (mergeLock === 'mine' && r.actions.some((a) => a.type === 'unlock')) holders.set(repo, null);
-    return { row, batch: row.batch, priority: f.priority, facts: f, actions: r.actions,
-      next: { ...row, status: r.status, pr: r.pr, head: r.head, next: r.next, priority: f.priority } };
+    const { held, ...previous } = row;
+    const { actions, ...progress } = r;
+    return { row, batch: row.batch, priority: f.priority, facts: f, actions,
+      next: { ...previous, ...progress, priority: f.priority } };
   };
   // Decided in dispatch order, so the merge lock goes to the first eligible row in that order (Q1); kept in row order.
   const decision = new Map(dispatchOrder(rows.map((row) => ({ row, batch: row.batch, priority: facts.has(keyOf(row)) ? facts.get(keyOf(row)).priority : row.priority })))

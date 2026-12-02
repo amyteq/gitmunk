@@ -1,4 +1,5 @@
 // Dependency layers and dispatch order (§7), and the per-stage state machine (§9–§12). Pure functions, no I/O.
+import { isHeld } from './ledger.mjs';
 
 // B1 = no deps inside the batch; a dependency outside the batch counts as met. A cycle is named by its members.
 // `issue` and `deps` hold row keys: issue numbers, or `owner/repo#N` in a `v=2` ledger (#56).
@@ -64,7 +65,7 @@ function wanted(f) {
   return state ?? 'refine';
 }
 
-const keep = (row) => ({ status: row.status, pr: row.pr, head: row.head, next: row.next, actions: [] });
+const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr: row.pr, head: row.head, next: row.next, actions: [] });
 
 /**
  * One row's next status and the actions for the loop. `sessions` are the row's session records in launch order;
@@ -73,17 +74,31 @@ const keep = (row) => ({ status: row.status, pr: row.pr, head: row.head, next: r
  * An event is raised only when the row's status or Next changes, so repeating a tick raises nothing new.
  */
 export function advance({ row, facts, sessions, settings, authorized, mergeLock, now }) {
-  if (!row.status || row.status === 'hold' || row.status === 'removed') return keep(row);
-  const answered = row.status === 'queued' || row.status === 'waiting';
-  let want = wanted(facts);
-  // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
-  if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
-  const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);
+  if (!row.status || row.status === 'removed') return keep(row);
   const q = facts.ownerQuestion;
   const ref = row.repo ? `${row.repo}#${row.issue}` : `#${row.issue}`; // #56: a `v=2` row names its repository
   const decision = q ? `[decision on ${ref}](${q.url})` : `decision needed on ${ref}`;
   const to = (status, next = '', ...actions) => ({ status, next, actions });
   const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: JUDGMENT.has(kind), detail: `${ref}: ${next}` });
+  if (isHeld(row)) {
+    const { recorded } = facts;
+    if (row.pr == null || !recorded) return keep(row);
+    const pr = { pr: recorded.number, head: recorded.head.slice(0, 7) };
+    if (facts.closedAs) return facts.completed && recorded.merged ? { ...pr, ...to('merged') } : keep(row);
+    if (recorded.merged) return { ...pr, held: true, ...to('merging', 'merged; waiting for the issue to close') };
+    if (recorded.state !== 'OPEN') return keep(row);
+    if (q && !facts.ownerAnswer && (!sessions.length || Date.parse(q.at) > Date.parse(sessions.at(-1).startedAt))) {
+      const raised = row.status === 'owner' && row.next === decision;
+      return { ...pr, held: true, ...(raised ? to('owner', decision) : halt('owner', decision, 'owner-question')) };
+    }
+    return { ...pr, held: true, ...to('reviewing', recorded.round == null ? '' : `round ${recorded.round} of ${settings.rounds}`) };
+  }
+
+  const answered = row.status === 'queued' || row.status === 'waiting';
+  let want = wanted(facts);
+  // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
+  if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
+  const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);
   const launch = (stage, attempt) => to(STATUS_OF[stage], '', { type: 'launch', stage, attempt });
 
   // Move to what GitHub asks for, adopting a live session of that stage instead of starting a second one.
@@ -127,7 +142,12 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   let out;
   if (want === 'merged') out = to('merged');
-  else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next); // ⛔ waits for the coordinator
+  else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
+    const s = sessions.findLast((x) => x.name === row.session);
+    if (s?.state === 'working') out = inStage(s.stage, s);
+    else if (s?.state === 'done' && q && !facts.ownerAnswer && Date.parse(q.at) > Date.parse(s.startedAt)) out = halt('owner', decision, 'owner-question');
+    else out = to(row.status, row.next);
+  } else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next);
   else if (want === 'closed') out = halt('blocked', `issue closed (${facts.closedAs}) without a merged PR of this batch`, 'issue-closed');
   else if (row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
     out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : to('owner', row.next);

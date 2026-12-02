@@ -4,6 +4,7 @@ import { fromMarkdown } from 'mdast-util-from-markdown';
 // owner's hand edits (§7 of the design). Pure functions, no I/O.
 
 export const STATUS = { queued: '🆕', waiting: '⏳', refining: '🔍', implementing: '🛠️', reviewing: '🔄', merging: '🔀', merged: '✅', owner: '👤', blocked: '⛔', hold: '⏸️', removed: '⏭️' };
+export const isHeld = (r) => r.status === 'hold' || r.held === true;
 const OPEN = '<!-- dev-batch:ledger v=1 -->';
 const OPEN2 = '<!-- dev-batch:ledger v=2 -->'; // #56: rows from several repositories, keyed `owner/repo#N`
 const CLOSE = '<!-- /dev-batch:ledger -->';
@@ -221,15 +222,19 @@ export function parseLedger(regionText, { repo, previous } = {}) {
         continue;
       }
       const emoji = bare(col('Status'));
-      let status = byEmoji.get(emoji);
+      const progress = /^([🔄👤🔀])\s*⏸$/u.exec(emoji);
+      let held = !!progress;
+      let status = byEmoji.get(progress?.[1] ?? emoji);
       if (!status) {
         problems.push({ row: n, reason: `unknown status ${emoji}` });
-        status = previous?.rows.find((r) => rowKey(r) === rowKey(id))?.status ?? null;
+        const was = previous?.rows.find((r) => rowKey(r) === rowKey(id));
+        status = was?.status ?? null;
+        held = was?.held === true;
       }
       const { pr, head } = readPr(col('PR · head'), v2 ? id.repo : null);
       const priority = /\bP(\d)\b/.exec(col('Batch')); // shown from the issue's label; the loop sets it again every tick
       ledger.rows.push({
-        n, ...id, title, deps,
+        n, ...id, title, deps, ...(held && { held: true }),
         batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr, head,
         session: dash(col('Session')) || null, next: dash(h.strict ? col('Next') : c.slice(h.at.Next).join(' | ')), ...(priority && { priority: Number(priority[1]) }),
         ...(h.extras.length && { extra: Object.fromEntries(h.extras.map((x) => [x, col(x)])), raw: Object.fromEntries(h.extras.map((x) => [x, raw[h.at[x]]])) }),
@@ -273,7 +278,9 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const source = v2 ? ledger.repos.find((x) => x.source)?.repo : null;
   const columns = ledger.columns ?? FIXED; // D12: the owner's extra columns in their place; a row without a cell shows `—`
   const fixed = (r) => ({ '#': r.n, Task: `${v2 ? rowKey(r) : `#${r.issue}`} ${escapeCell(r.title)}`, Deps: r.deps.map((d) => (v2 ? d : `#${d}`)).join(', ') || '—',
-    Batch: `B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`}`, Status: STATUS[r.status], 'PR · head': prCell(r, source),
+    Batch: `B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`}`,
+    Status: r.held && ['reviewing', 'owner', 'merging'].includes(r.status) ? `${STATUS[r.status]} ⏸️` : STATUS[r.status],
+    'PR · head': prCell(r, source),
     Session: r.session ?? '—', Next: escapeCell(r.next) || '—' });
   // An extra cell keeps the bytes it was read with (D12), unless its value has changed since.
   const extra = (r, x) => { const v = r.extra?.[x] ?? '—'; const raw = r.raw?.[x]; return raw != null && cellText(raw) === v ? raw : ` ${escapeCell(v)} `; };
@@ -333,9 +340,9 @@ export function ownerEdits(lastWritten, current) {
     const r = now.get(rowKey(was));
     if (!same(was.deps, r.deps)) edits.push({ type: 'deps', ...id(r), value: r.deps });
     if (was.batch !== r.batch) edits.push({ type: 'batch', ...id(r), value: r.batch });
-    if (r.status === 'hold' && was.status !== 'hold') edits.push({ type: 'hold', ...id(r) });
+    if (isHeld(r) && !isHeld(was)) edits.push({ type: 'hold', ...id(r) });
+    else if (r.status === 'queued' && isHeld(was)) edits.push({ type: 'release', ...id(r) });
     else if (r.status === 'queued' && (was.status === 'owner' || was.status === 'blocked')) edits.push({ type: 'answered', ...id(r) });
-    else if (r.status === 'queued' && was.status === 'hold') edits.push({ type: 'release', ...id(r) });
   }
   return edits;
 }
