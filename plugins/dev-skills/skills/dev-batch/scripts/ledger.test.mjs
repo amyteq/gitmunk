@@ -453,10 +453,9 @@ test('#127 AC-3 case 2: held Status cells parse and render canonically in both l
 });
 
 test('#127 AC-3 case 3: an unreadable Status keeps the previous progress and hold', () => {
-  const previous = example();
-  previous.rows = [row(1, 41, { status: 'reviewing', held: true, pr: 50 })];
-  const text = renderLedger({ ...previous, rows: [row(1, 41)] });
-  for (const cell of ['⏸️ 🔄', '✅ ⏸️', '🆕 ⏸️', '🔄 🔀', '⏸️ ⏸️', '⛔ ⏸️', '🛠️ ⏸️', '🔄 ⏸️ x']) {
+  const text = renderLedger({ ...example(), rows: [row(1, 41, { pr: 50 })] });
+  const { ledger: previous } = parseLedger(text.replace('| 🆕 |', '| 🔄  ⏸️ |'));
+  for (const cell of ['⏸️ 🔄', '✅ ⏸️', '🆕 ⏸️', '🔄 🔀', '⏸️ ⏸️', '⛔ ⏸️', '🛠️ ⏸️', '🔄 ⏸️ x', '⛔ 🔄 ⏸️']) {
     const { ledger, problems } = parseLedger(text.replace('| 🆕 |', `| ${cell} |`), { previous });
     assert.equal(problems.length, 1, cell);
     assert.equal(problems[0].row, 1, cell);
