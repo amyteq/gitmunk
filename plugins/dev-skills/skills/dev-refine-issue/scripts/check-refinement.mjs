@@ -16,6 +16,11 @@ const ACS_END = '<!-- acs:end -->';
 const EXECUTION = '## Execution';
 const POINTER = '**Current task:**';
 const COMMENT_LINK = /https:\/\/github\.com\/([^/\s()]+\/[^/\s()]+)\/issues\/(\d+)#issuecomment-(\d+)/g;
+export const GOAL_LIMIT = 4000;
+
+export function goalConditionLength(line) {
+  return line.slice('/goal '.length).trim().length;
+}
 
 const stop = (reason, detail) => ({ action: 'stop', reason, detail });
 const lines = (text) => text.split(/\r\n|\n|\r/);
@@ -80,6 +85,27 @@ export function findAutoRegions(text) {
   return { regions, problems };
 }
 
+// The first `/goal ` line in the fenced block under **Goal prompt** in the AUTO region's `## Execution` section.
+export function goalLine(body) {
+  const { regions, problems } = findAutoRegions(body);
+  if (problems.length || regions.length !== 1) return null;
+  const rows = body.slice(regions[0].contentStart, regions[0].contentEnd).split(/\r\n|\n|\r/);
+  let state = 'seek-section';
+  for (const row of rows) {
+    const t = row.trim();
+    if (state === 'seek-section') { if (t === '## Execution') state = 'seek-goal'; continue; }
+    if (state === 'seek-goal') {
+      if (/^#{1,2} /.test(t)) return null;
+      if (t.startsWith('**Goal prompt**')) state = 'seek-fence';
+    } else if (state === 'seek-fence') {
+      if (/^#{1,2} /.test(t)) return null;
+      if (t.startsWith('```')) state = 'in-fence';
+    } else if (t.startsWith('```')) return null;
+    else if (t.startsWith('/goal ')) return t;
+  }
+  return null;
+}
+
 // Plan the one issue-body write. `snapshot` is the body this run prepared against and `live`
 // the body read just before writing, so a concurrent edit stops instead of being overwritten.
 export function planBodyAmendment({ snapshot, live, region }) {
@@ -89,6 +115,11 @@ export function planBodyAmendment({ snapshot, live, region }) {
   if (prepared.problems.length || prepared.regions.length !== 1 || only.generator !== GENERATOR ||
       region.slice(0, only.start).trim() !== '' || region.slice(only.end).trim() !== '') {
     return stop('invalid-region', `the prepared region must be exactly one ${GENERATOR} AUTO region`);
+  }
+  const goal = goalLine(region);
+  const length = goal ? goalConditionLength(goal) : 0;
+  if (length > GOAL_LIMIT) {
+    return stop('goal-too-long', `the /goal condition is ${length} characters; Claude Code takes at most ${GOAL_LIMIT}`);
   }
   const exact = region.slice(only.start, only.end);
   const block = exact.endsWith('\n') ? exact : `${exact}\n`;
