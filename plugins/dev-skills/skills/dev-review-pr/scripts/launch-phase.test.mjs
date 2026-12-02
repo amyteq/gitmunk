@@ -648,7 +648,7 @@ test('Claude refuses a sandbox enabled by any managed document', async (t) => {
     const f = fixture();
     if (name !== 'managed-settings.json') {
       writeFileSync(prepareManagedPath(f, 'managed-settings.json'), sandboxOff);
-      writeFileSync(prepareManagedPath(f, 'managed-settings.d/10-hooks.json'), '{"disableAllHooks":true}');
+      writeFileSync(prepareManagedPath(f, 'managed-settings.d/10-sandbox.json'), sandboxOff);
     }
     const path = prepareManagedPath(f, name);
     writeFileSync(path, sandboxOn);
