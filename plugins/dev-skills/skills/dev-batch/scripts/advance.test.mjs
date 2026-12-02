@@ -64,6 +64,14 @@ const UNLOCK = { type: 'unlock' };
 const at = (status, next = '') => ({ status, next });
 const taskReady = { ...READY, task: { ...READY.task, commentId: 9 } };
 const readyAttempt = ses('er-i41a', 'implement', 'stopped', { handoff: true, commentId: 9, revision: 2 });
+const NEEDS = (name) => ({ ...at('blocked', `${name} needs input`), session: name });
+const reviewBlock = at('blocked', 'er-pr55 needs input');
+const recorded = (over = {}) => prFacts({ head: `c0ffee1${'c'.repeat(33)}`, ...over }).pr;
+const heldFacts = (over = {}) => ({ ...READY, recorded: recorded(), completed: false, ...over });
+const heldRow = { ...at('hold'), pr: 55 };
+const heldReview = { ...at('reviewing', 'round 1 of 10'), held: true, pr: 55, head: 'aaaaaaa' };
+const heldProgress = (status, next = '') => ({ status, held: true, pr: 55, head: 'c0ffee1', next });
+const mergedRecorded = recorded({ state: 'MERGED', merged: true });
 
 // [name, input, expected]. Input defaults: issue #41, merge=auto, rounds=10, authorized, lock free, now 12:00.
 // Expected `next` defaults to '' and `actions` to []; an event's free-text detail is checked apart.
@@ -205,6 +213,80 @@ const cases = [
   // left alone
   ['⏸️ hold is left alone', { row: at('hold'), facts: READY }, { status: 'hold' }],
   ['⏭️ removed is left alone', { row: at('removed'), facts: READY, sessions: [ses('er-i41a', 'implement', 'done')] }, { status: 'removed' }],
+  // #127: only the session named in a needs-input blocker can clear it.
+  ['#127 AC-1 case 1: the resumed review shows the current round',
+    { row: NEEDS('er-pr55'), facts: prFacts({ round: 3 }), sessions: [ses('er-pr55', 'review', 'working')] },
+    at('reviewing', 'round 3 of 10')],
+  ['#127 AC-1 case 2: the resumed refine clears its blocker',
+    { row: NEEDS('er-i41r'), sessions: [ses('er-i41r', 'refine', 'working')] }, at('refining')],
+  ['#127 AC-1 case 2: the resumed implement clears its blocker',
+    { row: NEEDS('er-i41a'), facts: READY, sessions: [ses('er-i41a', 'implement', 'working')] }, at('implementing')],
+  ['#127 AC-1 case 2: the resumed merge keeps its lock',
+    { row: NEEDS('er-pr55m'), facts: APPROVED, sessions: [ses('er-pr55m', 'merge', 'working')], mergeLock: 'mine' }, at('merging')],
+  ['#127 AC-1 case 3: the ended asker is stopped and its question is raised',
+    { row: NEEDS('er-pr55'), facts: { ...prFacts(), ...QUESTION }, sessions: [ses('er-pr55', 'review', 'done')] },
+    { ...at('owner', DECISION), actions: [stop('er-pr55'), event('owner-question', false)] }],
+  ...['blocked', 'done', 'stopped', 'failed', 'limited', 'unknown'].map((state) => [
+    `#127 AC-1 case 4: ${state} without a question keeps the blocker`,
+    { row: NEEDS('er-pr55'), facts: prFacts(), sessions: [ses('er-pr55', 'review', state)] }, reviewBlock,
+  ]),
+  ['#127 AC-1 case 4: a later report cannot clear a blocked session',
+    { row: NEEDS('er-pr55'), facts: prFacts({ round: 4 }), sessions: [ses('er-pr55', 'review', 'blocked')] }, reviewBlock],
+  ['#127 AC-1 case 4: a question predating the ended session keeps the blocker',
+    { row: NEEDS('er-pr55'), facts: { ...prFacts(), ownerQuestion: { url: URL, at: T(9) } }, sessions: [ses('er-pr55', 'review', 'done')] }, reviewBlock],
+  ['#127 AC-1 case 4: another working review cannot clear the named blocker',
+    { row: NEEDS('er-pr55'), facts: prFacts(), sessions: [ses('er-pr552', 'review', 'working')] }, reviewBlock],
+  ...[
+    ['er-i41a', 'implement', 1, 'stalled: no GitHub progress for 4 h (er-i41a)', READY],
+    ['er-pr55', 'review', 1, 'review ended blocked', prFacts()],
+    ['er-i41a2', 'implement', 2, 'implement failed 2 attempts (er-i41a2)', READY],
+  ].map(([name, stage, attempt, next, facts]) => [
+    `#127 AC-1 case 5: working leaves "${next}" in place`,
+    { row: { ...at('blocked', next), session: name }, facts, sessions: [ses(name, stage, 'working', { attempt })] }, at('blocked', next),
+  ]),
+  // #127: held progress follows the recorded PR without dispatching or stopping sessions.
+  ['#127 AC-4 case 1: an open recorded PR shows review without a round',
+    { row: heldRow, facts: heldFacts() }, heldProgress('reviewing')],
+  ['#127 AC-4 case 1: the recorded round and head replace held progress',
+    { row: heldReview, facts: heldFacts({ ...prFacts({ number: 56, round: 4 }), recorded: recorded({ round: 2 }) }) },
+    heldProgress('reviewing', 'round 2 of 10')],
+  ['#127 AC-4 case 2: a question with no session record needs the owner',
+    { row: heldRow, facts: heldFacts(QUESTION) }, { ...heldProgress('owner', DECISION), actions: [event('owner-question', false)] }],
+  ['#127 AC-4 case 2: a question after the latest session start needs the owner',
+    { row: heldReview, facts: heldFacts(QUESTION), sessions: [ses('er-pr55', 'review', 'done')] },
+    { ...heldProgress('owner', DECISION), actions: [event('owner-question', false)] }],
+  ['#127 AC-4 case 2: a later session start supersedes the question',
+    { row: heldRow, facts: heldFacts(QUESTION), sessions: [ses('er-i41a', 'implement', 'done'), ses('er-pr55', 'review', 'working', { startedAt: T(11) })] },
+    heldProgress('reviewing')],
+  ['#127 AC-4 case 2: an answered question shows review progress',
+    { row: heldRow, facts: heldFacts({ ...QUESTION, ownerAnswer: { at: T(11) } }) }, heldProgress('reviewing')],
+  ['#127 AC-4 case 2: the same decision is raised only once',
+    { row: { ...at('owner', DECISION), held: true, pr: 55 }, facts: heldFacts(QUESTION) }, heldProgress('owner', DECISION)],
+  ['#127 AC-4 case 3: the merged recorded PR waits for the open issue',
+    { row: heldReview, facts: heldFacts({ recorded: mergedRecorded }) }, heldProgress('merging', 'merged; waiting for the issue to close')],
+  ['#127 AC-4 case 4: the completed issue and merged recorded PR clear the hold',
+    { row: heldReview, facts: heldFacts({ closedAs: 'completed', completed: true, recorded: mergedRecorded }) },
+    { ...at('merged'), held: undefined, pr: 55, head: 'c0ffee1' }],
+  ...[
+    ['the recorded PR is absent', heldFacts({ ...prFacts(), recorded: null })],
+    ['the recorded PR closed unmerged', heldFacts({ recorded: recorded({ state: 'CLOSED' }) })],
+    ['the issue closed as not planned', heldFacts({ closedAs: 'not planned', recorded: mergedRecorded })],
+    ['the completed issue has an open recorded PR', heldFacts({ closedAs: 'completed', completed: true })],
+  ].flatMap(([reason, facts]) => [
+    [`#127 AC-4 case 5: the hold is unchanged when ${reason}`,
+      { row: { ...heldRow, head: 'aaaaaaa', next: 'follow-up of #40' }, facts },
+      { ...at('hold', 'follow-up of #40'), held: undefined, pr: 55, head: 'aaaaaaa' }],
+    [`#127 AC-4 case 5: held progress is unchanged when ${reason}`, { row: heldReview, facts }, heldReview],
+  ]),
+  ...[['a closing PR', prFacts()], ['no task PR', { pr: null }]].map(([source, facts]) => [
+    `#127 AC-4 case 6: no recorded PR keeps the hold with ${source}`,
+    { row: { ...at('hold', 'follow-up of #40'), pr: null }, facts },
+    { ...at('hold', 'follow-up of #40'), held: undefined, pr: null, head: null },
+  ]),
+  ['#127 AC-4 case 7: automatic merge approval cannot dispatch a held row',
+    { row: heldReview, facts: heldFacts({ ...APPROVED, recorded: recorded({ evidence: { ok: true }, checks: 'done' }) }) }, heldProgress('reviewing')],
+  ['#127 AC-4 case 7: an ended review without approval stays held',
+    { row: heldReview, facts: heldFacts(prFacts()), sessions: [ses('er-pr55', 'review', 'done')] }, heldProgress('reviewing')],
 ];
 
 for (const [name, input, expected] of cases) {

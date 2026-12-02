@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { advance } from './advance.mjs';
 import { createComment, discussionCommentNode, factsQuery, factsQueryByRepo, fetchFacts, fetchFactsByRepo, issueFacts, priorityOf, readSource, sourceKind, sourceUrl, writeSource, GithubUnavailable } from './facts.mjs';
 
 const REPO = 'example-org/example-repo';
@@ -461,4 +462,58 @@ test('a gh failure or a GraphQL error reading or writing the source throws Githu
   assert.throws(() => readSource({ repo: REPO, src: { kind: 'discussion', number: 9 }, gh: errors }), GithubUnavailable);
   assert.throws(() => writeSource({ repo: REPO, src: { kind: 'issue', number: 40 }, body: BODY, gh: down }), GithubUnavailable);
   assert.throws(() => writeSource({ repo: REPO, src: { kind: 'discussion', number: 9 }, body: BODY, gh: errors }), GithubUnavailable);
+});
+
+test('#127 AC-4 case 8: another author’s recorded PR supplies held progress while C1 stays unchanged', () => {
+  const raw = build((n) => { pr(n).author = { login: 'other-dev' }; });
+  const issue = raw.repository.issue_41;
+  const pull = pr(issue);
+  const plain = facts(raw);
+  assert.equal(plain.pr, null);
+  assert.equal(facts(raw, { pr: 50 }).pr, null);
+  assert.equal(Object.hasOwn(plain, 'recorded'), false);
+  assert.equal(Object.hasOwn(plain, 'completed'), false);
+
+  const held = () => facts(raw, { held: true, pr: 50 });
+  const open = held();
+  assert.equal(open.pr, null);
+  assert.equal(open.recorded?.number, 50);
+  assert.equal(open.recorded.head, pull.headRefOid);
+  assert.deepEqual(open.recorded, facts(build()).pr);
+  assert.equal(open.completed, false);
+  assert.equal(facts(raw, { held: true, pr: null }).recorded, null);
+  const row = { n: 1, issue: 41, title: 'Task 41', deps: [], batch: 1, status: 'hold', pr: 50, head: null, session: null, next: '' };
+  const decide = () => advance({ row, facts: held(), sessions: [], settings: { merge: 'auto', rounds: 10 },
+    authorized: true, mergeLock: 'free', now: '2026-01-03T12:00:00Z' });
+  const check = (status, next = '') => {
+    const got = decide();
+    assert.equal(got.status, status);
+    assert.equal(got.next, next);
+    assert.deepEqual([got.pr, got.head], [50, SHA1.slice(0, 7)]);
+    if (status === 'merged') assert.equal(Object.hasOwn(got, 'held'), false);
+    else assert.equal(got.held, true);
+  };
+  check('reviewing');
+  const question = comment('<!-- dev-batch:owner issue=41 -->\nWhich format?');
+  issue.comments.nodes.push(question);
+  issue.comments.totalCount++;
+  check('owner', `[decision on #41](${question.url})`);
+  Object.assign(pull, { state: 'MERGED', merged: true, mergedAt: '2026-01-03T11:00:00Z' });
+  check('merging', 'merged; waiting for the issue to close');
+  Object.assign(issue, { state: 'CLOSED', stateReason: 'COMPLETED' });
+  assert.equal(held().completed, true);
+  check('merged');
+  delete issue.stateReason;
+  assert.equal(held().completed, true);
+  issue.stateReason = 'NOT_PLANNED';
+  assert.equal(held().completed, false);
+
+  const source = { ...pull, headRefOid: SHA2, baseRepository: { nameWithOwner: REPO.toUpperCase() } };
+  issue.timelineItems.nodes = [xref(source, false)];
+  assert.equal(held().recorded.head, SHA1);
+  issue.closedByPullRequestsReferences.nodes = [];
+  assert.deepEqual([held().recorded.number, held().recorded.head], [50, SHA2]);
+  assert.equal(facts(raw, { held: true, pr: 51 }).recorded, null);
+  source.baseRepository = { nameWithOwner: 'example-org/example-lib' };
+  assert.equal(held().recorded, null);
 });
