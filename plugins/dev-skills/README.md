@@ -1,6 +1,6 @@
 # dev-skills
 
-Fifteen agent skills for development work in Claude Code and Codex.
+Sixteen agent skills for development work in Claude Code and Codex.
 
 | Skill | Use it to |
 | --- | --- |
@@ -18,6 +18,7 @@ Fifteen agent skills for development work in Claude Code and Codex.
 | `dev-batch` | Run a batch of issues through refine, implement, review and squash merge as background sessions across accounts, with one ledger in the source issue or discussion. Merges only under the owner's authorization line. |
 | `dev-export` | Export this account's Claude Code session records into one local zip (archive format `dev-export` version 1) for team review: this session's metrics by default, `project=`, `since=` or `all` for more, redacted transcripts only with `transcripts=yes`, and a `report.md` to read before sharing. Claude Code only; it never uploads the archive. |
 | `dev-eval` | Evaluate how one skill performs from Claude Code session records, read from an account's local transcripts or a `/dev-export` zip: goal met, tokens, cost, active and elapsed time, approvals and errors per session, and for `dev-batch` with a local source a per-stage view of each batch (time without the owner's waits, tokens, approvals, review rounds, rework) next to anonymised baselines. An offline script counts; no report is written, posted or uploaded. Claude Code only. |
+| [`dev-cloud-bills`](skills/dev-cloud-bills/SKILL.md) | Prints three months of cloud bills or updates a discussion ledger. Includes a monthly systemd timer. |
 | [`dev-schedule`](skills/dev-schedule/SKILL.md) | Schedule one literal prompt or slash command for a fresh named local Claude Code session, with a model-free terminal entry point. |
 
 `dev-analyse-rp` and `dev-refine-story` follow the `ft-sty` work model: feats (`docs/feats/FT_<n>_<slug>.md`) and stories (`docs/stories/STY_<n>_<slug>.md`) are source-controlled, and each feat has a GitHub tracking issue with sub-issues and labels. Decisions go in `docs/adrs/`, designs in `docs/specs/`. Paths, labels and key formats are fixed to the `ft-sty` defaults; see [`references/work-model.md`](references/work-model.md).
