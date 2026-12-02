@@ -146,7 +146,8 @@ test('#123 AC-3 case 1 step 4 states the worktree directory, names and suffix', 
   const step = skill.slice(from, skill.indexOf('\n## ', from));
   assert.ok(from > 0);
   assert.ok(step.length > 0);
-  for (const text of [WORKTREE_DIR, ...NAMES, SUFFIX]) assert.ok(step.includes(text), text);
+  const roleNames = NAMES.map((name) => '`' + name + '`');
+  for (const text of [WORKTREE_DIR, ...roleNames, SUFFIX]) assert.ok(step.includes(text), text);
 });
 
 function ownReviewPlan(number) {
