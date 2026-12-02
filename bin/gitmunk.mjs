@@ -418,6 +418,7 @@ export async function main(argv, io = {}) {
     const needsTemplate = hasClaude && groupsForScope(groups, scope).length > 0;
     const template = needsTemplate ? JSON.parse(readTemplate(channel === 'beta' ? 'claude/settings.beta.json' : 'claude/settings.json')) : null;
     const lovableDeny = hasClaude && lovable ? JSON.parse(readTemplate('claude/lovable.json')).permissions.deny : [];
+    // If beta disables stable plugins or a merge may write settings, reject an invalid file before any step runs.
     const settings = hasClaude && (channel === 'beta' || needsTemplate || lovable) ? readSettings(settingsFile(scope, env, cwd)) : {};
     const codex = { root: null, hasModules: false };
     if (agents.includes('codex') && scope === 'user') {
