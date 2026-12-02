@@ -64,6 +64,7 @@ const dash = (s) => (s === '—' || s === '' ? '' : s);
 export const rowKey = (r) => (r.repo ? `${r.repo}#${r.issue}` : r.issue);
 const REPO = '[\\w.-]+/[\\w.-]+';
 const QUALIFIED = new RegExp(`^(${REPO})#(\\d+)$`);
+const PR_LINK = new RegExp(`^\\[(${REPO})#(\\d+)\\]\\(https://github\\.com/(${REPO})/(?:issues|pull)/(\\d+)\\)(?:\\s*·\\s*\`([^\`]*)\`)?`);
 const LEGEND_ENTRY = new RegExp(`^([a-z0-9]{1,8}) (${REPO})( \\(source\\))?$`, 'i');
 // D3: `Repositories: er example-org/example-repo (source) · el example-org/example-lib` → [{ abbr, repo, source? }], or null.
 function parseRepos(line) {
@@ -78,6 +79,29 @@ export function refOf(text, repos) {
   const repo = m && (m.length === 2 ? repos.find((r) => r.source)?.repo : named(m[1]));
   const issue = m && Number(m.at(-1));
   return repo && issue > 0 ? { repo, issue } : null;
+}
+
+// #128: a bare PR number belongs to the row, and both sides of a v=2 link must name that row's repository.
+function readPr(cell, repo) {
+  const bare = /^#(\d+)(?:\s*·\s*`([^`]*)`)?/.exec(cell);
+  if (bare) return { pr: Number(bare[1]), head: bare[2] ?? null };
+  const link = repo && PR_LINK.exec(cell);
+  if (link) {
+    const [, labelRepo, labelNumber, targetRepo, targetNumber, head] = link;
+    const rowRepo = repo.toLowerCase();
+    if (labelRepo.toLowerCase() === rowRepo && targetRepo.toLowerCase() === rowRepo && labelNumber === targetNumber) {
+      return { pr: Number(labelNumber), head: head ?? null };
+    }
+  }
+  return { pr: null, head: null };
+}
+
+// #128: GitHub resolves a bare #N in the source repository, so link a PR in any other repository explicitly.
+function prCell(r, source) {
+  if (r.pr == null) return '—';
+  const ref = source && r.repo && r.repo.toLowerCase() !== source.toLowerCase()
+    ? `[${r.repo}#${r.pr}](https://github.com/${r.repo}/issues/${r.pr})` : `#${r.pr}`;
+  return r.head ? `${ref} · \`${r.head}\`` : ref;
 }
 
 // A link's destination supplies the identity. Its numeric label must agree with it.
@@ -202,11 +226,11 @@ export function parseLedger(regionText, { repo, previous } = {}) {
         problems.push({ row: n, reason: `unknown status ${emoji}` });
         status = previous?.rows.find((r) => rowKey(r) === rowKey(id))?.status ?? null;
       }
-      const pr = /^#(\d+)(?:\s*·\s*`([^`]*)`)?/.exec(col('PR · head'));
+      const { pr, head } = readPr(col('PR · head'), v2 ? id.repo : null);
       const priority = /\bP(\d)\b/.exec(col('Batch')); // shown from the issue's label; the loop sets it again every tick
       ledger.rows.push({
         n, ...id, title, deps,
-        batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr: pr ? Number(pr[1]) : null, head: pr?.[2] ?? null,
+        batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr, head,
         session: dash(col('Session')) || null, next: dash(h.strict ? col('Next') : c.slice(h.at.Next).join(' | ')), ...(priority && { priority: Number(priority[1]) }),
         ...(h.extras.length && { extra: Object.fromEntries(h.extras.map((x) => [x, col(x)])), raw: Object.fromEntries(h.extras.map((x) => [x, raw[h.at[x]]])) }),
       });
@@ -246,9 +270,10 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const { header: h, rows } = ledger;
   const table = tableRows(ledger);
   const v2 = ledger.version === 2;
+  const source = v2 ? ledger.repos.find((x) => x.source)?.repo : null;
   const columns = ledger.columns ?? FIXED; // D12: the owner's extra columns in their place; a row without a cell shows `—`
   const fixed = (r) => ({ '#': r.n, Task: `${v2 ? rowKey(r) : `#${r.issue}`} ${escapeCell(r.title)}`, Deps: r.deps.map((d) => (v2 ? d : `#${d}`)).join(', ') || '—',
-    Batch: `B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`}`, Status: STATUS[r.status], 'PR · head': r.pr == null ? '—' : `#${r.pr}${r.head ? ` · \`${r.head}\`` : ''}`,
+    Batch: `B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`}`, Status: STATUS[r.status], 'PR · head': prCell(r, source),
     Session: r.session ?? '—', Next: escapeCell(r.next) || '—' });
   // An extra cell keeps the bytes it was read with (D12), unless its value has changed since.
   const extra = (r, x) => { const v = r.extra?.[x] ?? '—'; const raw = r.raw?.[x]; return raw != null && cellText(raw) === v ? raw : ` ${escapeCell(v)} `; };

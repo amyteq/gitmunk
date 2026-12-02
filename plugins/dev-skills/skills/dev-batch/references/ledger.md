@@ -48,7 +48,7 @@ A batch may take issues from other repositories than its source's. The region st
 
 Coordinator: A1 · `er-i40c` · 🟢 running · cap 4 workers · merge auto · changed 2026-11-18 10:12 UTC
 Owner authorization (…): for every task in this ledger in example-org/example-repo and example-org/example-lib, …
-Roll call: 3 tasks · 🔍 1 · 🆕 1 · ⏳ 1 · ❗ 0 events waiting
+Roll call: 3 tasks · 🔄 1 · 🔍 1 · ⏳ 1 · ❗ 0 events waiting
 Repositories: er example-org/example-repo (source) · el example-org/example-lib
 
 …
@@ -56,11 +56,12 @@ Repositories: er example-org/example-repo (source) · el example-org/example-lib
 | # | Task | Deps | Batch | Status | PR · head | Session | Next |
 |---|---|---|---|---|---|---|---|
 | 1 | example-org/example-repo#7 Export | — | B1 | 🔍 | — | er-i7r | — |
-| 2 | example-org/example-lib#7 Parser | — | B1 | 🆕 | — | — | — |
+| 2 | example-org/example-lib#7 Parser | — | B1 | 🔄 | [example-org/example-lib#12](https://github.com/example-org/example-lib/issues/12) · `9b0e7d3` | el-pr12 | round 1 of 10 |
 | 3 | example-org/example-lib#9 Lexer | example-org/example-repo#7 | B2 | ⏳ | — | — | — |
 ```
 
 - **Row key**: a row is its repository and issue number, so `er#7` and `el#7` are two rows. Task and Deps cells hold `owner/repo#N`. A bare `#N` typed by the owner means the source's repository and an issue URL means its own; the loop writes both back as `owner/repo#N`.
+- **PR · head** shows a PR in the row's own repository. A source row uses `#N`. A row from another repository uses `[owner/repo#N](https://github.com/owner/repo/issues/N)` because GitHub resolves a bare `#N` in the source repository. Both forms append `` · `<head>` `` when the head is known. The parser reads a leading `#N` as the row's own PR, so the next write converts older numeric cells on other repositories' rows to links. It also reads a leading link when its label and destination both name the row's repository (ignoring case) and the same number, with an `/issues/N` or `/pull/N` destination. Any other cell reads as no PR. The loop writes its value for the row at the next ledger write.
 - **Repositories line**: after the roll call, each repository's abbreviation and `owner/repo`, the source marked. Checkout paths never reach GitHub.
 - **Names**: a stage session takes its row's repository's abbreviation (`el-i7r`, `el-pr12m`); the coordinator keeps the source's (`er-i40c`).
 - **Coordinator line and roll call** are those of `v=1`: `cap N workers` counts the worker sessions of every repository together, and the roll call counts every row in one line.

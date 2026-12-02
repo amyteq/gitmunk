@@ -550,5 +550,6 @@ test('#128 AC-3 case 7 keeps v=1 numeric PR parsing', () => {
     assert.deepEqual(problems, []);
     const row = ledger.rows[1];
     assert.deepEqual([row.pr, row.head], [pr, head], cell);
+    assert.equal(prCellOf(renderLedger(ledger), 2), cell === LIB20 ? '—' : SOURCE20);
   }
 });
