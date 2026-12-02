@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.3 names the worktrees that `dev-review-pr` creates `.claude/worktrees/pr<n>-writer`, `pr<n>-check` and `pr<n>-review` in the main checkout, so `/dev-merge cleanup=own` removes the writer worktree it leaves and any check or review worktree its end-of-run cleanup keeps, under `dev-merge`'s unchanged guards (#123). Worktrees that earlier runs left under other names stay for `cleanup=stale`, `/dev-clean` or the owner.
+
 - `dev-skills` 0.9.2 checks Claude Code's 4000-character `/goal` condition limit before `dev-refine-issue` publishes a task comment and before `dev-batch` launches a Claude implement session (#121).
 
 - `dev-skills` 0.9.1 turns off Claude Code's own sandbox in `dev-review-pr`'s Claude reviewer and writer phases with `--settings '{"disableAllHooks":true,"sandbox":{"enabled":false}}'` (#98). Inside that sandbox the bounded shell's `bwrap` cannot create a user namespace. The helper refuses a Claude phase before launch if managed settings in `/etc/claude-code` force the sandbox on or cannot be checked. An otherwise successful Claude phase ends `blocked` with a `bounded-tools` blocker when every Bash call hits the namespace error or is refused.

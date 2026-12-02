@@ -1209,3 +1209,71 @@ test('#87 a move that did not run keeps its destination in the results and in bo
     }
   } finally { rmSync(run.root, { recursive: true, force: true }); }
 });
+
+// ---------- #123: dev-review-pr's worktree names under cleanup=own ----------
+
+const writerPath = '/repo/.claude/worktrees/pr134-writer';
+const detachedWorktree = (path, fields = {}) => ({ path, branch: null, head: H, dirty: false, ...fields });
+const ownPlanWith = (added, overrides = {}) => planCleanup(inventory({
+  mode: 'own', worktrees: [...inventory().worktrees, ...added], ...overrides,
+}));
+
+test('#123 AC-2 case 1 removes the writer at the PR head', () => {
+  const plan = ownPlanWith([detachedWorktree(writerPath)]);
+  assert.ok(targets(plan, 'worktree').includes(writerPath));
+});
+
+test('#123 AC-2 case 2 removes the check worktree at an earlier reviewed head', () => {
+  const path = '/repo/.claude/worktrees/pr134-check';
+  const plan = ownPlanWith([detachedWorktree(path, { head: B, containedInPr: true })]);
+  assert.ok(targets(plan, 'worktree').includes(path));
+});
+
+test('#123 AC-2 case 3 removes both review worktrees', () => {
+  const path = '/repo/.claude/worktrees/pr134-review-2';
+  const plan = ownPlanWith([detachedWorktree(path)]);
+  const removals = targets(plan, 'worktree');
+  assert.ok(removals.includes('/repo/.claude/worktrees/pr134-review'));
+  assert.ok(removals.includes(path));
+});
+
+test('#123 AC-2 case 4 moves writer scratch before removing the worktree', () => {
+  const plan = ownPlanWith([detachedWorktree(writerPath, { scratchEntries: ['.local/'] })], { moveRoot: MOVED });
+  const move = plan.remove.findIndex((item) => item.kind === 'move' && item.worktree === writerPath
+    && item.target === `${writerPath}/.local` && item.destination === `${MOVED}/pr134-writer/.local`);
+  const removal = plan.remove.findIndex((item) => item.kind === 'worktree' && item.target === writerPath);
+  assert.ok(move >= 0, 'the writer has a scratch move to the planned destination');
+  assert.ok(removal > move, 'the writer removal follows the scratch move');
+});
+
+test('#123 AC-4 case 2 ignores other PR and session worktree paths', () => {
+  const paths = [
+    '/repo/.claude/worktrees/pr1345-writer',
+    '/repo/.claude/worktrees/gm-pr134-writer',
+    '/tmp/claude-1000/dev-review-pr/gm-pr134/writer',
+    '/cache/dev-review-pr/gm-pr134/writer',
+  ];
+  const plan = ownPlanWith(paths.map((path) => detachedWorktree(path)));
+  for (const path of paths) {
+    assert.ok(!plan.remove.some((item) => item.target === path || item.worktree === path), path);
+    assert.ok(!plan.skip.some((item) => item.target === path), path);
+  }
+});
+
+test('#123 AC-4 case 3 keeps the writer with the reason for each guard', () => {
+  const cases = [
+    ['dirty writer', { worktree: { dirty: true } }, 'uncommitted-changes'],
+    ['unknown dirty state', { worktree: { dirty: null } }, 'state-unknown'],
+    ['locked writer', { worktree: { locked: true } }, 'locked'],
+    ['kept ignored files', { worktree: { hasIgnored: true } }, 'ignored-files'],
+    ['scratch without a move root', { worktree: { scratchEntries: ['.local/'] } }, 'ignored-files'],
+    ['unmerged head', { worktree: { head: B } }, 'unmerged-commits'],
+    ['unavailable process check', { inventory: { processCheck: 'unavailable' } }, 'process-check-unavailable'],
+    ['busy writer', { worktree: { busy: true } }, 'busy'],
+  ];
+  for (const [label, change, reason] of cases) {
+    const plan = ownPlanWith([detachedWorktree(writerPath, change.worktree)], change.inventory);
+    assert.equal(reasons(plan)[writerPath], reason, label);
+    assert.ok(!targets(plan, 'worktree').includes(writerPath), label);
+  }
+});
