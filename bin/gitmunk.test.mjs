@@ -105,7 +105,7 @@ test('AC1(a) package.json maps bin gitmunk, is private and has no version or dep
 test('AC1(b) --help exits 0 and lists every flag', () => {
   const box = sandbox();
   const help = cliOutput(box, ['--help']);
-  for (const flag of ['--channel', '--scope', '--agents', '--with-hooks', '--settings', '--lovable', '--ask-callers', '--yes', '--dry-run', '--help']) assert.match(help, new RegExp(`${flag}\\b`));
+  for (const flag of ['--channel', '--scope', '--agents', '--with-hooks', '--settings', '--ask-callers', '--yes', '--dry-run', '--help']) assert.match(help, new RegExp(`${flag}\\b`));
   assert.deepEqual(box.calls(), []);
 });
 
@@ -185,7 +185,7 @@ test('AC2(g) answering n at the confirmation runs nothing', async () => {
 test('AC5(a) flags skip the channel, scope and agents questions', async () => {
   const box = sandbox();
   const questions = [];
-  const answers = ['', '', '', 'n'];
+  const answers = ['', '', 'n'];
   const prompt = async (question) => (questions.push(question), answers.shift());
   assert.equal(await box.run(['--channel', 'beta', '--scope', 'local', '--agents', 'claude'], { prompt }), 0);
   assert.ok(questions.every((q) => !/^(Channel|Scope|Agents)/.test(q)));
@@ -627,72 +627,17 @@ test('AC-4.4 a repeated settings selection has no merge step', async () => {
   assert.deepEqual(mergeSteps(box), []);
 });
 
-const lovableDeny = ['Bash(git push * lovable)', 'Bash(git push * lovable *)', 'Bash(git push *:lovable)',
-  'Bash(git push *:lovable *)', 'Bash(git push *refs/heads/lovable*)'];
-
-test('AC-5.1 Lovable template contains exactly five ordered branch rules', () => {
-  assert.deepEqual(JSON.parse(templateText('claude/lovable.json')), { permissions: { deny: lovableDeny } });
-});
-
-test('AC-5.2 Lovable rules merge alone or after channel rules without duplicates', async () => {
-  for (const group of ['none', 'rules']) {
-    const box = sandbox();
-    const existing = ['custom', lovableDeny[2]];
-    putFile(localFile(box), JSON.stringify({ permissions: { deny: existing } }));
-    assert.equal(await box.run([...claude, '--scope', 'local', '--lovable', '--settings', group, '--yes']), 0);
-    assert.equal(mergeSteps(box).length, 1);
-    const rules = channelSettings('stable').permissions;
-    assert.deepEqual(JSON.parse(readFileSync(localFile(box))).permissions, {
-      ...(group === 'rules' ? { ask: rules.ask } : {}),
-      deny: [...existing, ...(group === 'rules' ? rules.deny : []), ...lovableDeny.filter((rule) => !existing.includes(rule))],
-    });
-  }
-});
-
-test('AC-5.3 channel rules alone contain no Lovable entries', async () => {
-  const box = sandbox();
-  assert.equal(await box.run([...claude, '--scope', 'local', '--settings', 'rules', '--yes']), 0);
-  const { deny } = JSON.parse(readFileSync(localFile(box))).permissions;
-  assert.ok(lovableDeny.every((rule) => !deny.includes(rule)));
-});
-
-test('AC-5.4 Lovable with or without groups prints one Claude Code note when Claude is absent', async () => {
-  for (const flags of [[], ['--settings', 'mode']]) {
-    const box = sandbox();
-    assert.equal(await box.run(['--agents', 'codex', '--scope', 'local', '--lovable', '--yes', ...flags]), 0);
-    assert.deepEqual(mergeSteps(box), []);
-    assert.equal(box.output.filter((line) => /settings groups.*Claude Code/i.test(line)).length, 1);
-    assert.equal(existsSync(join(box.cwd, '.claude')), false);
-  }
-});
-
-test('AC-5.5 Lovable question defaults to no at project and local scope and skips user scope', async () => {
-  for (const scope of ['project', 'local', 'user']) {
-    for (const answer of ['', 'yes']) {
-      const box = sandbox();
-      const questions = [];
-      const prompt = (q) => { questions.push(q); return /Lovable/.test(q) ? answer : ''; };
-      assert.equal(await box.run([...claude, '--scope', scope, '--dry-run'], { prompt }), 0);
-      assert.equal(questions.filter((q) => /Lovable/.test(q)).length, scope === 'user' ? 0 : 1);
-      assert.equal(mergeSteps(box).length, scope !== 'user' && answer === 'yes' ? 1 : 0);
-    }
-  }
-});
-
 const callerFile = (box, agent) => join(box.cwd, '.github', 'workflows', `ask-${agent}.yml`);
 const copySteps = (box) => planned(box).filter((line) => line.includes('. copy '));
 
 for (const scope of ['project', 'local']) {
-  for (const lovable of [false, true]) {
-    test(`AC-6.1–3/7 ${scope} callers${lovable ? ' with Lovable' : ''} copy exact bytes once`, async () => {
+  for (const flags of [['--agents', 'codex', '--scope', scope, '--ask-callers', 'claude,codex', '--yes']]) {
+    test(`AC-6.1–3/7 ${scope} callers copy exact bytes once`, async () => {
       const box = sandbox({ stubs: ['codex', 'gh'] });
-      const flags = ['--agents', 'codex', '--scope', scope, '--ask-callers', 'claude,codex', '--yes', ...(lovable ? ['--lovable'] : [])];
       assert.equal(await box.run(flags), 0);
       assert.equal(copySteps(box).length, 2);
       for (const agent of ['claude', 'codex']) {
-        const original = templateText(`github/ask-${agent}.yml`);
-        const expected = lovable ? original.replace('      # protected_branches: develop,lovable\n', '      protected_branches: develop,lovable\n') : original;
-        if (lovable) assert.notEqual(expected, original);
+        const expected = templateText(`github/ask-${agent}.yml`);
         assert.deepEqual(readFileSync(callerFile(box, agent)), Buffer.from(expected));
       }
       const guide = 'scripts/github-agent/README.md#set-up-a-repository';
@@ -764,6 +709,39 @@ test('AC-6.8 Ask callers question accepts a selection or defaults to none only a
       assert.equal(copySteps(box).length, scope !== 'user' && answer ? 1 : 0);
     }
   }
+});
+
+// AC-13 (dev-github #4): the withdrawn installer option, its question, rules template and caller rewrite stay gone.
+test('AC-13 case 3 help lists no --lovable option', () => {
+  const box = sandbox();
+  assert.doesNotMatch(cliOutput(box, ['--help']), /lovable/i);
+  assert.doesNotMatch(USAGE, /lovable/i);
+  assert.deepEqual(box.calls(), []);
+});
+
+test('AC-13 case 3 --lovable is an unknown option: exit 2 with usage before any step', async () => {
+  for (const argv of [['--lovable', '--yes'], [...claude, '--scope', 'local', '--lovable', '--settings', 'rules', '--yes']]) {
+    const box = sandbox();
+    assert.equal(await box.run(argv), 2, argv.join(' '));
+    assert.match(box.errors.join('\n'), /Unknown option '--lovable'/);
+    assert.ok(box.errors.join('\n').includes(USAGE), argv.join(' '));
+    assert.deepEqual(box.calls(), [], argv.join(' '));
+    assert.equal(existsSync(join(box.cwd, '.claude')), false);
+  }
+});
+
+test('AC-13 case 3 an interactive run at project or local scope asks no Lovable question', async () => {
+  for (const scope of ['project', 'local']) {
+    const box = sandbox();
+    const questions = [];
+    const prompt = (q) => { questions.push(q); return ''; };
+    assert.equal(await box.run([...claude, '--scope', scope, '--dry-run'], { prompt }), 0);
+    assert.ok(questions.some((q) => /Ask callers/i.test(q)), questions.join('\n'));
+    assert.deepEqual(questions.filter((q) => /lovable/i.test(q)), [], scope);
+  }
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.ok(!pkg.files.some((file) => /lovable/i.test(file)));
+  assert.equal(existsSync(new URL('../templates/claude/lovable.json', import.meta.url)), false);
 });
 
 test('AC-4.2/4 dry-run creates no folders and a second install skips both merge and copies', async () => {

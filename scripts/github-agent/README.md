@@ -40,7 +40,7 @@ All inputs except `agent` are optional and go under the caller's `with:`.
 | --- | --- | --- |
 | `agent` | required | `claude` or `codex` |
 | `base_branch` | default branch | Branch issue and discussion work starts from and its draft PR targets |
-| `protected_branches` | empty | Comma-separated branches never pushed to; a PR whose head is one of them is read-only. The default branch is always protected. Example for a project whose integration owns a branch: `develop,lovable` |
+| `protected_branches` | empty | Comma-separated branches never pushed to; a PR whose head is one of them is read-only. The default branch is always protected. Example for a project with long-lived `develop` and `release` branches: `develop,release` |
 | `project_rules` | empty | Extra rules text appended to the prompt's repository rules (checks to run, reply language, ...) |
 | `project_rules_file` | empty | Path in the repository the agent must read first, in addition to `AGENTS.md`, `README.md` and `CLAUDE.md` |
 | `skill_label` | `ask-<agent>` | Skill shown in the reply signature when the request invokes no repository skill |

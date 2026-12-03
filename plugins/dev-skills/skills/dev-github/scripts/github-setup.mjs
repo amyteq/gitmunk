@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// dev-github: plan a repository's GitHub setup from its current state, and apply only the named steps.
+// dev-github: plan a repository's GitHub setup from its current state, and apply only the approved steps of that plan.
 import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -32,6 +32,13 @@ const REPO_FIELDS = ['has_discussions', 'has_wiki', 'allow_squash_merge', 'allow
 const ASK_CALLER = 'amyteq/gitmunk/.github/workflows/ask-agent.yml@';
 const SETUP_DOC = 'https://github.com/amyteq/gitmunk/blob/main/scripts/github-agent/README.md#set-up-a-repository';
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+// A branch name git refuses, or one that would widen a ruleset pattern, is an invalid argument (AC-4 case 7).
+const BAD_BRANCH = /^$|^[-./]|^refs\/|^@$|[*?[~^:\\\s\x00-\x1f\x7f]|\.\.|@\{|\/\/|\/\.|[/.]$|\.lock$/;
+// How a listed branch appears in a ruleset's include list.
+const refOf = (branch, defaultBranch) => (branch === defaultBranch ? '~DEFAULT_BRANCH' : `refs/heads/${branch}`);
+const AREAS = ['repo', 'rulesets', 'ask', 'labels'];
+const USAGE = `usage: github-setup.mjs [--repo owner/repo] [--branches name,name] [--agents none|claude|codex|claude,codex] [--labels yes|no] [--json]
+       github-setup.mjs --repo owner/repo --plan FILE --apply id,id [--json]   (FILE: the --json output of the approved plan run)`;
 
 // The closed list of writes: anything else is refused before it is sent.
 const R = '/repos/[^/]+/[^/]+';
@@ -89,10 +96,10 @@ function get(api, path, missingOk = false) {
   throw new ReadError(refusal('GET', path, res));
 }
 
-function list(api, path, key, missingOk = false) {
+function list(api, path, key) {
   const items = [];
   for (let page = 1; ; page += 1) {
-    const data = get(api, `${path}?per_page=100&page=${page}`, missingOk);
+    const data = get(api, `${path}?per_page=100&page=${page}`);
     const batch = (key ? data?.[key] : data) ?? [];
     items.push(...batch);
     if (batch.length < 100) return items;
@@ -104,21 +111,24 @@ const guard = (read) => {
 };
 const contentsPath = (path) => path.split('/').map(encodeURIComponent).join('/');
 
-function readRulesets(api, repo, preset, defaultBranch) {
+function readRulesets(api, repo, branches) {
   const summaries = list(api, `/repos/${repo}/rulesets`);
   const own = {};
+  const renamed = [];
   for (const [key, name] of Object.entries(RULESETS)) {
     const found = summaries.find((r) => r.name === name && r.source_type === 'Repository');
-    own[key] = found ? get(api, `/repos/${repo}/rulesets/${found.id}`) : null;
+    const detail = found ? get(api, `/repos/${repo}/rulesets/${found.id}`) : null;
+    // A ruleset renamed between the list and the detail read is no longer the skill's: reported, never written as its own.
+    own[key] = detail && detail.id === found.id && detail.name === name ? detail : null;
+    if (detail && !own[key]) renamed.push(detail);
   }
-  const others = summaries.filter((r) => !Object.values(own).some((o) => o?.id === r.id));
-  const branches = preset === 'lovable' ? ['lovable', 'develop', 'main'] : [defaultBranch];
-  // Classic protection on the preset's branches is read and reported only; 404 means none.
+  const ownIds = Object.values(own).filter(Boolean).map((o) => o.id);
+  const others = summaries.filter((r) => !ownIds.includes(r.id)).map((r) => renamed.find((x) => x.id === r.id) ?? r);
+  // Each listed branch: whether it exists, its classic protection (404 means none) and the rules that apply to it.
   const at = (b) => `/repos/${repo}/branches/${encodeURIComponent(b)}`;
-  const protection = Object.fromEntries(branches.map((b) => [b, get(api, `${at(b)}/protection`, true)]));
-  const lovable = preset === 'lovable' && {
-    missing: branches.filter((b) => get(api, at(b), true) === null), rules: get(api, `/repos/${repo}/rules/branches/lovable`) };
-  return { own, others, protection, lovable };
+  const listed = branches.map((name) => ({ name, exists: get(api, at(name), true) !== null, protection: get(api, `${at(name)}/protection`, true),
+    rules: get(api, `/repos/${repo}/rules/branches/${encodeURIComponent(name)}`) ?? [] }));
+  return { own, others, listed };
 }
 
 function readAsk(api, repo, agents, r) {
@@ -148,10 +158,14 @@ function readActions(api, repo) {
 }
 
 // Reads the repository and, when `area` is given, only that area (the re-read before a write).
+// Without a branch list, the default is the default branch plus `develop` when that branch exists.
 export function readState(api, repo, answers, area) {
   const want = (a) => !area || area === a;
   const state = { repo: get(api, `/repos/${repo}`) };
-  if (want('rulesets')) state.rulesets = guard(() => readRulesets(api, repo, answers.preset, state.repo.default_branch));
+  const main = state.repo.default_branch;
+  state.branches = answers.branches
+    ?? [main, ...(main !== 'develop' && get(api, `/repos/${repo}/branches/develop`, true) !== null ? ['develop'] : [])];
+  if (want('rulesets')) state.rulesets = guard(() => readRulesets(api, repo, state.branches));
   // Group 3 is one read: a refusal of its switches, secret names, callers or Actions permissions blocks all of it.
   if (want('ask')) state.ask = guard(() => readAsk(api, repo, answers.agents, state.repo));
   if (want('labels') && answers.labels) state.labels = guard(() => list(api, `/repos/${repo}/labels`).map((l) => l.name));
@@ -169,18 +183,20 @@ function rulesetBody(key, include, existing) {
 }
 
 // What the skill owns in one of its rulesets; other parameters a user changed are left out of the comparison.
+// Bypass actors count by identity, type and mode, so replacing one with another is a change.
 const rulesetShape = (r) => ({
-  target: r.target, enforcement: r.enforcement, bypass: (r.bypass_actors ?? []).length,
+  target: r.target, enforcement: r.enforcement,
+  bypass: (r.bypass_actors ?? []).map((a) => `${a.actor_type} ${a.actor_id ?? 'any'} ${a.bypass_mode ?? 'always'}`).sort(),
   include: [...(r.conditions?.ref_name?.include ?? [])].sort(), exclude: [...(r.conditions?.ref_name?.exclude ?? [])].sort(),
   rules: (r.rules ?? []).map((x) => `${x.type}${x.type === 'pull_request' ? `:${x.parameters?.required_approving_review_count}` : ''}`).sort(),
 });
 const describeRuleset = (r) => {
   const s = rulesetShape(r);
-  return `${s.target} ${s.enforcement}, ${s.bypass} bypass actors, on ${s.include.join(' ')}${s.exclude.length ? ` except ${s.exclude.join(' ')}` : ''}, rules ${s.rules.join(' ')}`;
+  return `${s.target} ${s.enforcement}, ${s.bypass.length ? `bypass ${s.bypass.join('; ')}` : 'no bypass actors'}, on ${s.include.join(' ')}${s.exclude.length ? ` except ${s.exclude.join(' ')}` : ''}, rules ${s.rules.join(' ')}`;
 };
 
 // The decision function: from the repository's state and the answers to the numbered steps and reports.
-export function plan(state, { preset, agents, labels }, repo) {
+export function plan(state, { agents }, repo) {
   const steps = [];
   const reports = [];
   const manual = [];
@@ -188,11 +204,12 @@ export function plan(state, { preset, agents, labels }, repo) {
   const settled = []; // ids checked and already at their target, so a named one is reported as already set
   const add = (s) => steps.push(s);
   const r = state.repo;
+  const branches = state.branches;
   const admin = Boolean(r.permissions?.admin);
   if (!admin) reports.push(`Applying needs admin access to ${repo}; this account does not have it, so only the plan is available.`);
 
   const targets = [['has_discussions', true], ...(r.private ? [] : [['has_wiki', true]]), ['allow_squash_merge', true],
-    ['allow_merge_commit', preset === 'lovable'], ['allow_rebase_merge', false], ['delete_branch_on_merge', true], ['allow_update_branch', true]];
+    ['allow_merge_commit', false], ['allow_rebase_merge', false], ['delete_branch_on_merge', true], ['allow_update_branch', true]];
   for (const [field, target] of targets) {
     if (r[field] === undefined) reports.push(`\`${field}\` is not visible to this account; no step for it.`);
     else if (r[field] !== target) {
@@ -204,9 +221,7 @@ export function plan(state, { preset, agents, labels }, repo) {
   const g2 = state.rulesets;
   if (g2?.blocked) blocked.push({ group: 'group 2', message: g2.blocked });
   else if (g2) {
-    const wanted = preset === 'lovable'
-      ? [['pull-requests', ['refs/heads/develop', 'refs/heads/main']], ['deletion', ['refs/heads/lovable', 'refs/heads/develop', 'refs/heads/main']]]
-      : [['pull-requests', ['~DEFAULT_BRANCH']]];
+    const wanted = [['pull-requests', ['~DEFAULT_BRANCH']], ['deletion', [...new Set(branches.map((b) => refOf(b, r.default_branch)))]]];
     // An update's id names the ruleset it replaces, so an approval never moves to another ruleset or operation.
     for (const [key, include] of wanted) {
       const existing = g2.own[key];
@@ -223,25 +238,31 @@ export function plan(state, { preset, agents, labels }, repo) {
       } else settled.push(`ruleset.${key}`, `ruleset.${key}@${existing.id}`);
     }
     for (const o of g2.others) reports.push(`Ruleset "${o.name}" (id ${o.id}, ${o.source_type} ${o.source}, ${o.enforcement}) is not dev-github's; left as is.`);
-    if (g2.lovable) {
-      for (const b of g2.lovable.missing) reports.push(`Branch \`${b}\` does not exist; dev-github creates no branch and does not change the default branch.`);
-      const ownIds = Object.values(g2.own).filter(Boolean).map((o) => o.id);
-      for (const rule of g2.lovable.rules.filter((x) => x.type === 'pull_request' && !ownIds.includes(x.ruleset_id))) {
-        const name = g2.others.find((o) => o.id === rule.ruleset_id)?.name ?? `id ${rule.ruleset_id}`;
-        reports.push(`Conflict: ruleset "${name}" (${rule.ruleset_source_type} ${rule.ruleset_source}) puts a pull_request rule on \`lovable\`, which the Lovable editor pushes to directly; dev-github does not change it.`);
+    const ownIds = Object.values(g2.own).filter(Boolean).map((o) => o.id);
+    for (const b of g2.listed) {
+      if (!b.exists) reports.push(`Branch \`${b.name}\` does not exist; it stays in the deletion ruleset's include list, so it is protected once created. dev-github creates no branch and does not change the default branch.`);
+      const foreign = b.rules.filter((x) => !(x.ruleset_source_type === 'Repository' && ownIds.includes(x.ruleset_id)));
+      for (const id of [...new Set(foreign.map((x) => x.ruleset_id))]) {
+        const rules = foreign.filter((x) => x.ruleset_id === id);
+        const name = g2.others.find((o) => o.id === id)?.name ?? `id ${id}`;
+        reports.push(`Ruleset "${name}" (${rules[0].ruleset_source_type} ${rules[0].ruleset_source}) applies ${rules.map((x) => x.type).join(', ')} to \`${b.name}\`; dev-github leaves it as is.`);
       }
-    }
-    for (const [b, prot] of Object.entries(g2.protection).filter(([, x]) => x)) {
-      reports.push(preset === 'lovable' && b === 'lovable' && prot.required_pull_request_reviews
-        ? 'Conflict: classic branch protection on `lovable` requires pull request reviews, which blocks the Lovable editor\'s direct pushes; dev-github does not change it.'
-        : `Classic branch protection is on \`${b}\`; dev-github only reports it and leaves it as is.`);
+      if (b.protection) reports.push(`Classic branch protection is on \`${b.name}\`; dev-github only reports it and leaves it as is.`);
     }
   }
-  // In lovable, auto-delete follows the deletion ruleset, so a refused ruleset stops the run before head branches can go.
+  // Auto-delete comes after the deletion ruleset, and warns while that ruleset does not protect every listed branch. Its
+  // re-read before the write includes the rulesets, so protection lost since the approval changes the warning and stops it.
   const autoDelete = steps.findIndex((s) => s.id === 'repo.delete_branch_on_merge');
-  if (preset === 'lovable' && autoDelete >= 0) {
-    const note = settled.includes('ruleset.deletion') ? undefined : 'Until `ruleset.deletion` is in place, merging a promotion PR deletes its head branch, `lovable` or `develop`.';
-    // Its re-read before the write includes the rulesets, so protection gone since the plan brings the note back and stops it.
+  if (autoDelete >= 0) {
+    const del = g2 && !g2.blocked ? g2.own.deletion : null;
+    const { include = [], exclude = [] } = del?.conditions?.ref_name ?? {};
+    const covered = (b) => {
+      const refs = [refOf(b, r.default_branch), `refs/heads/${b}`];
+      return del?.enforcement === 'active' && !(del.bypass_actors ?? []).length && (del.rules ?? []).some((x) => x.type === 'deletion')
+        && include.some((x) => x === '~ALL' || refs.includes(x)) && !exclude.some((x) => refs.includes(x));
+    };
+    const atRisk = branches.filter((b) => !covered(b));
+    const note = atRisk.length ? `Until the deletion ruleset protects ${atRisk.map((b) => `\`${b}\``).join(', ')}, merging a PR whose head is one of these branches deletes that branch.` : undefined;
     steps.push({ ...steps.splice(autoDelete, 1)[0], area: 'rulesets', note });
   }
 
@@ -267,8 +288,13 @@ export function plan(state, { preset, agents, labels }, repo) {
             : { method: 'PATCH', path: `/repos/${repo}/actions/variables/${a.variable}`, body }] });
       }
       if (!Object.keys(a.secrets).some((s) => ask.secrets.includes(s))) {
-        const which = Object.entries(a.secrets).map(([s, from]) => `\`${s}\` (its value: ${from})`).join(' or ');
-        manual.push(`Add the Actions secret ${which} to ${repo} for ${agent} yourself, on https://github.com/${repo}/settings/secrets/actions/new`);
+        // The user runs the command; gh asks for the value at a hidden prompt, so it never passes through dev-github or the agent.
+        const ways = Object.entries(a.secrets).map(([name, from]) => {
+          const cmd = `gh secret set ${name} --repo ${repo}`;
+          const file = name === 'CODEX_AUTH_JSON' ? `, or run \`${cmd} < path/to/auth.json\` to read it from that file` : '';
+          return `\`${name}\` (its value: ${from}): run \`${cmd}\` yourself, in Claude Code as \`! ${cmd}\`, and give the value at gh's hidden prompt${file}`;
+        });
+        manual.push(`For ${agent}, add the Actions secret ${ways.join('; or ')}.`);
       }
       if (!ask.callers[agent]) {
         reports.push(`There is no Ask caller for ${agent} on \`${r.default_branch}\`: copy templates/github/ask-${agent}.yml as in ${SETUP_DOC}; dev-github writes no file.`);
@@ -319,12 +345,15 @@ export function plan(state, { preset, agents, labels }, repo) {
     }
   }
 
+  if (manual.length) manual.push('dev-github and the agent never run `gh secret` and never read, print, store or set a secret value; only you and gh see it.');
   return { admin, steps: steps.map((s, i) => ({ n: i + 1, ...s })), reports, manual, blocked, settled };
 }
 
-const stepLine = (s) => `${s.n}. [${s.group}] ${s.id}: ${s.current} -> ${s.proposed}${s.note ? ` (${s.note})` : ''}`;
-// What the user approved with a step: its values and writes.
-const shown = (s) => JSON.stringify([s.current, s.proposed, s.writes]);
+const stepText = (s) => `${s.id}: ${s.current} -> ${s.proposed}${s.note ? ` (${s.note})` : ''}`;
+const stepLine = (s) => `${s.n}. [${s.group}] ${stepText(s)}`;
+// What the user approved with a step: its values, writes and warning.
+const shown = (s) => JSON.stringify([s.id, s.current, s.proposed, s.note ?? null, s.writes]);
+const selectedText = (b) => `github_owned_allowed ${b.github_owned_allowed}, verified_allowed ${b.verified_allowed}, patterns [${b.patterns_allowed.join(', ')}]`;
 
 function printPlan(out, head, p) {
   out(head);
@@ -333,61 +362,84 @@ function printPlan(out, head, p) {
     out(`\n${title}:`);
     for (const line of lines) out(`- ${line}`);
   }
-  if (!p.steps.length) { out('\nNothing would change.'); return; }
+  if (!p.steps.length) {
+    out(p.blocked.length ? '\nNothing would change in the groups that could be read; the blocked groups above were not checked.' : '\nNothing would change.');
+    return;
+  }
   out(`\nPlan, ${p.steps.length} step${p.steps.length === 1 ? '' : 's'}; nothing is applied without --apply:`);
   for (const s of p.steps) out(stepLine(s));
 }
 
-// Applies the named steps in plan order; each re-reads its area first, and the first refusal stops the run.
-function apply(api, repo, answers, planned, names, out) {
+// Applies the named steps of the approved plan in its order. Each re-reads its area and is computed again first: it is
+// written only when it equals the approved step, is already set when the re-read finds its target, and otherwise stops
+// the run, as does the first refusal.
+function apply(api, repo, approved, names, out) {
+  const answers = { branches: approved.branches, agents: approved.agents, labels: approved.labels };
   const results = [];
   const halt = (result) => { results.push(result); out(`   ${result.message}; stopping.`); return { results, ok: false }; };
   const lostAdmin = `refused: applying needs admin access to ${repo}, which this account no longer has`;
-  for (const id of names.filter((n) => !planned.steps.some((s) => s.id === n))) {
-    results.push({ id, status: 'already set' });
-    out(`${id}: already set; no write.`);
-  }
-  for (const s of planned.steps.filter((x) => names.includes(x.id))) {
+  let protectedNow = false; // an approved deletion ruleset step has been applied, or found in place, in this run
+  for (const s of approved.steps.filter((x) => names.includes(x.id))) {
     out(`Applying ${stepLine(s)}`);
     let fresh;
     try { fresh = plan(readState(api, repo, answers, s.area), answers, repo); } catch (e) {
       if (!(e instanceof ReadError)) throw e;
       fresh = { blocked: [{ message: e.message }] };
     }
-    // A write needs a readable area, admin access now, and the step as shown: same id, values and writes, no new warning.
-    const again = fresh.steps?.find((x) => x.id === s.id && shown(x) === shown(s) && (!x.note || x.note === s.note));
-    const now = fresh.steps?.find((x) => x.id.split('@')[0] === s.id.split('@')[0]);
+    // Auto-delete approved after the deletion ruleset was approved too relies on the protection that step put in place.
+    const expected = s.id === 'repo.delete_branch_on_merge' && protectedNow ? { ...s, note: undefined } : s;
+    const now = fresh.steps?.find((x) => x.id === s.id);
+    const changed = () => {
+      const other = now ?? fresh.steps.find((x) => x.id.split('@')[0] === s.id.split('@')[0]);
+      const same = other && stepText(other) === stepText(expected) ? '; the write it would send differs' : '';
+      return `changed since the approved plan: approved ${stepText(expected)}; now ${other ? stepText(other) : 'no such step'}${same}; plan again and approve it`;
+    };
     const stop = fresh.blocked[0] ? `refused while re-reading: ${fresh.blocked[0].message}` : !fresh.admin ? lostAdmin
-      : !again && !fresh.settled.includes(s.id) ? `changed since the plan${now ? `, now ${stepLine(now)}` : ''}; plan again and approve it` : '';
+      : now ? (shown(now) === shown(expected) ? '' : changed()) : fresh.settled.includes(s.id) ? '' : changed();
     if (stop) return halt({ id: s.id, status: stop.startsWith('refused') ? 'refused' : 'changed', message: stop });
-    if (!again) {
+    if (s.id.startsWith('ruleset.deletion')) protectedNow = true;
+    if (!now) {
       results.push({ id: s.id, status: 'already set' });
       out('   already set; no write.');
       continue;
     }
-    for (const [i, w] of again.writes.entries()) {
+    for (const [i, w] of now.writes.entries()) {
       const done = i ? "; this step's first write already succeeded" : '';
       const refused = (method, path, res) => halt({ id: s.id, status: 'refused', method, path, code: res.status, message: `refused: ${refusal(method, path, res)}${done}` });
-      let body = w.body;
       if (w.merge) {
-        // The second write needs admin access still, and adds the Ask patterns to the policy saved now; a saved policy
-        // that already allows GitHub-owned actions and every Ask reference gets no write.
+        // The second write needs admin access still, and reads the selected-actions policy saved now: one that already
+        // allows GitHub-owned actions and every Ask reference gets no write, and any body other than the approved one
+        // stops for a new plan, so a saved policy is never changed without its own approval.
         const who = api('GET', `/repos/${repo}`);
         if (!ok(who)) return refused('GET', `/repos/${repo}`, who);
         if (!who.data?.permissions?.admin) return halt({ id: s.id, status: 'refused', message: `${lostAdmin}${done}` });
         const read = api('GET', w.path);
         if (!ok(read)) return refused('GET', w.path, read);
-        body = selectedBody(read.data);
+        const body = selectedBody(read.data);
         if (read.data?.github_owned_allowed && body.patterns_allowed.length === (read.data.patterns_allowed ?? []).length) continue;
+        if (JSON.stringify(body) !== JSON.stringify(w.body)) {
+          return halt({ id: s.id, status: 'changed', message: `changed since the approved plan: the saved selected-actions policy now needs ${selectedText(body)}, approved ${selectedText(w.body)}${done}; plan again and approve actions.selected` });
+        }
       }
-      if (!writable(w.method, w.path, body)) throw new Error(`refusing a write outside the closed list: ${w.method} ${w.path}`);
-      const res = api(w.method, w.path, body);
+      if (!writable(w.method, w.path, w.body)) throw new Error(`refusing a write outside the closed list: ${w.method} ${w.path}`);
+      const res = api(w.method, w.path, w.body);
       if (!ok(res)) return refused(w.method, w.path, res);
     }
     results.push({ id: s.id, status: 'applied' });
     out('   applied.');
   }
   return { results, ok: true };
+}
+
+// The approved plan: the --json output of a plan run, which holds the repository, the answers and the steps.
+function readPlan(file) {
+  let p;
+  try { p = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { return { problem: `--plan ${file} cannot be read as a plan run's --json output: ${e.message}` }; }
+  const valid = p && typeof p === 'object' && typeof p.repo === 'string' && Array.isArray(p.branches) && p.branches.length
+    && p.branches.every((b) => typeof b === 'string' && !BAD_BRANCH.test(b)) && Array.isArray(p.agents) && p.agents.every((a) => AGENTS[a])
+    && typeof p.labels === 'boolean' && typeof p.admin === 'boolean' && Array.isArray(p.steps)
+    && p.steps.every((s) => s && typeof s.id === 'string' && AREAS.includes(s.area) && Array.isArray(s.writes)) && !('results' in p);
+  return valid ? { plan: p } : { problem: `--plan ${file} is not the --json output of a dev-github plan run` };
 }
 
 // The checkout's repository URL, host included, so that a repository on another host is never taken for one on github.com.
@@ -400,29 +452,29 @@ export function main(argv, { api = ghApi, out = (l) => process.stdout.write(`${l
   let values;
   try {
     ({ values } = parseArgs({ args: argv, options: {
-      repo: { type: 'string' }, preset: { type: 'string', default: 'default' }, agents: { type: 'string', default: '' },
-      labels: { type: 'string', default: 'no' }, apply: { type: 'string' }, json: { type: 'boolean', default: false },
+      repo: { type: 'string' }, branches: { type: 'string' }, agents: { type: 'string' }, labels: { type: 'string' },
+      plan: { type: 'string' }, apply: { type: 'string' }, json: { type: 'boolean', default: false },
     } }));
   } catch (e) {
-    err(`usage: github-setup.mjs [--repo owner/repo] [--preset default|lovable] [--agents claude,codex] [--labels yes|no] [--apply id,id] [--json]\n${e.message}`);
+    err(`${USAGE}\n${e.message}`);
     return 2;
   }
-  const agents = values.agents.split(',').map((a) => a.trim().toLowerCase()).filter((a) => a && a !== 'none');
   const names = values.apply === undefined ? null : values.apply.split(',').map((n) => n.trim()).filter(Boolean);
-  const url = values.repo === undefined && !names ? repoOf() : '';
+  if (names) return applyMain(values, names, { api, out, err });
+  const branches = values.branches === undefined ? null : [...new Set(values.branches.split(',').map((b) => b.trim()))];
+  const agents = (values.agents ?? 'none').split(',').map((a) => a.trim().toLowerCase());
+  const url = values.repo === undefined ? repoOf() : '';
   const repo = values.repo ?? url.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)$/)?.[1] ?? '';
   const problems = [
-    // An apply run writes to the repository the approved plan showed, never to one looked up again.
-    names && values.repo === undefined ? '--apply needs --repo owner/repo, the repository of the plan you approved'
-      : !REPO_RE.test(repo) && (values.repo !== undefined ? `--repo must be owner/repo, got "${repo}"`
+    !REPO_RE.test(repo) && (values.repo !== undefined ? `--repo must be owner/repo, got "${repo}"`
       : `The checkout's repository ${url ? `${url} is not on github.com, the only host dev-github supports` : 'could not be read'}; name --repo owner/repo`),
-    !['default', 'lovable'].includes(values.preset) && `--preset must be default or lovable, got "${values.preset}"`,
-    agents.some((a) => !AGENTS[a]) && `--agents takes claude, codex or none, got "${values.agents}"`,
-    !['yes', 'no'].includes(values.labels) && `--labels must be yes or no, got "${values.labels}"`,
-    names?.length === 0 && '--apply needs the ids of the approved steps, for example --apply repo.has_discussions,label.ready',
+    branches?.some((b) => BAD_BRANCH.test(b)) && `--branches takes branch names, without refs/, patterns or characters git refuses, got "${values.branches}"`,
+    agents.join() !== 'none' && agents.some((a) => !AGENTS[a]) && `--agents takes none, or claude, codex or claude,codex, got "${values.agents}"`,
+    !['yes', 'no'].includes(values.labels ?? 'no') && `--labels must be yes or no, got "${values.labels}"`,
+    values.plan !== undefined && '--plan is for --apply only',
   ].filter(Boolean);
   if (problems.length) { for (const p of problems) err(p); return 2; }
-  const answers = { preset: values.preset, agents: [...new Set(agents)], labels: values.labels === 'yes' };
+  const answers = { branches, agents: agents.join() === 'none' ? [] : [...new Set(agents)], labels: values.labels === 'yes' };
 
   let state;
   try { state = readState(api, repo, answers); } catch (e) {
@@ -432,23 +484,35 @@ export function main(argv, { api = ghApi, out = (l) => process.stdout.write(`${l
   }
   const p = plan(state, answers, repo);
   const visibility = state.repo.private ? 'private' : 'public';
-  const report = { repo, visibility, default_branch: state.repo.default_branch, ...answers, ...p };
-  const log = values.json ? () => {} : out;
-  if (!values.json) {
-    printPlan(out, `dev-github plan for github.com/${repo} (${visibility}, default branch ${state.repo.default_branch})\nPreset ${answers.preset}; agents ${answers.agents.join(', ') || 'none'}; labels ${values.labels}`, p);
-  }
-  if (!names) {
-    if (values.json) out(JSON.stringify(report, null, 2));
-    else if (p.steps.length) out(`\nTo apply, name this repository and the approved steps: --repo ${repo} --apply <id>,<id>`);
+  if (values.json) {
+    out(JSON.stringify({ repo, visibility, default_branch: state.repo.default_branch, ...answers, branches: state.branches, ...p }, null, 2));
     return 0;
   }
-  // A named step that is no longer planned counts only when the plan verified it at its target.
-  const unknown = names.filter((n) => !p.steps.some((s) => s.id === n) && !p.settled.includes(n));
-  if (unknown.length) { err(`Not in the current plan: ${unknown.join(', ')}. Plan again and name steps from it.`); return 2; }
-  if (!p.admin) { err(`Applying needs admin access to ${repo}; nothing was written.`); return 1; }
-  if (!values.json) out('');
-  const result = apply(api, repo, answers, p, names, log);
-  if (values.json) out(JSON.stringify({ ...report, results: result.results }, null, 2));
+  printPlan(out, `dev-github plan for github.com/${repo} (${visibility}, default branch ${state.repo.default_branch})
+Branches kept from deletion: ${state.branches.join(', ')}; agents ${answers.agents.join(', ') || 'none'}; labels ${answers.labels ? 'yes' : 'no'}`, p);
+  if (p.steps.length) out(`\nTo apply, keep this plan's --json output in a file and name the approved steps from it: --repo ${repo} --plan FILE --apply <id>,<id>`);
+  return 0;
+}
+
+// An apply run takes the repository, the answers and the steps from the approved plan, and checks it before any request.
+function applyMain(values, names, { api, out, err }) {
+  const problems = [
+    // An apply run writes to the repository the approved plan showed, never to one looked up again.
+    values.repo === undefined ? '--apply needs --repo owner/repo, the repository of the plan you approved' : !REPO_RE.test(values.repo) && `--repo must be owner/repo, got "${values.repo}"`,
+    values.plan === undefined && '--apply needs --plan FILE, the --json output of the plan run you approved',
+    ['branches', 'agents', 'labels'].some((k) => values[k] !== undefined) && '--apply takes the answers from the approved plan; leave out --branches, --agents and --labels',
+    !names.length && '--apply needs the ids of the approved steps, for example --apply repo.has_discussions,label.ready',
+  ].filter(Boolean);
+  if (problems.length) { for (const p of problems) err(p); return 2; }
+  const { plan: approved, problem } = readPlan(values.plan);
+  if (problem) { err(problem); return 2; }
+  const repo = values.repo;
+  if (approved.repo !== repo) { err(`--plan ${values.plan} is the plan of ${approved.repo}, not of --repo ${repo}; nothing was written.`); return 2; }
+  const unknown = names.filter((n) => !approved.steps.some((s) => s.id === n));
+  if (unknown.length) { err(`Not in the approved plan: ${unknown.join(', ')}. Name steps from that plan, or plan again.`); return 2; }
+  if (!approved.admin) { err(`Applying needs admin access to ${repo}; nothing was written.`); return 1; }
+  const result = apply(api, repo, approved, names, values.json ? () => {} : out);
+  if (values.json) out(JSON.stringify({ repo, results: result.results }, null, 2));
   return result.ok ? 0 : 1;
 }
 

@@ -26,5 +26,5 @@ jobs:
     with:
       agent: codex
       # base_branch: develop
-      # protected_branches: develop,lovable
+      # protected_branches: develop
       # project_rules_file: docs/agent-rules.md
