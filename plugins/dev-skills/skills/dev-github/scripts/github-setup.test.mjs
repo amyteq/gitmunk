@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fakeGitHub } from './fake-github.mjs';
+import { fakeGitHub, ghProcess } from './fake-github.mjs';
 import { ACTION_PATTERNS, ASK_ACTIONS, LABELS, RULESETS, covers, main, parseGhOutput, writable } from './github-setup.mjs';
 
 const REPO = 'example-org/example-repo';
@@ -270,6 +270,17 @@ test('AC-4 case 3: another repository or organization ruleset on a listed branch
   }
   assert.ok(!stepWrites(p).some((w) => /\/rulesets\/(7|30)$|\/protection/.test(w.path)));
   assert.deepEqual(stepWrites(p).filter((w) => w.path.includes('/rulesets')).map((w) => w.method), ['POST', 'POST']);
+  // A ruleset added between the list read and the read of a branch's rules is reported as a change in the list.
+  const t = base();
+  const r = run(t, ['--json'], { onGet: (path, st) => {
+    if (path !== `${BASE}/rules/branches/develop` || st.rulesets.some((x) => x.id === 41)) return;
+    st.rulesets.push(ownRuleset(41, 'Release approvals', ['refs/heads/develop'], [prRule]));
+    st.branchRules.develop = [{ type: 'pull_request', ruleset_source_type: 'Repository', ruleset_source: REPO, ruleset_id: 41, parameters: prRule.parameters }];
+  } });
+  const q = JSON.parse(r.text);
+  assert.ok(q.reports.some((line) => line.startsWith(`A ruleset that was not in the ruleset list (Repository ${REPO}) applies pull_request to \`develop\`: the rulesets changed while dev-github read them`)), q.reports.join('\n'));
+  assert.ok(!q.reports.some((line) => /\bid 41\b/.test(line)), q.reports.join('\n'));
+  assert.ok(!stepWrites(q).some((w) => w.path.endsWith('/rulesets/41')));
 });
 
 test('AC-4 case 4: an existing skill ruleset with the target gets no step, and one with another include list is updated by id', () => {
@@ -314,8 +325,11 @@ test('AC-4 case 6: a refused rulesets read blocks group 2 only', () => {
   assert.deepEqual([...new Set(p.steps.map((s) => s.group))], ['group 1', 'group 3', 'labels']);
 });
 
+// Names `git check-ref-format --branch` refuses, besides those AC-4 case 7 lists, and names given with an edge space.
+const GIT_REFUSES = ['HEAD', '@', 'release.lock/v2', 'main.lock', 'a/.b', '.a', 'a.', 'a/', '/a', 'a//b', 'a@{1}', 'a\tb', 'a\x7fb', ' main', 'main '];
+
 test('AC-4 case 7: a branch name that is empty, a ref, a pattern or one git refuses exits 2 before any request', () => {
-  for (const name of ['', 'main,', ' ', '-x', 'refs/heads/x', 'rel*', 'rel?', 'rel[1]', 'a~1', 'a^', 'a:b', 'a\\b', 'a b', 'a..b']) {
+  for (const name of ['', 'main,', ' ', '-x', 'refs/heads/x', 'rel*', 'rel?', 'rel[1]', 'a~1', 'a^', 'a:b', 'a\\b', 'a b', 'a..b', ...GIT_REFUSES]) {
     const r = run(base(), [`--branches=${name}`]);
     assert.equal(r.code, 2, JSON.stringify(name));
     assert.deepEqual(r.requests, [], JSON.stringify(name));
@@ -324,6 +338,16 @@ test('AC-4 case 7: a branch name that is empty, a ref, a pattern or one git refu
   const dash = run(base(), ['--branches', '-x']);
   assert.equal(dash.code, 2);
   assert.deepEqual(dash.requests, []);
+  // Checked as given, before the checkout's repository is looked up.
+  let lookups = 0;
+  for (const name of [' main', 'main ', 'HEAD', 'release.lock/v2', 'a*b']) {
+    const gh = fakeGitHub(base());
+    const repoOf = () => { lookups += 1; return `https://github.com/${REPO}`; };
+    assert.equal(main([`--branches=${name}`, '--json'], { api: gh.api, out: () => {}, err: () => {}, repoOf }), 2, JSON.stringify(name));
+    assert.deepEqual(gh.requests, [], JSON.stringify(name));
+  }
+  assert.equal(lookups, 0);
+  for (const name of ['main', 'release/v2', 'feature-x.y', 'a@b', 'release#1']) assert.equal(run(base(), ['--branches', `main,${name}`, '--json']).code, 0, name);
 });
 
 test('AC-5 case 1: a chosen agent gets its switch variable step, and a missing secret is a gh secret set command for the user', () => {
@@ -539,44 +563,59 @@ test('AC-8 case 3: a setting that reached its target between plan and apply is r
 });
 
 test('AC-8 case 4: every process the helper starts, through a plan that prints the secret commands and an apply of every step, is gh api or gh repo view', () => {
-  const dir = mkdtempSync(join(TMP, 'gh-'));
-  const state = join(dir, 'state.json');
-  const log = join(dir, 'gh.log');
-  writeFileSync(state, JSON.stringify(base()));
-  writeFileSync(log, '');
-  // A stub gh first on PATH: it logs its arguments and answers from the fake's state, kept in a file between calls.
-  const gh = join(dir, 'gh');
-  writeFileSync(gh, `#!/bin/sh\nexec "${process.execPath}" "${fileURLToPath(new URL('./fake-github.mjs', import.meta.url))}" "$@"\n`);
-  chmodSync(gh, 0o755);
-  const helper = fileURLToPath(new URL('./github-setup.mjs', import.meta.url));
-  const env = { PATH: `${dir}${delimiter}${process.env.PATH}`, FAKE_GH_STATE: state, FAKE_GH_LOG: log };
-  const helperRun = (args) => spawnSync(process.execPath, [helper, ...args], { cwd: dir, env, encoding: 'utf8' });
-
-  const shown = helperRun([...ALL, '--json']); // no --repo: the checkout's repository comes from gh repo view
-  assert.equal(shown.status, 0, shown.stderr);
-  const approved = JSON.parse(shown.stdout);
+  // A mock of node:child_process records every process the helper's real code starts, at both launch sites (the
+  // checkout lookup and gh api), and answers gh from the fake's state. Any other process is recorded and fails.
+  const cp = createRequire(import.meta.url)('node:child_process');
+  const launchers = ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'];
+  const saved = Object.fromEntries(launchers.map((f) => [f, cp[f]]));
+  const s = base();
+  const gh = fakeGitHub(s);
+  const calls = [];
+  for (const f of launchers) {
+    cp[f] = (file, args = [], options = {}) => {
+      calls.push({ f, file, args: Array.isArray(args) ? [...args] : [] });
+      return f === 'spawnSync' && file === 'gh' ? ghProcess(gh, s, args, options.input) : { status: 1, stdout: '', stderr: 'not a gh process' };
+    };
+  }
+  syncBuiltinESMExports();
+  const helper = (args) => {
+    const lines = [];
+    const code = main(args, { out: (l) => lines.push(l), err: (l) => lines.push(l) });
+    return { code, text: lines.join('\n') };
+  };
+  let shown;
+  let applied;
+  let again;
+  try {
+    shown = helper([...ALL, '--json']); // no --repo: the checkout's repository comes from gh repo view
+    const file = join(TMP, 'process-plan.json');
+    writeFileSync(file, shown.text);
+    applied = helper(['--repo', REPO, '--plan', file, '--apply', ids(JSON.parse(shown.text)).join(',')]);
+    again = helper(['--repo', REPO, ...ALL, '--json']);
+  } finally {
+    Object.assign(cp, saved);
+    syncBuiltinESMExports();
+  }
+  assert.equal(shown.code, 0, shown.text);
+  const approved = JSON.parse(shown.text);
   assert.equal(approved.steps.length, 18);
   for (const name of ['CLAUDE_CODE_OAUTH_TOKEN', 'CODEX_AUTH_JSON', 'OPENAI_API_KEY']) {
     assert.ok(approved.manual.some((line) => line.includes(`\`! gh secret set ${name} --repo ${REPO}\``)), name);
   }
-  const file = join(dir, 'plan.json');
-  writeFileSync(file, shown.stdout);
-  const applied = helperRun(['--repo', REPO, '--plan', file, '--apply', ids(approved).join(',')]);
-  assert.equal(applied.status, 0, applied.stdout + applied.stderr);
-  const again = helperRun(['--repo', REPO, ...ALL, '--json']);
-  assert.deepEqual(JSON.parse(again.stdout).steps, []);
+  assert.equal(applied.code, 0, applied.text);
+  assert.deepEqual(JSON.parse(again.text).steps, []);
 
-  const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-  assert.deepEqual(calls[0], ['repo', 'view', '--json', 'url', '--jq', '.url']);
+  assert.deepEqual(calls[0], { f: 'spawnSync', file: 'gh', args: ['repo', 'view', '--json', 'url', '--jq', '.url'] });
   assert.ok(calls.length > 50, String(calls.length));
-  for (const args of calls) {
-    assert.notEqual(args[0], 'secret', args.join(' '));
-    assert.ok(args[0] === 'api' || (args[0] === 'repo' && args[1] === 'view'), args.join(' '));
+  for (const c of calls) {
+    assert.deepEqual([c.f, c.file], ['spawnSync', 'gh'], JSON.stringify(c));
+    assert.notEqual(c.args[0], 'secret', c.args.join(' '));
+    assert.ok(c.args[0] === 'api' || (c.args[0] === 'repo' && c.args[1] === 'view'), c.args.join(' '));
   }
-  const { requests } = JSON.parse(readFileSync(state, 'utf8'));
-  assert.equal(requests.filter((r) => r.method !== 'GET').length, approved.steps.length);
-  assert.ok(requests.some((r) => r.path.includes('/actions/secrets')) && requests.some((r) => r.path.includes('/actions/organization-secrets')));
-  for (const r of requests) if (SECRET_PATH.test(r.path)) assert.equal(r.method, 'GET', `${r.method} ${r.path}`);
+  assert.equal(calls.filter((c) => c.args[0] === 'api').length, gh.requests.length);
+  assert.equal(gh.requests.filter((r) => r.method !== 'GET').length, approved.steps.length);
+  assert.ok(gh.requests.some((r) => r.path.includes('/actions/secrets')) && gh.requests.some((r) => r.path.includes('/actions/organization-secrets')));
+  for (const r of gh.requests) if (SECRET_PATH.test(r.path)) assert.equal(r.method, 'GET', `${r.method} ${r.path}`);
 });
 
 test('AC-8 case 4: the helper refuses every write outside its closed list', () => {
@@ -619,6 +658,44 @@ test('AC-12 case 1: apply without the approved plan, with one that cannot be par
   }
 });
 
+test('AC-12 case 1: a plan that lacks or adds a field, or whose steps are renumbered, reordered or not ones the helper produces, exits 2 before any request', () => {
+  const { file, text } = savePlan(base(), ALL);
+  const genuine = JSON.parse(text);
+  const variants = Object.keys(genuine).map((key) => [`without ${key}`, Object.fromEntries(Object.entries(genuine).filter(([k]) => k !== key))]);
+  const edit = (label, change) => {
+    const p = structuredClone(genuine);
+    change(p);
+    variants.push([label, p]);
+  };
+  const renumber = (p) => p.steps.forEach((x, i) => { x.n = i + 1; });
+  edit('with results', (p) => { p.results = []; });
+  edit('a step renumbered', (p) => { p.steps[1].n = 3; });
+  edit('two steps swapped', (p) => { [p.steps[0], p.steps[1]] = [p.steps[1], p.steps[0]]; renumber(p); });
+  edit('auto-delete before the deletion ruleset', (p) => { const i = p.steps.findIndex((x) => x.id === 'repo.delete_branch_on_merge'); p.steps.splice(5, 0, ...p.steps.splice(i, 1)); renumber(p); });
+  edit('a step twice', (p) => { p.steps.splice(1, 0, structuredClone(p.steps[1])); renumber(p); });
+  edit('an id the helper cannot produce', (p) => { p.steps[0].id = 'repo.default_branch'; });
+  edit('an update id on a field', (p) => { p.steps[1].id = 'repo.has_wiki@update'; });
+  edit('a step with an area', (p) => { p.steps[1].area = 'repo'; });
+  edit('a step without its group', (p) => { delete p.steps[1].group; });
+  edit('an inherited agent name', (p) => { p.agents = ['constructor']; });
+  edit('another visibility', (p) => { p.visibility = 'internal'; });
+  const applied = run(base(), ['--plan', file, '--apply', 'repo.has_wiki', '--json']);
+  assert.equal(applied.code, 0, applied.text);
+  variants.push(['an apply run\'s output', JSON.parse(applied.text)]);
+  for (const [i, [label, p]] of variants.entries()) {
+    const f = join(TMP, `shape-${i}.json`);
+    writeFileSync(f, JSON.stringify(p, null, 2));
+    const r = run(base(), ['--plan', f, '--apply', 'repo.has_wiki']);
+    assert.equal(r.code, 2, `${label}: ${r.text}`);
+    assert.deepEqual(r.requests, [], label);
+    assert.match(r.text, /is not the --json output of a dev-github plan run/, label);
+  }
+  // The same output written out again is still the plan.
+  const copy = join(TMP, 'shape-copy.json');
+  writeFileSync(copy, JSON.stringify(genuine));
+  assert.deepEqual(run(base(), ['--plan', copy, '--apply', 'repo.has_wiki']).writes.map((w) => w.body), [{ has_wiki: true }]);
+});
+
 test('AC-12 case 2: a step id the approved plan does not hold exits 2 before any request', () => {
   const t = settled();
   t.repo.has_wiki = false;
@@ -640,7 +717,7 @@ test('AC-12 case 3: a step whose state changed between the plan and apply runs i
       setup: (s) => { Object.assign(s, settled(), { labels: [] }); s.rulesets[0].conditions.ref_name.include = ['refs/heads/main']; },
       change: (s) => { s.rulesets[0].conditions.ref_name.include = ['refs/heads/release']; } },
     { id: 'var.CLAUDE_ACTION_ENABLED', args: ['--agents', 'claude'], approved: /approved var\.CLAUDE_ACTION_ENABLED: unset -> "true"/,
-      now: /now var\.CLAUDE_ACTION_ENABLED@update: set, not on \(value not shown\) -> "true"/,
+      now: /now var\.CLAUDE_ACTION_ENABLED@update: set, not on \(value not shown; last updated [^)]+\) -> "true"/,
       setup: () => {}, change: (s) => { s.variables.CLAUDE_ACTION_ENABLED = 'false'; } },
   ];
   for (const c of cases) {
@@ -688,6 +765,48 @@ test('AC-12 case 4: auto-delete approved with deletion protection in place stops
   assert.deepEqual(ok.writes.map((w) => `${w.method} ${w.path}`), [`POST ${BASE}/rulesets`, `PATCH ${BASE}`]);
 });
 
+test('AC-12 case 4: an exclusion that could match a listed branch, a tag target or a new bypass actor stops auto-delete at the PATCH', () => {
+  const changes = {
+    'a wildcard exclusion': (x) => { x.conditions.ref_name.exclude = ['refs/heads/dev*']; },
+    'an exclusion of all branches': (x) => { x.conditions.ref_name.exclude = ['~ALL']; },
+    'an exact exclusion': (x) => { x.conditions.ref_name.exclude = ['refs/heads/develop']; },
+    'a tag target': (x) => { x.target = 'tag'; x.conditions.ref_name.include = ['~ALL']; },
+    'a new bypass actor': (x) => { x.bypass_actors = [{ actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' }]; },
+  };
+  for (const [label, change] of Object.entries(changes)) {
+    // Protection in place at approval, changed at the re-read before the PATCH.
+    const u = settled();
+    u.repo.delete_branch_on_merge = false;
+    const w = approve(u, [], ['repo.delete_branch_on_merge'], { onGet: (p, s) => { if (p === `${BASE}/rulesets/2`) change(s.rulesets[1]); } });
+    assert.equal(step(w.approved, 'repo.delete_branch_on_merge').note, undefined, label);
+    assert.equal(w.code, 1, `${label}: ${w.text}`);
+    assert.deepEqual(w.writes, [], label);
+    assert.match(w.text, /; now repo\.delete_branch_on_merge: false -> true \(Until the deletion ruleset protects [^)]*`develop`/, label);
+    assert.equal(u.repo.delete_branch_on_merge, false, label);
+    // Protection put in place by the approved create earlier in the run, changed before the PATCH.
+    const c = base();
+    const q = approve(c, [], ['ruleset.deletion', 'repo.delete_branch_on_merge'], { onGet: (p, s) => {
+      const del = s.rulesets.find((x) => x.name === RULESETS.deletion);
+      if (del && p === `${BASE}/rulesets/${del.id}`) change(del);
+    } });
+    assert.equal(q.code, 1, `${label}: ${q.text}`);
+    assert.deepEqual(q.writes.map((x) => `${x.method} ${x.path}`), [`POST ${BASE}/rulesets`], label);
+    assert.equal(c.repo.delete_branch_on_merge, false, label);
+    // A plan with that ruleset warns about the branch.
+    const t = settled();
+    t.repo.delete_branch_on_merge = false;
+    change(t.rulesets[1]);
+    assert.match(step(plan(t).plan, 'repo.delete_branch_on_merge').note, /`develop`/, label);
+  }
+  // An exact exclusion of another branch, or of the default branch, leaves the other listed branches covered.
+  for (const [exclude, note] of [[['refs/heads/release'], undefined], [['~DEFAULT_BRANCH'], 'Until the deletion ruleset protects `main`, merging a PR whose head is one of these branches deletes that branch.']]) {
+    const v = settled();
+    v.repo.delete_branch_on_merge = false;
+    v.rulesets[1].conditions.ref_name.exclude = exclude;
+    assert.equal(step(plan(v).plan, 'repo.delete_branch_on_merge').note, note, exclude[0]);
+  }
+});
+
 test('AC-12 case 5: auto-delete follows the deletion ruleset and warns about each listed branch it leaves unprotected, and apply compares that warning', () => {
   const p = plan(base()).plan;
   assert.ok(ids(p).indexOf('ruleset.deletion') < ids(p).indexOf('repo.delete_branch_on_merge'));
@@ -718,21 +837,34 @@ test('AC-12 case 5: auto-delete follows the deletion ruleset and warns about eac
   assert.equal(u.repo.delete_branch_on_merge, false);
 });
 
-test('AC-12 case 6: a skill ruleset renamed between the list and the detail read is shown as changed and not written', () => {
-  for (const [i, id, key] of [[0, 'ruleset.pull-requests@1', 'pull-requests'], [1, 'ruleset.deletion@2', 'deletion']]) {
+test('AC-12 case 6: a skill ruleset read under another name than the list gave stops an approved create or update, for both names', () => {
+  for (const [i, key] of [[0, 'pull-requests'], [1, 'deletion']]) {
+    const name = RULESETS[key];
+    const rules = key === 'deletion' ? [{ type: 'deletion' }] : [prRule];
+    // An approved update, renamed between the list and the detail read.
     const t = settled();
     t.rulesets[i].conditions.ref_name.include = ['refs/heads/x'];
-    const r = approve(t, [], [id], { onGet: (p, s) => { if (p === `${BASE}/rulesets/${i + 1}`) s.rulesets[i].name = 'Release approvals'; } });
-    assert.equal(r.code, 1, r.text);
-    assert.deepEqual(r.writes, [], id);
-    assert.match(r.text, new RegExp(`changed since the approved plan: approved ${escape(id)}: .*; now ruleset\\.${key}: missing -> create`), id);
+    const update = approve(t, [], [`ruleset.${key}@${i + 1}`], { onGet: (p, s) => { if (p === `${BASE}/rulesets/${i + 1}`) s.rulesets[i].name = 'Release approvals'; } });
     assert.equal(t.rulesets[i].name, 'Release approvals');
+    // An approved create: someone else creates the ruleset before apply, and renames it between the two reads.
+    const c = base();
+    const create = approve(c, [], [`ruleset.${key}`], {
+      between: (s) => { s.rulesets.push(ownRuleset(41, name, ['refs/heads/x'], rules)); },
+      onGet: (p, s) => { if (p === `${BASE}/rulesets/41`) s.rulesets[0].name = 'Release approvals'; },
+    });
+    for (const [r, id, rid] of [[update, `ruleset.${key}@${i + 1}`, i + 1], [create, `ruleset.${key}`, 41]]) {
+      assert.equal(r.code, 1, `${id}: ${r.text}`);
+      assert.deepEqual(r.writes, [], id);
+      assert.match(r.text, new RegExp(`changed since the approved plan: approved ${escape(id)}: .*; now no such step \\(Ruleset ${rid} was listed as "${escape(name)}" and then read as "Release approvals": the rulesets changed while dev-github read them`), id);
+    }
+    assert.deepEqual(c.rulesets.map((x) => x.name), ['Release approvals']);
   }
-  // In a plan run, the renamed ruleset is reported under its new name and is not the skill's.
+  // In a plan run, the ruleset is reported under its new name, and no step is planned for the fixed name.
   const r = run(settled(), ['--json'], { onGet: (path, st) => { if (path === `${BASE}/rulesets/2`) st.rulesets[1].name = 'Release approvals'; } });
   const p = JSON.parse(r.text);
+  assert.ok(p.reports.some((line) => line.startsWith(`Ruleset 2 was listed as "${RULESETS.deletion}" and then read as "Release approvals"`)), p.reports.join('\n'));
   assert.ok(p.reports.some((line) => line.startsWith('Ruleset "Release approvals" (id 2,')), p.reports.join('\n'));
-  assert.deepEqual(p.steps.filter((x) => x.group === 'group 2').map((x) => x.id), ['ruleset.deletion']);
+  assert.deepEqual(p.steps.filter((x) => x.group === 'group 2'), []);
 });
 
 test('AC-12 case 7: SKILL.md plans once with --json and applies that same output with the approved ids', () => {
@@ -776,7 +908,64 @@ test('a switch variable value that is not on is never printed, in text or JSON',
   }
   const s = base();
   s.variables.CLAUDE_ACTION_ENABLED = marker;
-  assert.equal(step(plan(s, ['--agents', 'claude']).plan, 'var.CLAUDE_ACTION_ENABLED@update').current, 'set, not on (value not shown)');
+  assert.equal(step(plan(s, ['--agents', 'claude']).plan, 'var.CLAUDE_ACTION_ENABLED@update').current, 'set, not on (value not shown; last updated 2026-01-01T00:00:00Z)');
+});
+
+test('a switch variable changed from one value that is not on to another stops its approved update, and neither value is shown', () => {
+  for (const when of ['between', 'onGet']) {
+    const s = base();
+    s.variables.CLAUDE_ACTION_ENABLED = 'MARKER-ONE';
+    s.variableTimes = { CLAUDE_ACTION_ENABLED: '2026-02-01T00:00:00Z' };
+    const change = (st) => { st.variables.CLAUDE_ACTION_ENABLED = 'MARKER-TWO'; st.variableTimes.CLAUDE_ACTION_ENABLED = '2026-02-03T00:00:00Z'; };
+    const r = approve(s, ['--agents', 'claude'], ['var.CLAUDE_ACTION_ENABLED@update'],
+      when === 'between' ? { between: change } : { onGet: (p, st) => { if (p === `${BASE}/actions/variables/CLAUDE_ACTION_ENABLED`) change(st); } });
+    assert.equal(r.code, 1, `${when}: ${r.text}`);
+    assert.deepEqual(r.writes, [], when);
+    assert.match(r.text, /approved var\.CLAUDE_ACTION_ENABLED@update: set, not on \(value not shown; last updated 2026-02-01T00:00:00Z\) -> "true"; now var\.CLAUDE_ACTION_ENABLED@update: set, not on \(value not shown; last updated 2026-02-03T00:00:00Z\)/, when);
+    assert.doesNotMatch(`${r.text}${JSON.stringify(r.approved)}`, /MARKER/, when);
+    assert.equal(s.variables.CLAUDE_ACTION_ENABLED, 'MARKER-TWO');
+  }
+  const s = base();
+  s.variables.CLAUDE_ACTION_ENABLED = 'MARKER-ONE';
+  const r = approve(s, ['--agents', 'claude'], ['var.CLAUDE_ACTION_ENABLED@update']);
+  assert.equal(r.code, 0, r.text);
+  assert.equal(s.variables.CLAUDE_ACTION_ENABLED, 'true');
+});
+
+test('a step whose shown values are unchanged but whose write differs stops before the write', () => {
+  for (const when of ['between', 'onGet']) {
+    const s = base();
+    s.selected = { github_owned_allowed: false, verified_allowed: false, patterns_allowed: ['example-org/*'] };
+    const change = (st) => { st.selected.verified_allowed = true; };
+    const r = approve(s, ['--agents', 'claude'], ['actions.selected'],
+      when === 'between' ? { between: change } : { onGet: (p, st) => { if (p === `${BASE}/actions/permissions/selected-actions`) change(st); } });
+    assert.equal(r.code, 1, `${when}: ${r.text}`);
+    assert.deepEqual(r.writes, [], when);
+    const [, was, now] = r.text.match(/approved (actions\.selected: [^;]*); now (actions\.selected: [^;]*); the write it would send differs; plan again/) ?? [];
+    assert.ok(was && was === now, r.text);
+    assert.equal(s.selected.verified_allowed, true);
+  }
+});
+
+test('a default branch or visibility changed since the approved plan stops the step before its write', () => {
+  const toDevelop = (st) => { st.repo.default_branch = 'develop'; };
+  // Between the runs, before a create that targets ~DEFAULT_BRANCH.
+  const s = base();
+  const r = approve(s, [], ['ruleset.pull-requests'], { between: toDevelop });
+  // Within the apply run, after an earlier step's write.
+  const t = base();
+  const q = approve(t, [], ['repo.has_wiki', 'ruleset.pull-requests'], { onGet: (p, st) => { if (p === BASE && st.repo.has_wiki) toDevelop(st); } });
+  for (const [x, writes] of [[r, []], [q, [`PATCH ${BASE}`]]]) {
+    assert.equal(x.code, 1, x.text);
+    assert.deepEqual(x.writes.map((w) => `${w.method} ${w.path}`), writes);
+    assert.match(x.text, /changed since the approved plan: the repository was public, default branch main and is now public, default branch develop; plan again/);
+  }
+  assert.deepEqual([s.rulesets, t.rulesets], [[], []]);
+  const u = base();
+  const v = approve(u, [], ['repo.has_discussions'], { between: (st) => { st.repo.private = true; } });
+  assert.equal(v.code, 1, v.text);
+  assert.deepEqual(v.writes, []);
+  assert.match(v.text, /the repository was public, default branch main and is now private, default branch main/);
 });
 
 test('an approved create that has become an update, within the apply run or before it, is shown and not written', () => {
@@ -922,17 +1111,21 @@ test('with no agent chosen and a switch already on, the plan does not also say b
   assert.ok(p.reports.some((line) => /sets no switch variable/.test(line) && /0\.3\.0/.test(line)), p.reports.join('\n'));
 });
 
-test('apply refuses a write outside the closed list before it reaches the transport', () => {
+test('a ruleset id that is not a number never reaches a write: apply refuses its plan before any request', () => {
   const s = base();
   s.rulesets = [ownRuleset('1x', RULESETS['pull-requests'], ['refs/heads/main'], [prRule])];
   const gh = fakeGitHub(s);
   const api = (method, path, body) => (method === 'GET' && path === `${BASE}/rulesets/1x` ? { status: 200, data: structuredClone(s.rulesets[0]) } : gh.api(method, path, body));
   const lines = [];
   assert.equal(main(['--repo', REPO, '--json'], { api, out: (l) => lines.push(l), err: (l) => lines.push(l) }), 0);
+  assert.ok(ids(JSON.parse(lines.join('\n'))).includes('ruleset.pull-requests@1x'));
   const file = join(TMP, 'closed-list.json');
   writeFileSync(file, lines.join('\n'));
-  assert.throws(() => main(['--repo', REPO, '--plan', file, '--apply', 'ruleset.pull-requests@1x'], { api, out: () => {}, err: () => {} }),
-    /outside the closed list: PUT \S+\/rulesets\/1x/);
+  const before = gh.requests.length;
+  const err = [];
+  assert.equal(main(['--repo', REPO, '--plan', file, '--apply', 'ruleset.pull-requests@1x'], { api, out: () => {}, err: (l) => err.push(l) }), 2);
+  assert.match(err.join('\n'), /is not the --json output of a dev-github plan run/);
+  assert.equal(gh.requests.length, before);
   assert.deepEqual(gh.requests.filter((x) => x.method !== 'GET'), []);
 });
 
@@ -1032,6 +1225,23 @@ test('losing admin access after the first Actions write stops before the second,
   assert.match(JSON.parse(r.text).results.at(-1).message, /no longer has; this step's first write already succeeded$/);
 });
 
+test('Actions turned off or set to another policy after the first Actions write stops before the selected-actions write', () => {
+  for (const after of [(a) => { a.enabled = false; }, (a) => { a.allowed_actions = 'all'; }, (a) => { a.allowed_actions = 'local_only'; }]) {
+    const s = base();
+    s.actions = { enabled: false };
+    s.selected = { github_owned_allowed: false, verified_allowed: false, patterns_allowed: [] };
+    let done = false;
+    const onGet = (p, st) => { if (!done && p === BASE && st.actions.allowed_actions === 'selected') { after(st.actions); done = true; } };
+    const r = approve(s, ['--agents', 'claude'], ['actions.permissions'], { onGet, extra: ['--json'] });
+    assert.equal(r.code, 1, r.text);
+    assert.deepEqual(r.writes.map((w) => `${w.method} ${w.path}`), [`PUT ${BASE}/actions/permissions`]);
+    const [result] = JSON.parse(r.text).results;
+    assert.equal(result.status, 'changed');
+    assert.match(result.message, /now, not enabled with selected actions; this step's first write already succeeded; plan again/);
+    assert.deepEqual(s.selected, { github_owned_allowed: false, verified_allowed: false, patterns_allowed: [] });
+  }
+});
+
 test('re-enabling Actions sends no second write when the saved policy already allows GitHub-owned actions and Ask', () => {
   for (const failWrite of [{}, { 2: 403 }]) {
     const s = base();
@@ -1046,7 +1256,7 @@ test('re-enabling Actions sends no second write when the saved policy already al
 });
 
 test('a refused read between the two Actions writes is reported as that GET, after the first write, and nothing more is sent', () => {
-  for (const path of [BASE, `${BASE}/actions/permissions/selected-actions`]) {
+  for (const path of [BASE, `${BASE}/actions/permissions`, `${BASE}/actions/permissions/selected-actions`]) {
     const s = base();
     s.actions = { enabled: true, allowed_actions: 'local_only' };
     const failRead = {};
@@ -1103,12 +1313,46 @@ test('an empty plan with a blocked group says only the readable groups would not
 });
 
 test('--agents takes none alone, or a list of supported agents, and anything else exits 2 before any request', () => {
-  for (const agents of ['none,claude', 'claude,', ',', '', 'none,none', 'claude,gemini']) {
+  for (const agents of ['none,claude', 'claude,', ',', '', 'none,none', 'claude,gemini', 'constructor', 'toString', '__proto__', 'hasOwnProperty', 'claude,constructor']) {
     const r = run(base(), ['--agents', agents]);
     assert.equal(r.code, 2, JSON.stringify(agents));
     assert.deepEqual(r.requests, [], JSON.stringify(agents));
+    assert.match(r.text, /--agents takes none, or claude, codex or claude,codex/);
   }
+  // Checked before the checkout's repository is looked up.
+  let lookups = 0;
+  for (const agents of ['none,claude', 'constructor']) {
+    const gh = fakeGitHub(base());
+    const repoOf = () => { lookups += 1; return `https://github.com/${REPO}`; };
+    assert.equal(main(['--agents', agents, '--json'], { api: gh.api, out: () => {}, err: () => {}, repoOf }), 2, agents);
+    assert.deepEqual(gh.requests, [], agents);
+  }
+  assert.equal(lookups, 0);
   for (const [agents, want] of [['none', []], ['NONE', []], ['claude,claude', ['claude']], ['codex, claude', ['codex', 'claude']]]) {
     assert.deepEqual(plan(base(), ['--agents', agents]).plan.agents, want, agents);
   }
+});
+
+test('a refused read of develop for the default branch list blocks group 2 only; auto-delete waits for it, and the other groups apply', () => {
+  const failRead = { [`${BASE}/branches/develop`]: 403 };
+  const r = run(base(), [...ALL, '--json'], { failRead });
+  assert.equal(r.code, 0, r.text);
+  const p = JSON.parse(r.text);
+  assert.deepEqual(p.blocked.map((b) => b.group), ['group 2']);
+  assert.match(p.blocked[0].message, /branches\/develop answered 403: fake refusal 403/);
+  assert.deepEqual([...new Set(p.steps.map((s) => s.group))], ['group 1', 'group 3', 'labels']);
+  assert.ok(!ids(p).includes('repo.delete_branch_on_merge'));
+  assert.ok(p.reports.some((line) => line.startsWith('`repo.delete_branch_on_merge` is not planned while group 2 is blocked')), p.reports.join('\n'));
+  assert.equal(p.branches, null);
+  assert.match(run(base(), ALL, { failRead }).text, /Branches kept from deletion: unknown while group 2 is blocked;/);
+  const file = join(TMP, 'develop-refused.json');
+  writeFileSync(file, r.text);
+  const s = base();
+  const q = run(s, ['--plan', file, '--apply', 'repo.has_wiki,var.CLAUDE_ACTION_ENABLED,label.ready'], { failRead });
+  assert.equal(q.code, 0, q.text);
+  assert.equal(q.writes.length, 3);
+  // A refused rulesets read (AC-4 case 6) also leaves auto-delete unplanned.
+  const t = JSON.parse(run(base(), [...ALL, '--json'], { failRead: { [`${BASE}/rulesets`]: 403 } }).text);
+  assert.ok(!ids(t).includes('repo.delete_branch_on_merge'));
+  assert.deepEqual(t.branches, ['main', 'develop']);
 });

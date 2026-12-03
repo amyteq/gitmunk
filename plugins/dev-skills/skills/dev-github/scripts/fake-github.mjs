@@ -1,8 +1,5 @@
 // The fake GitHub of the dev-github tests: an in-memory repository that answers the helper's `gh api` calls and records
-// each request. Run as a script, it stands in for `gh` itself (AC-8 case 4): it appends its arguments to the file
-// FAKE_GH_LOG, answers `gh api` and `gh repo view` from the state in the file FAKE_GH_STATE, and saves that state again.
-import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+// each request. `ghProcess` answers a `gh` process the helper starts (AC-8 case 4) from the same state.
 
 export function fakeGitHub(s, { failWrite = {}, failRead = {}, onGet } = {}) {
   const BASE = `/repos/${s.repo.full_name}`;
@@ -38,7 +35,9 @@ export function fakeGitHub(s, { failWrite = {}, failRead = {}, onGet } = {}) {
     }
     if (p === `${BASE}/actions/permissions/workflow`) return json(200, { ...s.workflow });
     if ((m = p.match(/\/actions\/variables\/([^/]+)$/))) {
-      return m[1] in s.variables ? json(200, { name: m[1], value: s.variables[m[1]] }) : notFound();
+      // updated_at changes with each write, or as a test sets it in variableTimes.
+      const updated_at = s.variableTimes?.[m[1]] ?? '2026-01-01T00:00:00Z';
+      return m[1] in s.variables ? json(200, { name: m[1], value: s.variables[m[1]], updated_at }) : notFound();
     }
     if (p === `${BASE}/actions/secrets`) return json(200, { total_count: s.secrets.length, secrets: page(s.secrets.map((name) => ({ name })), q) });
     if (p === `${BASE}/actions/organization-secrets`) {
@@ -57,6 +56,7 @@ export function fakeGitHub(s, { failWrite = {}, failRead = {}, onGet } = {}) {
     return json(500, { message: `fake GitHub has no GET ${p}` });
   }
 
+  const touch = (name) => { s.variableTimes = { ...s.variableTimes, [name]: new Date(Date.UTC(2026, 0, 2) + writes * 1000).toISOString() }; };
   function write(method, p, body) {
     let m;
     if (method === 'PATCH' && p === BASE) { Object.assign(s.repo, body); return json(200, structuredClone(s.repo)); }
@@ -81,11 +81,13 @@ export function fakeGitHub(s, { failWrite = {}, failRead = {}, onGet } = {}) {
     if (method === 'POST' && p === `${BASE}/actions/variables`) {
       if (body.name in s.variables) return json(409, { message: 'Already exists' });
       s.variables[body.name] = body.value;
+      touch(body.name);
       return json(201, {});
     }
     if (method === 'PATCH' && (m = p.match(/\/actions\/variables\/([^/]+)$/))) {
       if (!(m[1] in s.variables)) return notFound();
       s.variables[m[1]] = body.value;
+      touch(m[1]);
       return json(204, null);
     }
     if (method === 'POST' && p === `${BASE}/labels`) {
@@ -111,28 +113,13 @@ export function fakeGitHub(s, { failWrite = {}, failRead = {}, onGet } = {}) {
   return { api, requests };
 }
 
-// The stand-in `gh`: `gh api --hostname github.com --include -X METHOD PATH [--input -]` and `gh repo view ...` only.
-function fakeGh(args, { FAKE_GH_LOG: log, FAKE_GH_STATE: stateFile }) {
-  appendFileSync(log, `${JSON.stringify(args)}\n`);
-  const s = JSON.parse(readFileSync(stateFile, 'utf8'));
-  if (args[0] === 'repo' && args[1] === 'view') {
-    process.stdout.write(`https://github.com/${s.repo.full_name}\n`);
-    return 0;
-  }
-  if (args[0] !== 'api') {
-    process.stderr.write(`fake gh: no command ${args.join(' ')}\n`);
-    return 1;
-  }
+// What a `gh` process would return to spawnSync: `gh repo view ...` gives the repository URL, and
+// `gh api --hostname github.com --include -X METHOD PATH [--input -]` the fake's answer as `--include` prints it.
+export function ghProcess(gh, s, args, input) {
+  if (args[0] === 'repo' && args[1] === 'view') return { status: 0, stdout: `https://github.com/${s.repo.full_name}\n`, stderr: '' };
+  if (args[0] !== 'api') return { status: 1, stdout: '', stderr: `fake gh: no command ${args.join(' ')}\n` };
   const at = args.indexOf('-X');
-  const body = args.includes('--input') ? JSON.parse(readFileSync(0, 'utf8')) : undefined;
-  const gh = fakeGitHub(s);
-  const res = gh.api(args[at + 1], args[at + 2], body);
-  s.requests = [...(s.requests ?? []), ...gh.requests.map(({ method, path }) => ({ method, path }))];
-  writeFileSync(stateFile, JSON.stringify(s));
-  process.stdout.write(`HTTP/2.0 ${res.status} Fake\r\nContent-Type: application/json\r\n\r\n${res.data === null ? '' : JSON.stringify(res.data)}`);
-  return res.status >= 400 ? 1 : 0;
-}
-
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  process.exitCode = fakeGh(process.argv.slice(2), process.env);
+  const res = gh.api(args[at + 1], args[at + 2], args.includes('--input') ? JSON.parse(input) : undefined);
+  const stdout = `HTTP/2.0 ${res.status} Fake\r\nContent-Type: application/json\r\n\r\n${res.data === null ? '' : JSON.stringify(res.data)}`;
+  return { status: res.status >= 400 ? 1 : 0, stdout, stderr: '' };
 }
