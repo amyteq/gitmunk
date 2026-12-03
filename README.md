@@ -63,7 +63,7 @@ Run the installer (Node.js 20 or later). It asks for the channel, the scope and 
 npx --allow-git=root github:amyteq/gitmunk
 ```
 
-npm 12 runs a package straight from a git repository only with `--allow-git=root`. The [install guide](docs/install.md) covers the installer's questions and flags, scopes, the beta channel, the settings templates, updating, uninstalling and troubleshooting.
+npm 12 runs a package straight from a git repository only with `--allow-git=root`. Selecting Claude Code adds a question about which settings groups to merge, and selecting project or local scope adds questions about whether the project is connected to Lovable and which Ask workflow callers to copy. The [install guide](docs/install.md) covers the installer's questions and flags, scopes, the beta channel, the settings templates, updating, uninstalling and troubleshooting.
 
 To install by hand instead:
 

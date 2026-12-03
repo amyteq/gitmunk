@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(git push * lovable)",
+      "Bash(git push * lovable *)",
+      "Bash(git push *:lovable)",
+      "Bash(git push *:lovable *)",
+      "Bash(git push *refs/heads/lovable*)"
+    ]
+  }
+}
