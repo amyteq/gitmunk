@@ -23,8 +23,9 @@ export const LABELS = [
   { name: 'tracking', color: 'bfd4f2', description: 'A tracking issue that /dev-merge updates' },
 ];
 const AGENTS = {
-  claude: { variable: 'CLAUDE_ACTION_ENABLED', secrets: ['CLAUDE_CODE_OAUTH_TOKEN'], token: 'claude setup-token' },
-  codex: { variable: 'CODEX_ACTION_ENABLED', secrets: ['CODEX_AUTH_JSON', 'OPENAI_API_KEY'], token: 'codex login' },
+  claude: { variable: 'CLAUDE_ACTION_ENABLED', secrets: { CLAUDE_CODE_OAUTH_TOKEN: 'the token `claude setup-token` prints' } },
+  codex: { variable: 'CODEX_ACTION_ENABLED',
+    secrets: { CODEX_AUTH_JSON: 'the whole `auth.json` file that `codex login` writes', OPENAI_API_KEY: 'an OpenAI API key' } },
 };
 const ON = new Set(['true', '1', 'yes', 'on']);
 const REPO_FIELDS = ['has_discussions', 'has_wiki', 'allow_squash_merge', 'allow_merge_commit', 'allow_rebase_merge', 'delete_branch_on_merge', 'allow_update_branch'];
@@ -113,21 +114,23 @@ function readRulesets(api, repo, preset, defaultBranch) {
   const others = summaries.filter((r) => !Object.values(own).some((o) => o?.id === r.id));
   const branches = preset === 'lovable' ? ['lovable', 'develop', 'main'] : [defaultBranch];
   // Classic protection on the preset's branches is read and reported only; 404 means none.
-  const protection = Object.fromEntries(branches.map((b) => [b, get(api, `/repos/${repo}/branches/${b}/protection`, true)]));
+  const at = (b) => `/repos/${repo}/branches/${encodeURIComponent(b)}`;
+  const protection = Object.fromEntries(branches.map((b) => [b, get(api, `${at(b)}/protection`, true)]));
   const lovable = preset === 'lovable' && {
-    missing: branches.filter((b) => get(api, `/repos/${repo}/branches/${b}`, true) === null), rules: get(api, `/repos/${repo}/rules/branches/lovable`) };
+    missing: branches.filter((b) => get(api, at(b), true) === null), rules: get(api, `/repos/${repo}/rules/branches/lovable`) };
   return { own, others, protection, lovable };
 }
 
-function readAsk(api, repo, agents, defaultBranch) {
+function readAsk(api, repo, agents, r) {
   const variables = {};
   for (const { variable } of Object.values(AGENTS)) variables[variable] = get(api, `/repos/${repo}/actions/variables/${variable}`, true)?.value ?? null;
   if (!agents.length) return { variables };
+  // A personal repository has no organization secrets; any other must answer for them, or group 3 is blocked.
   const secrets = [
     ...list(api, `/repos/${repo}/actions/secrets`, 'secrets'),
-    ...list(api, `/repos/${repo}/actions/organization-secrets`, 'secrets', true),
+    ...(r.owner?.type === 'User' ? [] : list(api, `/repos/${repo}/actions/organization-secrets`, 'secrets')),
   ].map((s) => s.name);
-  const ref = `?ref=${encodeURIComponent(defaultBranch)}`;
+  const ref = `?ref=${encodeURIComponent(r.default_branch)}`;
   const dir = get(api, `/repos/${repo}/contents/.github/workflows${ref}`, true) ?? [];
   const texts = dir.filter((f) => f.type === 'file' && /\.ya?ml$/i.test(f.name)).map((f) => {
     const file = get(api, `/repos/${repo}/contents/${contentsPath(f.path)}${ref}`);
@@ -150,19 +153,19 @@ export function readState(api, repo, answers, area) {
   const state = { repo: get(api, `/repos/${repo}`) };
   if (want('rulesets')) state.rulesets = guard(() => readRulesets(api, repo, answers.preset, state.repo.default_branch));
   // Group 3 is one read: a refusal of its switches, secret names, callers or Actions permissions blocks all of it.
-  if (want('ask')) state.ask = guard(() => readAsk(api, repo, answers.agents, state.repo.default_branch));
+  if (want('ask')) state.ask = guard(() => readAsk(api, repo, answers.agents, state.repo));
   if (want('labels') && answers.labels) state.labels = guard(() => list(api, `/repos/${repo}/labels`).map((l) => l.name));
   return state;
 }
 
-// A new ruleset, or an update of `existing` that keeps its other rules, conditions and pull_request parameters.
+// A new ruleset, or an update of `existing` that keeps its conditions and pull_request parameters.
 function rulesetBody(key, include, existing) {
   const type = key === 'deletion' ? 'deletion' : 'pull_request';
   const kept = existing?.rules?.find((x) => x.type === type)?.parameters;
   const own = type === 'deletion' ? { type } : { type, parameters: { dismiss_stale_reviews_on_push: false, require_code_owner_review: false,
     require_last_push_approval: false, required_review_thread_resolution: false, ...kept, required_approving_review_count: 0 } };
   return { name: RULESETS[key], target: 'branch', enforcement: 'active', bypass_actors: [], conditions: { ...existing?.conditions, ref_name: { include, exclude: [] } },
-    rules: [...(existing?.rules ?? []).filter((x) => x.type !== type), own] };
+    rules: [own] };
 }
 
 // What the skill owns in one of its rulesets; other parameters a user changed are left out of the comparison.
@@ -208,13 +211,16 @@ export function plan(state, { preset, agents, labels }, repo) {
     for (const [key, include] of wanted) {
       const existing = g2.own[key];
       const body = rulesetBody(key, include, existing);
-      if (!existing) {
+      // A skill ruleset that also has another rule is a shape dev-github does not support: reported, never rewritten.
+      const foreign = (existing?.rules ?? []).map((x) => x.type).filter((t) => t !== body.rules[0].type);
+      if (foreign.length) reports.push(`Ruleset "${existing.name}" (id ${existing.id}) also has rules dev-github does not own (${foreign.join(', ')}); dev-github leaves it as is.`);
+      else if (!existing) {
         add({ id: `ruleset.${key}`, area: 'rulesets', group: 'group 2', current: 'missing', proposed: `create "${body.name}": ${describeRuleset(body)}`,
           writes: [{ method: 'POST', path: `/repos/${repo}/rulesets`, body }] });
       } else if (JSON.stringify(rulesetShape(existing)) !== JSON.stringify(rulesetShape(body))) {
         add({ id: `ruleset.${key}@${existing.id}`, area: 'rulesets', group: 'group 2', current: describeRuleset(existing), proposed: `update ruleset ${existing.id}: ${describeRuleset(body)}`,
           writes: [{ method: 'PUT', path: `/repos/${repo}/rulesets/${existing.id}`, body }] });
-      } else settled.push(`ruleset.${key}`);
+      } else settled.push(`ruleset.${key}`, `ruleset.${key}@${existing.id}`);
     }
     for (const o of g2.others) reports.push(`Ruleset "${o.name}" (id ${o.id}, ${o.source_type} ${o.source}, ${o.enforcement}) is not dev-github's; left as is.`);
     if (g2.lovable) {
@@ -226,7 +232,7 @@ export function plan(state, { preset, agents, labels }, repo) {
       }
     }
     for (const [b, prot] of Object.entries(g2.protection).filter(([, x]) => x)) {
-      reports.push(b === 'lovable' && prot.required_pull_request_reviews
+      reports.push(preset === 'lovable' && b === 'lovable' && prot.required_pull_request_reviews
         ? 'Conflict: classic branch protection on `lovable` requires pull request reviews, which blocks the Lovable editor\'s direct pushes; dev-github does not change it.'
         : `Classic branch protection is on \`${b}\`; dev-github only reports it and leaves it as is.`);
     }
@@ -235,7 +241,8 @@ export function plan(state, { preset, agents, labels }, repo) {
   const autoDelete = steps.findIndex((s) => s.id === 'repo.delete_branch_on_merge');
   if (preset === 'lovable' && autoDelete >= 0) {
     const note = settled.includes('ruleset.deletion') ? undefined : 'Until `ruleset.deletion` is in place, merging a promotion PR deletes its head branch, `lovable` or `develop`.';
-    steps.push({ ...steps.splice(autoDelete, 1)[0], note });
+    // Its re-read before the write includes the rulesets, so protection gone since the plan brings the note back and stops it.
+    steps.push({ ...steps.splice(autoDelete, 1)[0], area: 'rulesets', note });
   }
 
   const ask = state.ask;
@@ -251,7 +258,7 @@ export function plan(state, { preset, agents, labels }, repo) {
         if (isOn(a)) reports.push(`\`${a.variable}\` is "${value}", so ${agent} is on although not chosen; dev-github leaves it as is.`);
         continue;
       }
-      if (isOn(a)) settled.push(`var.${a.variable}`);
+      if (isOn(a)) settled.push(`var.${a.variable}`, `var.${a.variable}@update`);
       else {
         // A value that is not on is never shown: a credential pasted into the variable by mistake stays out of the plan.
         const body = { name: a.variable, value: 'true' };
@@ -259,10 +266,9 @@ export function plan(state, { preset, agents, labels }, repo) {
           writes: [value === null ? { method: 'POST', path: `/repos/${repo}/actions/variables`, body }
             : { method: 'PATCH', path: `/repos/${repo}/actions/variables/${a.variable}`, body }] });
       }
-      if (!a.secrets.some((s) => ask.secrets.includes(s))) {
-        // A command the user runs in their own terminal, where gh asks for the value; the helper runs only `gh api` and `gh repo view`.
-        const commands = a.secrets.map((s) => `\`${['gh', 'secret', 'set', s, '--repo', repo].join(' ')}\``).join(' or ');
-        manual.push(`Add the Actions secret ${a.secrets.join(' or ')} for ${agent} yourself, with the value from \`${a.token}\`: run ${commands} in your own terminal, which asks for the value, or use https://github.com/${repo}/settings/secrets/actions/new`);
+      if (!Object.keys(a.secrets).some((s) => ask.secrets.includes(s))) {
+        const which = Object.entries(a.secrets).map(([s, from]) => `\`${s}\` (its value: ${from})`).join(' or ');
+        manual.push(`Add the Actions secret ${which} to ${repo} for ${agent} yourself, on https://github.com/${repo}/settings/secrets/actions/new`);
       }
       if (!ask.callers[agent]) {
         reports.push(`There is no Ask caller for ${agent} on \`${r.default_branch}\`: copy templates/github/ask-${agent}.yml as in ${SETUP_DOC}; dev-github writes no file.`);
@@ -293,7 +299,7 @@ export function plan(state, { preset, agents, labels }, repo) {
           writes: [{ method: 'PUT', path: `/repos/${repo}/actions/permissions/selected-actions`, body }] });
       }
     }
-    if (steps.length === before) settled.push('actions.permissions', 'actions.selected');
+    if (steps.length === before && p.allowed_actions === 'selected') settled.push('actions.permissions', 'actions.selected');
     if (w.can_approve_pull_request_reviews !== true) {
       // default_workflow_permissions is left out of the body, so the write cannot restore a value changed since the read.
       add({ id: 'actions.workflow', area: 'ask', group: 'group 3', current: 'can_approve_pull_request_reviews false', proposed: 'can_approve_pull_request_reviews true',
@@ -316,7 +322,9 @@ export function plan(state, { preset, agents, labels }, repo) {
   return { admin, steps: steps.map((s, i) => ({ n: i + 1, ...s })), reports, manual, blocked, settled };
 }
 
-const stepLine = (s) => `${s.n}. [${s.group}] ${s.id}: ${s.current} -> ${s.proposed}`;
+const stepLine = (s) => `${s.n}. [${s.group}] ${s.id}: ${s.current} -> ${s.proposed}${s.note ? ` (${s.note})` : ''}`;
+// What the user approved with a step: its values and writes.
+const shown = (s) => JSON.stringify([s.current, s.proposed, s.writes]);
 
 function printPlan(out, head, p) {
   out(head);
@@ -327,15 +335,14 @@ function printPlan(out, head, p) {
   }
   if (!p.steps.length) { out('\nNothing would change.'); return; }
   out(`\nPlan, ${p.steps.length} step${p.steps.length === 1 ? '' : 's'}; nothing is applied without --apply:`);
-  for (const s of p.steps) {
-    out(stepLine(s));
-    if (s.note) out(`   ${s.note}`);
-  }
+  for (const s of p.steps) out(stepLine(s));
 }
 
 // Applies the named steps in plan order; each re-reads its area first, and the first refusal stops the run.
 function apply(api, repo, answers, planned, names, out) {
   const results = [];
+  const halt = (result) => { results.push(result); out(`   ${result.message}; stopping.`); return { results, ok: false }; };
+  const lostAdmin = `refused: applying needs admin access to ${repo}, which this account no longer has`;
   for (const id of names.filter((n) => !planned.steps.some((s) => s.id === n))) {
     results.push({ id, status: 'already set' });
     out(`${id}: already set; no write.`);
@@ -347,35 +354,35 @@ function apply(api, repo, answers, planned, names, out) {
       if (!(e instanceof ReadError)) throw e;
       fresh = { blocked: [{ message: e.message }] };
     }
-    // A write needs a readable area, admin access now, and the same id, so the same operation on the same resource.
-    const kind = s.id.split('@')[0];
-    const again = fresh.steps?.find((x) => x.id === s.id);
-    const now = fresh.steps?.find((x) => x.id.split('@')[0] === kind);
-    const stop = fresh.blocked[0] ? `refused while re-reading: ${fresh.blocked[0].message}`
-      : !fresh.admin ? `refused: applying needs admin access to ${repo}, which this account no longer has`
-        : !again && !fresh.settled.includes(kind) ? `changed since the plan${now ? `, now ${stepLine(now)}` : ''}; plan again and approve it` : '';
-    if (stop) {
-      results.push({ id: s.id, status: stop.startsWith('refused') ? 'refused' : 'changed', message: stop });
-      out(`   ${stop}; stopping.`);
-      return { results, ok: false };
-    }
+    // A write needs a readable area, admin access now, and the step as shown: same id, values and writes, no new warning.
+    const again = fresh.steps?.find((x) => x.id === s.id && shown(x) === shown(s) && (!x.note || x.note === s.note));
+    const now = fresh.steps?.find((x) => x.id.split('@')[0] === s.id.split('@')[0]);
+    const stop = fresh.blocked[0] ? `refused while re-reading: ${fresh.blocked[0].message}` : !fresh.admin ? lostAdmin
+      : !again && !fresh.settled.includes(s.id) ? `changed since the plan${now ? `, now ${stepLine(now)}` : ''}; plan again and approve it` : '';
+    if (stop) return halt({ id: s.id, status: stop.startsWith('refused') ? 'refused' : 'changed', message: stop });
     if (!again) {
       results.push({ id: s.id, status: 'already set' });
       out('   already set; no write.');
       continue;
     }
     for (const [i, w] of again.writes.entries()) {
-      const read = w.merge ? api('GET', w.path) : null;
-      const body = read ? selectedBody(read.data) : w.body;
-      if (!writable(w.method, w.path, body)) throw new Error(`refusing a write outside the closed list: ${w.method} ${w.path}`);
-      const res = read && !ok(read) ? read : api(w.method, w.path, body);
-      if (!ok(res)) {
-        const done = i ? `; this step's first ${i === 1 ? 'write' : `${i} writes`} already succeeded` : '';
-        const message = `${refusal(res === read ? 'GET' : w.method, w.path, res)}${done}`;
-        results.push({ id: s.id, status: 'refused', method: w.method, path: w.path, code: res.status, message });
-        out(`   refused: ${message}; stopping.`);
-        return { results, ok: false };
+      const done = i ? "; this step's first write already succeeded" : '';
+      const refused = (method, path, res) => halt({ id: s.id, status: 'refused', method, path, code: res.status, message: `refused: ${refusal(method, path, res)}${done}` });
+      let body = w.body;
+      if (w.merge) {
+        // The second write needs admin access still, and adds the Ask patterns to the policy saved now; a saved policy
+        // that already allows GitHub-owned actions and every Ask reference gets no write.
+        const who = api('GET', `/repos/${repo}`);
+        if (!ok(who)) return refused('GET', `/repos/${repo}`, who);
+        if (!who.data?.permissions?.admin) return halt({ id: s.id, status: 'refused', message: `${lostAdmin}${done}` });
+        const read = api('GET', w.path);
+        if (!ok(read)) return refused('GET', w.path, read);
+        body = selectedBody(read.data);
+        if (read.data?.github_owned_allowed && body.patterns_allowed.length === (read.data.patterns_allowed ?? []).length) continue;
       }
+      if (!writable(w.method, w.path, body)) throw new Error(`refusing a write outside the closed list: ${w.method} ${w.path}`);
+      const res = api(w.method, w.path, body);
+      if (!ok(res)) return refused(w.method, w.path, res);
     }
     results.push({ id: s.id, status: 'applied' });
     out('   applied.');
@@ -402,10 +409,12 @@ export function main(argv, { api = ghApi, out = (l) => process.stdout.write(`${l
   }
   const agents = values.agents.split(',').map((a) => a.trim().toLowerCase()).filter((a) => a && a !== 'none');
   const names = values.apply === undefined ? null : values.apply.split(',').map((n) => n.trim()).filter(Boolean);
-  const url = values.repo === undefined ? repoOf() : '';
+  const url = values.repo === undefined && !names ? repoOf() : '';
   const repo = values.repo ?? url.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)$/)?.[1] ?? '';
   const problems = [
-    !REPO_RE.test(repo) && (values.repo !== undefined ? `--repo must be owner/repo, got "${repo}"`
+    // An apply run writes to the repository the approved plan showed, never to one looked up again.
+    names && values.repo === undefined ? '--apply needs --repo owner/repo, the repository of the plan you approved'
+      : !REPO_RE.test(repo) && (values.repo !== undefined ? `--repo must be owner/repo, got "${repo}"`
       : `The checkout's repository ${url ? `${url} is not on github.com, the only host dev-github supports` : 'could not be read'}; name --repo owner/repo`),
     !['default', 'lovable'].includes(values.preset) && `--preset must be default or lovable, got "${values.preset}"`,
     agents.some((a) => !AGENTS[a]) && `--agents takes claude, codex or none, got "${values.agents}"`,
@@ -430,11 +439,11 @@ export function main(argv, { api = ghApi, out = (l) => process.stdout.write(`${l
   }
   if (!names) {
     if (values.json) out(JSON.stringify(report, null, 2));
-    else if (p.steps.length) out('\nTo apply, name the approved steps: --apply <id>,<id>');
+    else if (p.steps.length) out(`\nTo apply, name this repository and the approved steps: --repo ${repo} --apply <id>,<id>`);
     return 0;
   }
   // A named step that is no longer planned counts only when the plan verified it at its target.
-  const unknown = names.filter((n) => !p.steps.some((s) => s.id === n) && !p.settled.includes(n.split('@')[0]));
+  const unknown = names.filter((n) => !p.steps.some((s) => s.id === n) && !p.settled.includes(n));
   if (unknown.length) { err(`Not in the current plan: ${unknown.join(', ')}. Plan again and name steps from it.`); return 2; }
   if (!p.admin) { err(`Applying needs admin access to ${repo}; nothing was written.`); return 1; }
   if (!values.json) out('');
