@@ -1,3 +1,4 @@
+import { parse, positiveNumber } from '../../../scripts/target.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 
 // The batch ledger region kept in an issue or discussion body: find, parse, render, splice, and detect the
@@ -73,13 +74,27 @@ function parseRepos(line) {
   if (!entries.every(Boolean) || entries.filter((m) => m[3]).length !== 1) return null;
   return entries.map(([, abbr, repo, source]) => ({ abbr, repo, ...(source && { source: true }) }));
 }
+// The batch's v2 shorthand. Keep the original digits for dependency keys supplied to the CLI.
+export function qualifiedRef(text, safeNumbers = true) {
+  const match = QUALIFIED.exec(text);
+  if (!match) return null;
+  const number = positiveNumber(match[2], { leadingZeros: true, safeNumbers });
+  return number === null ? null : { repo: match[1], number, digits: match[2] };
+}
+
 /** D2: `owner/repo#N`, an issue URL or a bare `#N` (the source's) → { repo, issue } of a legend repository, else null. */
 export function refOf(text, repos) {
-  const named = (name) => repos.find((r) => r.repo.toLowerCase() === name.toLowerCase())?.repo;
-  const m = /^#(\d+)$/.exec(text) ?? QUALIFIED.exec(text) ?? new RegExp(`^https://github\\.com/(${REPO})/issues/(\\d+)(?:[#?]\\S*)?$`).exec(text);
-  const repo = m && (m.length === 2 ? repos.find((r) => r.source)?.repo : named(m[1]));
-  const issue = m && Number(m.at(-1));
-  return repo && issue > 0 ? { repo, issue } : null;
+  const source = repos.find((r) => r.source)?.repo;
+  let target = qualifiedRef(text, false);
+  if (!target) {
+    // Ledger issue URLs may carry a query. Bare cells require the leading #.
+    const url = text.startsWith('https://');
+    if (!url && !text.startsWith('#')) return null;
+    target = parse(url ? text.replace(/\?\S*$/, '') : text, source, { allowForeign: true, leadingZeros: true, safeNumbers: false });
+    if (target.reason || (url && target.kind !== 'issue')) return null;
+  }
+  const repo = repos.find((r) => r.repo.toLowerCase() === target.repo?.toLowerCase())?.repo;
+  return repo ? { repo, issue: target.number } : null;
 }
 
 // #128: a bare PR number belongs to the row, and both sides of a v=2 link must name that row's repository.

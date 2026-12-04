@@ -3,6 +3,7 @@
 // exactly one JSON object on stdout; diagnostics go to stderr. Exit codes: 0 ok, 1 refused ({ error } or { warning }),
 // 2 bad flags or input, 3 a `wait` timeout. The decisions live in the modules; this file wires them to gh, claude
 // and the batch's state directory.
+import { parseParts, positiveNumber } from '../../../scripts/target.mjs';
 import { readSettings, SettingsError } from '../../../scripts/settings.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -15,7 +16,7 @@ import { layers } from './advance.mjs';
 import { InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, stateDir } from './config.mjs';
 import * as events from './events.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, foldEarlierList, parseLedger, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
+import { findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
 import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, stagePrompt } from './prompts.mjs';
@@ -108,17 +109,19 @@ const tickNow = (dir) => brief(loop.tick(loopCtx(dir)));
 
 // ---- Sources (§6): `<n>`, `#<n>`, or an issue, discussion, issue-comment or discussion-comment URL of this repository ----
 
-// Digits only, so a source never escapes the state directory.
-const num = (s) => (Number.isSafeInteger(Number(s)) && Number(s) > 0 ? Number(s) : refuse('bad-source', { detail: `not a number: ${s}` }));
 function parseSrc(text, repo) {
-  const bare = /^#?(\d+)$/.exec(text);
-  if (bare) return { number: num(bare[1]) };
-  const prefix = `https://github.com/${repo}/`;
-  const m = text.toLowerCase().startsWith(prefix.toLowerCase())
-    && /^(issues|discussions)\/(\d+)(?:#(issuecomment|discussioncomment)-(\d+))?$/.exec(text.slice(prefix.length));
-  if (!m || (m[3] && (m[1] === 'issues') !== (m[3] === 'issuecomment'))) refuse('bad-source', { detail: `not an issue, discussion or comment of ${repo}: ${text}` });
-  const kind = m[1] === 'issues' ? 'issue' : 'discussion';
-  return m[4] ? { kind: 'comment', id: num(m[4]), parent: { kind, number: num(m[2]) } } : { kind, number: num(m[2]) };
+  // Batch accepts a case-insensitive scheme and host, plus leading zeroes in source numbers and IDs.
+  const parts = parseParts(text.replace(/^https:\/\/github\.com\//i, 'https://github.com/'), repo);
+  const expected = parts?.kind === 'discussion' ? 'discussion-comment' : 'issue-comment';
+  if (!parts || parts.repo.toLowerCase() !== repo.toLowerCase() || parts.kind === 'pull' || (parts.fragment && parts.comment?.kind !== expected)) {
+    refuse('bad-source', { detail: `not an issue, discussion or comment of ${repo}: ${text}` });
+  }
+  const num = (digits) => positiveNumber(digits, { leadingZeros: true }) ?? refuse('bad-source', { detail: `not a number: ${digits}` });
+  const id = parts.comment && num(parts.comment.digits);
+  const number = num(parts.digits);
+  if (!parts.kind) return { number };
+  const parent = { kind: parts.kind, number };
+  return id ? { kind: 'comment', id, parent } : parent;
 }
 
 // init's source, checked on GitHub: an issue or discussion (never a pull request), or a comment with its node id.
@@ -236,7 +239,7 @@ function readTasks(file) {
   let tasks;
   try { tasks = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { bad(`--tasks: ${e.message}`); }
   const id = (n) => Number.isSafeInteger(n) && n > 0;
-  const dep = (d) => id(d) || (typeof d === 'string' && REF.test(d) && id(Number(REF.exec(d)[2]))); // #56: `owner/repo#N` too
+  const dep = (d) => id(d) || (typeof d === 'string' && qualifiedRef(d)); // #56: `owner/repo#N` too
   if (!Array.isArray(tasks) || !tasks.every((t) => id(t?.issue) && typeof t.title === 'string' && (t.repo === undefined || (typeof t.repo === 'string' && REPO_NAME.test(t.repo)))
     && (t.deps === undefined || (Array.isArray(t.deps) && t.deps.every(dep))))) {
     bad('--tasks must be a JSON array of { issue, title, deps }, each with an optional repo');
@@ -245,7 +248,6 @@ function readTasks(file) {
   return tasks.map((t) => ({ issue: t.issue, title: oneLine(t.title), deps: t.deps ?? [], ...(t.repo && { repo: t.repo }) }));
 }
 const REPO_NAME = /^[\w.-]+\/[\w.-]+$/;
-const REF = /^([\w.-]+\/[\w.-]+)#(\d+)$/;
 
 /**
  * #56 (D1, D4, D5, OD3): the tasks' repositories, all checked before anything is written. A repository new to the batch
@@ -303,9 +305,10 @@ function joinRepos(tasks, { source, abbr, repos = {}, ledger = null, flags }) {
     const repo = repoOf(t.repo ?? source);
     const deps = t.deps.map((d) => {
       if (typeof d === 'number') return v2 ? `${source}#${d}` : d; // D2: a bare number is the source's
-      const [, name, n] = REF.exec(d);
-      if (!inBatch.has(repoOf(name))) bad(`--tasks: the dependency ${d} is in a repository that is not in the batch`);
-      return v2 ? `${repoOf(name)}#${n}` : Number(n);
+      const ref = qualifiedRef(d);
+      const depRepo = repoOf(ref.repo);
+      if (!inBatch.has(depRepo)) bad(`--tasks: the dependency ${d} is in a repository that is not in the batch`);
+      return v2 ? `${depRepo}#${ref.digits}` : ref.number;
     });
     return v2 ? { repo, issue: t.issue, title: t.title, deps } : { issue: t.issue, title: t.title, deps };
   });
@@ -345,10 +348,11 @@ function batchesOf(rows) {
 // → { repo, issue, ref }, `ref` as the row's messages name it.
 function taskOf(value, s, ledger) {
   const v2 = ledger.version === 2;
-  const m = /^\d+$/.test(value ?? '') ? [value, s.repo, value] : v2 && REF.exec(value ?? '');
-  if (!m || !(Number(m[2]) > 0)) bad(v2 ? '--task must be owner/repo#N or an issue number' : '--task must be an issue number');
-  const repo = ledger.repos?.find((r) => r.repo.toLowerCase() === m[1].toLowerCase())?.repo ?? m[1];
-  return { repo, issue: Number(m[2]), ref: v2 ? `${repo}#${Number(m[2])}` : `#${Number(m[2])}` };
+  const number = positiveNumber(value, { leadingZeros: true, safeNumbers: false });
+  const task = number ? { repo: s.repo, number } : v2 && qualifiedRef(value, false);
+  if (!task) bad(v2 ? '--task must be owner/repo#N or an issue number' : '--task must be an issue number');
+  const repo = ledger.repos?.find((r) => r.repo.toLowerCase() === task.repo.toLowerCase())?.repo ?? task.repo;
+  return { repo, issue: task.number, ref: v2 ? `${repo}#${task.number}` : `#${task.number}` };
 }
 const sameTask = (s, task) => (x) => x.issue === task.issue && (x.repo ?? s.repo) === task.repo; // a record or row without `repo` is the source's (D9)
 

@@ -404,9 +404,9 @@ test('createComment posts a new issue or discussion comment through a file and r
 
 test('sourceKind tells an issue, a discussion and a pull request apart, tolerating the other lookup\'s NOT_FOUND', () => {
   const reply = (repository) => () => ({ code: 1, stdout: JSON.stringify({ data: { repository }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve' }] }), stderr: 'gh: Could not resolve' });
-  assert.equal(sourceKind({ repo: REPO, number: 40, gh: reply({ issueOrPullRequest: { __typename: 'Issue' }, discussion: null }) }), 'issue');
+  assert.equal(sourceKind({ repo: REPO, number: 40, gh: reply({ issueOrPullRequest: { __typename: 'Issue', id: 'I_40' }, discussion: null }) }), 'issue');
   assert.equal(sourceKind({ repo: REPO, number: 9, gh: reply({ issueOrPullRequest: null, discussion: { id: 'D_1' } }) }), 'discussion');
-  assert.equal(sourceKind({ repo: REPO, number: 5, gh: reply({ issueOrPullRequest: { __typename: 'PullRequest' }, discussion: null }) }), 'pull-request');
+  assert.equal(sourceKind({ repo: REPO, number: 5, gh: reply({ issueOrPullRequest: { __typename: 'PullRequest', id: 'PR_5' }, discussion: null }) }), 'pull-request');
   assert.equal(sourceKind({ repo: REPO, number: 6, gh: reply({ issueOrPullRequest: null, discussion: null }) }), null);
   assert.throws(() => sourceKind({ repo: REPO, number: 7, gh: () => ({ code: 1, stdout: '', stderr: 'HTTP 502' }) }), GithubUnavailable);
   assert.throws(() => sourceKind({ repo: REPO, number: 7, gh: () => ok({ data: null, errors: [{ type: 'RATE_LIMITED' }] }) }), GithubUnavailable);
