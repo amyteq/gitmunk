@@ -26,6 +26,7 @@ const fixture = (name, issue, comment) => {
 };
 const A = fixture('a', 101, 9101);
 const B = fixture('b', 102, 9102);
+const fixtures = [A, B, fixture('saved-field', 103, 9103)];
 
 // The only line of the first fenced block after the line that starts with `label`.
 function prompt(body, label) {
@@ -81,7 +82,7 @@ test('AC-2 (b): fixture B\'s goal ends once owner gate G1\'s question is posted 
 });
 
 test('AC-3 (a): each fixture is a body with this skill\'s AUTO region and its task comment, on example-org/example-repo, with no unfilled slot', () => {
-  for (const f of [A, B]) {
+  for (const f of fixtures) {
     assert.match(f.body, /^<!-- AUTO:BEGIN -->\n<!-- dev-refine-issue:body -->$/m);
     for (const text of [f.body, f.task]) {
       for (const [, repo] of text.matchAll(/github\.com\/([^/\s]+\/[^/\s#)]+)/g)) assert.equal(repo, REPO);
@@ -92,7 +93,7 @@ test('AC-3 (a): each fixture is a body with this skill\'s AUTO region and its ta
 
 test('AC-3 (b): acs, outgoing and the publication check exit 0 on each fixture', () => {
   const node = (...args) => spawnSync(process.execPath, args, { encoding: 'utf8' });
-  for (const f of [A, B]) {
+  for (const f of fixtures) {
     const runs = [
       node(REFINEMENT, 'acs', '--issue-body', f.paths.body, '--task', f.paths.task),
       node(REFINEMENT, 'outgoing', '--body', f.paths.task, '--repo', REPO, '--issue', String(f.issue), '--revision', '1'),
@@ -104,7 +105,7 @@ test('AC-3 (b): acs, outgoing and the publication check exit 0 on each fixture',
 });
 
 test('AC-4 (a): dev-batch\'s issueFacts reads each fixture\'s /goal line verbatim, and the implement stage launches it', () => {
-  for (const f of [A, B]) {
+  for (const f of fixtures) {
     const node = {
       authorAssociation: 'OWNER', editor: null, body: f.body, labels: { nodes: [] },
       comments: { totalCount: 1, nodes: [{ databaseId: f.comment, body: f.task, authorAssociation: 'OWNER', createdAt: '2026-01-01T10:00:00Z', url: f.permalink, author: { login: LOGIN } }] },

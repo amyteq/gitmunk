@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.3 updates `dev-refine-issue` to record which operations can overlap, what result the user can expect and which cases remain untested in each affected acceptance criterion. When the source leaves that choice open, refinement asks the owner and holds dispatch (#140).
+
 - `dev-skills` 0.10.2 discovers a user settings file and shares named roles and Claude account pools across batch, review and evaluation (#134). Batch supports implementation model and effort overrides. The previous batch role and interview language keys warn for one release. Existing batches keep their saved choices.
 
 - `dev-skills` 0.10.1 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
