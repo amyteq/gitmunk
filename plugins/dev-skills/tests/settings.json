@@ -1,5 +1,5 @@
 {
-  "dev-batch": { "cap": 3, "reviewer": "codex", "writer": "codex", "reviewer_profile": "review-example", "writer_profile": "write-example", "merge": "auto", "model": "$(touch sentinel)", "accounts": [{"alias": "batch-example", "dir": "batch-records"}] },
+  "dev-batch": { "cap": 3, "review_long_round": 6, "review_long_reopens": 3, "review_usage_cap": 70, "reviewer": "codex", "writer": "codex", "reviewer_profile": "review-example", "writer_profile": "write-example", "merge": "auto", "model": "$(touch sentinel)", "accounts": [{"alias": "batch-example", "dir": "batch-records"}] },
   "dev-clean": { "min_age_hours": 12.5, "container_age_days": 9, "server_age_hours": 2, "server_ports": "8080,8081", "docker": true, "docker_protect": "demo", "tmp_names": "sample-[0-9]+" },
   "dev-explain": { "type": "SD", "lang": "de", "branch_helper": false },
   "dev-interview": { "ask-lang": "es", "note-lang": "fr" },

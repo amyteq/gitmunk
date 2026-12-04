@@ -1103,7 +1103,7 @@ test('ask and config refuse an invalid slots or cost_alert with exit 2 naming th
   const w = world();
   w.init();
   const settings = readFileSync(w.file('settings.json'), 'utf8');
-  for (const word of ['slots==1', `slots=${'a'.repeat(33)}=1`, 'slots=E2E=1', 'slots=e2e_x=1', 'slots=e2e', 'slots=e2e=0', 'slots=e2e=1.5', 'slots=e2e=x',
+  for (const word of ['review_long_round=0', 'review_long_reopens=1.5', 'review_long_round=9007199254740992', 'review_usage_cap=101', 'slots==1', `slots=${'a'.repeat(33)}=1`, 'slots=E2E=1', 'slots=e2e_x=1', 'slots=e2e', 'slots=e2e=0', 'slots=e2e=1.5', 'slots=e2e=x',
     'slots=e2e=1,e2e=2', 'slots=e2e=1:deploy', 'cost_alert=lots', 'cost_alert=1', 'cost_alert=0.5', 'cost_alert=-3']) {
     const key = word.slice(0, word.indexOf('='));
     for (const args of [['ask', `config ${word}`], ['config', word]]) {
@@ -1574,6 +1574,49 @@ function fixtureGit(w, checkout, args) {
 
 const processTest = process.platform === 'linux' ? test : test.skip;
 
+const reviewSnapshot = (dir, five, seven) => writeFileSync(join(dir, 'dev-batch-usage.json'),
+  JSON.stringify({ five_hour: { used_percentage: five }, seven_day: { used_percentage: seven } }));
+
+test('saved batch config inherits its general cap on upgrade and can set all three review controls', () => {
+  const w = world();
+  assert.equal(w.init().code, 0);
+  const file = w.file('settings.json');
+  const older = json(file);
+  for (const key of ['review_long_round', 'review_long_reopens', 'review_usage_cap']) {
+    delete older[key];
+    delete older.sources[key];
+  }
+  writeFileSync(file, JSON.stringify({ ...older, usage_cap: 65 }));
+  const show = () => w.cli('config').out.settings;
+  const migrated = show();
+  assert.deepEqual([migrated.review_usage_cap, migrated.review_long_round, migrated.review_long_reopens], [65, 5, 2]);
+  assert.equal(w.cli('config', 'usage_cap=75').out.settings.review_usage_cap, 75);
+  assert.equal(w.cli('config', 'review_usage_cap=70', 'review_long_round=6', 'review_long_reopens=3').code, 0);
+  assert.equal(w.cli('config', 'usage_cap=80').code, 0);
+  const s = show();
+  assert.deepEqual([s.review_usage_cap, s.review_long_round, s.review_long_reopens], [70, 6, 3]);
+});
+
+test('explicit review checks both windows before a subscription or metered fallback can launch', () => {
+  const w = world({ accounts: ['A1', 'A2', 'A3'] });
+  w.env.DEV_BATCH_REVIEW_USAGE_CAP = '70';
+  w.set((v) => { v.node = refinedNode(REPO, 41); v.providers = { [w.accts[2].dir]: 'metered' }; });
+  assert.equal(w.init().code, 0);
+  w.cli('pause');
+  const launch = () => w.cli('launch', '--task', '41', '--stage', 'review');
+  reviewSnapshot(w.accts[0].dir, 70, 0);
+  for (const seven of [undefined, 70]) {
+    reviewSnapshot(w.accts[1].dir, 69, seven);
+    assert.equal(launch().out.error, 'no-account');
+    assert.deepEqual(w.calls('claude', '--bg'), []);
+  }
+  reviewSnapshot(w.accts[1].dir, 69, 69);
+  assert.equal(launch().out.account, 'A2');
+  const rec = json(w.file('sessions.json')).at(-1);
+  assert.equal(rec.rounds, 10);
+  assert.ok(rec.runId && w.calls('claude', '--bg')[0].argv.at(-2).includes(rec.runId));
+});
+
 function codexWorld() {
   const w = multi();
   const fixtureKeys = ['HOME', 'PATH', 'STUB_FIXTURE', 'STUB_LOG', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'DEV_BATCH_ACCOUNTS'];
@@ -1777,6 +1820,7 @@ processTest('Codex retries once through a linked batch state directory, then que
 
 processTest('a Codex exit hands a matching open PR to review once', () => {
   const w = codexWorld();
+  reviewSnapshot(w.accts[0].dir, 10, 10);
   assert.equal(w.initWith([T41]).code, 0);
   assert.equal(w.cli('tick').out.launched.length, 1);
   w.set((v) => { v.node = refinedNode(REPO, 41); });
@@ -1793,6 +1837,7 @@ processTest('a Codex exit hands a matching open PR to review once', () => {
 
 processTest('bounded edits reach the coordinator for a task-branch commit, push and PR', () => {
   const w = codexWorld();
+  reviewSnapshot(w.accts[0].dir, 10, 10);
   w.env.STUB_BOUNDED_EDIT = fileURLToPath(new URL('./fixtures/bounded-edit.py', import.meta.url));
   fixtureGit(w, w.checkout, ['config', 'user.name', 'Fixture']);
   fixtureGit(w, w.checkout, ['config', 'user.email', 'fixture@example.invalid']);
@@ -2028,6 +2073,7 @@ test('shared Claude routes use eligible role accounts and leave coordinator sele
   for (const stage of ['implement', 'review']) {
     const w = world({ accounts: ['A1', 'A2', 'A3'] });
     delete w.env.DEV_BATCH_ACCOUNTS;
+    if (stage === 'review') for (const a of w.accts) reviewSnapshot(a.dir, 10, 10);
     w.env.DEV_SKILLS_CONFIG = join(w.root, 'roles.json');
     writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ accounts: w.accts, roles: {
       coordinator: { agent: 'claude', accounts: ['A3'] },

@@ -11,6 +11,22 @@ const accounts = [{ alias: 'A1', dir: '/a1', loggedIn: true }, { alias: 'A2', di
 const snap = (five, seven = 0, fiveResetsAt = now + 3600_000) => ({ at: now, five, seven, fiveResetsAt, sevenResetsAt: now + 86400_000 });
 const base = { accounts, usageCap: 80, now, cooling: new Map() };
 
+test('review headroom requires both observed windows and preserves existing metered slots', () => {
+  const metered = { ...accounts[2], metered: true };
+  const pool = [accounts[0], metered];
+  const choose = (snapshots, over = {}) => chooseAccount({ ...base, accounts: pool, reviewUsageCap: 70, snapshots, ...over });
+  assert.equal(choose({ A1: snap(69, 69) }).alias, 'A1');
+  for (const s of [snap(70, 69), snap(69, 70), snap(null, 30), snap(30, null), null]) {
+    assert.equal(choose({ A1: s }).alias, undefined);
+    assert.equal(choose({ A1: s }, { reviewUsageCap: null }).alias, 'A1');
+    assert.equal(choose({ A1: s, A2: snap(69, 69) }, { accounts: [...pool, accounts[1]] }).alias, 'A2');
+  }
+  assert.equal(choose({ A1: snap(80) }, { accounts: [accounts[0]], reviewUsageCap: 90 }).alias, undefined);
+  assert.equal(choose({}, { accounts: [metered] }).alias, 'A3');
+  assert.equal(choose({}, { accounts: [metered], occupied: new Set(['A3']) }).alias, undefined);
+  assert.equal(choose({}, { accounts: [{ ...metered, listedWorker: true }] }).alias, undefined);
+});
+
 test("coordinator's account first when below the cap", () => {
   assert.deepEqual(chooseAccount({ ...base, coordinatorAlias: 'A2', snapshots: { A1: snap(10), A2: snap(50), A3: snap(20) } }), { alias: 'A2' });
 });
@@ -45,6 +61,7 @@ test('a passed reset counts as 0%', () => {
   const s = readSnapshot(dir, now);
   assert.equal(s.five, 0);
   assert.equal(s.seven, 30);
+  assert.equal(chooseAccount({ ...base, reviewUsageCap: 70, snapshots: { A1: s } }).alias, 'A1');
   assert.equal(readSnapshot(tempDir(), now), null);
 });
 test('a cooling or logged-out account is skipped', () => {

@@ -117,8 +117,10 @@ function prCell(r, source) {
   if (r.pr == null) return '—';
   const ref = source && r.repo && r.repo.toLowerCase() !== source.toLowerCase()
     ? `[${r.repo}#${r.pr}](https://github.com/${r.repo}/issues/${r.pr})` : `#${r.pr}`;
-  return r.head ? `${ref} · \`${r.head}\`` : ref;
+  return [ref, r.head && `\`${r.head}\``, r.reviewProgress].filter(Boolean).join(' · ');
 }
+
+export const reviewProgressText = ({ round, budget, reopens }) => `round ${round}/${budget ?? '?'} · max reopens ${reopens ?? 'unknown'}`;
 
 // A link's destination supplies the identity. Its numeric label must agree with it.
 function legacyTask(cell, repo) {
@@ -247,10 +249,11 @@ export function parseLedger(regionText, { repo, previous } = {}) {
         held = was?.held === true;
       }
       const { pr, head } = readPr(col('PR · head'), v2 ? id.repo : null);
+      const reviewProgress = pr && col('PR · head').match(/ · (round \d+\/(?:\d+|\?) · max reopens (?:\d+|unknown))$/)?.[1];
       const priority = /\bP(\d)\b/.exec(col('Batch')); // shown from the issue's label; the loop sets it again every tick
       ledger.rows.push({
         n, ...id, title, deps, ...(held && { held: true }),
-        batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr, head,
+        batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr, head, ...(reviewProgress && { reviewProgress }),
         session: dash(col('Session')) || null, next: dash(h.strict ? col('Next') : c.slice(h.at.Next).join(' | ')), ...(priority && { priority: Number(priority[1]) }),
         ...(h.extras.length && { extra: Object.fromEntries(h.extras.map((x) => [x, col(x)])), raw: Object.fromEntries(h.extras.map((x) => [x, raw[h.at[x]]])) }),
       });
