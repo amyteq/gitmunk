@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { savedSettings } from './config.mjs';
+import { configureWake } from './wake.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 
@@ -514,9 +515,29 @@ for (const setup of ['empty', 'explicitly paused']) {
   });
 }
 
+// The coordinator registers while it is active. No turn or worker launch belongs to registration.
+async function registerCoordinator(w, threadId) {
+  const socket = join(w.root, 'server.sock');
+  const body = w.body();
+  const settings = json(w.file('settings.json'));
+  const methods = [];
+  const server = (binding, act) => act((method, params) => {
+    methods.push(method);
+    assert.equal(params.threadId, threadId);
+    return method === 'thread/read' ? { thread: { id: threadId, cwd: w.checkout, status: { type: 'active' } } } : { data: [] };
+  }, { socket, socketId: '1:2' });
+  assert.deepEqual(await configureWake(w.dir, { socket }, { threadId, server }), { registered: true });
+  assert.deepEqual(json(w.file('wake-binding.json')), { threadId, cwd: w.checkout, socket, socketId: '1:2', host: hostname() });
+  assert.deepEqual(methods, ['thread/read', 'thread/queue/list']);
+  assert.equal(w.body(), body);
+  assert.deepEqual(json(w.file('settings.json')), settings);
+}
+
 test("takeover refuses while the loop lives here, needs --force for another host's lease, then reconciles and starts", async (t) => {
   const w = world({ accounts: ['A1', 'A2'] });
   w.init();
+  assert.deepEqual(w.cli('wake').out, { batches: [] });
+  if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
   w.cli('pause');
   writeFileSync(w.file('lease.json'), JSON.stringify({ pid: process.pid, host: hostname(), nonce: 'n1' }));
   assert.deepEqual([w.cli('takeover').code, w.cli('takeover').out.error], [1, 'lease-held']);
@@ -528,6 +549,7 @@ test("takeover refuses while the loop lives here, needs --force for another host
   const r = w.cli('takeover', '--force');
   assert.equal(r.code, 0, r.text);
   t.after(() => { try { process.kill(r.out.loop.pid); } catch { /* already gone */ } });
+  assert.deepEqual(w.cli('wake').out, { batches: [] });
   assert.deepEqual([r.out.adopted, r.out.unknown, r.out.loop.started], [[], [], true]);
   // I10: every configured account is checked; the loop skips one that is not logged in.
   assert.deepEqual(r.out.warnings, [`account A2 (${w.accts[1].dir}) is not logged in: no session launches in it until it is`]);
@@ -535,6 +557,7 @@ test("takeover refuses while the loop lives here, needs --force for another host
   for (let i = 0; i < 100 && holder() !== r.out.loop.pid; i++) await sleep(100);
   assert.equal(holder(), r.out.loop.pid);
   assert.equal(w.cli('stop').out.exited, true);
+  if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000002');
 });
 
 // Another machine: the region on GitHub exists, the local state directory does not.
@@ -711,12 +734,15 @@ test('handover to the current or a logged-out account warns and changes nothing'
   assert.deepEqual(w.calls('claude', '--bg'), []);
 });
 
-test('handover pauses, records the new coordinator in the region and launches it in the target account', () => {
+test('handover pauses, records the new coordinator in the region and launches it in the target account', async () => {
   const w = world({ accounts: ['A1', 'A2'] });
   w.init();
+  if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
   const r = w.cli('handover', '--acct', 'A2');
   assert.equal(r.code, 0, r.text);
   assert.equal(r.out.session, 'er-i40c2');
+  assert.deepEqual(w.cli('wake').out, { batches: [] });
+  assert.equal(existsSync(w.file('wake-binding.json')), false);
   assert.equal(json(w.file('settings.json')).paused, 'handover');
   const l = w.ledger();
   assert.deepEqual([l.header.alias, l.header.coordinator, l.header.loop], ['A2', 'er-i40c2', 'paused']);
