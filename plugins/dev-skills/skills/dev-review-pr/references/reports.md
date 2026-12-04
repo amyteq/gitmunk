@@ -47,7 +47,7 @@ Use this rubric for the review loop: a coverage, consistency or decision gap is 
 - A shape outside the task's closed case list that ends in a stop is fail-closed behaviour, not a finding.
 - A merge conflict with the base is a blocking gate routed to the writer, not a severity.
 
-Use `requirement-gap` in the finding column when the approved AC leaves the required ordering unspecified. Use a dash in Priority unless separate evidence meets the rubric. The category itself supplies no P0/P1 severity. Show both orderings and the owner question under the same ID, as in the [reviewer packet](agents.md#handoff-packet-both-roles).
+Use `requirement-gap` in the finding column when the approved AC leaves the required ordering unspecified. Give the gap a dash in Priority. Assign each independently evidenced defect its own ID and priority under the rubric. Show both orderings and the owner question under the gap ID, as in the [reviewer packet](agents.md#handoff-packet-both-roles).
 
 ## Growth
 
@@ -78,7 +78,7 @@ Base: [BASE_SHA_SHORT](BASE_COMMIT_URL) · Reviewed head: [HEAD_SHA_SHORT](HEAD_
 |---|---|---|---|---|
 | F001 | P1 | Trigger, resulting defect and smallest remedy | file:line + test/reproduction | open |
 
-Ledger: settled IDs — resolved, accepted rebuttals and accepted deferrals with residual severity — each linked to the review that settled it or marked settled by this review; pending/reopened IDs and new evidence. In the terminal report include ID and reopens=N for every ID in this ledger.
+Ledger: settled IDs — resolved, accepted rebuttals and accepted deferrals with residual severity — each linked to the review that settled it or marked settled by this review; pending/reopened IDs and new evidence. Include reopens=N for every settled and unsettled ID in the published terminal comment or signed terminal review.
 Invariant: for each P1, the invariant it breaks; for the first P1 against that invariant, also its sibling instances in the same function.
 Growth: PERCENT non-test added lines over the first reviewed head (FIRST_COUNT → CURRENT_COUNT).
 Validation: the coordinator-run exact-head checks with exit codes, labelled coordinator-run, plus any probe this review ran; a check that could not run is `not run` with its reason, never a pass. Name only tools and commands that actually ran — an invented tool, harness or wrapper name is a defect in the report itself.
