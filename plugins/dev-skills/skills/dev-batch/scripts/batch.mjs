@@ -417,6 +417,7 @@ function placeRegion(body, region, tasks) {
   const found = findRegion(body);
   if (found?.error) refuse('ledger-region', { detail: `the source's ledger region is ${found.error}` });
   if (found) return foldEarlierList(spliceLedger(body, region), body.slice(found.start, found.end).split(eol).slice(1, -1).join(eol));
+  if (!tasks.length) return spliceLedger(body, region);
   const names = new RegExp(`(?:#|/issues/)(?:${tasks.map((t) => t.issue).join('|')})\\b`);
   const list = [...body.matchAll(/^(?:[ \t]*[-*+] \[[ xX]\] .*(?:\r?\n|$))+/gm)].find((m) => names.test(m[0]));
   if (list) {
@@ -438,7 +439,6 @@ function init(flags) {
   const extra = args.extra ? String(args.extra) : null;
   const authorization = flags.authorization === undefined ? null : authLine(flags.authorization);
   mergeGate({ merge: values.merge, authorization });
-  if (!tasks.length) refuse('no-tasks', { detail: 'no tasks: nothing was written' });
 
   const repo = currentRepo();
   const [owner, name] = repo.split('/');

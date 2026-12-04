@@ -177,13 +177,36 @@ test('init refuses state-unwritable before any GitHub write when the state direc
   assert.deepEqual([w.calls('gh').filter((c) => c.argv.includes('PATCH') || c.argv.includes('POST')), w.get().comments], [[], []]);
 });
 
-test('init with no tasks writes nothing', () => {
-  const w = world();
-  const r = w.cli('init', '--src', '40', '--tasks', w.tasks([]), '--settings', '{}');
-  assert.deepEqual([r.code, r.out.error], [1, 'no-tasks']);
-  assert.equal(w.body(), 'Intro text.\n');
-  assert.equal(existsSync(join(w.root, 'state')), false);
-});
+for (const authorization of [AUTH, null]) {
+  test(`empty init and first add ${authorization ? 'with' : 'without'} authorization`, () => {
+    const intro = '- [ ] Document #overview\n';
+    const w = world({ body: intro });
+    const empty = w.tasks([]);
+    const init = w.cli('init', '--src', '40', '--tasks', empty, '--settings', '{"cap":"2"}',
+      ...(authorization ? ['--authorization', authorization] : []));
+    assert.equal(init.code, 0, init.text);
+    assert.deepEqual([init.out.tasks, init.out.batches], [0, {}]);
+    assert.ok(w.body().startsWith(intro + '\n<!-- dev-batch:ledger'));
+    assert.match(w.body(), /^Roll call: 0 tasks · ❗ 0 events waiting$/m);
+    assert.match(w.body(), /\| # \| Task \| Deps \| Batch \| Status \| PR · head \| Session \| Next \|\n\|(?:---\|){8}\n\n/);
+    assert.equal(w.ledger().authorization, authorization);
+    const saved = json(w.file('settings.json'));
+    assert.deepEqual([saved.cap, saved.authorization], [2, authorization]);
+    const status = w.cli('status').out;
+    assert.deepEqual([status.coordinator, status.rollCall, status.rows, status.sessions, status.loop.complete],
+      ['er-i40c', { tasks: 0 }, [], [], false]);
+    assert.equal(w.calls('claude', '--bg').length, 0);
+
+    assert.equal(w.cli('add', '--tasks', empty).out.error, 'no-tasks');
+    const added = w.cli('add', '--tasks', w.tasks([{ issue: 41, title: 'First issue' }]));
+    assert.equal(added.code, 0, added.text);
+    const [first] = w.ledger().rows;
+    const state = authorization ? 'refining' : 'owner';
+    assert.deepEqual([first.n, first.issue, first.batch, first.status], [1, 41, 1, state]);
+    assert.deepEqual(w.cli('status').out.rollCall, { tasks: 1, [state]: 1 });
+    assert.equal(w.calls('claude', '--bg').length, authorization ? 1 : 0);
+  });
+}
 
 test('init with a cycle exits 1 naming it', () => {
   const w = world();
@@ -430,20 +453,34 @@ test('a command never signals another command that holds the lease', () => {
   assert.equal(existsSync(w.file('lease.json')), false);
 });
 
-test('start runs the loop detached and stop ends it between ticks, releasing the lease', async (t) => {
-  const w = world();
-  w.init();
-  w.cli('pause');
-  const r = w.cli('start');
-  assert.equal(r.code, 0, r.text);
-  t.after(() => { try { process.kill(r.out.pid); } catch { /* already gone */ } });
-  for (let i = 0; i < 100 && !existsSync(w.file('loop.json')); i++) await sleep(100); // its first tick is done
-  assert.equal(json(w.file('lease.json')).pid, r.out.pid);
-  const s = w.cli('stop');
-  assert.deepEqual([s.code, s.out.stopped, s.out.exited], [0, true, true], s.text);
-  assert.equal(existsSync(w.file('lease.json')), false);
-  assert.match(readFileSync(w.file('loop.log'), 'utf8'), /"stopped":"SIGTERM"/);
-});
+for (const setup of ['empty', 'explicitly paused']) {
+  test(`an ${setup} batch starts the detached loop, stays idle and releases its lease on stop`, async (t) => {
+    const w = world();
+    if (setup === 'empty') {
+      const init = w.cli('init', '--src', '40', '--tasks', w.tasks([]), '--settings', '{}', '--authorization', AUTH);
+      assert.equal(init.code, 0, init.text);
+    } else {
+      w.init();
+      w.cli('pause');
+    }
+    const r = w.cli('start');
+    assert.equal(r.code, 0, r.text);
+    t.after(() => { try { process.kill(r.out.pid); } catch { /* already gone */ } });
+    for (let i = 0; i < 100 && !existsSync(w.file('loop.json')); i++) await sleep(100); // its first tick is done
+    assert.ok(existsSync(w.file('loop.json')));
+    assert.equal(json(w.file('lease.json')).pid, r.out.pid);
+    const s = w.cli('stop');
+    assert.deepEqual([s.code, s.out.stopped, s.out.exited], [0, true, true], s.text);
+    assert.equal(existsSync(w.file('lease.json')), false);
+    assert.match(readFileSync(w.file('loop.log'), 'utf8'), /"stopped":"SIGTERM"/);
+    const again = w.cli('tick');
+    assert.equal(again.code, 0, again.text);
+    assert.deepEqual(w.calls('claude', '--bg'), []);
+    const status = w.cli('status').out;
+    assert.deepEqual([status.pending, status.loop.complete, existsSync(w.file('summary.json'))], [0, false, false]);
+    assert.ok(!lines(w.file('events.jsonl')).some((e) => e.type === 'batch-complete'));
+  });
+}
 
 test("takeover refuses while the loop lives here, needs --force for another host's lease, then reconciles and starts", async (t) => {
   const w = world({ accounts: ['A1', 'A2'] });

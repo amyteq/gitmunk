@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.6 lets `dev-batch init` create a tracker before its first task (#135). The loop waits until the owner adds an issue, then applies the saved settings and authorization.
+
 - Installer (#3): choose Claude Code settings to merge from the stable or beta template. Plugins unchanged.
   - `--settings` previews additions for the selected groups and preserves existing values. The personal `profile` group is available at user scope.
   - `--lovable` adds deny rules for pushes to `lovable`. At project or local scope, `--ask-callers` copies missing Ask workflow callers and enables `protected_branches: develop,lovable` in those copies when Lovable is selected.

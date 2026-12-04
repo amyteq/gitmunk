@@ -89,7 +89,7 @@ A batch may hold issues of other repositories than the source's. The ledger then
 ## Init
 
 1. Run `B ask`. When `src=` was given, do steps 2–3 before the ask round, so its first question can list the tasks found. When the source itself is asked, do them after the round.
-2. **Source and tasks.** Read the source with `gh`, its body into a scratch file. Take the tasks from an existing `dev-batch` region; otherwise from the source's issue references (task-list items, tables, `#n` links). Add every open issue with `label=` or in `milestone=`. Keep open issues of this repository, and of another repository only when the owner names it and its checkout ([Several repositories](#several-repositories)); leave out pull requests and closed issues, and name them in the report. With no tasks, warn and write nothing.
+2. **Source and tasks.** Read the source with `gh`, its body into a scratch file. Take the tasks from an existing `dev-batch` region; otherwise from the source's issue references (task-list items, tables, `#n` links). Add every open issue with `label=` or in `milestone=`. Keep open issues of this repository, and of another repository only when the owner names it and its checkout ([Several repositories](#several-repositories)); leave out pull requests and closed issues, and name them in the report. When discovery succeeds with zero eligible issues, write `[]` to the tasks file and continue initialization. If discovery fails, report the error before writing a ledger.
 3. **Dependencies.** Read GitHub's "blocked by" relations, "depends on #n" text and any dependency map in the source. Write `[{ "issue": 41, "title": "…", "deps": [40] }]` to a scratch file; titles never go on a command line. The helper computes the layers (B1, B2, …) and refuses a cycle with `cycle`, naming it.
 4. **Ask round** (above), unless `confirm=no`.
 5. **Authorization.** When the owner's own message invoked `init`, build the line from the template, quoting that invocation verbatim and naming each repository it covers when the tasks span several. The coordinator name is `<abbr>-i<N>c`, or `d<N>` for a discussion; a comment source uses its parent. Otherwise build none.
@@ -97,6 +97,8 @@ A batch may hold issues of other repositories than the source's. The ledger then
 7. **Refined issues.** For a task whose issue already has a current task comment, judge readiness from it and post the verdict comment yourself ([prompts.md](references/prompts.md#markers)). No refine session then runs. Post verdicts only under a recorded line.
 8. `B start --batch <dir>`, then [arm `wait`](#waiting-for-events).
 9. Report the ledger link, the tasks and layers, the settings that are not defaults, whether the authorization line was recorded, and every warning.
+
+An empty tracker follows the same `init` and `start` steps. Its table contains only the header and separator. The loop stays idle and `B status --batch <dir>` reports zero tasks. To add the first issue, use the usual `add src=<issue>` command. Dispatch uses the batch's saved settings and owner authorization.
 
 ## Waiting for events
 
@@ -134,7 +136,7 @@ Each event names its `type`, `task` and `detail`. Most ⛔ rows wait for you. Th
 | `authorization-missing` | A row's repository is not named in the recorded authorization line; the row waits at 👤 | Ask the owner to run `/dev-batch config` with a line that names it ([Authority](#authority)) |
 | `loop-error` | The loop crashed (the stack is in `detail`) | Report it and `start` once; if it recurs, stop and report |
 | `loop-not-running` | `wait` found no live loop holding the lease of this active, unpaused batch (killed, or the machine restarted) | Run `B start`, then report it to the owner |
-| `batch-complete` | Every row is ✅ or ⏭️ and every session of the batch has ended; the loop wrote the final roll call and exited | `clear`, report the headline numbers, and arm no further `wait` |
+| `batch-complete` | The batch has at least one row, every row is ✅ or ⏭️, and every session has ended; the loop wrote the final roll call and exited | `clear`, report the headline numbers, and arm no further `wait` |
 
 ### Asking the owner
 
