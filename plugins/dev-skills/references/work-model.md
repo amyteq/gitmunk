@@ -7,12 +7,12 @@
 | | Feat | Story |
 |---|---|---|
 | Key | `FT_<n>` | `STY_<n>` |
-| Doc | `docs/feats/FT_<n>_<snake_slug>.md` | `docs/stories/STY_<n>_<snake_slug>.md` |
+| Newly materialized doc | `docs/feats/FT_<n>_<snake_slug>.md` | `docs/stories/STY_<n>_<snake_slug>.md` |
 | GitHub | One tracking issue, labels `feat` and its feat label | Usually one issue, labels `story` and its feats' labels |
 | Created by | `/dev-analyse-rp` materialize step | Doc: the materialize step. Issue: `/dev-refine-story` |
 
 - **Numbers** have no padding and start at 101; 1 to 100 are reserved. The two sequences are independent, and a number is never reused, even after its doc is retired.
-- **Slugs** are lower-case `snake_case`, and each doc sits directly in its directory; `README.md` there is the index, not a doc.
+- **Slugs** use lowercase `snake_case` when `dev-analyse-rp` materializes a document, as in `STY_102_deno_server_tests.md`. When reading an existing Story, `dev-refine-story` also accepts hyphens, as in `STY_102_deno-server-tests.md` or `STY_102_v2_read-only.md`. Each document sits directly in its directory alongside the `README.md` index.
 - **Frontmatter** is the only machine-read planning state. It uses plain `key: value` lines, `key: [a, b]` lists, or `key:` followed by `  - item` lines; anything else stops the planning index.
 - **Readiness and progress** live only on issues, never in a doc.
 

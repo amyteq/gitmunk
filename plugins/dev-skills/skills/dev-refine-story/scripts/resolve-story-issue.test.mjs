@@ -271,10 +271,24 @@ cases('a malformed key or target stops first', [
   ['a lower-case key is read as the key', can({ storyKey: ' sty_112 ', candidates: [marked(10)] }), { code: 'REUSE_MARKED', selected: 10 }],
 ]);
 
+const snakePath = 'docs/stories/STY_102_deno_server_tests.md';
+const kebabPath = 'docs/stories/STY_102_deno-server-tests.md';
+const pathInput = (docPaths, key = 'STY_102') => input({
+  storyKey: 'STY_102',
+  story: story({ key, docPaths }),
+  candidates: [marked(10, { body: origin('STY_102') })],
+});
+
+check('snake-case and kebab-case paths reuse the same marked issue', () => {
+  const snake = resolve(pathInput([snakePath]));
+  expect(snake, { action: 'reuse', code: 'REUSE_MARKED', selected: 10, writes: REUSE, url: url(10) }, snakePath);
+  assert.deepStrictEqual(resolve(pathInput([kebabPath])), snake, kebabPath);
+});
+
 cases('a missing, mismatched, incomplete or terminal Story stops', [
   ['unknown Story', can({ story: null }), { code: 'STORY_NOT_FOUND' }],
-  ['two documents', can({ story: story({ docPaths: [DOC, 'docs/stories/STY_112_duplicate.md'] }) }), { code: 'STORY_AMBIGUOUS' }],
-  ['another Story\'s key', can({ story: story({ key: 'STY_113' }) }), { code: 'STORY_KEY_MISMATCH' }],
+  ['both filename forms', pathInput([snakePath, kebabPath]), { action: 'stop', code: 'STORY_AMBIGUOUS' }],
+  ['another Story\'s key', pathInput([kebabPath], 'STY_103'), { action: 'stop', code: 'STORY_KEY_MISMATCH' }],
   ['a non-string key', can({ story: story({ key: 112 }) }), { code: 'STORY_KEY_MISMATCH' }],
   ...['key', 'docPaths', 'lifecycleStatus'].map((f) => [`${f} absent`, can({ story: without(story(), f) }), { code: 'STORY_ENVELOPE_INCOMPLETE' }]),
   ...[[], [''], [7]].map((p) => [`docPaths ${JSON.stringify(p)}`, can({ story: story({ docPaths: p }) }), { code: 'STORY_ENVELOPE_INCOMPLETE' }]),
@@ -286,14 +300,22 @@ cases('a missing, mismatched, incomplete or terminal Story stops', [
 ]);
 
 check('only the Story document path is accepted', () => {
-  for (const p of ['docs/stories/STY_1120_task_export.md', 'docs/stories/sty_112_task_export.md', 'docs/stories/STY_112_Task.md',
-    'docs/stories/STY_112.md', 'docs/feats/STY_112_task_export.md', 'STY_112_task_export.md', 'docs/stories/STY_112_task_export.md.bak']) {
-    assert.strictEqual(canonicalStoryDocPath(p, 112), null, p);
-    expect(resolve(can({ story: story({ docPaths: [p] }) })), { code: 'STORY_ENVELOPE_INCOMPLETE' }, p);
+  for (const p of [
+    'docs/stories/STY_1020_deno-server-tests.md', 'docs/stories/sty_102_deno-server-tests.md',
+    'docs/stories/STY_102_Deno-server-tests.md', 'docs/stories/STY_102.md', 'docs/stories/STY_102_.md',
+    'docs/feats/STY_102_deno-server-tests.md', 'docs/stories/nested/STY_102_deno-server-tests.md',
+    'STY_102_deno-server-tests.md', 'docs/stories/STY_102_deno-server-tests.md.bak',
+  ]) {
+    assert.strictEqual(canonicalStoryDocPath(p, 102), null, p);
+    expect(resolve(pathInput([p])), { action: 'stop', code: 'STORY_ENVELOPE_INCOMPLETE' }, p);
   }
   // A slug may end in any word, `review` included.
-  for (const [p, n] of [[DOC, 112], ['docs/stories/STY_101_a.md', 101], ['docs/stories/STY_105_pr_review.md', 105], ['docs/stories/STY_1001_two_word_slug_2.md', 1001]]) {
-    assert.strictEqual(canonicalStoryDocPath(p, n), p);
+  for (const [p, n] of [
+    [DOC, 112], ['docs/stories/STY_101_a.md', 101], ['docs/stories/STY_105_pr_review.md', 105],
+    ['docs/stories/STY_1001_two_word_slug_2.md', 1001], [snakePath, 102], [kebabPath, 102],
+    [' docs/stories/STY_102_v2_read-only.md ', 102], [' docs/stories/STY_102_deno__tests.md ', 102],
+  ]) {
+    assert.strictEqual(canonicalStoryDocPath(p, n), p.trim());
     expect(resolve(can({ storyKey: `STY_${n}`, story: story({ key: `STY_${n}`, docPaths: [p] }) })), CREATED, p);
   }
 });

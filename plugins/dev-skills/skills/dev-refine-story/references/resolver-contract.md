@@ -41,7 +41,7 @@ The gates run in this order; the first failure decides.
 1. `story: null` means no Story document resolved: `STORY_NOT_FOUND`.
 2. `story.key`, read back from the document: absent is `STORY_ENVELOPE_INCOMPLETE`; a non-string or another key is `STORY_KEY_MISMATCH`.
 3. `docPaths`, every match: none, or an entry that is not a non-empty string, is `STORY_ENVELOPE_INCOMPLETE`; several is `STORY_AMBIGUOUS`.
-4. The path must be `docs/stories/STY_<n>_<slug>.md` for this key, with a lowercase `snake_case` slug; otherwise `STORY_ENVELOPE_INCOMPLETE`.
+4. The path must be `docs/stories/STY_<n>_<slug>.md` for this key. Use a nonempty slug consisting of lowercase ASCII letters, digits, underscores or hyphens (`[a-z0-9_-]+`). Any other path stops with `STORY_ENVELOPE_INCOMPLETE`.
 5. `lifecycleStatus`, the frontmatter `status` in any casing: `superseded` or `retired` is `STORY_TERMINAL`, naming `supersededBy` when present; anything but `current` is `STORY_ENVELOPE_INCOMPLETE`.
 
 Readiness is not an input: it lives only on the issue's `ready` / `blocked` labels, which `dev-refine-issue` reports.

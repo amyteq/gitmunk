@@ -72,7 +72,7 @@ const CREATE_PERMISSIONS = new Set(['admin', 'maintain', 'write']);
 
 export function canonicalStoryDocPath(p, n) {
   if (typeof p !== 'string') return null;
-  const m = new RegExp(`^docs/stories/STY_${n}_[a-z0-9_]+\\.md$`).exec(p.trim());
+  const m = new RegExp(`^docs/stories/STY_${n}_[a-z0-9_-]+\\.md$`).exec(p.trim());
   return m ? m[0] : null;
 }
 
