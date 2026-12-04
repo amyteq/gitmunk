@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.9.10 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
+- `dev-skills` 0.10.1 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
+
+- `dev-skills` 0.10.0: new `dev-github` skill that plans one repository's GitHub setup and applies only the steps its user approves by name from that plan (#4). It asks for the long-lived branches to protect from deletion (by default the default branch, plus `develop` when it exists), the Ask agents to turn on (none by default) and whether to create labels. The plan covers discussions, the wiki, squash-only merges, automatic deletion of head branches and the update-branch button; the `dev-github: pull requests` ruleset on the default branch and the `dev-github: no deletion` ruleset on the listed branches; the Ask switch variables and the Actions permissions the Ask workflow needs; and the six labels the skills hard-code (`feat`, `story`, `task`, `ready`, `blocked`, `tracking`). A run is a dry run that sends only `GET` requests. Applying takes the approved steps from the plan run's `--json` output, re-reads each step before its write, and stops at the first refusal or at any difference from the approved step. For a missing secret the plan prints `gh secret set NAME --repo OWNER/REPO` for the user to run; missing Ask callers are reported, and no secret value is read, printed, stored or set.
 
 - `dev-skills` 0.9.9 lets `dev-batch init` create a tracker before its first task (#135). The loop waits until the owner adds an issue, then applies the saved settings and authorization.
 
@@ -14,7 +16,7 @@
 
 - Installer (#3): choose Claude Code settings to merge from the stable or beta template. Plugins unchanged.
   - `--settings` previews additions for the selected groups and preserves existing values. The personal `profile` group is available at user scope.
-  - `--lovable` adds deny rules for pushes to `lovable`. At project or local scope, `--ask-callers` copies missing Ask workflow callers and enables `protected_branches: develop,lovable` in those copies when Lovable is selected.
+  - At project or local scope, `--ask-callers` copies missing Ask workflow callers.
 
 - `dev-skills` 0.9.5 shows a PR from another repository in a `dev-batch` `v=2` ledger as `[owner/repo#N](https://github.com/owner/repo/issues/N)`, followed by its head when known (#128). Source rows and `v=1` ledgers keep `#N`. The parser accepts a link only when its label and destination name the row's repository and the same PR number. It still reads an older numeric cell as the row's own PR. The first tick that successfully writes the upgrade converts all affected cells in one edit. For a ledger in an issue or discussion body, this fires one `issues: edited` or `discussion: edited` event. A ledger in a comment produces the corresponding comment edit event.
 

@@ -35,7 +35,6 @@ Options:
   --agents claude,codex       agents to set up (default: every one found on PATH)
   --settings <groups|none>    comma-separated plugins,rules,mode,sandbox,profile (default: none)
                               profile applies only at user scope
-  --lovable                   guard pushes to lovable and protect it in copied callers (default: off)
   --ask-callers <agents|none> copy Ask workflows for claude, codex or claude,codex (default: none)
   --with-hooks                also install dev-hooks for Claude Code
   --yes                       run without questions, using the flags and defaults
@@ -57,7 +56,6 @@ export function parseFlags(argv) {
         scope: { type: 'string' },
         agents: { type: 'string' },
         settings: { type: 'string' },
-        lovable: { type: 'boolean' },
         'ask-callers': { type: 'string' },
         'with-hooks': { type: 'boolean' },
         yes: { type: 'boolean' },
@@ -130,20 +128,14 @@ function callerStatus(file, contents) {
   return stat.isFile() && readFileSync(file).equals(contents) ? 'identical' : 'different';
 }
 
-function observeCaller(agent, cwd, lovable) {
+function observeCaller(agent, cwd) {
   const name = `ask-${agent}.yml`;
   const file = join(cwd, '.github', 'workflows', name);
-  let source = readTemplate(`github/${name}`);
-  if (lovable) {
-    const branchLine = /^      # protected_branches: develop,lovable$/gm;
-    if (source.match(branchLine)?.length !== 1) throw new Error(`${name}: expected exactly one commented protected_branches line`);
-    source = source.replace(branchLine, '      protected_branches: develop,lovable');
-  }
-  const contents = Buffer.from(source);
+  const contents = Buffer.from(readTemplate(`github/${name}`));
   return { file, contents, status: callerStatus(file, contents) };
 }
 
-function settingsAdditions(groups, template, marketplace, plugins, lovableDeny) {
+function settingsAdditions(groups, template, marketplace, plugins) {
   const additions = {};
   if (groups.includes('plugins')) {
     additions.extraKnownMarketplaces = { [marketplace]: template.extraKnownMarketplaces[marketplace] };
@@ -155,7 +147,6 @@ function settingsAdditions(groups, template, marketplace, plugins, lovableDeny) 
     permissions.deny = template.permissions.deny;
     permissions.ask = template.permissions.ask;
   }
-  if (lovableDeny.length) permissions.deny = [...(permissions.deny ?? []), ...lovableDeny];
   if (groups.includes('mode')) permissions.defaultMode = template.permissions.defaultMode;
   if (groups.includes('profile')) {
     permissions.allow = template.permissions.allow;
@@ -207,7 +198,7 @@ function mergeSettings(existing, additions) {
  * codex: { root } is the installed Codex dev-skills folder (null when not installed) and hasModules whether its node_modules exists.
  */
 export function plan({ channel, scope, agents, withHooks = false, env = {}, cwd = '.', codex = { root: null, hasModules: false },
-  groups = [], template, settings = {}, lovable = false, lovableDeny = [], askCallers = [], callerFiles = [] }) {
+  groups = [], template, settings = {}, askCallers = [], callerFiles = [] }) {
   const steps = [];
   const notes = [];
   const plugins = withHooks ? ['dev-skills', 'dev-hooks'] : ['dev-skills'];
@@ -230,13 +221,13 @@ export function plan({ channel, scope, agents, withHooks = false, env = {}, cwd 
       }
       beforeMerge = { ...settings, enabledPlugins };
     }
-    if (selected.length || lovable) {
-      const additions = settingsAdditions(selected, template, marketplace, plugins, lovableDeny);
+    if (selected.length) {
+      const additions = settingsAdditions(selected, template, marketplace, plugins);
       const { added, kept } = mergeSettings(beforeMerge, additions);
       if (added.length) steps.push({ file, additions, added, kept });
       notes.push(...kept);
     }
-  } else if (groups.length || lovable) {
+  } else if (groups.length) {
     notes.push('The settings groups are Claude Code settings. Select claude to merge them.');
   }
   if (agents.includes('codex')) {
@@ -406,27 +397,21 @@ export async function main(argv, io = {}) {
     const hasClaude = agents.includes('claude');
     const groups = flags.settings ?? (ask && hasClaude
       ? settingsGroups(await choose(prompt, 'Settings groups, comma-separated', groupsForScope(GROUPS, scope), 'none')) : []);
-    let lovable = flags.lovable ?? false;
-    if (ask && scope !== 'user' && !flags.lovable) {
-      const answer = (await prompt('Is this project Lovable-connected? [y/N]: ')).trim().toLowerCase();
-      lovable = ['y', 'yes'].includes(oneOf('Lovable answer', answer, ['', 'n', 'no', 'y', 'yes']));
-    }
     const callersAllowed = CALLER_SCOPES.includes(scope);
     const askCallers = flags['ask-callers'] ?? (ask && callersAllowed
       ? callerList(await choose(prompt, 'Ask callers', CALLER_CHOICES, 'none')) : []);
-    const callerFiles = callersAllowed ? askCallers.map((agent) => observeCaller(agent, cwd, lovable)) : [];
+    const callerFiles = callersAllowed ? askCallers.map((agent) => observeCaller(agent, cwd)) : [];
     const needsTemplate = hasClaude && groupsForScope(groups, scope).length > 0;
     const template = needsTemplate ? JSON.parse(readTemplate(channel === 'beta' ? 'claude/settings.beta.json' : 'claude/settings.json')) : null;
-    const lovableDeny = hasClaude && lovable ? JSON.parse(readTemplate('claude/lovable.json')).permissions.deny : [];
     // If beta disables stable plugins or a merge may write settings, reject an invalid file before any step runs.
-    const settings = hasClaude && (channel === 'beta' || needsTemplate || lovable) ? readSettings(settingsFile(scope, env, cwd)) : {};
+    const settings = hasClaude && (channel === 'beta' || needsTemplate) ? readSettings(settingsFile(scope, env, cwd)) : {};
     const codex = { root: null, hasModules: false };
     if (agents.includes('codex') && scope === 'user') {
       codex.root = codexRoot(env, cwd);
       codex.hasModules = Boolean(codex.root) && existsSync(join(codex.root, 'node_modules'));
     }
     const { steps, notes } = plan({ channel, scope, agents, withHooks: Boolean(flags['with-hooks']), env, cwd, codex,
-      groups, template, settings, lovable, lovableDeny, askCallers, callerFiles });
+      groups, template, settings, askCallers, callerFiles });
 
     out(`gitmunk installer: channel ${channel}, scope ${scope}, agents ${agents.join(', ')}${flags['with-hooks'] ? ', with dev-hooks' : ''}`);
     out(steps.length ? 'Plan:' : 'Nothing to install.');

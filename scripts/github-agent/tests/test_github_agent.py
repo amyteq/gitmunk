@@ -558,10 +558,10 @@ class TestCheckoutResolution(unittest.TestCase):
         self.assertTrue(context["writable"])
 
     def test_a_protected_head_branch_is_never_writable(self):
-        for head in ("lovable", "develop", "main"):
+        for head in ("release", "develop", "main"):
             with self.subTest(head=head):
                 self.pull["head"]["ref"] = head
-                context = self.resolve("pull_request", "fix", protected=("main", "develop", "lovable"))
+                context = self.resolve("pull_request", "fix", protected=("main", "develop", "release"))
                 self.assertEqual(context["ref"], "refs/pull/639/head")
                 self.assertFalse(context["writable"])
 
