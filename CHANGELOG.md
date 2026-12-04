@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.3 lets a batch-selected Codex implementation profile run in its issue worktree with network off even when the host config adds writable roots and enables network access (#144). The launcher refuses a profile's network request when the host names a permissions policy.
+
 - `dev-skills` 0.10.2 discovers a user settings file and shares named roles and Claude account pools across batch, review and evaluation (#134). Batch supports implementation model and effort overrides. The previous batch role and interview language keys warn for one release. Existing batches keep their saved choices.
 
 - `dev-skills` 0.10.1 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).

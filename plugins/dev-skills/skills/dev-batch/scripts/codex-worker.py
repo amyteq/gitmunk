@@ -54,8 +54,10 @@ def arguments(request, attempt):
         if not isinstance(profile, dict):
             raise ValueError(f"missing Codex profile {name}")
     cfg = overlay(base, profile)
-    mode = cfg.get("sandbox_mode", "workspace-write")
-    if mode != "workspace-write" or cfg.get("default_permissions"):
+    # Only a batch-selected profile supplies its own sandbox settings.
+    sandbox = profile if attempt["profile"] else cfg
+    mode = sandbox.get("sandbox_mode", "workspace-write")
+    if mode != "workspace-write" or sandbox.get("default_permissions"):
         raise ValueError("Codex implementation needs a writable bounded workspace")
     if cfg.get("approval_policy", "never") not in ("never", "on-request", "untrusted", "on-failure"):
         raise ValueError("unsupported unattended approval policy")
@@ -78,12 +80,15 @@ def arguments(request, attempt):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", provider) or set(definition) - allowed:
             raise ValueError("unsupported Codex provider definition")
         settings[f"model_providers.{provider}"] = definition
-    workspace = cfg.get("sandbox_workspace_write", {})
+    workspace = sandbox.get("sandbox_workspace_write", {})
     if workspace.get("writable_roots") or set(workspace) - {"writable_roots", "network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp"}:
         raise ValueError("Codex implementation cannot grant filesystem access outside the worktree")
+    network_access = workspace.get("network_access", False)
+    if network_access and base.get("default_permissions"):
+        raise ValueError("Codex profile network access conflicts with the host's named permissions policy")
     bounds = {"sandbox_mode": mode, "approval_policy": "never", "sandbox_workspace_write.exclude_slash_tmp": True,
               "sandbox_workspace_write.exclude_tmpdir_env_var": True,
-              "sandbox_workspace_write.network_access": workspace.get("network_access", False)}
+              "sandbox_workspace_write.network_access": network_access}
     if "shell_environment_policy" in cfg:
         if cfg["shell_environment_policy"].get("set"):
             raise ValueError("cannot pass literal shell environment values on the Codex command line")
