@@ -2284,6 +2284,45 @@ test('automatic review defers for missing subscription windows', () => {
   assert.match(judgment.detail, /five-hour and seven-day usage/);
 });
 
+test('review headroom queues one judgment across an implement launch and rearms after recovery', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { refined: true };
+  configure(w, { review_usage_cap: '70', usage_cap: '80' });
+  const usageUntil = (reset) => writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: 72, resets_at: reset / 1000 }, seven_day: { used_percentage: 10 } }));
+  usageUntil(T(10, 10));
+
+  const first = w.tick(T(10));
+  assert.deepEqual(first.events.filter((e) => ['accounts-at-cap', 'launch'].includes(e.type)).map((e) => e.type), ['accounts-at-cap', 'launch']);
+  assert.deepEqual(first.launched, ['er-i42a']);
+  const retry = w.tick(T(10, 5));
+  assert.deepEqual(retry.launched, []);
+  assert.equal(w.pending().length, 1, 'the same deferred review should still have one pending judgment');
+  const [judgment] = w.pending();
+  assert.match(judgment.detail, /review.*70%/);
+  assert.ok(judgment.detail.includes(new Date(T(10, 10)).toISOString()));
+  assert.ok(logEvents(w.body).includes(judgment.detail));
+
+  assert.deepEqual(w.tick(T(10, 10)).launched, ['er-pr50']);
+  w.issues[42].pr = { number: 51 };
+  w.set('er-i42a', 'done');
+  usageUntil(T(11));
+  assert.deepEqual(w.tick(T(10, 15)).launched, []);
+  assert.equal(w.pending().filter((e) => e.type === 'accounts-at-cap').length, 2);
+});
+
+test('a logged-out account keeps the shared general-cap judgment across a legacy loop restart', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { refined: true };
+  w.auth[w.accts[0].dir] = ok({ loggedIn: false });
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.deepEqual(w.pending().map((e) => e.type), ['accounts-at-cap']);
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ atCap: true }));
+  assert.deepEqual(w.tick(T(10, 5)).events, []);
+});
+
 test('long-review judgment survives pending and delivered restarts and links the first crossing', async () => {
   const w = reviewWorld({ rounds: 12 });
   w.report(3, 'Ledger: F001 reopens=1 open · F002 reopens=2 resolved', { budget: 8 });

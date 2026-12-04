@@ -188,7 +188,7 @@ export function tick(ctx) {
   const s = savedSettings(ctx.settings);
   const key = basename(dir);
   const at = (name) => join(dir, name);
-  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
+  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
   const out = { wrote: false, launched: [], stopped: [], events: [], complete: false };
   const queued = [];
   const logLines = [];
@@ -491,17 +491,29 @@ export function tick(ctx) {
         return { alias, loggedIn, metered, listedWorker: metered && hasListedWorker(agents[alias], known) };
       });
     }
-    const choice = onCodex ? { alias: null } : chooseAccount({ accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap,
-      reviewUsageCap: stage === 'review' ? s.review_usage_cap : null, coordinatorAlias: base.header.alias, now,
-      occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) });
+    const accountOptions = onCodex ? null : { accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap,
+      coordinatorAlias: base.header.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
+    const choice = onCodex ? { alias: null } : chooseAccount({ ...accountOptions, reviewUsageCap: stage === 'review' ? s.review_usage_cap : null });
     if (!onCodex && !choice.alias) {
       keep();
+      if (stage === 'review' && chooseAccount(accountOptions).alias) {
+        if (!st.reviewAtCap) {
+          const reset = choice.waitUntil ? ` (earliest known reset ${iso(choice.waitUntil)})` : '';
+          const detail = choice.detail ?? `review waits for five-hour and seven-day usage below ${s.review_usage_cap}%${reset}`;
+          ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
+        }
+        st.reviewAtCap = true;
+        continue;
+      }
       const detail = choice.detail ?? (choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session');
       if (!st.atCap) ev({ type: 'accounts-at-cap', detail, judgment: true }, 'no account is free: launches wait');
       st.atCap = true;
       continue;
     }
-    if (!onCodex) st.atCap = false;
+    if (!onCodex) {
+      st.atCap = false;
+      if (stage === 'review') st.reviewAtCap = false;
+    }
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped before its replacement launches.
