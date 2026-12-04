@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.9.9 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
+- `dev-skills` 0.9.10 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
+
+- `dev-skills` 0.9.9 lets `dev-batch init` create a tracker before its first task (#135). The loop waits until the owner adds an issue, then applies the saved settings and authorization.
 
 - `dev-skills` 0.9.8 shares PR and issue worktree management across review, merge, batch and cleanup. Review records run ownership and allocates suffixes for occupied names. Codex retries retain their existing batch worktrees (#139).
 
