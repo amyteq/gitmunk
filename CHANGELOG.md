@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.11 lets `dev-refine-story` resolve an existing Story whose filename slug contains hyphens, including slugs that mix hyphens and underscores (#133).
+
 - `dev-skills` 0.10.10 makes `dev-batch` honor the `hold` label on a task issue or its PR before automatic and coordinator launches. The ledger names each labelled item and keeps the running stage’s checkpoint. A batch pause, including handover, defers Codex PR handoff events even when all labels are clear. The loop rechecks the saved handoff after resume (#74).
 
 - `dev-skills` 0.10.9 fixes squash verification in `dev-merge` when a clean PR head diverges from the current base tip named in its review. In that case the gate uses the merge tree for the expected squash and checks base-branch changes since the merge-base to decide whether to verify (#69).

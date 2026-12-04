@@ -26,8 +26,10 @@ Each test cell names a check; "same" repeats the one above.
 | A shapeless row or invalid number; one number twice; a pull-request, API, foreign, `http://` or suffixed URL | `MALFORMED_CANDIDATE` | *an untrustworthy row stops rather than being dropped*; *issue IDs are positive safe integers* |
 | An unfetched `body`, unknown `state` or non-boolean `locked` | `CANDIDATE_IDENTITY_UNREADABLE`, `CANDIDATE_STATE_UNKNOWN`, `CANDIDATE_LOCK_UNKNOWN`; `body: null` decides | same; *states normalise across casings* |
 | A zero, leading-zero or suffixed key, a hyphenated key, a bare number, an empty key, two keys; an `FT_<n>` key; a malformed `repo` | `MALFORMED_KEY`; `FEAT_KEY_NOT_STORY`; `MALFORMED_INPUT` | *a malformed key or target stops first* |
-| Unknown Story, two documents, a wrong key, an absent field, a terminal Story | the matching Story stop | *a missing, mismatched, incomplete or terminal Story stops* |
-| A path for a longer key, a lower-case prefix, a capitalised or missing slug, another folder; a slug ending in `review` | `STORY_ENVELOPE_INCOMPLETE`; accepted | *only the Story document path is accepted* |
+| An existing Story with either a snake-case or a kebab-case filename and one eligible marked issue | `REUSE_MARKED` for the same issue with the same planned writes | *snake-case and kebab-case paths reuse the same marked issue* |
+| Unknown Story, both filename forms for one key, a wrong frontmatter key, an absent field, a terminal Story | the matching Story stop | *a missing, mismatched, incomplete or terminal Story stops* |
+| Wrong key prefix, capitalised or empty slug, wrong or nested directory, extra extension | `STORY_ENVELOPE_INCOMPLETE` | *only the Story document path is accepted* |
+| Mixed separators, repeated underscores, a slug ending in `review` | original path after trimming | *only the Story document path is accepted* |
 | Any input | no `readiness` in the decision | *no decision reads or reports readiness* |
 | The same input again | the same selection, no create | *a repeated invocation selects the same issue and creates nothing* |
 | Any `featIssues`, `attestation` or `receipt` | the decision without them | *unknown keys such as featIssues, attestation and receipt are not read* |
