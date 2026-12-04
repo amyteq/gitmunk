@@ -1,3 +1,4 @@
+import { parse, threadKind } from '../../../scripts/target.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -39,8 +40,6 @@ const MARK = /^<!--\s*([A-Za-z][\w.:-]*?):(begin|end)\b.*-->$/i;
 // A marker behind a quote or list-item prefix is still a marker, and one the helper cannot pair.
 const CONTAINER = /^[ \t]*(?:(?:>|[-*+][ \t]|\d{1,9}[.)][ \t])[ \t]*)*/;
 const CALLS = 'dev-compact:calls';
-const TARGET_URL = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull|discussions)\/([1-9]\d*)(#\S*)?$/;
-
 const stop = (reason, detail, extra = {}) => ({ action: 'stop', reason, detail, ...extra });
 export const hasHandle = (text) => /@[A-Za-z0-9]/.test(text);
 export const neutralize = (text) => text.replace(HANDLE, '@\u2060');
@@ -48,13 +47,11 @@ const preview = (text) => text.replace(/\s+/g, ' ').slice(0, 80);
 
 /** Parse the first token as the target, or explain why it is not one. */
 export function parseTarget(token, repo) {
-  const digits = /^#?([1-9]\d*)$/.exec(token)?.[1];
-  if (digits && Number.isSafeInteger(Number(digits))) return { number: Number(digits), kind: 'any' };
-  const url = TARGET_URL.exec(token);
-  if (!url) return { error: `"${token}" is not N, #N or an issues, pull or discussions URL of ${repo}` };
-  if (url[1].toLowerCase() !== repo.toLowerCase()) return { error: `"${token}" names ${url[1]}, not ${repo}` };
-  const target = { number: Number(url[3]), kind: url[2] === 'discussions' ? 'discussion' : 'issue-or-pr' };
-  return url[4] ? { ...target, warning: `ignored the URL fragment "${url[4]}"` } : target;
+  const parsed = parse(token, repo, { safeNumbers: !token.startsWith('https://') });
+  if (parsed.reason === 'foreign-repo') return { error: `"${token}" names ${parsed.repo}, not ${repo}` };
+  if (parsed.reason) return { error: `"${token}" is not N, #N or an issues, pull or discussions URL of ${repo}` };
+  const target = { number: parsed.number, kind: threadKind(parsed.kind) };
+  return parsed.fragment ? { ...target, warning: `ignored the URL fragment "${parsed.fragment}"` } : target;
 }
 
 const CANONICAL = {

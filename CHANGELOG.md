@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.9.7 shares PR and issue worktree management across review, merge, batch and cleanup. Review records run ownership and allocates suffixes for occupied names. Codex retries retain their existing batch worktrees (#139).
+- `dev-skills` 0.9.8 shares PR and issue worktree management across review, merge, batch and cleanup. Review records run ownership and allocates suffixes for occupied names. Codex retries retain their existing batch worktrees (#139).
+
+- `dev-skills` 0.9.7 shares GitHub target parsing across `dev-batch`, `dev-refine-issue`, `dev-explain` (including `dev-interview`), `dev-reply`, `dev-merge` and `dev-compact`. Batch uses the shared read-only resolver for source kinds and discussion comment IDs (#137).
 
 - `dev-skills` 0.9.6 shares session naming and Claude background launches between `dev-batch`, `dev-schedule` and manual batch coordinators (#136). The installed `scripts/session.mjs name` command checks occupied names across configured accounts. Its `launch` command starts an authorized prompt under a canonical batch name and reports the observed attach ID. Scheduled jobs keep their user-chosen names and one-shot receipts.
 
