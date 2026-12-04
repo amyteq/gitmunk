@@ -1631,14 +1631,14 @@ const timer = setInterval(() => {
   return w;
 }
 
-function boundedProfileWorld({ selection = 'batch', namedPolicy = true, profileSettings = '' } = {}) {
+function boundedProfileWorld({ selection = 'batch', namedPolicy = true, hostSettings = '', profileSettings = '' } = {}) {
   const w = codexWorld();
   delete w.env.DEV_BATCH_IMPLEMENT_PROFILE;
   if (selection === 'batch') w.env.DEV_BATCH_IMPL_PROFILE = 'batch';
   writeFileSync(join(w.env.CODEX_HOME, 'config.toml'), [
     ...(selection === 'user' ? ['profile = "batch"'] : []),
     ...(namedPolicy ? ['default_permissions = "host-policy"'] : []),
-    '[sandbox_workspace_write]', 'writable_roots = ["/extra-root"]', 'network_access = true',
+    'sandbox_workspace_write.writable_roots = ["/extra-root"]', 'sandbox_workspace_write.network_access = true', hostSettings,
   ].join('\n'));
   writeFileSync(join(w.env.CODEX_HOME, 'batch.config.toml'), `model = "test-model"\n${profileSettings}\n`);
   const init = w.initWith([T41]);
@@ -1677,16 +1677,20 @@ for (const [problem, options, reason] of [
   ['extra profile roots', { profileSettings: '[sandbox_workspace_write]\nwritable_roots = ["/profile-root"]' }, /filesystem access outside the worktree/],
   ['full profile access', { profileSettings: 'sandbox_mode = "danger-full-access"' }, /bounded workspace/],
   ['conflicting profile network access', { profileSettings: '[sandbox_workspace_write]\nnetwork_access = true' }, /network access conflicts/],
+  ['a read-only host', { hostSettings: 'sandbox_mode = "read-only"' }, /bounded workspace/],
+  ['an unknown host workspace setting', { hostSettings: 'sandbox_workspace_write.unknown_setting = true' }, /filesystem access outside the worktree/],
+  ['a named policy in the batch profile', { profileSettings: 'default_permissions = "profile-policy"' }, /bounded workspace/],
+  ['an unsupported host permissions value', { namedPolicy: false, hostSettings: 'default_permissions = { mode = "custom" }' }, /bounded workspace/],
   ['no selected profile', { selection: 'none' }, /bounded workspace/],
   ['only a user-selected profile', { selection: 'user' }, /bounded workspace/],
 ]) {
-  processTest(`Codex implement launch refuses ${problem} on a host with named permissions`, () => {
+  processTest(`Codex implement launch refuses ${problem}`, () => {
     const w = boundedProfileWorld(options);
     const launch = w.cli('launch', '--task', '41', '--stage', 'implement');
     assert.equal(launch.code, 1, launch.text);
     assert.equal(launch.out.error, 'launch-failed');
     assert.match(launch.out.detail, reason);
-    assert.equal(w.calls('codex', 'exec').length, 0);
+    assert.deepEqual(w.calls('codex'), []);
   });
 }
 
