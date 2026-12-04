@@ -1646,6 +1646,69 @@ const timer = setInterval(() => {
   return w;
 }
 
+function boundedProfileWorld({ selection = 'batch', namedPolicy = true, hostSettings = '', profileSettings = '' } = {}) {
+  const w = codexWorld();
+  delete w.env.DEV_BATCH_IMPLEMENT_PROFILE;
+  if (selection === 'batch') w.env.DEV_BATCH_IMPL_PROFILE = 'batch';
+  writeFileSync(join(w.env.CODEX_HOME, 'config.toml'), [
+    ...(selection === 'user' ? ['profile = "batch"'] : []),
+    ...(namedPolicy ? ['default_permissions = "host-policy"'] : []),
+    'sandbox_workspace_write.writable_roots = ["/extra-root"]', 'sandbox_workspace_write.network_access = true', hostSettings,
+  ].join('\n'));
+  writeFileSync(join(w.env.CODEX_HOME, 'batch.config.toml'), `model = "test-model"\n${profileSettings}\n`);
+  const init = w.initWith([T41]);
+  assert.equal(init.code, 0, init.text);
+  return w;
+}
+
+for (const network of [false, true]) {
+  processTest(`explicit batch profile launches with network_access=${network} on probe and exec`, () => {
+    const w = boundedProfileWorld({ namedPolicy: !network,
+      profileSettings: network ? '[sandbox_workspace_write]\nnetwork_access = true' : '' });
+    const launch = network ? w.cli('tick') : w.cli('launch', '--task', '41', '--stage', 'implement');
+    assert.equal(launch.code, 0, launch.text);
+    const [attempt] = json(w.file('sessions.json'));
+    const { sessionId } = waitForAttempt(w, attempt.id, 'sessionId');
+    w.set((v) => { v.finish = [sessionId]; });
+    waitForAttempt(w, attempt.id, 'endedAt');
+
+    const calls = w.calls('codex');
+    assert.deepEqual(calls.map(({ argv }) => argv[0]), ['sandbox', 'exec']);
+    const bounds = ['sandbox_mode="workspace-write"', 'approval_policy="never"',
+      'sandbox_workspace_write.exclude_slash_tmp=true', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
+      `sandbox_workspace_write.network_access=${network}`];
+    for (const { argv, cwd } of calls) {
+      assert.equal(cwd, w.file(`worktrees/${REPO}/41`));
+      const args = argv.slice(0, argv.indexOf('--'));
+      assert.doesNotMatch(args.join(' '), /host-policy|extra-root/);
+      const overrides = args.filter((arg, i) => args[i - 1] === '-c');
+      const expected = argv[0] === 'exec' ? [...bounds, 'model="test-model"'] : [...bounds];
+      assert.deepEqual(overrides.sort(), expected.sort());
+    }
+  });
+}
+
+for (const [problem, options, reason] of [
+  ['extra profile roots', { profileSettings: '[sandbox_workspace_write]\nwritable_roots = ["/profile-root"]' }, /filesystem access outside the worktree/],
+  ['full profile access', { profileSettings: 'sandbox_mode = "danger-full-access"' }, /bounded workspace/],
+  ['conflicting profile network access', { profileSettings: '[sandbox_workspace_write]\nnetwork_access = true' }, /network access conflicts/],
+  ['a read-only host', { hostSettings: 'sandbox_mode = "read-only"' }, /bounded workspace/],
+  ['an unknown host workspace setting', { hostSettings: 'sandbox_workspace_write.unknown_setting = true' }, /filesystem access outside the worktree/],
+  ['a named policy in the batch profile', { profileSettings: 'default_permissions = "profile-policy"' }, /bounded workspace/],
+  ['an unsupported host permissions value', { namedPolicy: false, hostSettings: 'default_permissions = { mode = "custom" }' }, /bounded workspace/],
+  ['no selected profile', { selection: 'none' }, /bounded workspace/],
+  ['only a user-selected profile', { selection: 'user' }, /bounded workspace/],
+]) {
+  processTest(`Codex implement launch refuses ${problem}`, () => {
+    const w = boundedProfileWorld(options);
+    const launch = w.cli('launch', '--task', '41', '--stage', 'implement');
+    assert.equal(launch.code, 1, launch.text);
+    assert.equal(launch.out.error, 'launch-failed');
+    assert.match(launch.out.detail, reason);
+    assert.deepEqual(w.calls('codex'), []);
+  });
+}
+
 processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and stop target one attempt', () => {
   const w = codexWorld();
   delete w.env.DEV_BATCH_IMPLEMENT;
