@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.9.9 discovers a user settings file and shares named roles and Claude account pools across batch, review and evaluation (#134). Batch supports implementation model and effort overrides. The previous batch role and interview language keys warn for one release. Existing batches keep their saved choices.
+- `dev-skills` 0.9.10 discovers a user settings file and shares named roles and Claude account pools across batch, review and evaluation (#134). Batch supports implementation model and effort overrides. The previous batch role and interview language keys warn for one release. Existing batches keep their saved choices.
+
+- `dev-skills` 0.9.9 lets `dev-batch init` create a tracker before its first task (#135). The loop waits until the owner adds an issue, then applies the saved settings and authorization.
 
 - `dev-skills` 0.9.8 shares PR and issue worktree management across review, merge, batch and cleanup. Review records run ownership and allocates suffixes for occupied names. Codex retries retain their existing batch worktrees (#139).
 
