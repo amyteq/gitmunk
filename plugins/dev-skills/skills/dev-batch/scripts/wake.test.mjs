@@ -98,6 +98,18 @@ linux('one wake for two judgments across repositories, none for empty or tempora
   assert.deepEqual([a.submissions().length, pendingCount(a.dir)], [2, 1]);
 });
 
+linux('missing flock during first registration leaves manual disable usable', async (t) => {
+  const dir = tempDir();
+  put(dir, 'settings.json', { cwd: dir });
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = { ...env, PATH: dir };
+  const options = { threadId: randomUUID(), server: () => assert.fail('unexpected server call') };
+  await assert.rejects(configureWake(dir, { socket: join(dir, 'absent.sock') }, options), /wake requires Linux flock/);
+  assert.deepEqual(await configureWake(dir, { off: true }), { registered: false });
+  assert.equal(existsSync(join(dir, 'wake.lock')), false);
+});
+
 linux('a transfer invalidates the old wake, opts Claude out and can bind a Codex successor', async () => {
   const f = fixture();
   const a = await f.batch();

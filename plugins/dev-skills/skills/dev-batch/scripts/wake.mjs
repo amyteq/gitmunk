@@ -33,7 +33,12 @@ function save(dir, file, data) {
 // flock on the inherited open file description. The parent holds it through the RPC, and the kernel
 // drops it on process exit. Keep the lock inode in place so a second caller always locks the same file.
 function claim(dir, { wait = false } = {}) {
-  const fd = openSync(join(dir, 'wake.lock'), 'a', 0o600);
+  const path = join(dir, 'wake.lock');
+  // Manual transfers start requiring flock as soon as this file exists, even before a binding is saved.
+  if (!existsSync(path) && spawnSync('flock', ['--version'], { stdio: 'ignore' }).status !== 0) {
+    throw new Error('wake requires Linux flock');
+  }
+  const fd = openSync(path, 'a', 0o600);
   const lock = spawnSync('flock', [...(wait ? [] : ['-n', '-E', '75']), '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
   if (!lock.error && lock.status === 0) return fd;
   closeSync(fd);
