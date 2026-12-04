@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.6 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
+
 - Installer (#3): choose Claude Code settings to merge from the stable or beta template. Plugins unchanged.
   - `--settings` previews additions for the selected groups and preserves existing values. The personal `profile` group is available at user scope.
   - `--lovable` adds deny rules for pushes to `lovable`. At project or local scope, `--ask-callers` copies missing Ask workflow callers and enables `protected_branches: develop,lovable` in those copies when Lovable is selected.
