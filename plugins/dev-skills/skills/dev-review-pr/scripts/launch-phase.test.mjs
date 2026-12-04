@@ -1280,8 +1280,8 @@ test('review settings supply both bounded phases and explicit positional overrid
   writeFileSync(config, JSON.stringify({
     accounts: [{ alias: 'Test', dir: account }],
     roles: { reviewer: { agent: 'claude', accounts: ['Test'], model: 'review-model', effort: 'low' },
-      fixer: { agent: 'codex', model: 'write-model', effort: 'medium' } },
-    'dev-review-pr': { fixer_profile: 'test-fix', reviewer_effort: 'high', rounds: 4 },
+      fixer: { agent: 'codex', model: 'write-model', effort: 'medium', profile: 'test-fix' } },
+    'dev-review-pr': { reviewer_effort: 'high', rounds: 4 },
   }));
   writeFileSync(join(f.home, '.codex', 'config.toml'), '[profiles.test-fix]\nmodel = "profile-model"\n');
   function settings(args, env = {}) {
@@ -1301,6 +1301,14 @@ test('review settings supply both bounded phases and explicit positional overrid
       { model: key === 'fixer' ? 'write-model' : 'review-model', effort: 'high', profile: key === 'fixer' ? 'test-fix' : null },
     ]);
   }
-  const override = settings(['2', 'codex', 'claude'], { DEV_REVIEW_PR_ROUNDS: '6', DEV_REVIEW_PR_FIXER_PROFILE: 'none' });
-  assert.deepEqual([override.rounds, override.reviewer.provider, override.fixer.provider], [2, 'codex', 'claude']);
+  const override = settings(['2', 'codex', 'claude'], { DEV_REVIEW_PR_ROUNDS: '6' });
+  assert.deepEqual([override.rounds, override.reviewer, override.fixer], [2, { provider: 'codex', effort: 'high' }, { provider: 'claude' }]);
+});
+
+test('invalid settings arguments show the settings command syntax', () => {
+  const r = spawnSync(process.execPath, [HELPER, 'settings', '0'], { encoding: 'utf8', env: { DEV_SKILLS_CONFIG: '' } });
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /rounds must be/);
+  assert.ok(r.stderr.includes('node launch-phase.mjs settings [pr=<n>] [rounds] [reviewer] [fixer]'));
 });

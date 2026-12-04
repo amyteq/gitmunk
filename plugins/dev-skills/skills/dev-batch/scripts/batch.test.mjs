@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { savedSettings } from './config.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 
@@ -328,7 +329,7 @@ test('init refuses an invalid profile; ask config checks a profile against the b
   assert.equal(r.code, 0, r.text);
   assert.deepEqual([r.out.settings.reviewer, r.out.settings.reviewer_profile, r.out.settings.fixer_profile], ['claude', null, null]);
   const p = v.file('settings.json'); // a settings.json written before 0.7.2 has no profile keys
-  const s = json(p); delete s.reviewer_profile; delete s.fixer_profile; writeFileSync(p, JSON.stringify(s));
+  const s = savedSettings(json(p)); delete s.reviewer_profile; delete s.fixer_profile; writeFileSync(p, JSON.stringify(s));
   assert.equal(v.cli('ask', 'config writer_effort=high').code, 0);
   r = v.cli('config', 'writer_effort=high');
   assert.equal(r.code, 0, r.text);
@@ -1465,7 +1466,7 @@ test('implement settings use arguments, environment and stored values through th
     assert.equal(w.cli('config', arg).code, 2);
     assert.equal(readFileSync(w.file('settings.json'), 'utf8'), before);
   }
-  const stored = JSON.parse(before);
+  const stored = savedSettings(JSON.parse(before));
   delete stored.impl;
   delete stored.impl_profile;
   writeFileSync(w.file('settings.json'), JSON.stringify(stored));
@@ -1815,7 +1816,7 @@ test('Claude remains the default implement worker and handles refine when Codex 
   for (const transport of [undefined, 'claude', 'codex']) {
     const w = world();
     assert.equal(w.init().code, 0);
-    const s = json(w.file('settings.json'));
+    const s = savedSettings(json(w.file('settings.json')));
     if (transport) s.impl = transport;
     else { delete s.impl; delete s.impl_profile; }
     writeFileSync(w.file('settings.json'), JSON.stringify(s));
@@ -1896,7 +1897,8 @@ test('malformed stored implement settings cannot launch a fallback worker', () =
   for (const pair of [{ impl: 'other' }, { impl: 'claude', impl_profile: 'batch' }, { impl_profile: 'not/valid' }]) {
     const w = codexWorld();
     assert.equal(w.initWith([T41]).code, 0);
-    writeFileSync(w.file('settings.json'), JSON.stringify({ ...json(w.file('settings.json')), ...pair }));
+    const s = savedSettings(json(w.file('settings.json')));
+    writeFileSync(w.file('settings.json'), JSON.stringify({ ...s, ...pair }));
     assert.deepEqual(w.cli('tick').out.launched, []);
     assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').code, 1);
     assert.equal(w.calls('codex', 'exec').length + w.calls('claude', '--bg').length, 0);
@@ -1973,20 +1975,27 @@ test('shared Claude routes use eligible role accounts and leave coordinator sele
   }
 });
 
-test('a batch saved with legacy role and source names keeps its choices across config', () => {
+test('config, pause and resume preserve the settings read by a pre-upgrade loop', () => {
   const w = world();
   assert.equal(w.init().code, 0);
   const saved = json(w.file('settings.json'));
-  for (const key of ['impl', 'impl_profile', 'fixer', 'fixer_profile']) {
+  for (const key of ['impl', 'impl_profile', 'fixer', 'fixer_profile', 'fixer_model', 'fixer_effort']) {
     delete saved[key];
     delete saved.sources[key];
   }
-  Object.assign(saved, { implement: 'codex', implement_profile: 'legacy-impl', writer: 'codex', writer_profile: 'legacy-fix' });
+  Object.assign(saved, { implement: 'codex', implement_profile: 'legacy-impl', writer: 'codex', writer_profile: 'legacy-fix',
+    writer_model: 'fix-model', writer_effort: 'high' });
   saved.sources.writer = 'argument';
   writeFileSync(w.file('settings.json'), JSON.stringify(saved));
-  const result = w.cli('config', 'cap=3');
-  assert.equal(result.code, 0, result.text);
-  const { settings, sources } = result.out;
-  assert.deepEqual([settings.impl, settings.impl_profile, settings.fixer, settings.fixer_profile, sources.fixer],
-    ['codex', 'legacy-impl', 'codex', 'legacy-fix', 'argument']);
+  for (const args of [['pause'], ['config', 'fixer_effort=low'], ['resume']]) {
+    const result = w.cli(...args);
+    assert.equal(result.code, 0, result.text);
+    const disk = json(w.file('settings.json'));
+    const view = w.cli('config').out;
+    const effort = args[0] === 'pause' ? 'high' : 'low';
+    assert.deepEqual([disk.implement, disk.implement_profile, disk.writer, disk.writer_profile, disk.writer_model, disk.writer_effort],
+      ['codex', 'legacy-impl', 'codex', 'legacy-fix', 'fix-model', effort]);
+    assert.deepEqual([view.settings.impl, view.settings.fixer, view.settings.fixer_effort, view.sources.fixer], ['codex', 'codex', effort, 'argument']);
+    assert.equal(disk.sources.writer_effort, view.sources.fixer_effort);
+  }
 });

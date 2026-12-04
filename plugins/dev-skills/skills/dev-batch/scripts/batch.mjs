@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { layers } from './advance.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings,
-  reviewEnvironment, savedSettings, stageAccounts, stageModels, stateDir } from './config.mjs';
+  reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageModels, stateDir } from './config.mjs';
 import * as events from './events.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, foldEarlierList, parseLedger, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
@@ -57,7 +57,7 @@ function settingsOf(dir) {
   const stored = readJson(path) ?? refuse('bad-settings', { detail: `${path} is unreadable` });
   return savedSettings(stored);
 }
-const saveSettings = (dir, settings) => writeJson(join(dir, 'settings.json'), settings); // the loop applies it within 15 s
+const saveSettings = (dir, settings) => writeJson(join(dir, 'settings.json'), settingsForDisk(settings)); // the loop applies it within 15 s
 // The rows the loop decides from: decisions not yet written (ledger.next.md), else the region it last wrote.
 const ledgerOf = (dir) => parseLedger(read(join(dir, 'ledger.next.md')) ?? read(join(dir, 'ledger.last.md')) ?? '', { repo: settingsOf(dir).repo }).ledger;
 // Changes those rows; the next tick writes them, applying owner edits made on GitHub since on top (loop.mjs).

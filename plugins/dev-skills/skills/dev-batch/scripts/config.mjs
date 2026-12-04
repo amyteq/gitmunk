@@ -1,5 +1,5 @@
 // Settings, invocation parsing, state paths and the ask round of /dev-batch (spec §6, §8).
-import { aliasesFor, normalizeAliases, settingsPath } from '../../../scripts/settings.mjs';
+import { aliasesFor, normalizeAliases, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -85,8 +85,29 @@ const envName = (key) => `DEV_BATCH_${key.toUpperCase()}`;
 export const BATCH_ENV_ALIASES = Object.fromEntries(Object.entries(BATCH_ALIASES).map(([old, key]) => [envName(old), envName(key)]));
 
 export function savedSettings(stored) {
-  const migrate = (input) => normalizeAliases(input, BATCH_ALIASES, 'saved batch', () => {});
+  function migrate(input) {
+    const result = { ...input };
+    for (const [old, key] of Object.entries(BATCH_ALIASES)) {
+      if (!Object.hasOwn(input, old)) continue;
+      if (Object.hasOwn(input, key) && input[old] !== input[key]) fail(`saved batch: conflicting values for ${old} and ${key}`);
+      result[key] = input[old];
+      delete result[old];
+    }
+    return result;
+  }
   return { impl: 'claude', ...migrate(stored), sources: migrate(stored.sources ?? {}) };
+}
+
+// For one release a running pre-upgrade loop can still read its role choices after a settings write.
+export function settingsForDisk(settings) {
+  function withAliases(fields) {
+    const result = { ...fields };
+    for (const [old, key] of Object.entries(BATCH_ALIASES)) {
+      if (Object.hasOwn(fields, key)) result[old] = fields[key];
+    }
+    return result;
+  }
+  return { ...withAliases(settings), sources: withAliases(settings.sources ?? {}) };
 }
 
 export function stageModels(s, stage) {
@@ -147,10 +168,11 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
   const values = {}; const sources = {}; const warnings = [];
   for (const { key, env: name, default: dflt, parse } of SETTINGS) {
     const fileSource = Object.hasOwn(file, key) ? 'file' : 'shared';
-    const defaults = fileSource === 'file' ? file : shared;
+    // SETTINGS resolves each role's agent before its model, effort and profile.
+    const configured = fileSource === 'file' ? file[key] : sharedSetting(shared, key, values);
     let fileValue;
-    if (Object.hasOwn(defaults, key)) {
-      try { fileValue = parse(key === 'accounts' ? JSON.stringify(defaults[key]) : String(defaults[key])); }
+    if (configured !== undefined) {
+      try { fileValue = parse(key === 'accounts' ? JSON.stringify(configured) : String(configured)); }
       catch (error) { fail(`${settingsPath(env)}: dev-batch.${key}: ${error.message}`); }
     }
     const [raw, source] = args[key] !== undefined ? [args[key], 'argument']
@@ -168,8 +190,9 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
   }
   for (const role of ['impl', 'reviewer', 'fixer']) // #103: a profile only for a role on Codex
     if (values[`${role}_profile`] && values[role] !== 'codex') {
-      const key = [`${role}_profile`, role].find((k) => sources[k] === 'file');
-      const location = key ? `${settingsPath(env)}: dev-batch.${key}: ` : '';
+      const key = [`${role}_profile`, role].find((k) => ['file', 'shared'].includes(sources[k]));
+      const path = sources[key] === 'shared' ? `roles.${role}.${key === role ? 'agent' : 'profile'}` : `dev-batch.${key}`;
+      const location = key ? `${settingsPath(env)}: ${path}: ` : '';
       fail(`${location}${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
     }
   if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);

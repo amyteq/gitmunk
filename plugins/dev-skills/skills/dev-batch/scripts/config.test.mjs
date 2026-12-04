@@ -3,8 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { readSettings } from '../../../scripts/settings.mjs';
-import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, srcKey, stateDir } from './config.mjs';
+import { readSettings, roleDefaults } from '../../../scripts/settings.mjs';
+import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, reviewEnvironment, srcKey, stateDir } from './config.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const pick = (obj, keys) => Object.fromEntries(keys.split(' ').map((k) => [k, obj[k]]));
@@ -21,6 +21,26 @@ test('argument beats environment beats default', () => {
   const { values, sources } = resolveSettings({ cap: '2' }, { DEV_BATCH_CAP: '6', DEV_BATCH_MODEL: 'claude-opus-5-5' });
   assert.equal(values.cap, 2); assert.equal(sources.cap, 'argument');
   assert.equal(values.model, 'claude-opus-5-5'); assert.equal(sources.model, 'environment');
+});
+
+test('batch provider overrides skip only the shared fields for a different agent', () => {
+  const shared = roleDefaults({ roles: {
+    impl: { agent: 'codex', profile: 'build' },
+    reviewer: { agent: 'claude', model: 'opus', effort: 'high' },
+    fixer: { agent: 'codex', profile: 'fix' },
+  } }, ['impl', 'reviewer', 'fixer']);
+  const { values, sources } = resolveSettings({ impl: 'claude' }, { DEV_BATCH_REVIEWER: 'codex' },
+    { fixer: 'claude', fixer_model: 'sonnet' }, shared);
+  assert.deepEqual([values.impl_profile, values.reviewer_model, values.reviewer_effort, values.fixer_profile], [null, null, null, null]);
+  assert.deepEqual([sources.impl_profile, sources.reviewer_model, sources.reviewer_effort, sources.fixer_profile],
+    ['default', 'default', 'default', 'default']);
+  const phase = reviewEnvironment(values, 'review');
+  assert.deepEqual([phase.DEV_REVIEW_PR_REVIEWER_MODEL, phase.DEV_REVIEW_PR_REVIEWER_EFFORT, phase.DEV_REVIEW_PR_FIXER_MODEL], ['', '', 'sonnet']);
+
+  const env = { DEV_SKILLS_CONFIG: 'roles.json' };
+  assert.throws(() => resolveSettings({}, env, {}, { impl_profile: 'build' }), /roles\.json: roles\.impl\.profile: impl_profile needs impl=codex/);
+  assert.throws(() => resolveSettings({ impl_profile: 'build' }, env, {}, { impl: 'claude' }), /roles\.json: roles\.impl\.agent: impl_profile needs impl=codex/);
+  assert.equal(resolveSettings({ impl: 'codex' }, env, {}, { impl_profile: 'build' }).values.impl_profile, 'build');
 });
 
 test('first_party_provider uses argument, environment, shared file, then default', (t) => {

@@ -1,4 +1,4 @@
-import { readSettings, roleDefaults } from '../../../scripts/settings.mjs';
+import { readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
 import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -697,7 +697,7 @@ function reviewSettings(argv, file, env) {
     const route = { provider };
     for (const field of ['model', 'effort', 'profile']) {
       const key = `${role}_${field}`;
-      const selected = env[`DEV_REVIEW_PR_${key.toUpperCase()}`] ?? value(key);
+      const selected = env[`DEV_REVIEW_PR_${key.toUpperCase()}`] ?? section[key] ?? sharedSetting(shared, key, { [role]: provider });
       if (selected && !(field === 'profile' && selected === 'none')) route[field] = selected;
     }
     checkRoute(route);
@@ -790,6 +790,7 @@ async function main(argv) {
     if (error instanceof InputError) {
       console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--push REMOTE]`);
       console.error('       node launch-phase.mjs attribute --record PATH --operation commit|push --sha SHA');
+      console.error('       node launch-phase.mjs settings [pr=<n>] [rounds] [reviewer] [fixer]');
     }
     return 2;
   }

@@ -36,6 +36,13 @@ export function roleDefaults(settings, roles) {
   return values;
 }
 
+// Flattened role fields belong to their declared agent. Roles without an agent apply to either provider.
+export function sharedSetting(defaults, key, agents) {
+  const [role, field] = key.split('_');
+  if (field && defaults[role] && defaults[role] !== agents[role]) return undefined;
+  return defaults[key];
+}
+
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonempty = (v) => typeof v === 'string' && v.length > 0;
 function accounts(value) {
