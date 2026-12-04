@@ -13,9 +13,10 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { layers } from './advance.mjs';
-import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
+import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import * as events from './events.mjs';
+import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
@@ -174,7 +175,7 @@ function locate(flags, words) {
 }
 
 // §13: the loop and every claude call run in the batch's checkout, wherever the command was run from.
-const OFF_CHECKOUT = new Set(['status', 'stop', 'wait', 'pause', 'resume', 'config', 'clear']);
+const OFF_CHECKOUT = new Set(['status', 'stop', 'wait', 'pause', 'resume', 'config', 'clear', 'wake-config']);
 function enter(dir, sub) {
   const { cwd, repo } = settingsOf(dir);
   if (cwd && existsSync(cwd)) process.chdir(cwd);
@@ -692,6 +693,7 @@ async function handover(dir, flags) {
 
   const out = await underLease(dir, () => {
     const cur = settingsOf(dir);
+    invalidateWake(dir);
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     changeLedger(dir, (l) => {
       l.log.push({ time: utc().slice(5), event: `handover: ${l.header.alias} → ${target.alias}, coordinator ${name}` });
@@ -763,6 +765,7 @@ async function takeover(flags, words) {
   if (lease && lease.host !== HOST && !flags.force) foreign(lease);
   const out = await underLease(dir, () => {
     const s = settingsOf(dir);
+    invalidateWake(dir);
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
     const r = loop.reconcile(loopCtx(dir));
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };
@@ -949,7 +952,9 @@ async function runLoop(dir) {
 
 async function waitEvents(dir, flags) {
   const timeoutSeconds = flags.timeout === undefined ? Infinity : /^\d+$/.test(flags.timeout) ? Number(flags.timeout) : bad('--timeout must be a whole number of seconds');
-  const r = await events.wait(dir, { timeoutSeconds, host: HOST });
+  if (flags.wake && timeoutSeconds !== 0) bad('--wake requires --timeout 0');
+  const r = flags.wake ? await drainWake(dir, env.CODEX_THREAD_ID) : await events.wait(dir, { timeoutSeconds, host: HOST });
+  if (!r) refuse('stale-wake');
   if (r.code === 3) throw new Exit(3, { timeout: true });
   events.appendEvent(dir, { type: 'wake', detail: r.events.map((e) => e.type).join(', ') });
   return { events: r.events };
@@ -963,7 +968,8 @@ const M = { type: 'string', multiple: true };
 const FLAGS = {
   ask: {}, init: { src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { force: B },
-  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S },
+  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B },
+  wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), ...Object.keys(BATCH_ALIASES), 'model_effort'];
 const WORDS = { config: [...SETTING_WORDS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };
@@ -974,12 +980,19 @@ function setPaused(dir, paused) {
 }
 const HANDLERS = {
   add, rm, launch: launchStage, handover, takeover, clear, status, config, start, stop, run: runLoop, wait: waitEvents,
+  'wake-config': async (dir, flags) => {
+    try { return await configureWake(dir, flags); } catch (e) { refuse('wake-config', { detail: e.message }); }
+  },
   pause: (dir) => setPaused(dir, true),
   resume: (dir) => setPaused(dir, false),
   tick: (dir) => underLease(dir, () => loop.tick(loopCtx(dir))),
 };
 
 async function main([sub, ...argv]) {
+  if (sub === 'wake') {
+    if (argv.length) bad('wake scans host-local state and takes no arguments');
+    return scan(batchStateRoot(env));
+  }
   const settings = readSettings(env);
   batchFile = settings['dev-batch'];
   sharedDefaults = roleDefaults(settings, ['impl', 'reviewer', 'fixer']);

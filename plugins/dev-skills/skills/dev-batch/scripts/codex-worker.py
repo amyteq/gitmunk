@@ -53,6 +53,12 @@ def arguments(request, attempt):
         profile = config(file) if file.is_file() else base.get("profiles", {}).get(name)
         if not isinstance(profile, dict):
             raise ValueError(f"missing Codex profile {name}")
+    host_policy = base.get("default_permissions")
+    if attempt["profile"]:
+        if isinstance(host_policy, str):
+            del base["default_permissions"]
+        for key in ("writable_roots", "network_access"):
+            base.get("sandbox_workspace_write", {}).pop(key, None)
     cfg = overlay(base, profile)
     mode = cfg.get("sandbox_mode", "workspace-write")
     if mode != "workspace-write" or cfg.get("default_permissions"):
@@ -81,9 +87,12 @@ def arguments(request, attempt):
     workspace = cfg.get("sandbox_workspace_write", {})
     if workspace.get("writable_roots") or set(workspace) - {"writable_roots", "network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp"}:
         raise ValueError("Codex implementation cannot grant filesystem access outside the worktree")
+    network_access = workspace.get("network_access", False)
+    if network_access and host_policy:
+        raise ValueError("Codex profile network access conflicts with the host's named permissions policy")
     bounds = {"sandbox_mode": mode, "approval_policy": "never", "sandbox_workspace_write.exclude_slash_tmp": True,
               "sandbox_workspace_write.exclude_tmpdir_env_var": True,
-              "sandbox_workspace_write.network_access": workspace.get("network_access", False)}
+              "sandbox_workspace_write.network_access": network_access}
     if "shell_environment_policy" in cfg:
         if cfg["shell_environment_policy"].get("set"):
             raise ValueError("cannot pass literal shell environment values on the Codex command line")

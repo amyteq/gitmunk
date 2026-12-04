@@ -677,6 +677,8 @@ export async function run(ctx) {
   }
   if (!lease.ok) return lease.busy ? { busy: true } : { held: lease.held };
   try {
+    // Survives lease release and distinguishes outages even if a whole run fell between timer ticks.
+    writeJson(join(dir, 'loop-generation.json'), lease.nonce);
     for (;;) {
       if (readJson(join(dir, 'lease.json'), {}).nonce !== lease.nonce) return { lost: true };
       const text = read(join(dir, 'settings.json'));

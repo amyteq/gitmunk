@@ -1,6 +1,6 @@
 {
   "name": "dev-skills",
-  "version": "0.10.3",
+  "version": "0.10.7",
   "private": true,
   "description": "Helpers and tests for the dev-review-pr, dev-refine-issue, dev-explain, dev-interview, dev-compact, dev-merge, dev-track, dev-analyse-rp, dev-refine-story, dev-batch, dev-reply, dev-export, dev-clean, dev-eval, dev-schedule, dev-cloud-bills and dev-github agent skills.",
   "type": "module",
@@ -11,6 +11,7 @@
     "test": "node --test"
   },
   "dependencies": {
-    "mdast-util-from-markdown": "2.0.3"
+    "mdast-util-from-markdown": "2.0.3",
+    "ws": "8.22.0"
   }
 }
