@@ -12,7 +12,7 @@
 | Created by | `/dev-analyse-rp` materialize step | Doc: the materialize step. Issue: `/dev-refine-story` |
 
 - **Numbers** have no padding and start at 101; 1 to 100 are reserved. The two sequences are independent, and a number is never reused, even after its doc is retired.
-- **Slugs** use lowercase `snake_case` when `dev-analyse-rp` materializes a document, as in `STY_102_deno_server_tests.md`. When reading an existing Story, `dev-refine-story` also accepts hyphens, as in `STY_102_deno-server-tests.md` or `STY_102_v2_read-only.md`. Each document sits directly in its directory alongside the `README.md` index.
+- **Slugs** use lowercase `snake_case` when `dev-analyse-rp` materializes a document, as in `STY_102_deno_server_tests.md`. When reading an existing Story, `dev-refine-story` also accepts hyphens, as in `STY_102_deno-server-tests.md` or `STY_102_v2_read-only.md`. Each document sits directly in its directory alongside the `README.md` index, which is excluded from the feat and Story document sets.
 - **Frontmatter** is the only machine-read planning state. It uses plain `key: value` lines, `key: [a, b]` lists, or `key:` followed by `  - item` lines; anything else stops the planning index.
 - **Readiness and progress** live only on issues, never in a doc.
 
