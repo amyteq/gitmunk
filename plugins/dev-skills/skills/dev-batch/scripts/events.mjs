@@ -13,10 +13,10 @@ export function appendEvent(dir, { type, task, repo, stage, session, account, de
   return event;
 }
 
-export function queueJudgment(dir, event, now = Date.now()) {
+export function queueJudgment(dir, event, now = Date.now(), filename) {
   const full = appendEvent(dir, event, now);
   mkdirSync(join(dir, 'pending'), { recursive: true });
-  const name = `${String(now).padStart(13, '0')}-${String(seq++).padStart(8, '0')}.json`;
+  const name = filename ?? `${String(now).padStart(13, '0')}-${String(seq++).padStart(8, '0')}.json`;
   const tmp = join(dir, 'pending', `${name}.tmp`); // invisible to wait until complete
   writeFileSync(tmp, JSON.stringify(full));
   renameSync(tmp, join(dir, 'pending', name));
@@ -25,6 +25,7 @@ export function queueJudgment(dir, event, now = Date.now()) {
 
 const pendingNames = (dir) => (existsSync(join(dir, 'pending')) ? readdirSync(join(dir, 'pending')).filter((n) => n.endsWith('.json')).sort() : []);
 export const pendingCount = (dir) => pendingNames(dir).length;
+export const missingLoopEvent = { type: 'loop-not-running', detail: 'no live loop holds the lease of this active batch: run start, then report it to the owner' };
 
 // Claims each file by renaming it into delivered/; a concurrent wait that loses the rename skips the file.
 function claim(dir) {
@@ -52,7 +53,7 @@ export async function wait(dir, { timeoutSeconds, pollMs = 1000, host, checkMs =
     if (Date.now() >= check) {
       if (loopMissing(dir, host)) {
         check = Infinity; // once per wait
-        queueJudgment(dir, { type: 'loop-not-running', detail: 'no live loop holds the lease of this active batch: run start, then report it to the owner' });
+        queueJudgment(dir, missingLoopEvent);
         continue;
       }
       check = Date.now() + checkMs;

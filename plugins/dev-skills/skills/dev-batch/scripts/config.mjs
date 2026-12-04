@@ -229,8 +229,8 @@ export function deriveAbbr(repoName) {
 export const srcKey = ({ kind, number, id }) =>
   kind === 'issue' ? `i${number}` : kind === 'discussion' ? `d${number}` : kind === 'comment' ? `c${id}` : fail(`unknown source kind: ${kind}`);
 
-export const repoStateDir = ({ owner, repo }, env) =>
-  join(env.XDG_STATE_HOME || join(home(env), '.local', 'state'), 'dev-batch', owner, repo);
+export const batchStateRoot = (env) => join(env.XDG_STATE_HOME || join(home(env), '.local', 'state'), 'dev-batch');
+export const repoStateDir = ({ owner, repo }, env) => join(batchStateRoot(env), owner, repo);
 export const stateDir = ({ owner, repo, src }, env) => join(repoStateDir({ owner, repo }, env), srcKey(src));
 
 const opt = (value, label = value) => ({ value, label });
