@@ -11,13 +11,13 @@
 
 The [source issue](https://github.com/example-org/example-repo/issues/104) asks for a list refresh after saving. A second refresh can be requested while the first is in flight. The source leaves the order open.
 
-**Owner question on the source issue.** Should the second read wait for the first to finish, or may both run at once with the second request's result taking precedence even if the first finishes last? I recommend queuing the second read. It gives the list a predictable final result with only one read in flight.
+**Owner question on the source issue, as authorized by the batch request.** Should the second read wait for the first to finish, or may both run at once with the second request's result taking precedence even if the first finishes last? I recommend queuing the second read. It gives the list a predictable final result with only one read in flight.
 
 **Batch verdict on the source issue**
 
 ```markdown
 <!-- dev-batch:verdict issue=104 revision=1 state=owner -->
-Read ordering is pending the owner's decision, so both the Goal and plain-language prompts are pending and dispatch is held.
+Read ordering is pending the owner's decision, so both the Goal and plain-language prompts are prepared but not dispatchable.
 ```
 
 ## Two refresh requests, serial reads specified

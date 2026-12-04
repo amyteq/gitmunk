@@ -37,7 +37,7 @@ Use a stable first-line marker. A new task begins at revision 1; replacing a dis
 ### Acceptance criteria
 
 <!-- acs:begin -->
-<Copy the operative ACs with their stable IDs from the issue and canonical contract. Reconcile any disagreement before proceeding. Each AC has a closed case list with observable evidence per case. Each affected AC includes the specified overlap, guaranteed result and known untested limits. For a task delivered as a PR, end each first line with "Shown at: PR head.", "Shown at: review." or "Shown at: owner.">
+<The operative stable AC IDs and text from the issue/canonical contract, each a closed case list with observable evidence per case; for a task delivered as a PR, each first line ends with "Shown at: PR head.", "Shown at: review." or "Shown at: owner." to record where it is shown. If they disagree, stop and reconcile; do not choose whichever is easier. Include the specified overlap, guaranteed result and known untested limits in each affected AC.>
 <!-- acs:end -->
 
 ### Validation and evidence
