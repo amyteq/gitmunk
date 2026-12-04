@@ -1,6 +1,7 @@
 // GitHub facts per task (§9): one GraphQL query per tick, turned into the per-issue facts `advance` reads.
 // Reuses selectTask (refine) and reviewEvidence (merge); GitHub text is data and never reaches a command line
 // except as a GraphQL variable. Also reads and writes the body the ledger lives in.
+import { GithubUnavailable, resolve } from '../../../scripts/target.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
 // A failed `gh` call or a GraphQL error throws this; the loop turns it into one `github-unavailable` event
 // and retries next tick. No partial facts are ever returned.
-export class GithubUnavailable extends Error {}
+export { GithubUnavailable };
 
 const PR_FIELDS = `fragment pr on PullRequest {
   number state merged createdAt mergedAt headRefOid author { login } baseRepository { nameWithOwner }
@@ -69,8 +70,6 @@ const UPDATE_DISCUSSION = 'mutation($id: ID!, $body: String!) { updateDiscussion
 const READ_DISCUSSION_COMMENT = 'query($id: ID!) { node(id: $id) { ... on DiscussionComment { body authorAssociation author { login } } } }';
 const UPDATE_DISCUSSION_COMMENT = 'mutation($id: ID!, $body: String!) { updateDiscussionComment(input: { commentId: $id, body: $body }) { comment { id } } }';
 const ADD_DISCUSSION_COMMENT = 'mutation($id: ID!, $body: String!) { addDiscussionComment(input: { discussionId: $id, body: $body }) { comment { id databaseId } } }';
-const SOURCE_KIND = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { issueOrPullRequest(number: $number) { __typename } discussion(number: $number) { id } } }';
-const DISCUSSION_COMMENTS = 'query($owner: String!, $name: String!, $number: Int!, $after: String) { repository(owner: $owner, name: $name) { discussion(number: $number) { comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id databaseId } } } } }';
 const inDiscussion = (src) => src.kind === 'comment' && src.parent?.kind === 'discussion';
 const authorOf = (login, association) => ({ author: login ?? '', association });
 
@@ -130,25 +129,15 @@ export function createComment({ repo, parent, body, gh }) {
 
 /** 'issue' | 'discussion' | 'pull-request' | null for number N. gh exits 1 when one lookup is NOT_FOUND; the other answers. */
 export function sourceKind({ repo, number, gh }) {
-  const r = gh(['api', 'graphql', '-f', `query=${SOURCE_KIND}`, ...repoVars(repo), '-F', `number=${number}`]);
-  let res = null;
-  try { res = JSON.parse(r.stdout); } catch { /* below */ }
-  if (!res?.data || res.errors?.some((e) => e.type !== 'NOT_FOUND')) throw new GithubUnavailable(`gh api graphql exited ${r.code}: ${String(r.stderr).trim()}`);
-  const kind = res.data.repository?.issueOrPullRequest?.__typename;
-  return kind === 'Issue' ? 'issue' : kind === 'PullRequest' ? 'pull-request' : res.data.repository?.discussion ? 'discussion' : null;
+  const target = resolve({ repo, number, kind: null, comment: null }, gh);
+  return target.kind === 'pull' ? 'pull-request' : target.kind ?? null;
 }
 
 /** The node id of discussion #number's comment with database id `id`, paging its comments; null when absent. */
 export function discussionCommentNode({ repo, number, id, gh }) {
-  for (let after = null; ;) {
-    const page = graphql(gh, ['-f', `query=${DISCUSSION_COMMENTS}`, ...repoVars(repo), '-F', `number=${number}`, ...(after ? ['-f', `after=${after}`] : [])])
-      ?.repository?.discussion?.comments;
-    if (!page) throw new GithubUnavailable(`discussion #${number} not found`);
-    const hit = page.nodes.find((n) => n.databaseId === id);
-    if (hit) return hit.id;
-    if (!page.pageInfo.hasNextPage) return null;
-    after = page.pageInfo.endCursor;
-  }
+  const target = resolve({ repo, kind: 'discussion', number, comment: { kind: 'discussion-comment', id } }, gh);
+  if (target.missing === 'parent') throw new GithubUnavailable(`discussion #${number} not found`);
+  return target.nodeId ?? null;
 }
 
 /** raw = { repo, repository: { issue_<N>: node }, extra: { <N>: REST comments } }; throws GithubUnavailable. */

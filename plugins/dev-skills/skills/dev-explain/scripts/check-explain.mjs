@@ -1,3 +1,4 @@
+import { parse, threadKind } from '../../../scripts/target.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -20,9 +21,6 @@ const EXCLUDED_REMOVE = ['ai:blocked', 'decision:needed'];
 const EXCLUDED_BOTH = ['ready', 'blocked'];
 
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-// A bare number may name an issue, PR or discussion; a URL's path fixes the kind. A discussions URL's
-// `#discussioncomment-ID` fragment names a comment of it; every other fragment is ignored.
-const TARGET_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull|discussions)\/([1-9]\d*)(#\S*)?$/;
 // A leading token that looks like a reference must be a valid target; it never silently becomes notes.
 const TARGET_LIKE = [/^#/, /^\d+$/, /^[a-z][a-z0-9+.-]*:\/\//i, /^[^\s/#]+\/[^\s/#]+#/, /github\.com\//i,
   /\/(?:issues|pull|discussions)\/\d/];
@@ -32,21 +30,18 @@ const encodePathSegment = (value) => encodeURIComponent(value)
 const stop = (reason, detail, extra = {}) => ({ action: 'stop', reason, detail, ...extra });
 
 /** Parse one target token, or explain why it is not one. */
-export function parseTarget(token, repo) {
-  const url = TARGET_URL.exec(token);
-  const digits = /^#?([1-9]\d*)$/.exec(token)?.[1] ?? url?.[3];
-  if (!digits || !Number.isSafeInteger(Number(digits))) {
-    return { error: `"${token}" is not #N, N or https://github.com/${repo}/issues/N, /pull/N or /discussions/N` };
+export function parseTarget(token, repo, selectComment) {
+  const parsed = parse(token, repo);
+  if (parsed.reason === 'foreign-repo') return { error: `"${token}" names ${parsed.repo}, not ${repo}` };
+  if (parsed.reason) return { error: `"${token}" is not #N, N or https://github.com/${repo}/issues/N, /pull/N or /discussions/N` };
+  const target = { number: parsed.number, kind: threadKind(parsed.kind) };
+  if (!parsed.fragment) return target;
+  const selected = selectComment?.(parsed, token);
+  if (selected) return { ...target, ...selected };
+  if (parsed.kind === 'discussion' && parsed.fragment.startsWith('#discussioncomment-')) {
+    return parsed.comment ? { ...target, comment: parsed.comment.id } : { error: `"${token}" has no valid discussion comment ID` };
   }
-  if (!url) return { number: Number(digits), kind: 'any' };
-  if (url[1].toLowerCase() !== repo.toLowerCase()) return { error: `"${token}" names ${url[1]}, not ${repo}` };
-  const target = { number: Number(digits), kind: url[2] === 'discussions' ? 'discussion' : 'issue-or-pr' };
-  if (target.kind === 'discussion' && url[4]?.startsWith('#discussioncomment-')) {
-    const comment = /^#discussioncomment-([1-9]\d*)$/.exec(url[4])?.[1];
-    if (!comment || !Number.isSafeInteger(Number(comment))) return { error: `"${token}" has no valid discussion comment ID` };
-    return { ...target, comment: Number(comment) };
-  }
-  return url[4] ? { ...target, warning: `ignored the URL fragment "${url[4]}"` } : target;
+  return { ...target, warning: `ignored the URL fragment "${parsed.fragment}"` };
 }
 
 export function canonicalType(value) {
@@ -117,7 +112,7 @@ export function resolveOption(key, given, envValue, warnings, fileValue) {
  * Split invocation text into target tokens, `name=value` options, bare flags and notes. They may come in
  * any order; the first other token starts the notes, which run verbatim to the end of the text.
  */
-export function splitInvocation(text, repo, { options = ['type', 'lang'], flags = [] } = {}) {
+export function splitInvocation(text, repo, { options = ['type', 'lang'], flags = [], selectComment } = {}) {
   const option = new RegExp(`^(${options.join('|')})=(.*)$`);
   const targets = [];
   const given = Object.fromEntries(options.map((name) => [name, []]));
@@ -131,7 +126,7 @@ export function splitInvocation(text, repo, { options = ['type', 'lang'], flags 
     } else if (flags.includes(token)) {
       set.add(token);
     } else if (TARGET_LIKE.some((shape) => shape.test(token))) {
-      const target = parseTarget(token, repo);
+      const target = parseTarget(token, repo, selectComment);
       if (target.error) return stop('bad-target', target.error);
       targets.push(target);
     } else {
