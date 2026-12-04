@@ -26,6 +26,18 @@ test('round trip', () => {
   assert.deepEqual(ledger, example());
 });
 
+test('a header-only task table round-trips as an empty ledger', () => {
+  const ledger = { ...example(), rows: [], log: [] };
+  const text = renderLedger(ledger);
+  const parsed = parseLedger(text);
+  assert.equal(parsed.refused, undefined);
+  assert.deepEqual(parsed.problems, []);
+  assert.deepEqual(parsed.ledger, ledger);
+  assert.equal(renderLedger(parsed.ledger), text);
+  assert.equal(parseLedger(noTable(text)).refused, 'is missing');
+  assert.match(parseLedger(text.replace('| Task |', '| Other |')).refused, /lacks the fixed column "Task"/);
+});
+
 test('canonical merge settings round-trip and hand-written merge text stays verbatim', () => {
   for (const merge of ['merge auto', 'merge off', 'merge on: /dev-merge once approval-eligible (manual note)', 'merge on: hold ·  manual note']) {
     const text = renderLedger(example()).replace(' · merge auto · ', ` · ${merge} · `);

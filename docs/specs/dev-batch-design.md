@@ -2,13 +2,14 @@
 title: "dev-batch: design"
 skill: dev-batch
 plugin: dev-skills
-version: 0.3.2
+version: 0.3.3
 status: implemented
 created: 2026-11-18
-updated: 2026-12-01
+updated: 2026-12-04
 issue: 44
 pr: 45
 history:
+  - "0.3.3 (2026-12-04): initialize trackers with zero tasks and keep the loop idle until the first add (#135)."
   - "0.3.2 (2026-12-01): preserve unreadable legacy rows, merge text and imported Log entries during a v=1 rebuild (#99)."
   - "0.3.1 (2026-12-01): #100, task revision 2: the ledger keeps one authorization line, replaced in place with no history (§7, §11); the Log keeps the newest 30 rows, newest first under the summary `Log, newest first`, which turns a Log written earlier at its next write (§7, §21.7); the owner's steps for an extra column and the coordinator's rule (§21.8). Owner answers OD1–OD5 = A, D1 = A, D2 = A, D3 = newest first; defaults D4–D7"
   - "0.3.0 (2026-12-01): #56, task revision 4: ledger v=2 with rows from several repositories, and the owner's extra columns in the task table (§21). Owner answers OD2 = B (changed from A on 2026-11-30, gate waived), OD3 = B, OD4 = A; requirements D1–D7, defaults D8–D12"
@@ -156,7 +157,7 @@ Usage: `/dev-batch <sub> [key=value…]` in Claude Code, `$dev-batch …` in Cod
 **Source rules for `init`.**
 
 - `src=<n>` is an issue or a discussion in the current repository; a comment link is that comment. Anything else, or a source the skill cannot read, stops with an error.
-- Tasks come from an existing `dev-batch` region, otherwise from the source's issue references (task-list items, tables, `#n` links), plus every open issue with `label=` or in `milestone=` when given. No tasks: exit with a warning and write nothing.
+- Tasks come from an existing `dev-batch` region, otherwise from the source's issue references (task-list items, tables, `#n` links), plus every open issue with `label=` or in `milestone=` when given. Successful discovery with zero tasks creates a header-only task table. The coordinator starts the loop as usual and can add the first issue later.
 - The source's author must be `OWNER`, `MEMBER` or `COLLABORATOR`: an issue's author can edit its body, and only trusted people may steer the batch. Otherwise the ledger goes in a new comment by the signed-in account, and the report says so.
 - `init` writes one marker-delimited region. A task list or older ledger it replaces is kept, folded under `<details>` with the summary "Earlier task list" directly after the region (outside it, so the loop never rewrites it); no other text changes.
 - Dependencies: the agent reads GitHub's "blocked by" relations, "depends on #n" text, and any dependency map in the source, writes them into the Deps column and computes batch layers (B1, B2, …). A cycle stops `init` with the cycle named.
@@ -267,7 +268,7 @@ Two Claude Code facts the helper respects: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in 
 - **Events** go to `events.jsonl`. Those that need judgment (refine `not-ready`, a review that ended blocked, a stall, a failed merge, all accounts at their cap, an owner reply on a 👤 row) are also queued in `pending/`.
 - `batch.mjs wait [--timeout <s>]` returns as soon as `pending/` holds an event, prints the events as JSON, moves them to `delivered/` and exits `0`; it exits `3` on timeout. Every 60 s it also checks the lease: a batch that is active and not paused, whose lease no live loop on this host holds (a loop killed by the OOM killer, a reboot or `kill -9` writes no event), gets one `loop-not-running` judgment per `wait`. In Claude Code the coordinator runs it as a background command, so the session wakes only when it exits. In Codex it runs in the foreground with `--timeout 540` and is re-run after each return.
 - While no `wait` is armed (the coordinator session ended), events stay pending, the coordinator line shows "❗ N events waiting", and the loop keeps doing mechanical work. `takeover` picks the events up.
-- When every row is ✅ or ⏭️ and every session of the batch has ended (an idle one is stopped and measured; one on an unreadable account, or whose stop failed, keeps the batch open), the loop writes a final roll call with stage durations from the event log, raises a `batch-complete` event and exits.
+- When a batch has at least one row, every row is ✅ or ⏭️, and every session of the batch has ended (an idle one is stopped and measured; one on an unreadable account, or whose stop failed, keeps the batch open), the loop writes a final roll call with stage durations from the event log, raises a `batch-complete` event and exits.
 
 ## 11. Authority and safety
 
