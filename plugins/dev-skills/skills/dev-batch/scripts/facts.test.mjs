@@ -23,6 +23,52 @@ const report = (round, phase, verdict, head = SHA1, at = '2026-01-03T00:00:00Z')
 });
 const pr = (node) => node.closedByPullRequestsReferences.nodes[0];
 
+test('review progress uses the current run, its reported budget and its reviewer ledger across both transports', () => {
+  const raw = build();
+  const p = pr(raw.repository.issue_41);
+  const observe = (sessions = []) => {
+    const { run, round, budget, reopens } = facts(raw, { sessions }).pr;
+    return [run, round, budget, reopens];
+  };
+  const publish = (id, phase, round, text, extra = {}) => {
+    const entry = comment(`<!-- dev-review-pr: ${id} round=${round} phase=${phase} -->\n${text}`, extra);
+    p.comments.nodes.push(entry);
+    return entry;
+  };
+  publish('old', 'review', 7, '## Review 7/10\nLedger: F009 reopens=9');
+  publish('current', 'review', 3, '~~~~md\r\n## Review 3/90\r\nLedger: F001 reopens=99\r\n~~~\r\nLedger: none\r\n~~~~');
+  publish('other', 'review', 6, 'Ledger: F999 reopens=10', { author: { login: 'other' }, authorAssociation: 'NONE' });
+  assert.deepEqual(observe(), ['current', 3, null, null]);
+  const launch = { stage: 'review', pr: 50, runId: 'current', rounds: 8 };
+  assert.deepEqual(observe([launch]), ['current', 3, 8, null]);
+  assert.deepEqual(observe([{ ...launch, runId: 'old' }]), ['current', 3, null, null]);
+  publish('current', 'review', 3, 'Ledger: [F001](#earlier) `reopens=2` resolved');
+  assert.deepEqual(observe(), ['current', 3, null, null]);
+  publish('current', 'review', 3, '## Revisión — ronda 3 / 8\nLedger: none');
+  assert.deepEqual(observe(), ['current', 3, 8, 0]);
+  publish('current', 'review', 3, '## Revisión — ronda 3 / 8\nRegistro: F001 reopens=1 abierto · F002 reopens=2 [resuelto](#anterior)\nVerdict: continue');
+  assert.deepEqual(observe(), ['current', 3, 8, 2]);
+  publish('current', 'writer', 3, 'Ledger: F001 reopens=50');
+  assert.deepEqual(observe(), ['current', 3, 8, 2]);
+  publish('current', 'closing-review', 8, 'Ledger: F001 reopens=1 · F002 reopens=2');
+  assert.deepEqual(observe(), ['current', 8, 8, 2]);
+  const url = `https://github.com/${REPO}/pull/50#pullrequestreview-1`;
+  p.reviews.nodes.push({ state: 'APPROVED', submittedAt: '2026-01-04T00:00:00Z', url, author: { login: 'reviewer' },
+    authorAssociation: 'MEMBER', commit: { oid: SHA1 }, body: `<!-- dev-review-pr: current round=8 phase=final-review -->
+## Revisión final — 8 / 8
+Base: ${SHA2} · Reviewed head: ${SHA1}
+Ledger: F001 reopens=1 resuelto · F002 reopens=3 resuelto
+Verdict: approval-eligible
+
+---
+🔎 codex·example·high · APPROVED` });
+  assert.deepEqual(observe(), ['current', 8, 8, 3]);
+  assert.equal(facts(raw).pr.observations.at(-1).url, url);
+  assert.equal(facts(raw).pr.evidence.kind, 'approved-review');
+  assert.match(factsQuery(REPO, [41]).query, /reviews\([^)]*\) \{ nodes \{ body /);
+  assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
+});
+
 test('priorityOf: common label conventions, the highest wins, none is null', () => {
   const cases = [
     [['P0'], 0], [['priority:P1'], 1], [['priority: P2', 'bug'], 2], [['Priority/High'], 1], [['priority-critical'], 0],
@@ -33,9 +79,9 @@ test('priorityOf: common label conventions, the highest wins, none is null', () 
 });
 
 test('issueFacts reads the priority from the issue labels; the query asks for them', () => {
-  assert.equal(facts(build()).priority, null); // the fixture has no labels field
+  assert.equal(facts(build()).priority, null); // the fixture has no labels
   assert.equal(facts(build((n) => { n.labels = { nodes: [{ name: 'enhancement' }, { name: 'priority:P0' }] }; })).priority, 0);
-  assert.match(factsQuery(REPO, [41]).query, /labels\(first: 20\) \{ nodes \{ name \} \}/);
+  assert.match(factsQuery(REPO, [41]).query, /labels\(first: 100\) \{ totalCount nodes \{ name \} \}/);
 });
 
 test('ready verdict at the current revision', () => {
@@ -86,6 +132,22 @@ test('PR by another login is not the task\'s PR', () => {
 const LAUNCHED = [{ stage: 'refine', startedAt: '2026-01-01T09:00:00Z', endedAt: '2026-01-01T09:30:00Z' }, { stage: 'implement', startedAt: '2026-01-02T00:00:00Z', endedAt: null }];
 const prNode = (number, over = {}) => ({ ...pr(base().data.repository.issue_41), number, ...over });
 const xref = (source, willCloseTarget = false) => ({ willCloseTarget, source });
+
+test('C1: historical plain references on a hand-resumed issue need a verified closing relationship', () => {
+  const raw = build((n) => { n.closedByPullRequestsReferences.nodes = []; });
+  const refs = raw.repository.issue_41.timelineItems.nodes;
+  refs.push(xref(prNode(51)));
+  assert.equal(facts(raw).pr, null);
+  refs.push(xref(prNode(52)));
+  assert.equal(facts(raw).pr, null);
+  assert.equal(facts(raw, { pr: 51 }).pr.number, 51);
+  refs[0].willCloseTarget = true;
+  assert.equal(facts(raw).pr.number, 51);
+  refs[0].source.author = { login: 'other-author' };
+  assert.equal(facts(raw).pr, null);
+  refs[0].source = prNode(51, { baseRepository: { nameWithOwner: 'example-org/other-repo' } });
+  assert.equal(facts(raw).pr, null);
+});
 
 test('C1: a PR that only mentions the issue is not its PR', () => {
   // An old merged PR by the same login that mentions #41: no PR, so the row never turns merged unworked.
@@ -205,7 +267,7 @@ test('a usage field in the reviewer signature gives the same round, phase and re
 });
 
 test('checks: PENDING pending, SUCCESS and FAILURE done, null none', () => {
-  const at = (state) => facts(build((n) => { pr(n).statusCheckRollup = state && { state }; })).pr.checks;
+  const at = (state) => facts(build((n) => { pr(n).commits.nodes[0].commit.statusCheckRollup = state && { state }; })).pr.checks;
   assert.deepEqual(['PENDING', 'SUCCESS', 'FAILURE', null].map(at), ['pending', 'done', 'done', 'none']);
 });
 
@@ -234,8 +296,8 @@ test('lastActivity is the newest of issue comments, PR comments, reviews and the
 
 test('factsQuery aliases every issue and carries owner and name as variables', () => {
   const { query, variables } = factsQuery(REPO, [41, 42]);
-  assert.match(query, /issue_41: issue\(number: 41\)/);
-  assert.match(query, /issue_42: issue\(number: 42\)/);
+  assert.match(query, /issue_41: issueOrPullRequest\(number: 41\)/);
+  assert.match(query, /issue_42: issueOrPullRequest\(number: 42\)/);
   assert.match(query, /committedDate/);
   assert.match(query, /baseRepository \{ nameWithOwner \}/);
   assert.match(query, /willCloseTarget/);
@@ -276,15 +338,15 @@ const nodeOf = (repo, n, edit = () => {}) => {
 test('factsQueryByRepo: one query with one repository alias per repository and its own issues (#56 AC1.d)', () => {
   const { query, variables } = factsQueryByRepo([{ repo: ER, issues: [7] }, { repo: EL, issues: [7, 9] }]);
   assert.equal(query.match(/: repository\(/g).length, 2);
-  assert.match(query, /repo_0: repository\(owner: \$owner_0, name: \$name_0\) \{\s+issue_7: issue\(number: 7\)/);
-  assert.match(query, /repo_1: repository\(owner: \$owner_1, name: \$name_1\) \{\s+issue_7: issue\(number: 7\)[\s\S]*issue_9: issue\(number: 9\)/);
+  assert.match(query, /repo_0: repository\(owner: \$owner_0, name: \$name_0\) \{\s+issue_7: issueOrPullRequest\(number: 7\)/);
+  assert.match(query, /repo_1: repository\(owner: \$owner_1, name: \$name_1\) \{\s+issue_7: issueOrPullRequest\(number: 7\)[\s\S]*issue_9: issueOrPullRequest\(number: 9\)/);
   assert.match(query, /^query\(\$owner_0: String!, \$name_0: String!, \$owner_1: String!, \$name_1: String!\)/);
   assert.deepEqual(variables, { owner_0: 'example-org', name_0: 'example-repo', owner_1: 'example-org', name_1: 'example-lib' });
 });
 
 test('fetchFactsByRepo: er#7 and el#7 each get their own repository\'s facts; an error fails every repository (#56 AC1.d, D6)', () => {
   const er7 = nodeOf(ER, 7, (n) => {
-    n.labels = { nodes: [{ name: 'slot:e2e' }] };
+    n.labels = { totalCount: 1, nodes: [{ name: 'slot:e2e' }] };
     pr(n).comments.nodes = [report(1, 'final-review', 'approval-eligible')];
   });
   const el7 = nodeOf(EL, 7, (n) => {
@@ -516,4 +578,24 @@ test('#127 AC-4 case 8: another author’s recorded PR supplies held progress wh
   assert.equal(facts(raw, { held: true, pr: 51 }).recorded, null);
   source.baseRepository = { nameWithOwner: 'example-org/example-lib' };
   assert.equal(held().recorded, null);
+});
+
+test('#74 AC-1 reads every label and resolves a recorded PR outside the reference page by identity', () => {
+  const response = base();
+  const node = response.data.repository.issue_41;
+  const firstPage = Array.from({ length: 100 }, (_, i) => ({ name: `label-${i}` }));
+  node.labels = { totalCount: 101, nodes: firstPage };
+  const recorded = prNode(51, { labels: { totalCount: 1, nodes: [{ name: 'hold' }] } });
+  response.data.repository.pr_51 = recorded;
+  const calls = [];
+  const gh = (args) => { calls.push(args); return ok(args[1] === 'graphql' ? response : [firstPage, [{ name: 'hold' }]]); };
+  const raw = fetchFacts({ repo: REPO, issues: [41], prs: [51], gh });
+  const result = facts(raw, { pr: 51, held: true, gh });
+  assert.match(calls[0][3], /pr_51: pullRequest\(number: 51\)/);
+  assert.deepEqual(calls[1], ['api', '--paginate', '--slurp', `repos/${REPO}/issues/41/labels?per_page=100`]);
+  assert.deepEqual([result.pr.number, result.recorded.number, result.labelHolds], [50, 51, [`issue ${REPO}#41`, `PR ${REPO}#51`]]);
+  for (const labels of [null, { nodes: [] }, { totalCount: 2, nodes: [null] }]) {
+    recorded.labels = labels;
+    assert.throws(() => fetchFacts({ repo: REPO, issues: [41], prs: [51], gh }), GithubUnavailable);
+  }
 });

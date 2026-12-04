@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { goalLine, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { reviewEvidence } from '../../dev-merge/scripts/check-merge.mjs';
+import { unfenced } from '../../../scripts/edit-body.mjs';
 
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
@@ -14,36 +15,39 @@ const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 // and retries next tick. No partial facts are ever returned.
 export { GithubUnavailable };
 
+const LABELS = 'labels(first: 100) { totalCount nodes { name } }';
 const PR_FIELDS = `fragment pr on PullRequest {
-  number state merged createdAt mergedAt headRefOid author { login } baseRepository { nameWithOwner }
-  commits(last: 1) { nodes { commit { committedDate } } }
-  statusCheckRollup { state }
+  ${LABELS} number state merged createdAt mergedAt headRefOid author { login } baseRepository { nameWithOwner }
+  commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
   comments(last: 100) { nodes { body authorAssociation createdAt url author { login } } }
-  reviews(last: 50) { nodes { state submittedAt authorAssociation url author { login } commit { oid } } }
+  reviews(last: 50) { nodes { body state submittedAt authorAssociation url author { login } commit { oid } } }
 }`;
 
-const ISSUE_FIELDS = `body state stateReason authorAssociation editor { login } labels(first: 20) { nodes { name } }
+const ISSUE_FIELDS = `body state stateReason authorAssociation editor { login } ${LABELS}
   comments(last: 100) { totalCount nodes { databaseId body authorAssociation createdAt url author { login } } }
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { ...pr } }
   timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 20) { nodes { ... on CrossReferencedEvent { willCloseTarget source { ... on PullRequest { ...pr } } } } }`;
 
-const issueFields = (issues) => {
-  for (const n of issues) if (!Number.isSafeInteger(n) || n < 1) throw new TypeError(`bad issue number ${n}`);
-  return issues.map((n) => `issue_${n}: issue(number: ${n}) { ${ISSUE_FIELDS} }`).join('\n    ');
-};
+function targetFields(issues, prs = []) {
+  for (const n of [...issues, ...prs]) if (!Number.isSafeInteger(n) || n < 1) throw new GithubUnavailable(`invalid GitHub target number ${n}`);
+  return [
+    ...issues.map((n) => `issue_${n}: issueOrPullRequest(number: ${n}) { __typename ... on Issue { ${ISSUE_FIELDS} } ... on PullRequest { ${LABELS} } }`),
+    ...[...new Set(prs)].map((n) => `pr_${n}: pullRequest(number: ${n}) { ...pr }`),
+  ].join('\n    ');
+}
 
-export function factsQuery(repo, issues) {
+export function factsQuery(repo, issues, prs) {
   const [owner, name] = repo.split('/');
-  const query = `query($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n    ${issueFields(issues)}\n  }\n}\n${PR_FIELDS}`;
+  const query = `query($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n    ${targetFields(issues, prs)}\n  }\n}\n${PR_FIELDS}`;
   return { query, variables: { owner, name } };
 }
 
 /** #56: one query for several repositories, `groups` = [{ repo, issues }]: alias `repo_<i>` with variables `owner_<i>`, `name_<i>`. */
 export function factsQueryByRepo(groups) {
   const variables = {};
-  const parts = groups.map(({ repo, issues }, i) => {
+  const parts = groups.map(({ repo, issues, prs }, i) => {
     [variables[`owner_${i}`], variables[`name_${i}`]] = repo.split('/');
-    return `repo_${i}: repository(owner: $owner_${i}, name: $name_${i}) {\n    ${issueFields(issues)}\n  }`;
+    return `repo_${i}: repository(owner: $owner_${i}, name: $name_${i}) {\n    ${targetFields(issues, prs)}\n  }`;
   });
   const params = groups.map((_, i) => `$owner_${i}: String!, $name_${i}: String!`).join(', ');
   return { query: `query(${params}) {\n  ${parts.join('\n  ')}\n}\n${PR_FIELDS}`, variables };
@@ -146,26 +150,59 @@ const queryFacts = (gh, { query, variables }) => {
   if (res.errors?.length || !res.data) throw new GithubUnavailable(`GraphQL error: ${JSON.stringify(res.errors ?? 'no data').slice(0, 300)}`);
   return res.data;
 };
-function rawFacts(gh, repo, repository, issues) {
+// gh follows every Link header before returning the slurped pages.
+function allLabels(gh, repo, number) {
+  const pages = run(gh, ['api', '--paginate', '--slurp', `repos/${repo}/issues/${number}/labels?per_page=100`]);
+  if (!Array.isArray(pages) || !pages.length || !pages.every((page) => Array.isArray(page) && page.every((l) => typeof l?.name === 'string'))) {
+    throw new GithubUnavailable(`incomplete labels for ${repo}#${number}`);
+  }
+  return pages.flat();
+}
+
+function completeLabels(gh, repo, number, node) {
+  const labels = node?.labels;
+  if (!Number.isSafeInteger(labels?.totalCount) || !Array.isArray(labels.nodes) || labels.totalCount < labels.nodes.length ||
+      !labels.nodes.every((l) => typeof l?.name === 'string')) throw new GithubUnavailable(`incomplete labels for ${repo}#${number}`);
+  if (labels.nodes.length < labels.totalCount) {
+    labels.nodes = allLabels(gh, repo, number);
+    if (labels.nodes.length !== labels.totalCount) throw new GithubUnavailable(`label count changed for ${repo}#${number}`);
+  }
+}
+
+// Check the same issue and PR identities at the last read before a launch can retire a worker or take a lock.
+export function launchHolds({ gh, repo, issue, prs }) {
+  const targets = [[issue, 'issue'], ...[...new Set(prs.filter((n) => n != null))].map((pr) => [pr, 'PR'])];
+  return targets.filter(([n]) => allLabels(gh, repo, n).some((l) => l.name === 'hold')).map(([n, kind]) => `${kind} ${repo}#${n}`);
+}
+
+function rawFacts(gh, repo, repository, issues, prs = []) {
   if (!repository) throw new GithubUnavailable(`GraphQL error: no data for ${repo}`);
   const extra = {};
+  for (const n of new Set(prs)) {
+    const pr = repository[`pr_${n}`];
+    if (pr?.number !== n || pr.baseRepository?.nameWithOwner?.toLowerCase() !== repo.toLowerCase()) throw new GithubUnavailable(`PR ${repo}#${n} not found`);
+    completeLabels(gh, repo, n, pr);
+  }
   for (const n of issues) {
     const node = repository[`issue_${n}`];
     if (!node) throw new GithubUnavailable(`issue #${n} not found`);
+    completeLabels(gh, repo, n, node);
+    if (node.__typename === 'PullRequest') continue;
+    if (node.__typename !== 'Issue') throw new GithubUnavailable(`unknown type for ${repo}#${n}`);
     // shortcut: a full REST re-read replaces the GraphQL page when it overflowed; fine until comment counts need streaming.
     if (node.comments.totalCount > 100) extra[n] = run(gh, ['api', '--paginate', '--slurp', `repos/${repo}/issues/${n}/comments`]).flat();
   }
   return { repo, repository, extra };
 }
 
-export function fetchFacts({ repo, issues, gh }) {
-  return rawFacts(gh, repo, queryFacts(gh, factsQuery(repo, issues)).repository, issues);
+export function fetchFacts({ repo, issues, prs, gh }) {
+  return rawFacts(gh, repo, queryFacts(gh, factsQuery(repo, issues, prs)).repository, issues, prs);
 }
 
 /** #56: { [repo]: raw } from one request, `groups` = [{ repo, issues }]. D6: any error throws for every repository. */
 export function fetchFactsByRepo({ groups, gh }) {
   const data = queryFacts(gh, factsQueryByRepo(groups));
-  return Object.fromEntries(groups.map(({ repo, issues }, i) => [repo, rawFacts(gh, repo, data[`repo_${i}`], issues)]));
+  return Object.fromEntries(groups.map(({ repo, issues, prs }, i) => [repo, rawFacts(gh, repo, data[`repo_${i}`], issues, prs)]));
 }
 
 const time = (x) => String(x ?? '');
@@ -189,35 +226,82 @@ export function priorityOf(labels) {
   return levels.length ? Math.min(...levels) : null;
 }
 
-const REPORT = /^<!-- dev-review-pr: \S+ round=(\d+) phase=([a-z-]+) -->$/;
+const REPORT = /^<!-- dev-review-pr: (\S+) round=(\d+) phase=(review|writer|closing-review|closing-writer|final-review) -->$/;
 const REVIEW_PHASES = new Set(['review', 'closing-review', 'final-review']);
 
-function prFacts(pr, login) {
+function reportBudget(body, round) {
+  const heading = body.match(/^## [^\n]+/m)?.[0];
+  const ratio = heading?.match(/(?:^|\D)(\d+)\s*\/\s*(\d+)\b/);
+  if (!ratio || Number(ratio[1]) !== round) return null;
+  const budget = Number(ratio[2]);
+  return Number.isSafeInteger(budget) && budget >= round ? budget : null;
+}
+
+function ledgerReopens(body) {
+  // Earlier terminal reports could translate the ledger label. The ID/count pairs keep their spelling.
+  const ledger = body.match(/^Ledger:[ \t]*(.*)$/m)?.[1]
+    ?? body.match(/^[^\n:：|>]+[:：][ \t]*(F\d+[ \t]+reopens=\d+.*)$/m)?.[1];
+  if (ledger?.trim() === 'none') return 0;
+  const counts = Array.from((ledger ?? '').matchAll(/\bF\d+[ \t]+reopens=(\d+)(?=\s|$|[·,;])/g), (m) => Number(m[1]))
+    .filter(Number.isSafeInteger);
+  return counts.length ? Math.max(...counts) : null;
+}
+
+// Read the current run in publication order. Each observation keeps its permalink, including the
+// reviewer report that first qualified when a later writer disposition is already on the PR.
+function reviewProgress(pr, login, sessions) {
+  const publications = [...pr.comments.nodes, ...pr.reviews.nodes.filter((r) => r.submittedAt)
+    .map((r) => ({ ...r, createdAt: r.submittedAt }))];
+  const reports = publications.filter((c) => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login))
+    .sort(byTime).flatMap((c) => {
+      const marker = REPORT.exec(firstLine(c.body));
+      if (!marker || !Number.isSafeInteger(+marker[2]) || +marker[2] < 1) return [];
+      return [{ run: marker[1], round: Number(marker[2]), phase: marker[3], publication: c }];
+    });
+  const latest = reports.at(-1);
+  const launches = sessions.filter((s) => s.stage === 'review' && s.pr === pr.number && s.runId);
+  const launch = launches.at(-1);
+  const awaitingReport = launch && launch.runId !== latest?.run && Date.parse(latest?.publication.createdAt) < Date.parse(launch.startedAt);
+  const run = awaitingReport ? null : latest?.run ?? null;
+  let budget = launches.findLast((s) => s.runId === run)?.rounds ?? null;
+  let reopens = null;
+  let reviewEnded = null;
+  const observations = reports.filter((r) => r.run === run).map(({ round, phase, publication }) => {
+    const body = unfenced(publication.body.replace(/\r\n?/g, '\n'));
+    budget = reportBudget(body, round) ?? budget;
+    if (REVIEW_PHASES.has(phase)) {
+      const count = ledgerReopens(body);
+      if (count != null) reopens = Math.max(reopens ?? 0, count);
+      reviewEnded = body.match(/^Verdict:\s*(blocked|budget-exhausted)\b/m)?.[1] ?? null;
+    }
+    return { round, phase, budget, reopens, url: publication.url };
+  });
+  const last = observations.at(-1);
+  return { run, round: last?.round ?? null, phase: last?.phase ?? null,
+    budget, reopens, reviewEnded, observations };
+}
+
+function prFacts(pr, login, sessions) {
   const comments = pr.comments.nodes;
   const reviews = pr.reviews.nodes;
-  const head = pr.commits.nodes[0]?.commit?.committedDate ?? null;
-  const reports = comments
-    .filter((c) => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login) && REPORT.test(firstLine(c.body)))
-    .sort(byTime);
-  const latest = reports.at(-1);
-  const latestReview = reports.filter((c) => REVIEW_PHASES.has(firstLine(c.body).match(REPORT)[2])).at(-1);
-  const unfenced = (latestReview?.body ?? '').replace(/^(```|~~~)[\s\S]*?^\1/gm, '');
-  const rollup = pr.statusCheckRollup?.state;
-  const marker = latest ? firstLine(latest.body).match(REPORT) : null;
+  const commit = pr.commits.nodes[0]?.commit;
+  const rollup = commit?.statusCheckRollup?.state;
   return {
     number: pr.number, state: pr.state, merged: pr.merged, head: pr.headRefOid,
     checks: !rollup ? 'none' : rollup === 'PENDING' || rollup === 'EXPECTED' ? 'pending' : 'done',
     evidence: reviewEvidence({ headRefOid: pr.headRefOid, comments, reviews }),
-    round: marker ? Number(marker[1]) : null,
-    phase: marker ? marker[2] : null,
-    reviewEnded: unfenced.match(/^Verdict:\s*(blocked|budget-exhausted)\b/m)?.[1] ?? null,
-    lastActivity: newest([...comments.map((c) => c.createdAt), ...reviews.map((r) => r.submittedAt), head]),
+    ...reviewProgress(pr, login, sessions),
+    lastActivity: newest([...comments.map((c) => c.createdAt), ...reviews.map((r) => r.submittedAt), commit?.committedDate]),
   };
 }
 
 /** IssueFacts for one issue of `raw`. `sessions` are the row's session records, `pr` the PR its ledger row names. */
-export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr = null, held = false }) {
+export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr = null, held = false, gh }) {
   const node = raw.repository[`issue_${issue}`];
+  const labels = (node.labels?.nodes ?? []).map((l) => l.name);
+  const directPr = node.__typename === 'PullRequest';
+  const labelHolds = labels.includes('hold') ? [`${directPr ? 'PR' : 'issue'} ${repo}#${issue}`] : [];
+  if (directPr) return { directPr, labels, labelHolds, priority: null };
   const rest = raw.extra?.[issue];
   const comments = rest ? rest.map(normalizeRest) : node.comments.nodes.map(normalizeGql);
   const task = selectTask({
@@ -259,10 +343,17 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const kept = rowPr && [...node.closedByPullRequestsReferences.nodes, ...(closing.length ? [] : node.timelineItems.nodes.map((t) => t.source))]
     .find((p) => ours(p) && p.number === rowPr && p.state !== 'CLOSED');
   const best = closedAs ? completed && closing.find((p) => p.merged) : kept || (closing.length ? closing : refs).sort((x, y) => y.number - x.number)[0];
-  const pr = best ? prFacts(best, login) : null;
   // A held row reads its recorded PR for display only. It never selects the task's PR.
-  const recorded = held && rowPr != null && [...node.closedByPullRequestsReferences.nodes, ...node.timelineItems.nodes.map((t) => t.source)]
-    .find((p) => p?.number === rowPr && p.baseRepository?.nameWithOwner?.toLowerCase() === repo.toLowerCase());
+  const recorded = raw.repository[`pr_${rowPr}`] ?? (held && [...node.closedByPullRequestsReferences.nodes, ...node.timelineItems.nodes.map((t) => t.source)]
+    .find((p) => p?.number === rowPr && p.baseRepository?.nameWithOwner?.toLowerCase() === repo.toLowerCase()));
+  if (best && gh) completeLabels(gh, repo, best.number, best);
+  const pr = best ? prFacts(best, login, sessions) : null;
+  // A label on a different recorded PR can pin the display even at the final launch check.
+  const inspectRecorded = held || (recorded && recorded.number !== pr?.number);
+  for (const p of [recorded, best]) {
+    const source = `PR ${repo}#${p?.number}`;
+    if (p?.labels?.nodes.some((l) => l.name === 'hold') && !labelHolds.includes(source)) labelHolds.push(source);
+  }
 
   // I3 (§11): the /goal line runs with permission mode auto, so it counts only from a body last written by a trusted
   // hand (a trusted author, or a last editor who is the signed-in login or trusted here), and only when it names the
@@ -272,11 +363,12 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const line = taskUrl && (TRUSTED.has(node.authorAssociation) || trusted.has(node.editor?.login)) ? goalLine(node.body ?? '') : null;
   const goal = line && [...line.matchAll(/https:\/\/github\.com\/\S+?#issuecomment-\d+/g)].some((m) => m[0] === taskUrl) ? line : null;
 
-  const labels = (node.labels?.nodes ?? []).map((l) => l.name);
   return {
+    labelHolds,
     task, goal, taskBody: goal ? comments.find((c) => c.id === task.commentId).body : null,
     verdict, ownerQuestion, ownerAnswer, pr, closedAs, priority: priorityOf(labels), labels,
-    ...(held && { recorded: recorded ? prFacts(recorded, login) : null, completed }),
+    ...(inspectRecorded && { recorded: recorded ? prFacts(recorded, login, sessions) : null }),
+    ...(held && { completed }),
     lastActivity: newest([...comments.map((c) => c.createdAt), pr?.lastActivity]),
   };
 }

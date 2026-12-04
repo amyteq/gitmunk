@@ -17,7 +17,7 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 | # | Task | Deps | Batch | Status | PR · head | Session | Next |
 |---|---|---|---|---|---|---|---|
 | 1 | #41 Export tasks as CSV | — | B1 | ✅ | #52 · `4f2a9c1` | er-pr52m | — |
-| 2 | #42 Import from CSV | #41 | B2 | 🔄 | #55 · `9b0e7d3` | er-pr55 | round 2 of 10 |
+| 2 | #42 Import from CSV | #41 | B2 | 🔄 | #55 · `9b0e7d3` · round 2/10 · max reopens 1 | er-pr55 | — |
 | 3 | #43 Bulk delete | — | B1 | 👤 | — | er-i43r | [decision on #43](<link>) |
 
 <details><summary>Log, newest first</summary>
@@ -34,9 +34,11 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 - **Coordinator line**: the coordinator's account alias, a separate `metered` field when applicable, its session name, the loop's state (🟢 running, 🟡 paused, 🔴 stopped), `cap N workers`, `merge`, and the time of the last write. `cap` is the most worker sessions (refine, implement, review, merge) running at once; the coordinator and `/dev-review-pr`'s own reviewer and writer phases do not count. A ledger written with the earlier `cap N` form reads the same, and the loop writes the new form at its next ledger write.
 - **Owner authorization line**: present only when the owner recorded it; the full template is in [prompts.md](prompts.md#authorization-line).
 - **Roll call**: the count per status, and the judgment events waiting for the coordinator (❗).
-- **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head, the latest session, and Next (a review round, a wait reason or a decision link).
+- **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head with any observed review progress, the latest session, and Next (a wait reason or a decision link).
 - **Log.** The active Log shows the newest 30 events, newest first. In a `v=1` ledger, the helper reads an unmarked `Log` in timestamp order. On the first rewrite it folds imported entries that fall outside the active window into **Earlier log**, including entries displaced by events from the takeover itself. Later writes roll the active window. If the timestamps give conflicting directions, the helper keeps the source intact and asks the owner to put the entries in timestamp order before retrying the import. A `Log, newest first` marker takes precedence over timestamps.
 - Only aliases (A1, A2), session names and GitHub links reach GitHub. Account paths, session ids and the event log stay local.
+
+A trusted report on the PR supplies the round. Its heading or the recorded launch for that run supplies the budget. A missing budget displays as `?`. The maximum includes settled and open findings in the reviewer ledger. An explicitly empty ledger gives 0. A run with no count evidence displays `unknown`. Writer dispositions carry the last reviewer counts forward. Continuing comments and signed formal reviews use the same measurements.
 
 ## Rows from several repositories (`v=2`)
 
@@ -56,7 +58,7 @@ Repositories: er example-org/example-repo (source) · el example-org/example-lib
 | # | Task | Deps | Batch | Status | PR · head | Session | Next |
 |---|---|---|---|---|---|---|---|
 | 1 | example-org/example-repo#7 Export | — | B1 | 🔍 | — | er-i7r | — |
-| 2 | example-org/example-lib#7 Parser | — | B1 | 🔄 | [example-org/example-lib#12](https://github.com/example-org/example-lib/issues/12) · `9b0e7d3` | el-pr12 | round 1 of 10 |
+| 2 | example-org/example-lib#7 Parser | — | B1 | 🔄 | [example-org/example-lib#12](https://github.com/example-org/example-lib/issues/12) · `9b0e7d3` · round 1/10 · max reopens 0 | el-pr12 | — |
 | 3 | example-org/example-lib#9 Lexer | example-org/example-repo#7 | B2 | ⏳ | — | — | — |
 ```
 
@@ -67,7 +69,7 @@ Repositories: er example-org/example-repo (source) · el example-org/example-lib
 - **Coordinator line and roll call** are those of `v=1`: `cap N workers` counts the worker sessions of every repository together, and the roll call counts every row in one line.
 - **Checkouts**: each repository other than the source's has its own checkout, recorded locally (`settings.json` `repos`). A row's sessions run in its repository's checkout, and a listed session binds to a row only when it runs there. A row whose repository has no recorded checkout, or whose checkout is gone, waits and raises one `checkout-missing` judgment; the other repositories' rows go on.
 - **Dependencies** may name a row of any repository of the batch. One that is not a row counts as met, as in `v=1`.
-- **Facts and trust** are read in each row's own repository, with one GitHub request per tick for every repository; an error anywhere in it makes the tick GitHub-unavailable for all.
+- **Facts and trust** for active rows are read in each row's own repository, in one grouped query, with further reads for overflowing pages and the final label check before each launch. A failed dispatch fact read makes the tick GitHub-unavailable.
 - **Authorization**: the line covers the repositories it names as `owner/repo`, Markdown emphasis, a code span or a link's text (inline or by reference) allowed, never in a URL (with or without a scheme, its query included), a link destination or inside a longer path. A line that names none covers only the source's repository, so a row of a repository the line does not name waits at 👤 "waiting for the owner's authorization", with one `authorization-missing` judgment, until the owner's own `config` names it ([prompts.md](prompts.md#authorization-line)).
 
 ## Extra columns
@@ -116,15 +118,19 @@ The loop keeps each row's extra cells and never fills them, and a row `add` adds
 | ⏸️ on hold | Not dispatched; follow-ups start here | The owner, `add --hold` |
 | ⏭️ removed | Out of the batch; a running session finishes | `rm`, the owner deleting the row |
 
-A held row without a recorded PR shows ⏸️ alone. The number in the PR · head cell identifies the recorded PR. When the loop finds that PR among the issue's references with the row's repository as its base, the row shows its progress beside the hold.
+A manual hold can show ⏸️ alone before the row has a recorded PR. When the row’s implementation worker reaches its checkpoint, the loop records the task PR selected by rule C1. If the current Codex attempt ended with a handoff and the task still has no PR, Next identifies the attempt for coordinator delivery. Once the PR · head cell names a PR, the loop shows its progress beside the hold.
 
 - `🔄 ⏸️` while the issue and PR are open.
 - `👤 ⏸️` while both are open and a trusted owner question on the issue waits for an answer. The question must be newer than the row's latest session start unless the row has no session record.
 - `🔀 ⏸️` once the PR merges and the issue is still open.
 
-While the row is held, the loop launches nothing for it, takes no merge lock and stops no session. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the loop cannot find the recorded PR, the PR closed unmerged, or the issue closed without meeting the completion rule, the row keeps its last status.
+While the row is held, new launches wait. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the recorded PR closed unmerged or the issue closed without meeting the completion rule, the held row keeps its last status.
+
+The loop reads each active row’s recorded PR by number in the row’s repository for label checks and held progress, whoever opened the PR. If that PR cannot be resolved or its labels cannot be read conclusively, the loop reports `github-unavailable` and defers the tick for every row. Review and merge use the task PR selected by rule C1. Preserved PR rows use the separate inspection lookup described under [Owner edits that count](#owner-edits-that-count).
 
 With `merge=off`, an approval-eligible row stays 👤 "waiting for merge authorization": the owner merges by hand (the row turns ✅ from the fact) or grants `config merge=auto`.
+
+The exact GitHub label `hold` is independent of the manual Status hold. Next names each labelled issue and PR in its repository and retains the checkpoint text, including a pending coordinator handoff. Label-held rows are polled even before they have a PR. Clearing one label removes that item’s reason. Once all reasons clear, the loop checks the current stage, dependencies, authorization, capacity and merge lock again.
 
 ## Dispatch order
 
@@ -141,7 +147,7 @@ The loop reads the region at every tick. The owner and the workers usually share
 - **Row order**, **Deps** and **Batch**.
 - **⏸️ holds any row**, alone or beside its progress emoji. Deleting only the ⏸️ beside a progress emoji does not release the row. The loop puts it back at the next write.
 - **👤 or ⛔ back to 🆕** on a row without a hold means answered or unblocked. The loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine. Only a row that its refine verdict stopped is refined again, now with the answer.
-- **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. The loop reads a held row's recorded PR for display only, whoever opened it. After release the normal rules apply again, including rule C1 for the task's PR.
+- **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. After release the normal dispatch rules apply again, including any remaining GitHub `hold` label.
 - **Deleting a row**: the same as `rm`; a running session finishes.
 - **Editing or deleting the authorization line**: nothing new launches until it is restored or the owner runs `config` again.
 - **Extra columns and their cells** ([Extra columns](#extra-columns)): the exception to the overwrite rule below. The loop keeps them as the owner leaves them and never decides from them.
@@ -150,7 +156,9 @@ A ⛔ stalled row that the owner sets back to 🆕 while its session is still wo
 
 The loop owns Status for every other transition, and PR · head, Session and Next. Any other change inside the region, by anyone, is overwritten by the next write; `/dev-merge` editing ledger rows of a tracker is one such change. Text outside the region is never touched.
 
-In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. Only readable issues enter fact queries and stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
+In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. The loop reads the labels of an identifiable PR in the source repository and adds any hold to its inspection note. If that lookup fails, the note keeps the last observed hold and the batch continues. Clearing the label leaves the original row available for inspection. Only issue tasks enter stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
+
+For hand-resumed work, C1 uses the recorded PR, a verified closing relationship, or a cross-referenced PR created after a tracked implementation began. Candidates must belong to the signed-in login and target the row's repository. A closing PR takes precedence over a mention-only candidate. With no recorded PR or implementation start, even a sole older open PR with `Ref #41` leaves the row without a PR. If that PR should close the issue, establish the closing relationship on GitHub (for example, add `Closes #41` to its body and verify the link), then resume the row. The loop owns the PR cell. Hand-resuming a session grants no authority to launch, replace or merge.
 
 A hand edit from GitHub's web editor is read tolerantly: CRLF line endings, extra spaces, a missing pipe and reordered rows are fine. A row whose Task cell or Status emoji cannot be read, or whose cell count is wrong while an extra column follows `Next`, keeps its previous value and raises a `ledger-unreadable-row` event; it is never dropped.
 
@@ -170,6 +178,9 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `codex/<attempt-id>.json` | Local process identity, row, worktree, native thread ID when emitted, last activity and terminal status of one Codex implement attempt. The helper records each exit in its own journal |
 | `worktrees/<owner>/<repo>/<issue>/` | The Codex worktree shared by attempts of that issue in this batch |
 | `settings.json` | The resolved settings plus `repo`, `src`, `login`, `abbr`, `authorization`, `extra`, `paused`, each setting's source and `cwd`, the checkout (`git rev-parse --show-toplevel`) that the loop and every `claude` call run in. A `v=2` batch adds `repos`, `{ "<owner/repo>": { "cwd": "<absolute dir>", "abbr": "el" } }` for each repository other than the source's. Its presence makes the directory a batch |
+| `wake-binding.json` | Optional local Codex coordinator thread ID, checkout, host and owning Unix socket. Handover, takeover and opt-out invalidate it |
+| `wake.lock`, `wake-attempt.json` | Kernel lock across timer calls and registration changes, and the last attempt's start time, submission state and receipt. An uncertain attempt survives a restart or change of coordinator |
+| `loop-generation.json` | Most recent loop's lease nonce. The timer uses it to identify a missing-loop judgment already pending or delivered for that outage |
 | `ledger.last.md` | The region as last written to GitHub |
 | `ledger.next.md` | Decided changes whose GitHub write was skipped or failed. While it is pending, the next tick writes it |
 | `ledger.seen.md` | The region that `ledger.next.md` was decided from. Owner edits are compared with it, so each applies once |

@@ -656,6 +656,9 @@ SETTINGS_SCHEMA = {
   "dev-batch": {
     "cap": {"type":"integer","min":1},
     "usage_cap": {"type":"integer","min":1,"max":100},
+    "review_usage_cap": {"type":"integer","min":1,"max":100},
+    "review_long_round": {"type":"integer","min":1,"max":9007199254740991},
+    "review_long_reopens": {"type":"integer","min":1,"max":9007199254740991},
     "accounts": {"type":"accounts"},
     "first_party_provider": {"pattern":"\\S"},
     "merge": {"enum":["auto","off"]},

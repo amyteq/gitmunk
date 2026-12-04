@@ -5,15 +5,15 @@ import { savedSettings, stageAccounts, reviewEnvironment, stageModels } from './
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { advance, dispatchable, dispatchOrder } from './advance.mjs';
+import { advance, deferLaunch, dependenciesMet, dispatchOrder, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
-import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
+import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
+import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
-import { appendedScope, coveredRepos, grantsMerge, stagePrompt } from './prompts.mjs';
+import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
 
@@ -161,6 +161,12 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
   return rows.map((r) => (pos.has(keyOf(r)) ? kept[k++] : r)).map((r, i) => ({ ...r, n: i + 1, status: r.status ?? 'hold' }));
 }
 
+// If C1 selects a different PR, keep polling the old ledger PR until its own hold clears.
+function recordHolds(next, row, holds, repo) {
+  next.labelHolds = holds;
+  if (next.pr !== row.pr && holds.includes(`PR ${repo}#${row.pr}`)) Object.assign(next, { pr: row.pr, head: row.head });
+}
+
 // §16: one metrics.jsonl line per session, read from its transcript and its subagents' when it stops or ends.
 function writeMetrics(dir, rec, account, outcome, row) {
   const path = account && rec.sessionId ? sessions.transcriptPath(account.dir, rec.sessionId) : null;
@@ -188,7 +194,7 @@ export function tick(ctx) {
   const s = savedSettings(ctx.settings);
   const key = basename(dir);
   const at = (name) => join(dir, name);
-  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
+  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
   const out = { wrote: false, launched: [], stopped: [], events: [], complete: false };
   const queued = [];
   const logLines = [];
@@ -255,11 +261,28 @@ export function tick(ctx) {
   const decide = grantsMerge(s.authorization) ? s : { ...s, merge: 'off' }; // I1: merge=auto only under the line's merge clause
 
   // 3. Facts of every active row, one query (D6: an error anywhere aborts the tick for every repository).
-  const active = rows.filter((r) => !FINISHED.has(r.status) && (r.status !== 'hold' || r.pr != null));
-  const groups = [...new Set(active.map(repoOf))].map((repo) => ({ repo, issues: active.filter((r) => repoOf(r) === repo).map((r) => r.issue) }));
-  const fetched = guard(() => (!active.length ? null : v2 ? fetchFactsByRepo({ groups, gh }) : fetchFacts({ repo: s.repo, issues: active.map((r) => r.issue), gh })));
+  const active = rows.filter((r) => !FINISHED.has(r.status));
+  const groups = [...new Set(active.map(repoOf))].map((repo) => {
+    const local = active.filter((r) => repoOf(r) === repo);
+    return { repo, issues: local.map((r) => r.issue), prs: local.flatMap((r) => r.pr == null ? [] : [r.pr]) };
+  });
+  const fetched = guard(() => (!groups.length ? null : v2 ? fetchFactsByRepo({ groups, gh }) : fetchFacts({ ...groups[0], gh })));
   if (fetched.down) return fetched.down;
-  const rawOf = (row) => (v2 ? fetched.value[repoOf(row)] : fetched.value);
+  const rawOf = (repo) => (v2 ? fetched.value[repo] : fetched.value);
+
+  // Inspection-only PRs may no longer resolve. Keep the imported line and its last observed hold in that case.
+  const imported = JSON.stringify(current.preserved) === JSON.stringify(seen.preserved) ? base.preserved : current.preserved;
+  const preserved = imported?.map((row) => {
+    if (!row.inspectionPr) return row;
+    try {
+      const raw = fetchFacts({ repo: s.repo, issues: [], prs: [row.inspectionPr], gh });
+      const pr = raw.repository[`pr_${row.inspectionPr}`];
+      return { ...row, labelHolds: pr.labels.nodes.some((l) => l.name === 'hold') ? [`PR ${s.repo}#${pr.number}`] : undefined };
+    } catch (error) {
+      if (error instanceof GithubUnavailable) return row;
+      throw error;
+    }
+  });
 
   // 4. Sessions of every account. Review Focus 3: an unreadable account's sessions are unknown, never relaunched.
   const records = codex.records(dir);
@@ -344,8 +367,10 @@ export function tick(ctx) {
     holders.set(repo, h);
   }
   const byKey = new Map(rows.map((r) => [keyOf(r), r]));
-  const facts = new Map(active.map((r) => [keyOf(r), issueFacts(rawOf(r), r.issue, { repo: repoOf(r), login: s.login, pr: r.pr, held: isHeld(r),
-    sessions: records.filter((x) => keyOf(x) === keyOf(r)) })]));
+  const checked = guard(() => new Map(active.map((r) => [keyOf(r), issueFacts(rawOf(repoOf(r)), r.issue, { repo: repoOf(r), login: s.login, pr: r.pr, held: isHeld(r), gh,
+    sessions: records.filter((x) => keyOf(x) === keyOf(r)) })])));
+  if (checked.down) return checked.down;
+  const facts = checked.value;
   // #58: a session adopted at takeover gets the slots its stage needs once its issue's labels are read.
   for (const x of records) if (x.slots === null && facts.has(keyOf(x))) x.slots = slotsNeeded(s, facts.get(keyOf(x)).labels, x.stage);
   const merged = new Set(rows.filter((r) => {
@@ -365,7 +390,7 @@ export function tick(ctx) {
     const mergeLock = !holder ? 'free' : ownLock(dir, holder, lr) && holder.issue === row.issue ? 'mine' : 'held';
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now) });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
-    if ((row.status === 'queued' || row.status === 'waiting') && !dispatchable(row, byKey, merged) && r.status !== 'merged'
+    if ((row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
       && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing' || a.kind === 'implement-handoff')) {
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
     }
@@ -375,10 +400,11 @@ export function tick(ctx) {
     if (mergeLock === 'mine' && slotWait) r.actions.push({ type: 'unlock' }); // released below, and on disk in step 6
     if (!holder && !slotWait && r.actions.some((a) => a.type === 'lock')) holders.set(repo, { key, ...(lr && { home: homeOf(dir) }), issue: row.issue });
     if (mergeLock === 'mine' && r.actions.some((a) => a.type === 'unlock')) holders.set(repo, null);
-    const { held, ...previous } = row;
+    const { held, labelHolds, ...previous } = row;
     const { actions, ...progress } = r;
-    return { row, batch: row.batch, priority: f.priority, facts: f, actions,
-      next: { ...previous, ...progress, priority: f.priority } };
+    const next = { ...previous, ...progress, priority: f.priority };
+    if (f.labelHolds.length && !FINISHED.has(next.status)) recordHolds(next, row, f.labelHolds, repo);
+    return { row, batch: row.batch, priority: f.priority, facts: f, actions, next };
   };
   // Decided in dispatch order, so the merge lock goes to the first eligible row in that order (Q1); kept in row order.
   const decision = new Map(dispatchOrder(rows.map((row) => ({ row, batch: row.batch, priority: facts.has(keyOf(row)) ? facts.get(keyOf(row)).priority : row.priority })))
@@ -409,7 +435,10 @@ export function tick(ctx) {
   }
   for (const rec of ended) {
     const row = decided.find((d) => keyOf(d.row) === keyOf(rec))?.next ?? { issue: rec.issue, ...(v2 && { repo: repoOf(rec) }) };
-    if (!rec.metrics) writeMetrics(dir, rec, account.get(rec.account), outcomeOf(rec, row.status), row);
+    if (rec.metrics) continue;
+    const f = facts.get(keyOf(rec));
+    const checkpoint = row.labelHolds?.length && f && stageReached(rec.stage, f);
+    writeMetrics(dir, rec, account.get(rec.account), checkpoint ? 'fact reached' : outcomeOf(rec, row.status), row);
   }
   // The lock follows the rows: released on unlock, taken for a live merge session that lacks it.
   for (const d of decided) {
@@ -421,8 +450,9 @@ export function tick(ctx) {
     if (d.actions.some((a) => a.type === 'lock') && records.some((x) => keyOf(x) === keyOf(d.row) && x.stage === 'merge' && LIVE.has(x.state))) acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
   }
   // #58: one cost-alert per row and batch, recorded by its judgment file in pending/ or delivered/ (none yet: raised again); it changes no row.
-  const alerted = ['pending', 'delivered'].flatMap((d) => (existsSync(at(d)) ? readdirSync(at(d)) : []).filter((n) => n.endsWith('.json'))
-    .map((n) => readJson(join(at(d), n)))).filter((e) => e?.type === 'cost-alert').map((e) => keyOf({ issue: e.task, repo: e.repo }));
+  const judgments = ['pending', 'delivered'].flatMap((d) => (existsSync(at(d)) ? readdirSync(at(d)) : []).filter((n) => n.endsWith('.json'))
+    .map((n) => readJson(join(at(d), n))));
+  const alerted = judgments.filter((e) => e?.type === 'cost-alert').map((e) => keyOf({ issue: e.task, repo: e.repo }));
   // D9: summed by repository and issue in a `v=2` batch, against the median over every row of every repository.
   for (const x of costAlerts(readLines(at('metrics.jsonl')), s.cost_alert, alerted, v2 ? s.repo : null)) {
     const row = { issue: x.task, repo: x.repo };
@@ -443,6 +473,7 @@ export function tick(ctx) {
   const noCheckout = new Set();
   let snapshots;
   let choosable = null;
+  let launchReadError;
   for (const d of dispatchOrder(decided)) {
     const a = d.actions.find((x) => x.type === 'launch');
     if (!a) continue;
@@ -452,7 +483,7 @@ export function tick(ctx) {
     const limited = records.filter((x) => keyOf(x) === keyOf(d.row) && x.state === 'limited'); // stopped below; the launch takes its slot
     // AC1.h: a repository without its checkout launches nothing; its rows keep their status and GitHub's facts still apply.
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
-    if (paused || free + limited.length <= 0) { keep(); continue; }
+    if (launchReadError || paused || free + limited.length <= 0) { keep(); continue; }
     const { stage, attempt } = a;
     const onCodex = codex.usesCodex(s, stage);
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
@@ -488,16 +519,42 @@ export function tick(ctx) {
         return { alias, loggedIn, metered, listedWorker: metered && hasListedWorker(agents[alias], known) };
       });
     }
-    const choice = onCodex ? { alias: null } : chooseAccount({ accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
-      occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) });
+    const accountOptions = onCodex ? null : { accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap,
+      coordinatorAlias: base.header.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
+    const choice = onCodex ? { alias: null } : chooseAccount({ ...accountOptions, reviewUsageCap: stage === 'review' ? s.review_usage_cap : null });
     if (!onCodex && !choice.alias) {
       keep();
-      const detail = choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session';
+      if (stage === 'review' && chooseAccount(accountOptions).alias) {
+        if (!st.reviewAtCap) {
+          const reset = choice.waitUntil ? ` (earliest known reset ${iso(choice.waitUntil)})` : '';
+          const detail = choice.detail ?? `review waits for five-hour and seven-day usage below ${s.review_usage_cap}%${reset}`;
+          ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
+        }
+        st.reviewAtCap = true;
+        continue;
+      }
+      const detail = choice.detail ?? (choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session');
       if (!st.atCap) ev({ type: 'accounts-at-cap', detail, judgment: true }, 'no account is free: launches wait');
       st.atCap = true;
       continue;
     }
     if (!onCodex) st.atCap = false;
+    try {
+      const holds = launchHolds({ gh, repo, issue, prs: [d.row.pr, pr] });
+      if (holds.length) {
+        Object.assign(d.next, deferLaunch(d.row, d.facts));
+        recordHolds(d.next, d.row, holds, repo);
+        continue;
+      }
+    } catch (error) {
+      if (!(error instanceof GithubUnavailable)) throw error;
+      // Preserve stops and earlier launches from this tick before reporting the failed boundary read.
+      launchReadError = error;
+      keep();
+      Object.assign(d.next, { pr: d.row.pr, head: d.row.head });
+      continue;
+    }
+    if (!onCodex && stage === 'review') st.reviewAtCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped before its replacement launches.
@@ -508,10 +565,11 @@ export function tick(ctx) {
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
     const name = nextFreeName(first, taken);
+    const run = reviewRun(stage, s);
     const opts = { name, ...stageModels(s, stage), autocompact: onCodex || stage === 'merge' ? null : s.autocompact, mcp: s.mcp ?? 'none', // missing fails closed
-      scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt };
+      scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
-      effort: opts.effort, autocompact: opts.autocompact, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
+      ...run, effort: opts.effort, autocompact: opts.autocompact, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded
@@ -537,6 +595,7 @@ export function tick(ctx) {
     free--;
     rec.id = launched.id;
     d.next.session = name;
+    if (stage === 'review') d.startedReview = true; // The new run has yet to report.
     out.launched.push(name);
     ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: onCodex ? { transport: 'codex', profile: rec.profile } : sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${route}`);
   }
@@ -556,6 +615,22 @@ export function tick(ctx) {
 
   // 8. Events: a stage-done for each stage the facts finished, then advance's own events.
   for (const d of decided) {
+    const pr = d.facts?.pr;
+    if (d.facts) {
+      // A final label read can change which PR the ledger shows. Use that PR's own report.
+      const held = isHeld(d.row) || d.next.labelHolds?.length;
+      const recorded = d.facts.recorded;
+      const report = held && recorded?.number === d.next.pr ? recorded : pr;
+      d.next.reviewProgress = !d.startedReview && report?.round && report.number === d.next.pr ? reviewProgressText(report) : null;
+    }
+    if (pr?.run && pr.number === d.next.pr && !isHeld(d.row) && (d.row.status === 'reviewing' || d.next.status === 'reviewing')) {
+      const repo = repoOf(d.row);
+      const seenRun = judgments.some((e) => e?.type === 'review-long' && e.repo === repo && e.task === d.row.issue
+        && e.detail.pr === pr.number && e.detail.run === pr.run);
+      const trigger = pr.observations.find((m) => m.round >= s.review_long_round || m.reopens >= s.review_long_reopens);
+      if (trigger && !seenRun) ev({ type: 'review-long', repo, task: d.row.issue, stage: 'review', judgment: true,
+        detail: { pr: pr.number, run: pr.run, ...trigger } });
+    }
     const from = PIPELINE.indexOf(d.row.status);
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
@@ -571,7 +646,6 @@ export function tick(ctx) {
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
   // accounts list (takeover, no account here) has no metrics this machine can collect, so it does not.
-  const preserved = JSON.stringify(current.preserved) === JSON.stringify(seen.preserved) ? base.preserved : current.preserved;
   const complete = !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
     && records.every((x) => ENDED.has(x.state) || (!x.account && x.transport !== 'codex'));
   let summary = null;
@@ -640,6 +714,7 @@ export function tick(ctx) {
     writeJson(at('summary.json'), summary);
     ev({ type: 'batch-complete', detail: headline, judgment: true });
   }
+  if (launchReadError) return githubDown(launchReadError);
   st.githubFailures = 0; // Review Focus 5: a tick counts as GitHub answering only once every call of it succeeded
   return finish();
 }
@@ -677,6 +752,8 @@ export async function run(ctx) {
   }
   if (!lease.ok) return lease.busy ? { busy: true } : { held: lease.held };
   try {
+    // Survives lease release and distinguishes outages even if a whole run fell between timer ticks.
+    writeJson(join(dir, 'loop-generation.json'), lease.nonce);
     for (;;) {
       if (readJson(join(dir, 'lease.json'), {}).nonce !== lease.nonce) return { lost: true };
       const text = read(join(dir, 'settings.json'));

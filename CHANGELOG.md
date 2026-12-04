@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.6 lets `dev-refine-story` resolve an existing Story whose filename slug contains hyphens, including slugs that mix hyphens and underscores (#133).
+- `dev-skills` 0.10.11 lets `dev-refine-story` resolve an existing Story whose filename slug contains hyphens, including slugs that mix hyphens and underscores (#133).
+
+- `dev-skills` 0.10.10 makes `dev-batch` honor the `hold` label on a task issue or its PR before automatic and coordinator launches. The ledger names each labelled item and keeps the running stage’s checkpoint. A batch pause, including handover, defers Codex PR handoff events even when all labels are clear. The loop rechecks the saved handoff after resume (#74).
+
+- `dev-skills` 0.10.9 fixes squash verification in `dev-merge` when a clean PR head diverges from the current base tip named in its review. In that case the gate uses the merge tree for the expected squash and checks base-branch changes since the merge-base to decide whether to verify (#69).
+
+- `dev-skills` 0.10.8 shows the review round, run budget and highest finding reopen count in the batch ledger. The coordinator receives one advisory per long review run. Review launches check both subscription usage windows against the configured review cap (#142).
+
+- `dev-skills` 0.10.7 shortens the routing text loaded for `dev-track` in each enabled session. It keeps the cues for meeting-note digests, duplicate TODOs and category trackers, along with the default preview and explicit `--apply` behavior (#72).
+
+- `dev-skills` 0.10.6 adds an opt-in, five-minute Linux user timer for Codex batch coordinators. It checks local judgment queues and sends one wake to the registered idle thread on its existing app server. An uncertain submission waits for reconciliation (#143).
 
 - `dev-skills` 0.10.5 lets a batch-selected Codex implementation profile run in its issue worktree with network off even when the host config adds writable roots and enables network access (#144). The launcher refuses a profile's network request when the host names a permissions policy.
 

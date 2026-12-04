@@ -23,9 +23,11 @@ export function layers(tasks) {
 }
 
 // Queued or waiting, and every dep met: merged, or with no row in the batch (same rule as layers).
+export function dependenciesMet(row, rowsByIssue, mergedIssues) {
+  return row.deps.every((d) => mergedIssues.has(d) || !rowsByIssue.has(d) || rowsByIssue.get(d).status === 'merged');
+}
 export function dispatchable(row, rowsByIssue, mergedIssues) {
-  return (row.status === 'queued' || row.status === 'waiting')
-    && row.deps.every((d) => mergedIssues.has(d) || !rowsByIssue.has(d) || rowsByIssue.get(d).status === 'merged');
+  return (row.status === 'queued' || row.status === 'waiting') && dependenciesMet(row, rowsByIssue, mergedIssues);
 }
 
 // The highest issue priority first (an issue without a priority label ranks as P2), then the lowest Batch, then row
@@ -65,6 +67,17 @@ function wanted(f) {
   return state ?? 'refine';
 }
 
+export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
+
+// A suspended launch leaves the row at its current stage, so an ended attempt keeps its retry number.
+export function deferLaunch(row, facts) {
+  const step = wanted(facts);
+  const checkpoint = step === 'merge' ? `approval at ${facts.pr.head}`
+    : step === 'review' ? `awaiting review of PR #${facts.pr.number}`
+    : step === 'implement' ? `ready verdict for revision ${facts.verdict.revision}` : '';
+  return { status: row.status, next: row.status === 'owner' || row.next.startsWith('coordinator PR handoff for ') ? row.next : checkpoint };
+}
+
 const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr: row.pr, head: row.head, next: row.next, actions: [] });
 
 /**
@@ -75,14 +88,23 @@ const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr
  */
 export function advance({ row, facts, sessions, settings, authorized, mergeLock, now }) {
   if (!row.status || row.status === 'removed') return keep(row);
+  if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
   const q = facts.ownerQuestion;
   const ref = row.repo ? `${row.repo}#${row.issue}` : `#${row.issue}`; // #56: a `v=2` row names its repository
   const decision = q ? `[decision on ${ref}](${q.url})` : `decision needed on ${ref}`;
   const to = (status, next = '', ...actions) => ({ status, next, actions });
   const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: JUDGMENT.has(kind), detail: `${ref}: ${next}` });
-  if (isHeld(row)) {
-    const { recorded } = facts;
-    if (row.pr == null || !recorded) return keep(row);
+  // The owner's manual pause retains the legacy progress display for its recorded PR.
+  function manualProgress() {
+    const implement = sessions.findLast((s) => s.stage === 'implement');
+    let recorded = row.pr == null ? null : facts.recorded;
+    if (row.pr == null && implement && implement.name === row.session && !['working', 'unknown'].includes(implement.state)) {
+      recorded = facts.pr;
+      if (!recorded && implement.handoff && implement.commentId === facts.task?.commentId && implement.revision === facts.task?.revision) {
+        return { ...keep(row), next: `coordinator PR handoff for ${implement.name}` };
+      }
+    }
+    if (!recorded) return keep(row);
     const pr = { pr: recorded.number, head: recorded.head.slice(0, 7) };
     if (facts.closedAs) return facts.completed && recorded.merged ? { ...pr, ...to('merged') } : keep(row);
     if (recorded.merged) return { ...pr, held: true, ...to('merging', 'merged; waiting for the issue to close') };
@@ -91,7 +113,15 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       const raised = row.status === 'owner' && row.next === decision;
       return { ...pr, held: true, ...(raised ? to('owner', decision) : halt('owner', decision, 'owner-question')) };
     }
-    return { ...pr, held: true, ...to('reviewing', recorded.round == null ? '' : `round ${recorded.round} of ${settings.rounds}`) };
+    return { ...pr, held: true, ...to('reviewing') };
+  }
+  if (isHeld(row)) {
+    const progress = manualProgress();
+    for (const s of sessions) {
+      if (IDLE.has(s.state) && stageReached(s.stage, facts)) progress.actions.push({ type: 'stop', session: s.name });
+    }
+    if (mergeLock === 'mine' && !sessions.some((s) => s.stage === 'merge' && LIVE.has(s.state))) progress.actions.push({ type: 'unlock' });
+    return progress;
   }
 
   const answered = row.status === 'queued' || row.status === 'waiting';
@@ -108,7 +138,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (step === 'not-ready') return halt('blocked', 'refine: not ready', 'refine-not-ready');
     if (step === 'no-goal') return halt('blocked', 'ready verdict without a /goal line', 'stage-failed');
     const s = latest(step);
-    if (s && (LIVE.has(s.state) || s.handoff)) return inStage(step, s);
+    if (s && (LIVE.has(s.state) || s.handoff || (row.status === 'waiting' && s.name === row.session))) return inStage(step, s);
     if (step !== 'merge') return launch(step, 1);
     if (settings.merge !== 'auto') return to('owner', WAITING.merge);
     return mergeLock === 'held' ? to('reviewing', WAITING.lock) : launch('merge', 1);
@@ -121,7 +151,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       // The stall clock starts at the newest GitHub activity, but never before the session itself started.
       const since = Math.max(Date.parse(facts.lastActivity) || 0, Date.parse(s.startedAt) || 0);
       if (since && +new Date(now) - since >= STALL_MS) return halt('blocked', `stalled: no GitHub progress for 4 h (${s.name})`, 'stall');
-      return to(STATUS_OF[stage], stage === 'review' && facts.pr?.round ? `round ${facts.pr.round} of ${settings.rounds}` : '');
+      return to(STATUS_OF[stage]);
     }
     // §11: a worker that needs the owner posts its question and ends.
     if (s && !answered && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
@@ -158,10 +188,18 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   let { status, next, actions } = out;
   // §11: without the owner's authorization line nothing new launches, merges included; running sessions go on.
+  if (!facts.labelHolds?.length && settings.paused && actions.some((a) => a.kind === 'implement-handoff')) {
+    next = `${next} (batch paused)`;
+    actions = [];
+  }
+  if (facts.labelHolds?.length) {
+    if (actions.some((a) => a.type === 'launch')) ({ status, next } = deferLaunch(row, facts));
+    actions = actions.filter((a) => a.type !== 'launch' && a.kind !== 'implement-handoff');
+  }
   if (!authorized && actions.some((a) => a.type === 'launch' || a.kind === 'implement-handoff')) ({ status, next, actions } = halt('owner', WAITING.authorization, 'authorization-missing'));
   // C24: every merge launch, a limited merge session's replacement included, needs merge=auto under the merge clause.
   if (settings.merge !== 'auto' && actions.some((a) => a.type === 'launch' && a.stage === 'merge')) ({ status, next, actions } = to('owner', WAITING.merge));
-  if (status === row.status && next === row.next) actions = actions.filter((a) => a.type !== 'event'); // raised on an earlier tick
+  if (status === row.status && next === row.next) actions = actions.filter((a) => a.type !== 'event' || (a.kind === 'implement-handoff' && row.labelHolds?.length)); // raised on an earlier tick
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
   const needsLock = want !== 'merged' && (actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
   const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];

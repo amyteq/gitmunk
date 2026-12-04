@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync,
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { resolveSettings } from './config.mjs';
-import { takeLease } from './events.mjs';
+import { takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { reconcile, run, tick } from './loop.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
@@ -36,16 +36,17 @@ function issueNode(n, { refined = false, verdict = 'ready', pr = null, mention =
       authorAssociation: 'OWNER', createdAt: '2026-11-19T10:00:00Z', url: `https://github.com/${repo}/pull/${p.number}#issuecomment-1`, author: { login: LOGIN },
     }] : [];
     return {
+      labels: { nodes: (p.labels ?? []).map((name) => ({ name })), totalCount: p.labels?.length ?? 0 },
       number: p.number, state: closed ? 'CLOSED' : merged ? 'MERGED' : 'OPEN', merged, headRefOid: head, author: { login: author },
       createdAt: p.createdAt ?? '2026-11-19T10:05:00Z', mergedAt: merged ? (p.mergedAt ?? '2026-11-19T10:19:00Z') : null, baseRepository: { nameWithOwner: base },
-      commits: { nodes: [{ commit: { committedDate: '2026-11-19T10:00:00Z' } }] }, statusCheckRollup: { state: 'SUCCESS' }, reviews: { nodes: [] },
+      commits: { nodes: [{ commit: { committedDate: '2026-11-19T10:00:00Z', statusCheckRollup: { state: 'SUCCESS' } } }] }, reviews: { nodes: [] },
       comments: { nodes: [...approval, ...reports] },
     };
   };
   node.closedByPullRequestsReferences.nodes = pr ? [prNode(pr)] : [];
   node.timelineItems.nodes = mention ? [{ willCloseTarget: false, source: prNode(mention) }] : []; // a PR that only mentions #n
   if (closed) Object.assign(node, { state: 'CLOSED', stateReason: closed });
-  if (labels) node.labels = { nodes: labels.map((name) => ({ name })) };
+  if (labels) node.labels = { totalCount: labels.length, nodes: labels.map((name) => ({ name })) };
   return node;
 }
 
@@ -77,10 +78,31 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
     checkouts, queries: [], graphqlErrors: null,
   };
   // #56: `issues` keys another repository's issue as `owner/repo#N`; the source's as its number.
-  const nodes = (repo, text) => Object.fromEntries([...text.matchAll(/issue_(\d+): issue/g)]
-    .map((m) => [`issue_${m[1]}`, issueNode(Number(m[1]), repo === REPO ? w.issues[m[1]] : w.issues[`${repo}#${m[1]}`], repo)]));
+  const issueOf = (repo, n) => issueNode(Number(n), w.issues[repo === REPO ? n : `${repo}#${n}`], repo);
+  w.prs = {};
+  w.targets = {};
+  const prOf = (repo, n) => {
+    if (Object.hasOwn(w.prs, `${repo}#${n}`)) return w.prs[`${repo}#${n}`];
+    for (const key of Object.keys(w.issues)) {
+      if ((key.includes('#') ? key.split('#')[0] : REPO) !== repo) continue;
+      const node = issueOf(repo, key.split('#').at(-1));
+      const pr = [...node.closedByPullRequestsReferences.nodes, ...node.timelineItems.nodes.map((t) => t.source)]
+        .find((p) => p.number === Number(n) && p.baseRepository.nameWithOwner === repo);
+      if (pr) return pr;
+    }
+    return null;
+  };
+  const nodes = (repo, text) => Object.fromEntries([
+    ...[...text.matchAll(/issue_(\d+): issueOrPullRequest/g)].map((m) => [`issue_${m[1]}`, w.targets[`${repo}#${m[1]}`] ?? issueOf(repo, m[1])]),
+    ...[...text.matchAll(/pr_(\d+): pullRequest/g)].map((m) => [`pr_${m[1]}`, prOf(repo, m[1])]),
+  ]);
   w.gh = (args) => {
     if (w.ghDown) return { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+    if (args[1] === '--paginate') {
+      const [, repo, number] = /^repos\/(.+)\/issues\/(\d+)\/labels\?per_page=100$/.exec(args.at(-1));
+      if (w.onLabels) return w.onLabels(repo, Number(number));
+      return ok([(prOf(repo, number) ?? issueOf(repo, number)).labels.nodes]);
+    }
     if (args[1] === 'graphql') {
       const query = args.find((a) => a.startsWith('query='));
       w.queries.push(query);
@@ -2195,9 +2217,10 @@ test('conflicting legacy Log times keep the source intact and report the ambiguo
 test('correcting a preserved legacy Task cell restores that row in place', () => {
   const w = world({ rows: [row(1, 41), row(2, 7, { pr: 7, status: 'reviewing', session: 'er-pr7' })],
     render: (l) => renderLedger(l).replace('#7 Task 7', 'PR #7 Title') });
+  w.prs[`${REPO}#7`] = issueNode(41, { pr: { number: 7 } }).closedByPullRequestsReferences.nodes[0];
   const r = reconcile(w.ctx(T(10)));
   assert.deepEqual([r.launched, r.adopted, r.unknown], [['er-i41r'], [], []]);
-  assert.deepEqual([...w.queries[0].matchAll(/(\w+): issue\(number/g)].map((m) => m[1]), ['issue_41']);
+  assert.deepEqual([...w.queries[0].matchAll(/(\w+): issueOrPullRequest\(number/g)].map((m) => m[1]), ['issue_41']);
   w.body = w.body.replace('PR #7 Title', '#9 Corrected');
   w.tick(T(11));
   assert.deepEqual(w.ledger().rows.map((r) => [r.issue, r.title]), [[41, 'Task 41'], [9, 'Corrected']]);
@@ -2221,9 +2244,165 @@ const roundReport = (repo, pr, round, minute) => ({
   authorAssociation: 'OWNER', author: { login: LOGIN }, createdAt: new Date(T(10, minute)).toISOString(),
   url: `https://github.com/${repo}/pull/${pr}#issuecomment-${round}`,
 });
+
+function reviewWorld(options = {}) {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' })] });
+  w.agent('er-pr50', { state: 'working', stage: 'review', issue: 41, pr: 50 });
+  const reports = [];
+  w.issues[41] = { pr: { number: 50, reports } };
+  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...w.ctx(T(10)).settings, ...options }));
+  w.report = (round, ledger, { run = 'example', phase = 'review', budget = 10 } = {}) => {
+    const report = roundReport(REPO, 50, round, reports.length + 1);
+    report.url = `https://github.com/${REPO}/pull/50#issuecomment-${reports.length + 1}`;
+    report.body = `<!-- dev-review-pr: ${run} round=${round} phase=${phase} -->\n## Review — ${round} / ${budget}\n${ledger}`;
+    reports.push(report);
+    return report;
+  };
+  return w;
+}
+
+test('each long-review threshold fires independently on the first qualifying observation', () => {
+  for (const [round, count, settings, alerts] of [
+    [5, 0, {}, 1], [3, 2, {}, 1], [4, 1, {}, 0], [7, null, {}, 1],
+    [5, 2, { review_long_round: 6, review_long_reopens: 3 }, 0],
+    [6, 2, { review_long_round: 6, review_long_reopens: 3 }, 1],
+    [5, 3, { review_long_round: 6, review_long_reopens: 3 }, 1],
+  ]) {
+    const w = reviewWorld(settings);
+    w.report(round, count == null ? '' : count === 0 ? 'Ledger: none' : `Ledger: F001 reopens=${count}`);
+    const tick = w.tick(T(11));
+    assert.deepEqual([tick.launched, tick.stopped, w.pending().length], [[], [], alerts]);
+    assert.equal(w.ledger().rows[0].reviewProgress, `round ${round}/10 · max reopens ${count ?? 'unknown'}`);
+    assert.equal(w.ledger().rows[0].status, 'reviewing');
+    if (alerts) assert.equal(w.pending()[0].type, 'review-long');
+  }
+});
+
+test('a held review shows its final budget and counts beside the head without waking the coordinator', () => {
+  const w = reviewWorld({ rounds: 12 });
+  w.edit((ledger) => { ledger.rows[0].held = true; });
+  w.report(8, 'Ledger: F001 reopens=2 resolved', { phase: 'final-review', budget: 8 });
+  const tick = w.tick(T(11));
+  const [r] = w.ledger().rows;
+  assert.deepEqual([r.status, r.held, r.reviewProgress], ['reviewing', true, 'round 8/8 · max reopens 2']);
+  assert.deepEqual([tick.launched, tick.stopped, w.pending()], [[], [], []]);
+});
+
+test('automatic review uses one metered-only slot while the next review waits', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'metered' });
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { pr: { number: 51 } };
+  assert.deepEqual(w.tick(T(10)).launched, ['er-pr50']);
+  assert.deepEqual(w.tick(T(10, 5)).launched, []);
+  assert.deepEqual(w.status(), { 41: 'reviewing', 42: 'queued' });
+});
+
+test('automatic review defers for missing subscription windows', () => {
+  const w = world({ rows: [row(1, 41)] });
+  w.issues[41] = { pr: { number: 50 } };
+  rmSync(join(w.accts[0].dir, 'dev-batch-usage.json'));
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  const judgment = w.pending().find((e) => e.type === 'accounts-at-cap');
+  assert.match(judgment.detail, /five-hour and seven-day usage/);
+});
+
+test('review headroom queues one judgment across an implement launch and rearms after recovery', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { refined: true };
+  configure(w, { review_usage_cap: '70', usage_cap: '80' });
+  const usageUntil = (reset) => writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: 72, resets_at: reset / 1000 }, seven_day: { used_percentage: 10 } }));
+  usageUntil(T(10, 10));
+
+  const first = w.tick(T(10));
+  assert.deepEqual(first.events.filter((e) => ['accounts-at-cap', 'launch'].includes(e.type)).map((e) => e.type), ['accounts-at-cap', 'launch']);
+  assert.deepEqual(first.launched, ['er-i42a']);
+  const retry = w.tick(T(10, 5));
+  assert.deepEqual(retry.launched, []);
+  assert.equal(w.pending().length, 1, 'the same deferred review should still have one pending judgment');
+  const [judgment] = w.pending();
+  assert.match(judgment.detail, /review.*70%/);
+  assert.ok(judgment.detail.includes(new Date(T(10, 10)).toISOString()));
+  assert.ok(logEvents(w.body).includes(judgment.detail));
+
+  assert.deepEqual(w.tick(T(10, 10)).launched, ['er-pr50']);
+  w.issues[42].pr = { number: 51 };
+  w.set('er-i42a', 'done');
+  usageUntil(T(11));
+  assert.deepEqual(w.tick(T(10, 15)).launched, []);
+  assert.equal(w.pending().filter((e) => e.type === 'accounts-at-cap').length, 2);
+});
+
+test('a logged-out account keeps the shared general-cap judgment across a legacy loop restart', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { refined: true };
+  w.auth[w.accts[0].dir] = ok({ loggedIn: false });
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.deepEqual(w.pending().map((e) => e.type), ['accounts-at-cap']);
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ atCap: true }));
+  assert.deepEqual(w.tick(T(10, 5)).events, []);
+});
+
+test('long-review judgment survives pending and delivered restarts and links the first crossing', async () => {
+  const w = reviewWorld({ rounds: 12 });
+  w.report(3, 'Ledger: F001 reopens=1 open · F002 reopens=2 resolved', { budget: 8 });
+  const first = w.issues[41].pr.reports[0];
+  w.report(3, 'Ledger: F001 reopens=9', { phase: 'writer', budget: 8 });
+  w.tick(T(11));
+  assert.equal(w.ledger().rows[0].reviewProgress, 'round 3/8 · max reopens 2');
+  assert.equal(w.pending().length, 1);
+  const [event] = w.pending();
+  assert.deepEqual([event.type, event.repo, event.task, event.stage, event.detail],
+    ['review-long', REPO, 41, 'review', { pr: 50, run: 'example', round: 3, phase: 'review', budget: 8, reopens: 2, url: first.url }]);
+  const restart = () => {
+    rmSync(join(w.dir, 'loop.json'));
+    return w.tick(T(11, 5));
+  };
+  assert.deepEqual(restart().events, []);
+  w.report(8, 'Ledger: F001 reopens=1 · F002 reopens=2', { phase: 'final-review', budget: 8 });
+  w.tick(T(11, 6));
+  assert.equal(w.ledger().rows[0].reviewProgress, 'round 8/8 · max reopens 2');
+  assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events, [event]);
+  restart();
+  assert.deepEqual(w.pending(), []);
+  w.report(5, 'Ledger: F003 reopens=2', { run: 'another' });
+  w.tick(T(11, 10));
+  assert.equal(w.pending().length, 1);
+  assert.equal(w.pending()[0].detail.run, 'another');
+  assert.equal(w.events().filter((e) => e.type === 'review-long').length, 2);
+});
+
+test('review replacement waits for headroom and a successful stop before taking the released slot', () => {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', session: 'er-pr50', pr: 50 })], accounts: ['A1', 'A2', 'A3'], cap: 1 });
+  w.issues[41] = { pr: { number: 50 }, labels: ['slot:reviews'] };
+  const id = w.agent('er-pr50', { state: 'blocked', stage: 'review', issue: 41, pr: 50 });
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  const set = w.ctx(T(10)).settings;
+  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...set, review_usage_cap: 70, slots: [{ name: 'reviews', count: 1, stages: ['review'] }] }));
+  w.auth[w.accts[2].dir] = ok({ loggedIn: true, apiProvider: 'metered' });
+  const snapshot = (pct) => writeFileSync(join(w.accts[1].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: 69 }, seven_day: { used_percentage: pct } }));
+  snapshot(70);
+  const deferred = w.tick(T(12));
+  assert.deepEqual([deferred.launched, deferred.stopped], [[], []]);
+  assert.ok(w.pending().some((e) => e.type === 'accounts-at-cap'));
+  snapshot(69);
+  w.stopFails = true;
+  assert.deepEqual(w.tick(T(12, 5)).launched, []);
+  assert.ok(w.events().some((e) => e.type === 'stop-failed'));
+  w.stopFails = false;
+  const replaced = w.tick(T(12, 10));
+  assert.deepEqual([replaced.stopped, replaced.launched], [['er-pr50'], ['er-pr502']]);
+  const session = w.sessions().at(-1);
+  assert.deepEqual([session.account, session.slots, session.rounds], ['A2', ['reviews'], 10]);
+  assert.ok(session.runId && w.launches()[0].args.at(-2).includes(session.runId));
+});
 const question41 = () => ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T10:30:00Z');
 
-const pick = (r) => Object.fromEntries(['n', 'repo', 'issue', 'deps', 'batch', 'status', 'held', 'pr', 'head', 'session', 'next'].map((key) => [key, r[key]]));
+const pick = (r) => Object.fromEntries(['n', 'repo', 'issue', 'deps', 'batch', 'status', 'held', 'pr', 'head', 'reviewProgress', 'session', 'next'].map((key) => [key, r[key]]));
 function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], events = [], adopted, allowStageDone = false } = {}) {
   const before = w.events().length;
   const pending = w.pending();
@@ -2240,7 +2419,7 @@ function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], ev
 }
 
 const blocked55 = row(1, 41, { status: 'blocked', pr: 55, head: 'bbbbbbb', session: 'er-pr55', next: 'er-pr55 needs input' });
-const reviewing55 = { ...blocked55, status: 'reviewing', head: head55.slice(0, 7), next: 'round 2 of 10' };
+const reviewing55 = { ...blocked55, status: 'reviewing', head: head55.slice(0, 7), reviewProgress: 'round 2/? · max reopens unknown', next: '' };
 function needsInputWorld(state = 'working') {
   const w = world({ rows: [blocked55] });
   w.issues[41] = { refined: true, comments: [], pr: { number: 55, head: head55, reports: [
@@ -2270,7 +2449,7 @@ test('#127 AC-2 case 4: later activity cannot clear a session still listed block
   const w = needsInputWorld('blocked');
   w.issues[41].pr.reports.push(roundReport(REPO, 55, 3, 45));
   w.issues[41].comments.push({ ...ask('New activity.', '2026-11-19T10:50:00Z'), authorAssociation: 'NONE', author: { login: 'other-dev' } });
-  const rows = [{ ...blocked55, head: head55.slice(0, 7) }];
+  const rows = [{ ...blocked55, head: head55.slice(0, 7), reviewProgress: 'round 3/? · max reopens unknown' }];
   checkTick(w, T(11), rows);
   checkTick(w, T(11, 1), rows, { wrote: false });
   assert.deepEqual(w.pending(), []);
@@ -2351,7 +2530,7 @@ test('#127 AC-5 case 5: takeover preserves an open or merged held cross-referenc
 });
 
 const botReview = row2(1, LIB, 7, {
-  status: 'reviewing', held: true, pr: 21, head: head21.slice(0, 7), session: 'el-pr21', next: 'round 1 of 10',
+  status: 'reviewing', held: true, pr: 21, head: head21.slice(0, 7), session: 'el-pr21', reviewProgress: 'round 1/? · max reopens unknown',
 });
 const libComment = (body, at) => {
   const c = ask(body, at);
@@ -2428,7 +2607,7 @@ test('#127 AC-7 case 1: a new head, report and agent or untrusted comments canno
     { ...ask('Use CSV.', '2026-11-19T10:45:00Z'), authorAssociation: 'NONE', author: { login: 'other-dev' } },
     ask('<!-- dev-review-pr: RUN2 round=2 phase=review -->\nReview update.', '2026-11-19T10:50:00Z'),
   ] };
-  checkTick(w, T(11), [{ ...owner, head: head55.slice(0, 7) }]);
+  checkTick(w, T(11), [{ ...owner, head: head55.slice(0, 7), reviewProgress: 'round 2/? · max reopens unknown' }]);
   assert.deepEqual(w.pending().filter((e) => e.type === 'owner-reply'), []);
 });
 
@@ -2466,4 +2645,393 @@ test('#127 AC-7 case 3: held and resumed progress still update when authorizatio
     assert.deepEqual(w.events().filter((e) => e.type === 'authorization-missing'), []);
     assert.deepEqual(w.pending(), []);
   }
+});
+
+const issueHold = (n) => `issue ${REPO}#${n}`;
+const prHold = (n) => `PR ${REPO}#${n}`;
+
+test('a PR label pins the recorded PR and its own review progress across ticks', () => {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 51, head: BASE.slice(0, 7) })] });
+  const report = roundReport(REPO, 51, 3, 5);
+  report.body += '\n## Review — 3 / 8\nLedger: F001 reopens=2';
+  w.issues[41] = {
+    mention: { number: 51, author: 'other-dev', head: BASE, reports: [report] },
+    pr: { number: 50, reports: [roundReport(REPO, 50, 6, 10)] },
+  };
+  w.onLabels = (_repo, n) => ok([n === 51 ? [{ name: 'hold' }] : []]);
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  const [held] = w.ledger().rows;
+  assert.deepEqual([held.pr, held.head, held.reviewProgress, held.labelHolds, held.next],
+    [51, BASE.slice(0, 7), 'round 3/8 · max reopens 2', [prHold(51)], 'awaiting review of PR #50']);
+  assert.deepEqual(w.pending(), []);
+  delete w.onLabels;
+  w.issues[41].mention.labels = ['hold'];
+  assert.deepEqual(w.tick(T(11, 5)).events, []);
+  w.issues[41].mention.labels = [];
+  assert.deepEqual(w.tick(T(11, 10)).launched, ['er-pr50']);
+  assert.equal(w.ledger().rows[0].pr, 50);
+});
+
+test('a late review hold preserves the limited worker and the outstanding headroom judgment', () => {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' })], accounts: ['A1', 'A2'], cap: 1 });
+  const id = w.agent('er-pr50', { state: 'blocked', stage: 'review', issue: 41, pr: 50 });
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  w.issues[41] = { pr: { number: 50, reports: [roundReport(REPO, 50, 5, 5)] } };
+  configure(w, { review_usage_cap: '70' });
+  const usage = (pct) => writeFileSync(join(w.accts[1].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: pct } }));
+  usage(70);
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  const notices = w.pending();
+  assert.deepEqual(notices.map((e) => e.type).sort(), ['accounts-at-cap', 'review-long']);
+
+  usage(69);
+  w.onLabels = (_repo, n) => ok([n === 50 ? [{ name: 'hold' }] : []]);
+  const held = w.tick(T(11, 5));
+  assert.deepEqual([held.launched, held.stopped], [[], []]);
+  assert.deepEqual(w.sessions().map((s) => [s.id, s.state]), [[id, 'limited']]);
+  const [r] = w.ledger().rows;
+  assert.deepEqual([r.labelHolds, r.reviewProgress], [[prHold(50)], 'round 5/? · max reopens unknown']);
+
+  delete w.onLabels;
+  usage(70);
+  assert.deepEqual(w.tick(T(11, 10)).launched, []);
+  assert.deepEqual(w.pending(), notices);
+  usage(69);
+  const released = w.tick(T(11, 15));
+  assert.deepEqual([released.stopped, released.launched], [['er-pr50'], ['er-pr502']]);
+  assert.deepEqual([w.sessions().at(-1).account, w.ledger().rows[0].reviewProgress], ['A2', undefined]);
+  assert.deepEqual(w.tick(T(11, 20)).events, []);
+});
+
+test('#74 AC-1 queued and ready issues, a new task PR and an unrelated reference', () => {
+  const w = world({ rows: [41, 42, 43, 44].map((n, i) => row(i + 1, n)) });
+  w.issues[41] = { labels: ['hold'] };
+  w.issues[42] = { refined: true, labels: ['hold'] };
+  w.issues[43] = { refined: true, pr: { number: 50, labels: ['hold'] } };
+  w.issues[44] = { mention: { number: 51, labels: ['hold'] } };
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i44r']);
+  assert.deepEqual(w.ledger().rows.map((r) => [r.issue, r.pr, r.labelHolds]), [
+    [41, null, [issueHold(41)]], [42, null, [issueHold(42)]], [43, 50, [prHold(50)]], [44, null, undefined],
+  ]);
+  w.issues[43].pr.approved = true;
+  assert.deepEqual(w.tick(T(10, 5)).launched, []);
+  assert.match(w.queries.at(-1), /pr_50: pullRequest\(number: 50\)/);
+  assert.equal(existsSync(w.lock), false);
+  assert.deepEqual(w.launches().map(nameOf), ['er-i44r']);
+});
+
+test('#74 AC-1 a recorded PR outside the references holds dispatch without granting review authority', () => {
+  const w = world({ rows: [row(1, 41, { pr: 51 })] });
+  w.prs[`${REPO}#51`] = issueNode(41, { pr: { number: 51, labels: ['hold'] } }).closedByPullRequestsReferences.nodes[0];
+  w.issues[41] = { pr: { number: 50 } };
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.deepEqual([w.ledger().rows[0].pr, w.ledger().rows[0].labelHolds], [51, [prHold(51)]]);
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  w.prs[`${REPO}#51`].labels = { nodes: [], totalCount: 0 };
+  assert.deepEqual(w.tick(T(12)).launched, ['er-pr50']);
+  assert.deepEqual(w.launches().map(nameOf), ['er-pr50']);
+});
+
+test('#74 AC-1 an imported PR keeps its original line and inspection note through label removal', () => {
+  const w = world({ rows: [row(1, 41)], render: (l) => renderLedger(l).replace('#41 Task 41', 'PR #50 Inspect') });
+  const original = w.body.split('\n').find((line) => line.includes('PR #50 Inspect'));
+  const pr = issueNode(41, { pr: { number: 50, labels: ['hold'] } }).closedByPullRequestsReferences.nodes[0];
+  const clear = { ...pr, labels: { nodes: [], totalCount: 0 } };
+  for (const observed of [pr, null, pr, clear]) {
+    w.prs[`${REPO}#50`] = observed;
+    const tick = reconcile(w.ctx(T(10)));
+    assert.ok(!tick.githubDown);
+    assert.deepEqual(tick.launched, []);
+    const [inspected] = w.ledger().preserved;
+    assert.deepEqual([inspected.line, inspected.labelHolds], [original, observed === clear ? undefined : [prHold(50)]]);
+    assert.match(w.body, /- Inspect row 1: unreadable task cell \(pull request\)/);
+    assert.deepEqual(w.ledger().rows, []);
+    assert.match(w.queries.at(-1), /pr_50: pullRequest\(number: 50\)/);
+  }
+  assert.equal(w.launches().length, 0);
+});
+
+test('#74 AC-2 and AC-4 a working or unknown implementation holds its slot until the PR checkpoint', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)], cap: 1 });
+  configure(w, { slots: 'e2e=1:implement' });
+  w.issues[41] = { refined: true, labels: ['slot:e2e'] };
+  w.issues[42] = { refined: true, labels: ['slot:e2e'] };
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41a']);
+  const [first] = w.sessions();
+  w.issues[41].labels.push('hold');
+  w.issues[41].pr = { number: 50 };
+  for (const state of ['working', 'unknown']) {
+    if (state === 'unknown') w.unreadable.add(w.accts[0].dir);
+    const poll = w.tick(T(10, 5));
+    assert.deepEqual([poll.launched, poll.stopped], [[], []]);
+    assert.deepEqual(w.sessions().map((s) => [s.id, s.state, s.slots]), [[first.id, state, ['e2e']]]);
+  }
+  w.unreadable.clear();
+  w.set(first.name, 'done');
+  const checkpoint = w.tick(T(10, 10));
+  assert.deepEqual([checkpoint.stopped, checkpoint.launched], [[first.name], ['er-i42a']]);
+  const [finished, working] = w.sessions();
+  assert.deepEqual([finished.id, finished.sessionId, finished.attempt, finished.state], [first.id, `session-${first.id}`, 1, 'stopped']);
+  assert.deepEqual([working.name, working.state, working.slots], ['er-i42a', 'working', ['e2e']]);
+  const [held] = w.ledger().rows;
+  assert.deepEqual([held.pr, held.head, held.session, held.labelHolds], [50, HEAD.slice(0, 7), first.name, [issueHold(41)]]);
+  w.issues[41].labels = [];
+  assert.deepEqual(w.tick(T(10, 15)).launched, []);
+  w.issues[42].pr = { number: 52, labels: ['hold'] };
+  w.set(working.name, 'done');
+  assert.deepEqual(w.tick(T(10, 20)).launched, ['er-pr50']);
+  assert.deepEqual(w.tick(T(10, 25)).launched, []);
+  assert.deepEqual(w.launches().map(nameOf), ['er-i41a', 'er-i42a', 'er-pr50']);
+  assert.deepEqual(w.sessions()[0], finished);
+});
+
+test('#74 AC-2 refinement verdict and approval at the reviewed head survive their held checkpoints', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.issues[42] = { pr: { number: 50 } };
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r', 'er-pr50']);
+  w.issues[41] = { refined: true, labels: ['hold'] };
+  Object.assign(w.issues[42].pr, { approved: true, labels: ['hold'] });
+  for (const s of w.sessions()) w.set(s.name, 'done');
+  const done = w.tick(T(10, 5));
+  assert.deepEqual([done.stopped, done.launched], [['er-i41r', 'er-pr50'], []]);
+  assert.deepEqual(w.ledger().rows.map((r) => [r.session, r.next, r.labelHolds]), [
+    ['er-i41r', 'ready verdict for revision 1', [issueHold(41)]], ['er-pr50', `approval at ${HEAD}`, [prHold(50)]],
+  ]);
+  assert.equal(existsSync(w.lock), false);
+  assert.deepEqual(w.launches().map(nameOf), ['er-i41r', 'er-pr50']);
+});
+
+test('#74 AC-3 two label sources round-trip and release independently of a pending dependency', () => {
+  const w = world({ rows: [row(1, 41, { deps: [42], pr: 50 }), row(2, 42, { status: 'hold' })] });
+  w.issues[41] = { labels: ['hold'], pr: { number: 50, labels: [] } };
+  const first = w.issues[41];
+  for (const [issueLabels, prLabels, reasons] of [
+    [['hold'], [], [issueHold(41)]], [['hold'], ['hold'], [issueHold(41), prHold(50)]],
+    [[], ['hold'], [prHold(50)]], [[], [], undefined],
+  ]) {
+    first.labels = issueLabels;
+    first.pr.labels = prLabels;
+    assert.deepEqual(w.tick(T(10)).launched, []);
+    const before = w.body;
+    assert.deepEqual(w.ledger().rows[0].labelHolds, reasons);
+    assert.deepEqual(w.tick(T(10)).launched, []);
+    assert.equal(w.body, before);
+  }
+  assert.equal(w.ledger().rows[0].status, 'waiting');
+  w.edit((l) => { l.rows[0].deps = []; });
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['er-pr50']);
+});
+
+test('#74 AC-3 the owner can set and release a manual hold in either order with the issue label', () => {
+  for (const manualFirst of [true, false]) {
+    const w = world({ rows: [row(1, 41)] });
+    w.issues[41] = { labels: [] };
+    const manual = (on) => w.edit((l) => { l.rows[0].status = on ? 'hold' : 'queued'; });
+    const label = (on) => { w.issues[41].labels = on ? ['hold'] : []; };
+    const [one, two] = manualFirst ? [manual, label] : [label, manual];
+    one(true); w.tick(T(10));
+    two(true); w.tick(T(11));
+    assert.deepEqual([w.status()[41], w.ledger().rows[0].labelHolds], ['hold', [issueHold(41)]]);
+    one(false); w.tick(T(12));
+    assert.deepEqual([w.status()[41], w.ledger().rows[0].labelHolds], manualFirst ? ['queued', [issueHold(41)]] : ['hold', undefined]);
+    assert.equal(w.launches().length, 0);
+    two(false);
+    assert.deepEqual(w.tick(T(13)).launched, ['er-i41r']);
+  }
+});
+
+test('#74 AC-4 a held retry preserves the ended attempt across ticks and takeover', () => {
+  const w = world({ rows: [row(1, 41)] });
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  const [original] = w.sessions();
+  w.set(original.name, 'stopped');
+  w.issues[41] = { labels: ['hold'] };
+  for (const poll of [() => w.tick(T(11)), () => w.tick(T(12)), () => reconcile(w.ctx(T(13)))]) {
+    const result = poll();
+    assert.deepEqual([result.launched, result.stopped], [[], []]);
+    assert.deepEqual(w.sessions().map((s) => [s.name, s.id, s.attempt, s.state]), [[original.name, original.id, 1, 'stopped']]);
+    assert.deepEqual(w.ledger().rows[0].labelHolds, [issueHold(41)]);
+  }
+  w.issues[41].labels = [];
+  assert.deepEqual(w.tick(T(14)).launched, ['er-i41r2']);
+  assert.equal(w.sessions()[1].attempt, 2);
+});
+
+function heldCodexHandoff() {
+  const name = 'er-i41a';
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: name })] });
+  w.issues[41] = { refined: true, labels: ['hold'] };
+  const id = '10000000-0000-4000-a000-000000000001';
+  const rec = { name, id, stage: 'implement', transport: 'codex', issue: 41, repo: REPO, account: null,
+    attempt: 1, startedAt: new Date(T(10)).toISOString(), worktree: join(w.root, 'task'), commentId: 1, revision: 1 };
+  mkdirSync(rec.worktree);
+  writeFileSync(join(rec.worktree, 'change.txt'), 'pending task edit\n');
+  mkdirSync(join(w.dir, 'codex'));
+  writeFileSync(join(w.dir, 'codex', id + '.json'), JSON.stringify({ id, attempt: rec, endedAt: new Date(T(11)).toISOString(),
+    exitCode: 0, handoff: true, sessionId: 'fixture-thread' }));
+  return { w, rec, checkpoint: `coordinator PR handoff for ${name}` };
+}
+
+test('#74 AC-4 takeover defers the saved Codex PR handoff and reconciles an existing PR on release', () => {
+  for (const existingPr of [false, true]) {
+    const { w, rec, checkpoint } = heldCodexHandoff();
+    const assertSavedAttempt = () => {
+      const attempts = w.sessions().filter((s) => s.stage === 'implement');
+      assert.deepEqual(attempts.map((s) => [s.id, s.attempt, s.worktree, s.sessionId, s.exitCode, s.handoff]),
+        [[rec.id, 1, rec.worktree, 'fixture-thread', 0, true]]);
+      assert.equal(readFileSync(join(attempts[0].worktree, 'change.txt'), 'utf8'), 'pending task edit\n');
+    };
+    const handover = w.ctx(T(12));
+    handover.settings.paused = 'handover';
+    for (const poll of [() => w.tick(T(11)), () => tick(handover), () => {
+      rmSync(join(w.dir, 'sessions.json')); // recover the ended attempt from its journal on takeover
+      return reconcile(w.ctx(T(13)));
+    }]) {
+      const result = poll();
+      assert.deepEqual(result.launched, []);
+      assert.deepEqual(w.pending().filter((e) => e.type === 'implement-handoff'), []);
+      assert.deepEqual([w.ledger().rows[0].next, w.ledger().rows[0].labelHolds], [checkpoint, [issueHold(41)]]);
+      assertSavedAttempt();
+    }
+    if (existingPr) {
+      w.issues[41].pr = { number: 50 };
+      assert.deepEqual(w.tick(T(13, 5)).launched, []);
+      assert.equal(w.ledger().rows[0].next, checkpoint);
+      assertSavedAttempt();
+    }
+    w.issues[41].labels = [];
+    const released = reconcile(w.ctx(T(14)));
+    assert.deepEqual(released.launched, existingPr ? ['er-pr50'] : []);
+    assertSavedAttempt();
+    assert.deepEqual(w.tick(T(14, 5)).launched, []);
+    assertSavedAttempt();
+    assert.equal(w.pending().filter((e) => e.type === 'implement-handoff').length, existingPr ? 0 : 1);
+  }
+});
+
+test('#74 AC-4 clearing the last label while paused queues the saved handoff once after resume', () => {
+  for (const paused of [true, 'handover']) {
+    const { w, checkpoint } = heldCodexHandoff();
+    const handoffs = () => w.pending().filter((e) => e.type === 'implement-handoff');
+    assert.deepEqual(w.tick(T(11)).launched, []);
+    assert.deepEqual([w.ledger().rows[0].next, w.ledger().rows[0].labelHolds], [checkpoint, [issueHold(41)]]);
+
+    const settingsFile = join(w.dir, 'settings.json');
+    const settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
+    writeFileSync(settingsFile, JSON.stringify({ ...settings, paused }));
+    w.issues[41].labels = [];
+    for (const now of [T(12), T(12, 5)]) {
+      assert.deepEqual(w.tick(now).launched, []);
+      const [row] = w.ledger().rows;
+      assert.deepEqual([row.next, row.labelHolds], [`${checkpoint} (batch paused)`, undefined]);
+      assert.deepEqual(handoffs(), []);
+    }
+
+    writeFileSync(settingsFile, JSON.stringify(settings));
+    assert.deepEqual(w.tick(T(13)).launched, []);
+    assert.equal(w.ledger().rows[0].next, checkpoint);
+    const resumed = handoffs();
+    assert.deepEqual(resumed.map((e) => [e.task, e.detail]), [[41, `#41: ${checkpoint}`]]);
+    assert.deepEqual(w.tick(T(13, 5)).launched, []);
+    assert.deepEqual(handoffs(), resumed);
+  }
+});
+
+test('#74 AC-1 and AC-4 a late PR label or unavailable read prevents a usage-limit replacement and merge lock', () => {
+  for (const unavailable of [false, true]) {
+    const w = world({ rows: [row(1, 41, { status: 'merging', session: 'er-pr50m', pr: 50 })], accounts: ['A1', 'A2'] });
+    w.issues[41] = { pr: { number: 50, approved: true } };
+    const id = w.agent('er-pr50m', { stage: 'merge', pr: 50, issue: 41, state: 'blocked' });
+    w.logs[id] = "You've hit your limit · resets 6pm";
+    const lock = { key: 'i40', issue: 41, id: 'original' };
+    writeFileSync(w.lock, JSON.stringify(lock));
+    const queried = [];
+    w.onLabels = (repo, n) => {
+      queried.push([repo, n]);
+      return ok(n === 50 ? unavailable ? [null] : [[{ name: 'hold' }]] : [[]]);
+    };
+    const result = w.tick(T(11));
+    assert.deepEqual(queried, [[REPO, 41], [REPO, 50]]);
+    assert.deepEqual([result.launched, result.stopped], [[], []]);
+    assert.deepEqual(w.sessions().map((s) => [s.id, s.attempt, s.state]), [[id, 1, 'limited']]);
+    assert.deepEqual(JSON.parse(readFileSync(w.lock, 'utf8')), lock);
+    assert.equal(Boolean(result.githubDown), unavailable);
+    if (!unavailable) assert.deepEqual(w.ledger().rows[0].labelHolds, [prHold(50)]);
+  }
+});
+
+test('#74 AC-1 a numeric ledger target resolved as a PR stays inspection-only', () => {
+  const w = world({ rows: [row(1, 41)] });
+  const target = { __typename: 'PullRequest', labels: { nodes: [{ name: 'hold' }], totalCount: 1 } };
+  w.targets[`${REPO}#41`] = target;
+  for (const held of [true, false]) {
+    if (!held) target.labels = { nodes: [], totalCount: 0 };
+    assert.deepEqual(w.tick(T(10)).launched, []);
+    assert.deepEqual([w.ledger().rows[0].labelHolds, w.ledger().rows[0].next], [held ? [prHold(41)] : undefined, 'inspect PR #41 (PR task)']);
+  }
+});
+
+test('#74 AC-3 released rows compete by current priority, batch and row order', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42, { batch: 2 }), row(3, 43), row(4, 44)], cap: 1 });
+  for (const n of [41, 42, 43, 44]) w.issues[n] = { labels: ['hold'] };
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  for (const n of [41, 42, 43, 44]) w.issues[n].labels = n === 41 ? [] : ['P1'];
+  assert.deepEqual(w.tick(T(11)).launched, ['er-i43r']);
+  assert.deepEqual(w.sessions().map((s) => s.issue), [43]);
+});
+
+test('#74 AC-2 a held owner question keeps its link through takeover', () => {
+  const w = world({ rows: [row(1, 41)] });
+  const [name] = w.tick(T(10)).launched;
+  const q = question41();
+  w.issues[41] = { labels: ['hold'], comments: [q] };
+  w.set(name, 'done');
+  const result = w.tick(T(11));
+  assert.deepEqual([result.launched, result.stopped], [[], [name]]);
+  const [owner] = w.ledger().rows;
+  assert.deepEqual([owner.status, owner.labelHolds, owner.next], ['owner', [issueHold(41)], `[decision on #41](${q.url})`]);
+  assert.deepEqual(reconcile(w.ctx(T(12))).launched, []);
+  assert.deepEqual(w.ledger().rows[0], owner);
+  w.issues[41].labels = [];
+  assert.deepEqual(w.tick(T(13)).launched, []);
+  assert.equal(w.ledger().rows[0].next, owner.next);
+});
+
+test('#74 AC-1 a second label page holds a ready issue and an incomplete page defers dispatch', () => {
+  const w = world({ rows: [row(1, 41)] });
+  const first = Array.from({ length: 100 }, (_, i) => ({ name: `label-${i}` }));
+  const node = issueNode(41, { refined: true });
+  node.labels = { totalCount: 101, nodes: first };
+  w.targets[`${REPO}#41`] = node;
+  const page = [{ name: 'hold' }];
+  const reads = [];
+  w.onLabels = (repo, n) => { reads.push([repo, n]); return ok([first, page]); };
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.deepEqual([w.ledger().rows[0].labelHolds, reads], [[issueHold(41)], [[REPO, 41]]]);
+  page.pop();
+  const unavailable = w.tick(T(11));
+  assert.equal(unavailable.githubDown, true);
+  assert.deepEqual(w.ledger().rows[0].labelHolds, [issueHold(41)]);
+  assert.equal(w.launches().length, 0);
+});
+
+test('#74 AC-3 releasing a PR label preserves the batch pause, authorization and repository merge lock', () => {
+  const w = world({ rows: [row(1, 41)] });
+  w.issues[41] = { pr: { number: 50, approved: true, labels: ['hold'] } };
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.equal(existsSync(w.lock), false);
+  w.issues[41].pr.labels = [];
+  const ctx = w.ctx(T(11));
+  ctx.settings.paused = true;
+  assert.deepEqual(tick(ctx).launched, []);
+  w.edit((l) => { l.authorization = null; });
+  assert.deepEqual(w.tick(T(12)).launched, []);
+  assert.deepEqual(rowOf(w, 41).slice(0, 2), ['owner', "waiting for the owner's authorization"]);
+  w.edit((l) => { l.authorization = AUTH; });
+  writeFileSync(w.lock, '{}'); // an unverifiable lock remains occupied
+  assert.deepEqual(w.tick(T(13)).launched, []);
+  assert.equal(w.ledger().rows[0].next, 'waiting for the merge lock');
+  rmSync(w.lock);
+  assert.deepEqual(w.tick(T(14)).launched, ['er-pr50m']);
 });

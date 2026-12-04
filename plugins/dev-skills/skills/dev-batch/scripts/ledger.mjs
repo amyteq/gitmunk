@@ -117,8 +117,10 @@ function prCell(r, source) {
   if (r.pr == null) return '—';
   const ref = source && r.repo && r.repo.toLowerCase() !== source.toLowerCase()
     ? `[${r.repo}#${r.pr}](https://github.com/${r.repo}/issues/${r.pr})` : `#${r.pr}`;
-  return r.head ? `${ref} · \`${r.head}\`` : ref;
+  return [ref, r.head && `\`${r.head}\``, r.reviewProgress].filter(Boolean).join(' · ');
 }
+
+export const reviewProgressText = ({ round, budget, reopens }) => `round ${round}/${budget ?? '?'} · max reopens ${reopens ?? 'unknown'}`;
 
 // A link's destination supplies the identity. Its numeric label must agree with it.
 function legacyTask(cell, repo) {
@@ -128,7 +130,12 @@ function legacyTask(cell, repo) {
   const [, first, rest] = /^(\S*)\s*(.*)$/.exec(cell);
   const url = link?.[2] ?? first;
   const target = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull)\/(\d+)\/?(?:[?#]\S*)?$/i.exec(url);
-  if (/^PR\s+#\d+\b/i.test(cell) || target?.[2].toLowerCase() === 'pull') return { reason: 'unreadable task cell (pull request)' };
+  const namedPr = /^PR\s+#(\d+)\b/i.exec(cell);
+  if (namedPr || target?.[2].toLowerCase() === 'pull') {
+    const number = Number(namedPr?.[1] ?? target[3]);
+    const local = namedPr || (target[1].toLowerCase() === repo?.toLowerCase() && (!link || Number(link[1]) === number));
+    return { reason: 'unreadable task cell (pull request)', ...(local && Number.isSafeInteger(number) && number > 0 && { inspectionPr: number }) };
+  }
   if (!target) return {};
   if (target[1].toLowerCase() !== repo?.toLowerCase()) return { reason: 'unreadable task cell (outside the source repository)' };
   const issue = Number(target[3]);
@@ -153,12 +160,21 @@ function readHeader(names) {
   return { names, at: Object.fromEntries(names.map((x, i) => [x, i])), extras: names.filter((x) => !FIXED.includes(x)), strict: names.at(-1) !== 'Next' };
 }
 
+// Keep the checkpoint text separate from GitHub labels and the owner's Status edit.
+const HOLD_SOURCE = `(?:issue|PR) ${REPO}#\\d+`;
+const HOLD_NOTE = new RegExp(`^Hold label on (${HOLD_SOURCE}(?:, ${HOLD_SOURCE})*)(?: · (.*))?$`);
+function readNote(text) {
+  const match = HOLD_NOTE.exec(text);
+  return match ? { labelHolds: match[1].split(', '), next: match[2] ?? '' } : { next: text };
+}
+const holdNote = (r) => r.labelHolds?.length ? `Hold label on ${r.labelHolds.join(', ')}` : '';
+
 /** Read one region. A refused header or ambiguous legacy Log prevents a rewrite. */
 export function parseLedger(regionText, { repo, previous } = {}) {
   const lines = regionText.split(/\r?\n/);
   const v2 = lines[0]?.trim() === OPEN2;
   // A v=2 conversion carries legacy inspection rows. A newly listed repository must not activate one by coincidence.
-  const inspected = v2 && new Set([...regionText.matchAll(/^- Inspect row (\d+): /gm)].map((m) => Number(m[1])));
+  const inspected = new Map([...regionText.matchAll(/^- Inspect row (\d+): (.*)$/gm)].map((m) => [Number(m[1]), m[2].trimEnd().replace(/\.$/, '')]));
   const problems = [];
   const ledger = { ...(v2 && { version: 2 }), header: { coordinator: null, alias: null, loop: null, cap: null, merge: null, changed: null, waiting: 0 }, authorization: null,
     ...(v2 && { repos: previous?.repos ?? [] }), rows: [], log: [] };
@@ -208,19 +224,19 @@ export function parseLedger(regionText, { repo, previous } = {}) {
       const col = (name) => c[h.at[name]] ?? '';
       const n = Number(c[0]);
       const cell = col('Task');
-      let id, title, deps, reason;
+      let id, title, deps, reason, inspectionPr;
       const retained = v2 && inspected.has(n);
       if (v2) { // `owner/repo#N Title`, an issue URL or `#N Title`; Deps of the same forms
         const [, first, rest] = /^(\S*)\s*(.*)$/.exec(cell);
         [id, title] = [refOf(first, ledger.repos), rest];
         if (retained && !QUALIFIED.test(first)) {
           const legacy = legacyTask(cell, repo ?? ledger.repos.find((r) => r.source)?.repo);
-          if (!legacy.id) { id = null; reason = legacy.reason; }
+          if (!legacy.id) { id = null; reason = legacy.reason; inspectionPr = legacy.inspectionPr; }
         }
         const list = dash(col('Deps')).split(/[\s,]+/).filter(Boolean).map((d) => refOf(d, ledger.repos));
         deps = list.every(Boolean) ? list.map(rowKey) : null;
       } else { // `#42 Title`, `42 Title`, `[#42](…/issues/42) Title` or an issues URL.
-        ({ id, title, reason } = legacyTask(cell, repo));
+        ({ id, title, reason, inspectionPr } = legacyTask(cell, repo));
         deps = [...col('Deps').matchAll(/#(\d+)/g)].map((m) => Number(m[1]));
       }
       const unreadable = h.strict && c.length !== h.names.length ? `${c.length} cells where the header has ${h.names.length}`
@@ -232,7 +248,8 @@ export function parseLedger(regionText, { repo, previous } = {}) {
         if (was) ledger.rows.push(structuredClone(was));
         else if (!v2 || retained) {
           const kept = ledger.preserved ??= [];
-          kept.push({ at: ledger.rows.length + kept.length, n, line, reason: unreadable });
+          const { labelHolds } = readNote(inspected.get(n)?.slice(unreadable.length + 2) ?? '');
+          kept.push({ ...(inspectionPr && { inspectionPr }), ...(labelHolds && { labelHolds }), at: ledger.rows.length + kept.length, n, line, reason: unreadable });
         }
         continue;
       }
@@ -247,11 +264,12 @@ export function parseLedger(regionText, { repo, previous } = {}) {
         held = was?.held === true;
       }
       const { pr, head } = readPr(col('PR · head'), v2 ? id.repo : null);
+      const reviewProgress = pr && col('PR · head').match(/ · (round \d+\/(?:\d+|\?) · max reopens (?:\d+|unknown))$/)?.[1];
       const priority = /\bP(\d)\b/.exec(col('Batch')); // shown from the issue's label; the loop sets it again every tick
       ledger.rows.push({
         n, ...id, title, deps, ...(held && { held: true }),
-        batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr, head,
-        session: dash(col('Session')) || null, next: dash(h.strict ? col('Next') : c.slice(h.at.Next).join(' | ')), ...(priority && { priority: Number(priority[1]) }),
+        batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr, head, ...(reviewProgress && { reviewProgress }),
+        session: dash(col('Session')) || null, ...readNote(dash(h.strict ? col('Next') : c.slice(h.at.Next).join(' | '))), ...(priority && { priority: Number(priority[1]) }),
         ...(h.extras.length && { extra: Object.fromEntries(h.extras.map((x) => [x, col(x)])), raw: Object.fromEntries(h.extras.map((x) => [x, raw[h.at[x]]])) }),
       });
     }
@@ -296,7 +314,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
     Batch: `B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`}`,
     Status: r.held && ['reviewing', 'owner', 'merging'].includes(r.status) ? `${STATUS[r.status]} ⏸️` : STATUS[r.status],
     'PR · head': prCell(r, source),
-    Session: r.session ?? '—', Next: escapeCell(r.next) || '—' });
+    Session: r.session ?? '—', Next: escapeCell([holdNote(r), r.next].filter(Boolean).join(' · ')) || '—' });
   // An extra cell keeps the bytes it was read with (D12), unless its value has changed since.
   const extra = (r, x) => { const v = r.extra?.[x] ?? '—'; const raw = r.raw?.[x]; return raw != null && cellText(raw) === v ? raw : ` ${escapeCell(v)} `; };
   const row = (r) => { const f = fixed(r); return `|${columns.map((x) => (Object.hasOwn(f, x) ? ` ${f[x]} ` : extra(r, x))).join('|')}|`; };
@@ -312,7 +330,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
     ...table.map((r) => r.line ?? row(r)),
-    ...(ledger.preserved?.length ? ['', ...ledger.preserved.map((r) => `- Inspect row ${r.n}: ${r.reason}.`)] : []),
+    ...(ledger.preserved?.length ? ['', ...ledger.preserved.map((r) => `- Inspect row ${r.n}: ${[r.reason, holdNote(r)].filter(Boolean).join('. ')}.`)] : []),
     '', `<details>${LOG_MARK}`, '', '| Time (UTC) | Event |', '|---|---|',
     ...ledger.log.slice(-LOG_KEEP).reverse().map(logRow), // #100: the newest 30, newest first
     '', '</details>',

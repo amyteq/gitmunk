@@ -4,7 +4,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { readSettings, roleDefaults } from '../../../scripts/settings.mjs';
-import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, reviewEnvironment, srcKey, stateDir } from './config.mjs';
+import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings, reviewEnvironment, savedSettings, srcKey, stateDir } from './config.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const pick = (obj, keys) => Object.fromEntries(keys.split(' ').map((k) => [k, obj[k]]));
@@ -21,6 +21,31 @@ test('argument beats environment beats default', () => {
   const { values, sources } = resolveSettings({ cap: '2' }, { DEV_BATCH_CAP: '6', DEV_BATCH_MODEL: 'claude-opus-5-5' });
   assert.equal(values.cap, 2); assert.equal(sources.cap, 'argument');
   assert.equal(values.model, 'claude-opus-5-5'); assert.equal(sources.model, 'environment');
+});
+
+test('review thresholds and cap resolve through the batch settings paths', () => {
+  const keys = ['review_long_round', 'review_long_reopens', 'review_usage_cap'];
+  const args = parseInvocation('init review_long_round=6 review_long_reopens=3 review_usage_cap=70').args;
+  const env = Object.fromEntries(keys.map((k) => [`DEV_BATCH_${k.toUpperCase()}`, args[k]]));
+  const file = { review_long_round: 6, review_long_reopens: 3, review_usage_cap: 70 };
+  for (const [input, source, expected] of [
+    [[{}, {}], 'default', [5, 2, 80]], [[{ usage_cap: '60' }, {}], 'default', [5, 2, 60]],
+    [[args, {}, {}], 'argument', [6, 3, 70]], [[{}, env], 'environment', [6, 3, 70]],
+    [[{}, {}, file], 'file', [6, 3, 70]],
+  ]) {
+    const { values, sources } = resolveSettings(...input);
+    assert.deepEqual(keys.map((k) => values[k]), expected);
+    assert.ok(keys.every((k) => sources[k] === source));
+  }
+  const old = savedSettings({ usage_cap: 65, impl: 'claude', reviewer: 'codex', fixer: 'claude' });
+  assert.deepEqual(keys.map((k) => old[k]), [5, 2, 65]);
+  const edit = resolveConfig(old, { usage_cap: '78' }, {}, {});
+  assert.equal(edit.values.review_usage_cap, 78);
+  assert.equal(edit.sources.review_usage_cap, 'default');
+  for (const key of keys.slice(0, 2)) {
+    assert.equal(resolveSettings({ [key]: String(Number.MAX_SAFE_INTEGER) }, {}).values[key], Number.MAX_SAFE_INTEGER);
+    for (const value of ['0', '1.5', '9007199254740992']) assert.throws(() => resolveSettings({ [key]: value }, {}), InputError);
+  }
 });
 
 test('batch provider overrides skip only the shared fields for a different agent', () => {

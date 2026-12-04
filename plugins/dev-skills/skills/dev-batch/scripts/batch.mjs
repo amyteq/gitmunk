@@ -13,14 +13,15 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { layers } from './advance.mjs';
-import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
+import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import * as events from './events.mjs';
-import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
+import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
+import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
+import { isHeld, findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
 import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
-import { appendedScope, coveredRepos, grantsMerge, stagePrompt } from './prompts.mjs';
+import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
 import { applySetup, planSetup } from './setup.mjs';
@@ -174,7 +175,7 @@ function locate(flags, words) {
 }
 
 // §13: the loop and every claude call run in the batch's checkout, wherever the command was run from.
-const OFF_CHECKOUT = new Set(['status', 'stop', 'wait', 'pause', 'resume', 'config', 'clear']);
+const OFF_CHECKOUT = new Set(['status', 'stop', 'wait', 'pause', 'resume', 'config', 'clear', 'wake-config']);
 function enter(dir, sub) {
   const { cwd, repo } = settingsOf(dir);
   if (cwd && existsSync(cwd)) process.chdir(cwd);
@@ -498,6 +499,8 @@ function add(dir, flags) {
   const mine = tasks.filter((t) => (t.repo ?? s.repo) === s.repo); // another repository's were checked by joinRepos
   if (mine.length) {
     const { repository } = fetchFacts({ repo: s.repo, issues: mine.map((t) => t.issue), gh });
+    const pr = mine.find((t) => repository[`issue_${t.issue}`].__typename === 'PullRequest');
+    if (pr) refuse('not-an-issue', { task: pr.issue, detail: `#${pr.issue} is a pull request` });
     const closed = mine.filter((t) => repository[`issue_${t.issue}`].state === 'CLOSED').map((t) => t.issue);
     if (closed.length) refuse('issue-closed', { issues: closed, detail: 'already closed: drop them from the tasks' });
   }
@@ -600,11 +603,16 @@ function launchStage(dir, flags) {
     }
     const checkout = loop.checkoutOf(s, repo); // D5: the source's was checked on entry
     if (!checkout || !existsSync(checkout)) refuse('checkout-missing', { repo, detail: `${repo} has no checkout on this machine: record one with config --checkout ${repo}=<absolute dir>` });
-    const facts = issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { repo, login: s.login, pr: row.pr, sessions: records.filter(same) });
+    const live = onGithub.rows.find(same);
+    if (!live || [row, live].some((r) => isHeld(r) || r.status === 'removed' || r.status === 'merged')) refuse('row-inactive', { detail: `${ref} is held, removed or complete` });
+    const raw = fetchFacts({ repo, issues: [issue], prs: row.pr == null ? [] : [row.pr], gh });
+    const facts = issueFacts(raw, issue, { repo, login: s.login, pr: row.pr, sessions: records.filter(same), gh });
+    if (facts.labelHolds.length) refuse('hold-label', { detail: facts.labelHolds.join(', ') });
+    if (facts.directPr) refuse('not-an-issue', { detail: `inspect PR ${ref}` });
     if (facts.closedAs) refuse('issue-closed', { detail: `${ref} is closed (${facts.closedAs}): nothing to launch` });
     const slots = loop.slotsNeeded(s, facts.labels, stage);
     slotCheck(s, records, same, stage, facts.labels);
-    const pr = facts.pr?.number ?? row.pr;
+    const pr = facts.pr?.number ?? null;
     if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });
     const onCodex = codex.usesCodex(s, stage);
     let prompt;
@@ -633,15 +641,19 @@ function launchStage(dir, flags) {
     const choice = onCodex ? { alias: null } : chooseAccount({
       accounts: stageAccounts(s, stage, accounts),
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
-      cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
+      cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap,
+      reviewUsageCap: stage === 'review' ? s.review_usage_cap : null, coordinatorAlias: base.header.alias, now,
       occupied: new Set(running.map((r) => r.account)),
     });
-    const account = onCodex ? null : s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', { detail: 'every account is at its cap, cooling or logged out', ...choice });
+    const account = onCodex ? null : s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', {
+      detail: stage === 'review' ? 'no eligible account for review' : 'every account is at its cap, cooling or logged out', ...choice });
     const taken = new Set([...records.map((r) => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
       ...[...lists.values()].flatMap((l) => (Array.isArray(l) ? l.map((x) => x.name) : []))]);
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
     // The row's repository's one-merge lock (§9), claimed as the loop claims it: refused while another row or batch holds it.
     const lockRepo = repo === s.repo ? undefined : repo;
+    const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
+    if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
     const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const startedAt = new Date(now).toISOString();
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
@@ -656,11 +668,12 @@ function launchStage(dir, flags) {
     const autocompact = onCodex || stage === 'merge' ? null : s.autocompact;
     const { model, effort } = stageModels(s, stage);
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact };
+    Object.assign(rec, reviewRun(stage, s));
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
     const opts = { name, model, effort, autocompact,
-      mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt };
+      mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: rec.runId }), prompt };
     const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
     if (launched.error) {
       writeJson(join(dir, 'sessions.json'), records);
@@ -669,7 +682,8 @@ function launchStage(dir, flags) {
     }
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
       { ...rec, id: launched.id }]);
-    changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '' }));
+    changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '',
+      ...(stage === 'review' && { reviewProgress: null }) }));
     events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias, detail: 'relaunched by the coordinator' }, now);
     return { launched: name, account: choice.alias, tick: tickNow(dir) };
   });
@@ -692,6 +706,7 @@ async function handover(dir, flags) {
 
   const out = await underLease(dir, () => {
     const cur = settingsOf(dir);
+    invalidateWake(dir);
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     changeLedger(dir, (l) => {
       l.log.push({ time: utc().slice(5), event: `handover: ${l.header.alias} → ${target.alias}, coordinator ${name}` });
@@ -763,6 +778,7 @@ async function takeover(flags, words) {
   if (lease && lease.host !== HOST && !flags.force) foreign(lease);
   const out = await underLease(dir, () => {
     const s = settingsOf(dir);
+    invalidateWake(dir);
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
     const r = loop.reconcile(loopCtx(dir));
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };
@@ -811,8 +827,8 @@ function status(dir) {
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
     dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall,
-    rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason }) =>
-      line ? { n, line, reason } : { n, ...(repo && { repo }), issue, title, status: st, pr, session, next }),
+    rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason, labelHolds }) =>
+      line ? { n, line, reason, ...(labelHolds && { labelHolds }) } : { n, ...(labelHolds && { labelHolds }), ...(repo && { repo }), issue, title, status: st, pr, session, next }),
     sessions: codex.observedRecords(dir)
       .filter((r) => !ENDED.has(r.state)).map(({ name, stage, repo, issue, account, state, startedAt, transport, id, sessionId, pid, worktree, lastActivity }) =>
         ({ name, stage, ...(repo && { repo }), issue, account: accountLabel(account), state, startedAt, ...(transport === 'codex' && { transport, id, sessionId, pid, worktree, lastActivity }) })),
@@ -949,7 +965,9 @@ async function runLoop(dir) {
 
 async function waitEvents(dir, flags) {
   const timeoutSeconds = flags.timeout === undefined ? Infinity : /^\d+$/.test(flags.timeout) ? Number(flags.timeout) : bad('--timeout must be a whole number of seconds');
-  const r = await events.wait(dir, { timeoutSeconds, host: HOST });
+  if (flags.wake && timeoutSeconds !== 0) bad('--wake requires --timeout 0');
+  const r = flags.wake ? await drainWake(dir, env.CODEX_THREAD_ID) : await events.wait(dir, { timeoutSeconds, host: HOST });
+  if (!r) refuse('stale-wake');
   if (r.code === 3) throw new Exit(3, { timeout: true });
   events.appendEvent(dir, { type: 'wake', detail: r.events.map((e) => e.type).join(', ') });
   return { events: r.events };
@@ -963,7 +981,8 @@ const M = { type: 'string', multiple: true };
 const FLAGS = {
   ask: {}, init: { src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { force: B },
-  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S },
+  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B },
+  wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), ...Object.keys(BATCH_ALIASES), 'model_effort'];
 const WORDS = { config: [...SETTING_WORDS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };
@@ -974,12 +993,19 @@ function setPaused(dir, paused) {
 }
 const HANDLERS = {
   add, rm, launch: launchStage, handover, takeover, clear, status, config, start, stop, run: runLoop, wait: waitEvents,
+  'wake-config': async (dir, flags) => {
+    try { return await configureWake(dir, flags); } catch (e) { refuse('wake-config', { detail: e.message }); }
+  },
   pause: (dir) => setPaused(dir, true),
   resume: (dir) => setPaused(dir, false),
   tick: (dir) => underLease(dir, () => loop.tick(loopCtx(dir))),
 };
 
 async function main([sub, ...argv]) {
+  if (sub === 'wake') {
+    if (argv.length) bad('wake scans host-local state and takes no arguments');
+    return scan(batchStateRoot(env));
+  }
   const settings = readSettings(env);
   batchFile = settings['dev-batch'];
   sharedDefaults = roleDefaults(settings, ['impl', 'reviewer', 'fixer']);
