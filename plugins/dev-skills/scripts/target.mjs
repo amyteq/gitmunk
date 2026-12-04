@@ -98,36 +98,23 @@ function discussionComment(target, gh) {
   }
 }
 
-function conversationComment(target, gh) {
-  const review = target.comment.kind === 'review-comment';
-  const collection = review ? 'pulls' : 'issues';
-  const { code, stdout, stderr } = gh(['api', `repos/${target.repo}/${collection}/comments/${target.comment.id}`]);
-  let item;
-  try { item = JSON.parse(stdout); } catch { /* report the gh failure below */ }
-  if (code !== 0 && (item?.status === '404' || /\bHTTP 404\b/.test(stderr))) return notFound();
-  if (code !== 0 || !item?.node_id) throw new GithubUnavailable(`gh api comment: ${stderr?.trim() || 'no node ID'}`);
-  const parent = review ? item.pull_request_url : item.issue_url;
-  if (parent?.toLowerCase() !== `https://api.github.com/repos/${target.repo}/${collection}/${target.number}`.toLowerCase()) return notFound();
-  return { ...target, nodeId: item.node_id };
-}
-
-/** Resolve the parent kind and the node ID of the named object. Missing objects return a refusal,
+/** Resolve a parent or a discussion comment to its node ID. Missing or unsupported targets return a refusal,
  * and unavailable reads throw GithubUnavailable. The injectable runner takes gh argv and returns { code, stdout, stderr }. */
 export function resolve(target, gh = runGh) {
   if (target.reason) return target;
   const { kind, comment } = target;
   if (!Number.isSafeInteger(target.number) || target.number < 1) return { reason: 'bad-number' };
-  if (comment?.kind === 'discussion-comment') return kind === 'discussion' ? discussionComment(target, gh) : notFound();
+  if (comment) {
+    return kind === 'discussion' && comment.kind === 'discussion-comment' ? discussionComment(target, gh) : notFound();
+  }
   const repository = readRepository(target, PARENTS, gh);
   const thread = repository?.issueOrPullRequest;
   const discussion = repository?.discussion;
   if (kind === 'discussion' || (!thread && discussion && kind === null)) {
-    return discussion?.id && !comment ? { ...target, kind: 'discussion', nodeId: discussion.id } : notFound();
+    return discussion?.id ? { ...target, kind: 'discussion', nodeId: discussion.id } : notFound();
   }
   if (!thread || (kind === 'pull' && thread.__typename !== 'PullRequest')) return notFound();
   const actualKind = { Issue: 'issue', PullRequest: 'pull' }[thread.__typename];
   if (!actualKind || !thread.id) throw new GithubUnavailable('missing issue or pull request node ID');
-  if (!comment) return { ...target, kind: actualKind, nodeId: thread.id };
-  if (comment.kind === 'review-comment' && kind !== 'pull') return notFound();
-  return conversationComment({ ...target, kind: actualKind }, gh);
+  return { ...target, kind: actualKind, nodeId: thread.id };
 }

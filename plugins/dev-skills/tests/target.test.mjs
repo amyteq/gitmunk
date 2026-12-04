@@ -66,23 +66,12 @@ test('a discussion and its comment resolve in the named parent, including a late
   assert.match(pages.calls[0].find((arg) => arg.startsWith('query=')), /discussion\(number: \$number\).*comments\(first: 100, after: \$after\)/s);
 });
 
-test('conversation and review comment node IDs must belong to the named parent', () => {
-  for (const [path, typename, collection, field] of [
-    ['issues/7#issuecomment-17', 'Issue', 'issues', 'issue_url'],
-    ['pull/7#issuecomment-17', 'PullRequest', 'issues', 'issue_url'],
-    ['pull/7#discussion_r17', 'PullRequest', 'pulls', 'pull_request_url'],
-  ]) {
-    const target = parse(`${base}/${path}`, repo);
-    for (const parent of [7, 8]) {
-      const reader = queries(json({ data: { repository: { issueOrPullRequest: { __typename: typename, id: 'PARENT' } } } }));
-      const answer = resolve(target, (args) => {
-        if (args[1] === 'graphql') return reader.gh(args);
-        assert.deepEqual(args, ['api', `repos/${repo}/${collection}/comments/17`]);
-        return json({ node_id: 'COMMENT', [field]: `https://api.github.com/repos/${repo}/${collection}/${parent}` });
-      });
-      assert.deepEqual(answer, parent === 7 ? { ...target, nodeId: 'COMMENT' } : { reason: 'not-found' });
-    }
+test('conversation and review comments are refused without a GitHub read', () => {
+  const reader = queries();
+  for (const path of ['issues/7#issuecomment-17', 'pull/7#issuecomment-17', 'pull/7#discussion_r17']) {
+    assert.deepEqual(resolve(parse(`${base}/${path}`, repo), reader.gh), { reason: 'not-found' }, path);
   }
+  assert.equal(reader.calls.length, 0);
 });
 
 test('a missing target is distinct from an unavailable read', () => {
