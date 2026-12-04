@@ -45,7 +45,7 @@ claude --bg --name <name> --model <model> --effort <effort> [--autocompact <wind
 
 ### Manual account selection
 
-The standalone helper reads `DEV_BATCH_ACCOUNTS`, then `dev-batch.accounts` in the file named by `DEV_SKILLS_CONFIG`. Without either it uses `A1` for `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. When looking up names, include the launch account and use the batch's effective account mapping. For launch, an absolute directory or a relative path such as `./profile` selects the config directory directly. Include the authorized scope in the prompt file. The helper passes the file as one literal argument, including newlines and shell punctuation.
+The standalone helper reads `DEV_BATCH_ACCOUNTS`, then `dev-batch.accounts` in the file named by `DEV_SKILLS_CONFIG`. Without either it uses `A1` for `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. For an active batch, export the `settings.accounts` array from `B config --batch <dir>` as `DEV_BATCH_ACCOUNTS` before running `name` and `launch`. An absolute directory or a relative path such as `./profile` selects the launch account directly. If that directory is outside the batch pool, include it in the exported array as well before looking up the name. Include the authorized scope in the prompt file. The helper passes the file as one literal argument, including newlines and shell punctuation.
 
 The offline fixtures capture the working directory, account, arguments and CLI receipt. Checking what a live session does with the prompt requires a separate authorized run.
 

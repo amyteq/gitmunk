@@ -53,13 +53,18 @@ Your own calls: `B start` and `B stop [--force]` for the loop, `B wait` for even
 
 **Locating the batch.** Pass `--batch <dir>` (the `dir` that `init` or `status` returns) to every call after `init`, or `src=<…>`, or `session=<coordinator name>`; `ask` takes `--batch <dir>` only before a `config` invocation, and every other `ask` takes the invocation words alone. Without them the helper uses the repository's only active batch; with none or several it exits `1` and lists the `candidates`. A source is `<n>`, `#<n>`, or an issue, discussion, issue-comment or discussion-comment URL of this repository; a pull request is refused.
 
-**Extra Claude sessions.** When the owner authorizes an extra Claude session, a Claude Code or Codex coordinator must choose its name and launch it through `${CLAUDE_PLUGIN_ROOT}/scripts/session.mjs`. Use the row's abbreviation and checkout, the selected account and the exact approved prompt file. The example uses issue 41 and PR 52.
+**Extra Claude sessions.** When the owner authorizes an extra Claude session, a Claude Code or Codex coordinator must choose its name and launch it through `${CLAUDE_PLUGIN_ROOT}/scripts/session.mjs`. Export the batch's stored `settings.accounts` array as `DEV_BATCH_ACCOUNTS` for both commands, including when launching by explicit config directory. Run this example from the row's checkout with its abbreviation, the batch directory in `BATCH_DIR` and the approved prompt file in `PROMPT_FILE`. It uses account `A1`, issue 41 and PR 52.
 
 ```sh
 helper="${CLAUDE_PLUGIN_ROOT}/scripts/session.mjs"
-name=$(node "$helper" name --abbr er --stage review --issue 41 --pr 52) &&
+config="$(node "${CLAUDE_SKILL_DIR}/scripts/batch.mjs" config --batch "$BATCH_DIR")" &&
+  DEV_BATCH_ACCOUNTS="$(printf '%s\n' "$config" | jq -ce '.settings.accounts')" &&
+  export DEV_BATCH_ACCOUNTS &&
+  name="$(node "$helper" name --abbr er --stage review --issue 41 --pr 52)" &&
   node "$helper" launch --name "$name" --account A1 --cwd "$PWD" --prompt-file "$PROMPT_FILE"
 ```
+
+`name --stage` accepts `refine`, `implement`, `review`, `merge` and `coordinator`. Supply `--issue` for every stage and `--pr` for review and merge. For an issue coordinator, use the source issue number.
 
 `name` checks `claude agents --json --all` for every configured account and fails if any listing is unavailable. Supply ledger names and earlier attempts with a repeated `--taken NAME` when they may be absent from those listings. The result is a candidate. Lookup reserves nothing, so coordinate concurrent launches. `launch` accepts a batch account alias or an explicit config directory, plus optional `--model` and `--effort`. It prints JSON with the name and the attach ID Claude reported. If the receipt is missing, inspect the account's sessions before any further launch.
 

@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
-import { appendedScope, stagePrompt } from './prompts.mjs';
+import { appendedScope, coordinatorName, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
 
 const abbr = 'er';
 const settings = { rounds: 10, reviewer: 'codex', writer: 'claude', reviewer_model: 'gpt-x', reviewer_effort: null, writer_model: null, writer_effort: 'high' };

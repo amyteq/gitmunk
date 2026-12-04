@@ -64,6 +64,13 @@ test('name refuses an unavailable or unreadable inventory even when another acco
   assert.ok(f.calls().every((c) => c.argv[0] === 'agents'));
 });
 
+test('name uses the source issue for a coordinator', (t) => {
+  const f = fixture(t);
+  const r = f.run('name', '--abbr', 'er', '--stage', 'coordinator', '--issue', '40');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'er-i40c\n');
+});
+
 test('launch uses a configured alias or an explicit directory with one literal prompt argument', (t) => {
   const f = fixture(t);
   for (const target of ['review', f.account]) {
