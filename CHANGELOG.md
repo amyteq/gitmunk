@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.3 lets a batch-selected Codex implementation profile run in its issue worktree with network off even when the host config adds writable roots and enables network access (#144). The launcher refuses a profile's network request when the host names a permissions policy.
+- `dev-skills` 0.10.5 lets a batch-selected Codex implementation profile run in its issue worktree with network off even when the host config adds writable roots and enables network access (#144). The launcher refuses a profile's network request when the host names a permissions policy.
+
+- `dev-skills` 0.10.4 updates `dev-review-pr` to group unspecified orderings under one owner question. A second valid P1 against the same invariant stops the writer for a design decision that includes any needed growth exception. The terminal comment reports how often each finding reopened (#141).
+
+- `dev-skills` 0.10.3 updates `dev-refine-issue` to record which operations can overlap, what result the user can expect and which cases remain untested in each affected acceptance criterion. When the source leaves that choice open, refinement asks the owner and holds dispatch (#140).
 
 - `dev-skills` 0.10.2 discovers a user settings file and shares named roles and Claude account pools across batch, review and evaluation (#134). Batch supports implementation model and effort overrides. The previous batch role and interview language keys warn for one release. Existing batches keep their saved choices.
 
