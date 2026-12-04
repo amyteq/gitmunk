@@ -182,7 +182,7 @@ for (const authorization of [AUTH, null]) {
     const intro = '- [ ] Document #overview\n';
     const w = world({ body: intro });
     const empty = w.tasks([]);
-    const init = w.cli('init', '--src', '40', '--tasks', empty, '--settings', '{"cap":"2"}',
+    const init = w.cli('init', '--src', '40', '--tasks', empty, '--settings', '{"cap":"2","model":"sonnet"}',
       ...(authorization ? ['--authorization', authorization] : []));
     assert.equal(init.code, 0, init.text);
     assert.deepEqual([init.out.tasks, init.out.batches], [0, {}]);
@@ -204,7 +204,8 @@ for (const authorization of [AUTH, null]) {
     const state = authorization ? 'refining' : 'owner';
     assert.deepEqual([first.n, first.issue, first.batch, first.status], [1, 41, 1, state]);
     assert.deepEqual(w.cli('status').out.rollCall, { tasks: 1, [state]: 1 });
-    assert.equal(w.calls('claude', '--bg').length, authorization ? 1 : 0);
+    const models = w.calls('claude', '--bg').map(({ argv }) => argv[argv.indexOf('--model') + 1]);
+    assert.deepEqual(models, authorization ? ['sonnet'] : []);
   });
 }
 
