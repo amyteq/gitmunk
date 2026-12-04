@@ -69,7 +69,7 @@ Repositories: er example-org/example-repo (source) · el example-org/example-lib
 - **Coordinator line and roll call** are those of `v=1`: `cap N workers` counts the worker sessions of every repository together, and the roll call counts every row in one line.
 - **Checkouts**: each repository other than the source's has its own checkout, recorded locally (`settings.json` `repos`). A row's sessions run in its repository's checkout, and a listed session binds to a row only when it runs there. A row whose repository has no recorded checkout, or whose checkout is gone, waits and raises one `checkout-missing` judgment; the other repositories' rows go on.
 - **Dependencies** may name a row of any repository of the batch. One that is not a row counts as met, as in `v=1`.
-- **Facts and trust** are read in each row's own repository, with one GitHub request per tick for every repository; an error anywhere in it makes the tick GitHub-unavailable for all.
+- **Facts and trust** for active rows are read in each row's own repository, in one grouped query, with further reads for overflowing pages and the final label check before each launch. A failed dispatch fact read makes the tick GitHub-unavailable.
 - **Authorization**: the line covers the repositories it names as `owner/repo`, Markdown emphasis, a code span or a link's text (inline or by reference) allowed, never in a URL (with or without a scheme, its query included), a link destination or inside a longer path. A line that names none covers only the source's repository, so a row of a repository the line does not name waits at 👤 "waiting for the owner's authorization", with one `authorization-missing` judgment, until the owner's own `config` names it ([prompts.md](prompts.md#authorization-line)).
 
 ## Extra columns
@@ -118,15 +118,19 @@ The loop keeps each row's extra cells and never fills them, and a row `add` adds
 | ⏸️ on hold | Not dispatched; follow-ups start here | The owner, `add --hold` |
 | ⏭️ removed | Out of the batch; a running session finishes | `rm`, the owner deleting the row |
 
-A held row without a recorded PR shows ⏸️ alone. The number in the PR · head cell identifies the recorded PR. When the loop finds that PR among the issue's references with the row's repository as its base, the row shows its progress beside the hold.
+A manual hold can show ⏸️ alone before the row has a recorded PR. When the row’s implementation worker reaches its checkpoint, the loop records the task PR selected by rule C1. If the current Codex attempt ended with a handoff and the task still has no PR, Next identifies the attempt for coordinator delivery. Once the PR · head cell names a PR, the loop shows its progress beside the hold.
 
 - `🔄 ⏸️` while the issue and PR are open.
 - `👤 ⏸️` while both are open and a trusted owner question on the issue waits for an answer. The question must be newer than the row's latest session start unless the row has no session record.
 - `🔀 ⏸️` once the PR merges and the issue is still open.
 
-While the row is held, the loop launches nothing for it, takes no merge lock and stops no session. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the loop cannot find the recorded PR, the PR closed unmerged, or the issue closed without meeting the completion rule, the row keeps its last status.
+While the row is held, new launches wait. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the recorded PR closed unmerged or the issue closed without meeting the completion rule, the held row keeps its last status.
+
+The loop reads each active row’s recorded PR by number in the row’s repository for label checks and held progress, whoever opened the PR. If that PR cannot be resolved or its labels cannot be read conclusively, the loop reports `github-unavailable` and defers the tick for every row. Review and merge use the task PR selected by rule C1. Preserved PR rows use the separate inspection lookup described under [Owner edits that count](#owner-edits-that-count).
 
 With `merge=off`, an approval-eligible row stays 👤 "waiting for merge authorization": the owner merges by hand (the row turns ✅ from the fact) or grants `config merge=auto`.
+
+The exact GitHub label `hold` is independent of the manual Status hold. Next names each labelled issue and PR in its repository and retains the checkpoint text, including a pending coordinator handoff. Label-held rows are polled even before they have a PR. Clearing one label removes that item’s reason. Once all reasons clear, the loop checks the current stage, dependencies, authorization, capacity and merge lock again.
 
 ## Dispatch order
 
@@ -143,7 +147,7 @@ The loop reads the region at every tick. The owner and the workers usually share
 - **Row order**, **Deps** and **Batch**.
 - **⏸️ holds any row**, alone or beside its progress emoji. Deleting only the ⏸️ beside a progress emoji does not release the row. The loop puts it back at the next write.
 - **👤 or ⛔ back to 🆕** on a row without a hold means answered or unblocked. The loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine. Only a row that its refine verdict stopped is refined again, now with the answer.
-- **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. The loop reads a held row's recorded PR for display only, whoever opened it. After release the normal rules apply again, including rule C1 for the task's PR.
+- **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. After release the normal dispatch rules apply again, including any remaining GitHub `hold` label.
 - **Deleting a row**: the same as `rm`; a running session finishes.
 - **Editing or deleting the authorization line**: nothing new launches until it is restored or the owner runs `config` again.
 - **Extra columns and their cells** ([Extra columns](#extra-columns)): the exception to the overwrite rule below. The loop keeps them as the owner leaves them and never decides from them.
@@ -152,7 +156,7 @@ A ⛔ stalled row that the owner sets back to 🆕 while its session is still wo
 
 The loop owns Status for every other transition, and PR · head, Session and Next. Any other change inside the region, by anyone, is overwritten by the next write; `/dev-merge` editing ledger rows of a tracker is one such change. Text outside the region is never touched.
 
-In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. Only readable issues enter fact queries and stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
+In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. The loop reads the labels of an identifiable PR in the source repository and adds any hold to its inspection note. If that lookup fails, the note keeps the last observed hold and the batch continues. Clearing the label leaves the original row available for inspection. Only issue tasks enter stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
 
 For hand-resumed work, C1 uses the recorded PR, a verified closing relationship, or a cross-referenced PR created after a tracked implementation began. Candidates must belong to the signed-in login and target the row's repository. A closing PR takes precedence over a mention-only candidate. With no recorded PR or implementation start, even a sole older open PR with `Ref #41` leaves the row without a PR. If that PR should close the issue, establish the closing relationship on GitHub (for example, add `Closes #41` to its body and verify the link), then resume the row. The loop owns the PR cell. Hand-resuming a session grants no authority to launch, replace or merge.
 
