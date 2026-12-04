@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -1697,11 +1697,17 @@ processTest('an ambiguous Codex worker cannot be signalled or replaced', () => {
   assert.deepEqual(w.cli('rm', '--task', '41', '--stop').out.stopped, [record.name]);
 });
 
-processTest('Codex exits retry once without a PR, then queue one failure judgment', () => {
+processTest('Codex retries once through a linked batch state directory, then queues one failure judgment', () => {
   const w = codexWorld();
+  const storage = join(w.root, 'state-storage');
+  mkdirSync(storage);
+  symlinkSync(storage, w.env.XDG_STATE_HOME, 'dir');
   assert.equal(w.initWith([T41]).code, 0);
   const tick = () => w.cli('tick').out;
   const first = tick().launched[0];
+  const saved = json(w.file('sessions.json'))[0].worktree;
+  assert.equal(saved, join(w.dir, 'worktrees', REPO, '41'));
+  writeFileSync(join(saved, 'draft'), 'retain on retry');
   const finish = (exitCode) => {
     tick();
     const record = json(w.file('sessions.json')).at(-1);
@@ -1712,6 +1718,8 @@ processTest('Codex exits retry once without a PR, then queue one failure judgmen
   };
   const retry = finish(0).launched[0];
   assert.ok(first && retry && first !== retry);
+  assert.equal(json(w.file('sessions.json')).at(-1).worktree, saved);
+  assert.equal(readFileSync(join(saved, 'draft'), 'utf8'), 'retain on retry');
   assert.ok(finish(7).events.some((e) => e.type === 'stage-failed'));
   tick();
   assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.attempt, x.exitCode]), [[1, 0], [2, 7]]);

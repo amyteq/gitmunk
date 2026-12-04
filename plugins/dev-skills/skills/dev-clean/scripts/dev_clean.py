@@ -57,7 +57,7 @@ PROC = "/proc"  # set from --proc by main()
 MARK = ""  # main() sets it to " [process-check-unavailable]" for a dry run that a real run here would refuse
 # Claude Code's per-user TMPDIRs, where review/fix runs keep worktrees and scratch.
 SCRATCH_ROOTS = (f"/tmp/claude-{UID}", os.path.expanduser(f"~/.local/temp/claude-{UID}"))
-WORKTREE_GLOBS = ("*/.claude/worktrees/*", "*/*/.claude/worktrees/*")  # under $HOME
+
 # Whole URL, host github.com: https, ssh or git URLs (optional user and port) and scp-style user@github.com:o/r.
 # A local or file: mirror whose path merely contains github.com/o/r is not on GitHub. The user part takes only
 # ASCII letters, digits, . _ and -: git decodes %XX and reads [...] in some transports, so other characters
@@ -305,8 +305,19 @@ def holds_other_checkout(parent, worktrees):
     return False
 
 
+def pr_worktree_globs():
+    here = os.path.dirname(os.path.realpath(__file__))
+    if os.path.basename(__file__) == "dev-clean":  # standalone timer installation
+        layout = os.path.join(here, "../share/gitmunk/dev-clean/worktree-layout.json")
+    else:
+        layout = os.path.join(here, "../../../scripts/worktree-layout.json")
+    with open(layout) as f:
+        directory = json.load(f)["prDirectory"]
+    return [os.path.join(prefix, directory, "*") for prefix in ("*", "*/*")]
+
+
 def agent_worktrees(home, roots=SCRATCH_ROOTS):
-    found = [p for g in WORKTREE_GLOBS for p in glob.glob(os.path.join(home, g)) if is_worktree(p)]
+    found = [p for g in pr_worktree_globs() for p in glob.glob(os.path.join(home, g)) if is_worktree(p)]
     for root in roots:
         for dirpath, dirnames, _ in os.walk(root):
             deeper = dirpath.count("/") - root.count("/") < 2  # look at most 3 levels down
