@@ -195,6 +195,8 @@ test('AC-3c a moved main needs merge-tree facts, then docs-only reuse, verify or
   const collect = gate(moved);
   assert.equal(collect.verdict, 'collect');
   assert.deepEqual(collect.mainDiffArgs, [B, M]);
+  const conflict = gate({ ...moved, mergeTree: { conflict: true } });
+  assert.deepEqual([conflict.verdict, conflict.reason], ['stop', 'merge-conflict']);
   assert.equal(gate({ ...moved, mergeTree: { conflict: true }, mainChanges: [] }).reason, 'merge-conflict');
   assert.deepEqual(gate({ ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['docs/a.md', 'README.md'] }), { ...gate({ ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['docs/a.md', 'README.md'] }), verdict: 'pass', reason: 'main-moved-docs-only', expectedTree: T2 });
   assert.equal(gate({ ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['server/x.ts'] }).verdict, 'verify');
