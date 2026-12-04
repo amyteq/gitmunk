@@ -1,7 +1,7 @@
 ---
 name: dev-review-pr
 description: Run bounded PR review and fix rounds with independent Codex or Claude Code sessions, evidence-linked dispositions, and a final full review before approval. Use for iterative PR review requests, not one-shot reviews or merging.
-argument-hint: "[pr=<n>] [rounds] [reviewer] [writer] (defaults: 10, codex, claude)"
+argument-hint: "[pr=<n>] [rounds] [reviewer] [fixer] (defaults: 10, codex, claude)"
 disable-model-invocation: false
 ---
 
@@ -17,20 +17,22 @@ Coordinate the loop; delegate review and writing to separate fresh sessions. Kee
 
 Read the repository's `AGENTS.md` and `CLAUDE.md`, and the documentation of the affected component. Preserve the exact approved task contract and current authorization. Reviewer sessions are read-only; the writer may change code, tests and documentation only within the authorized PR scope. Neither role publishes to GitHub; the coordinator owns authorized publication.
 
-When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. It checks the explicit or discovered [settings file](../../README.md#shared-json-settings). Stop on a nonzero exit.
 
 ## Inputs and preflight
 
-See [shared JSON settings](../../README.md#shared-json-settings) for the run-directory switch and the cleanup lists shared with `dev-merge`.
+See [shared JSON settings](../../README.md#shared-json-settings) for role defaults, the run-directory switch and the cleanup lists shared with `dev-merge`.
 
-Usage: `/dev-review-pr [pr=<n>] [rounds] [reviewer] [writer]` in Claude Code, or `$dev-review-pr …` in Codex. Parse the invocation text (`$ARGUMENTS` in Claude Code) as data, never shell code.
+Usage: `/dev-review-pr [pr=<n>] [rounds] [reviewer] [fixer]` in Claude Code, or `$dev-review-pr …` in Codex. Parse the invocation text (`$ARGUMENTS` in Claude Code) as data, never shell code.
+
+Run `node "${CLAUDE_SKILL_DIR}/scripts/launch-phase.mjs" settings [pr=<n>] [rounds] [reviewer] [fixer]` with only the supplied tokens as literal arguments. Use the returned rounds and phase settings throughout the run. The helper resolves arguments, `DEV_REVIEW_PR_<KEY>` variables, the skill section, shared roles and built-in defaults. Pass the selected provider and each present `model`, `effort` and `profile` to the phase helper. The fixer's internal role is `writer`. For a standalone Claude role with an account list, use a listed directory with a successful `claude auth status --json` login check, preferring the current eligible directory. Set `CLAUDE_CONFIG_DIR` for that phase and keep the selection for the run. In a batch, use the review session's account, which the batch selected under its capacity and eligibility checks.
 
 | Argument | Meaning | Validation / default |
 |---|---|---|
 | `pr=<n>` | Target PR number in this repository | Optional; recognized **only as the first token**; `<n>` must be a decimal integer greater than zero |
-| 1: `rounds` | Maximum numbered review/fix rounds | Optional, default `10`; a supplied value must be a decimal integer greater than zero |
+| 1: `rounds` | Maximum numbered review/fix rounds | Optional, built-in default `10`; a supplied value must be a decimal integer greater than zero |
 | 2: `reviewer` | Review provider, which names its [route](references/agents.md#profiles-and-routes) | `codex` (default) or `claude` |
-| 3: `writer` | Fix/disposition provider | `claude` (default) or `codex`; both run their tools only in the Linux [bounded worker](references/agents.md#launching-a-phase) |
+| 3: `fixer` | Fix/disposition provider | `claude` (default) or `codex`; both run their tools only in the Linux [bounded worker](references/agents.md#launching-a-phase) |
 
 `pr=<n>` is the only named argument and the only token that may precede `rounds`. Positions 1-3 are counted after it is consumed, so `/dev-review-pr pr=123 5 codex claude` supplies the same three positional values as `/dev-review-pr 5 codex claude`. Accept only the bare number: reject a `#`-prefixed value, a PR URL, and an `owner/repo#n` form by naming the accepted spelling, never by repairing the value — this skill targets only the current repository.
 

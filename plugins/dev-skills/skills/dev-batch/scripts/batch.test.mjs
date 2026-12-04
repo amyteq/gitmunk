@@ -247,17 +247,17 @@ test('config checks a Codex profile against the batch\'s stored roles, not the e
   const w = world();
   w.init();
   assert.equal(w.cli('config', 'writer_profile=azure-x').code, 2); // the batch's writer is claude
-  assert.equal(json(w.file('settings.json')).writer_profile ?? null, null);
+  assert.equal(json(w.file('settings.json')).fixer_profile ?? null, null);
   let r = w.cli('config', 'writer=codex', 'writer_profile=azure-x');
   assert.equal(r.code, 0, r.text);
   r = w.cli('config', 'writer_effort=high'); // writer=codex is stored; the environment's default (claude) must not refuse this
   assert.equal(r.code, 0, r.text);
-  assert.deepEqual([r.out.settings.writer, r.out.settings.writer_profile, r.out.sources.writer_profile], ['codex', 'azure-x', 'config']);
+  assert.deepEqual([r.out.settings.fixer, r.out.settings.fixer_profile, r.out.sources.fixer_profile], ['codex', 'azure-x', 'config']);
   assert.equal(w.cli('config', 'writer=claude').code, 2);
-  assert.equal(json(w.file('settings.json')).writer, 'codex');
+  assert.equal(json(w.file('settings.json')).fixer, 'codex');
   r = w.cli('config', 'writer=claude', 'writer_profile=none');
   assert.equal(r.code, 0, r.text);
-  assert.deepEqual([r.out.settings.writer, r.out.settings.writer_profile], ['claude', null]);
+  assert.deepEqual([r.out.settings.fixer, r.out.settings.fixer_profile], ['claude', null]);
 });
 
 test('init refuses an invalid profile; ask config checks a profile against the batch config targets, passes on a lookup failure, and keep names a profile (#103 AC1, AC2, F001, F002, F004, F006, F007, F009, F010)', () => {
@@ -270,31 +270,31 @@ test('init refuses an invalid profile; ask config checks a profile against the b
   }
   for (const settings of [{ writer_profile: 'x' }, { reviewer: 'claude', reviewer_profile: 'x' }]) {
     r = w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', JSON.stringify(settings), '--authorization', AUTH);
-    assert.deepEqual([r.code, r.out?.error, /_profile needs (writer|reviewer)=codex/.test(r.text)], [2, 'usage', true], JSON.stringify(settings));
+    assert.deepEqual([r.code, r.out?.error, /_profile needs (fixer|reviewer)=codex/.test(r.text)], [2, 'usage', true], JSON.stringify(settings));
   }
   r = w.cli('ask', 'config writer_profile=azure-x'); // no batch: nothing was written, and ask exits as config would, not on the environment's defaults
   assert.deepEqual([r.code, r.out?.error], [1, 'no-batch'], r.text);
   w.env.DEV_BATCH_WRITER_PROFILE = 'env-p';
   r = w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', '{"writer":"codex","writer_profile":"keep"}', '--authorization', AUTH);
   assert.equal(r.code, 0, r.text);
-  assert.deepEqual([json(w.file('settings.json')).writer_profile, json(w.file('settings.json')).sources.writer_profile], ['keep', 'argument']); // F004: not the environment's
+  assert.deepEqual([json(w.file('settings.json')).fixer_profile, json(w.file('settings.json')).sources.fixer_profile], ['keep', 'argument']); // F004: not the environment's
   delete w.env.DEV_BATCH_WRITER_PROFILE;
   w.env.DEV_BATCH_WRITER = 'claude';
   // The documented flow: ask, then config, against the stored writer=codex.
   r = w.cli('ask', 'config writer_profile=azure-x');
   assert.equal(r.code, 0, r.text);
-  assert.deepEqual([r.out.args, r.out.settings.writer, r.out.sources.writer, r.out.sources.writer_profile], [{ writer_profile: 'azure-x' }, 'codex', 'stored', 'argument']); // F006
+  assert.deepEqual([r.out.args, r.out.settings.fixer, r.out.sources.fixer, r.out.sources.fixer_profile], [{ fixer_profile: 'azure-x' }, 'codex', 'stored', 'argument']); // F006
   assert.equal(w.cli('config', 'writer_profile=azure-x').code, 0);
   const saved = readFileSync(w.file('settings.json'), 'utf8');
   for (const sub of [['ask', 'config writer=claude'], ['config', 'writer=claude']]) {
     r = w.cli(...sub); // the stored writer_profile refuses it at ask and at config
-    assert.deepEqual([r.code, /writer_profile needs writer=codex/.test(r.text)], [2, true], sub.join(' '));
+    assert.deepEqual([r.code, /fixer_profile needs fixer=codex/.test(r.text)], [2, true], sub.join(' '));
   }
   assert.equal(readFileSync(w.file('settings.json'), 'utf8'), saved);
   for (const name of ['keep', '_x', '-x']) {
     assert.equal(w.cli('ask', `config writer_profile=${name}`).code, 0, name);
     r = w.cli('config', `writer_profile=${name}`);
-    assert.deepEqual([r.code, json(w.file('settings.json')).writer_profile], [0, name], r.text);
+    assert.deepEqual([r.code, json(w.file('settings.json')).fixer_profile], [0, name], r.text);
   }
   r = w.cli('config', 'cap=keep'); // keep still keeps every other setting
   assert.deepEqual([r.code, json(w.file('settings.json')).cap], [0, JSON.parse(saved).cap], r.text);
@@ -304,7 +304,7 @@ test('init refuses an invalid profile; ask config checks a profile against the b
   assert.equal(r.code, 0, r.text);
   const other = r.out.dir;
   assert.equal(w.cli('ask', 'config cap=3').out?.error, 'several-batches');
-  for (const key of ['reviewer_profile', 'writer_profile']) {
+  for (const key of ['reviewer_profile', 'fixer_profile']) {
     for (const cmd of [['ask', '--batch', other, `config ${key}=example-p`], ['config', '--batch', other, `${key}=example-p`]]) {
       r = w.cli(...cmd);
       assert.deepEqual([r.code, new RegExp(`${key} needs`).test(r.text)], [2, true], cmd.join(' '));
@@ -326,13 +326,13 @@ test('init refuses an invalid profile; ask config checks a profile against the b
   assert.equal(v.cli('config', 'cap=3').code, 0);
   r = v.cli('config', 'reviewer=claude');
   assert.equal(r.code, 0, r.text);
-  assert.deepEqual([r.out.settings.reviewer, r.out.settings.reviewer_profile, r.out.settings.writer_profile], ['claude', null, null]);
+  assert.deepEqual([r.out.settings.reviewer, r.out.settings.reviewer_profile, r.out.settings.fixer_profile], ['claude', null, null]);
   const p = v.file('settings.json'); // a settings.json written before 0.7.2 has no profile keys
-  const s = json(p); delete s.reviewer_profile; delete s.writer_profile; writeFileSync(p, JSON.stringify(s));
+  const s = json(p); delete s.reviewer_profile; delete s.fixer_profile; writeFileSync(p, JSON.stringify(s));
   assert.equal(v.cli('ask', 'config writer_effort=high').code, 0);
   r = v.cli('config', 'writer_effort=high');
   assert.equal(r.code, 0, r.text);
-  assert.deepEqual([r.out.settings.writer_effort, r.out.settings.writer_profile], ['high', null]);
+  assert.deepEqual([r.out.settings.fixer_effort, r.out.settings.fixer_profile], ['high', null]);
 });
 
 test('config, pause and resume record a setting-change event; showing the settings records none (I10)', () => {
@@ -1443,8 +1443,8 @@ test('implement settings use arguments, environment and stored values through th
   const file = (values) => writeFileSync(config, JSON.stringify({ 'dev-batch': values }));
   file({ implement: 'codex', implement_profile: 'file-profile' });
   const fromFile = w.cli('ask', 'init').out;
-  assert.deepEqual([fromFile.settings.implement, fromFile.settings.implement_profile,
-    fromFile.sources.implement, fromFile.sources.implement_profile], ['codex', 'file-profile', 'file', 'file']);
+  assert.deepEqual([fromFile.settings.impl, fromFile.settings.impl_profile,
+    fromFile.sources.impl, fromFile.sources.impl_profile], ['codex', 'file-profile', 'file', 'file']);
   w.env.DEV_BATCH_IMPLEMENT = 'codex';
   w.env.DEV_BATCH_IMPLEMENT_PROFILE = 'batch-1';
   for (const [args, expected] of [
@@ -1452,13 +1452,13 @@ test('implement settings use arguments, environment and stored values through th
     ['implement=claude implement_profile=none', ['claude', null]],
   ]) {
     const { out } = w.cli('ask', 'init', args);
-    assert.deepEqual([out.settings.implement, out.settings.implement_profile], expected);
+    assert.deepEqual([out.settings.impl, out.settings.impl_profile], expected);
   }
   assert.equal(w.init().code, 0);
   for (const value of ['_writer', 'none', 'writer']) {
     const r = w.cli('config', `implement_profile=${value}`);
     assert.equal(r.code, 0, r.text);
-    assert.equal(r.out.settings.implement_profile, value === 'none' ? null : value);
+    assert.equal(r.out.settings.impl_profile, value === 'none' ? null : value);
   }
   const before = readFileSync(w.file('settings.json'), 'utf8');
   for (const arg of ['implement=other', 'implement_profile=bad.name', 'implement=claude']) {
@@ -1466,10 +1466,10 @@ test('implement settings use arguments, environment and stored values through th
     assert.equal(readFileSync(w.file('settings.json'), 'utf8'), before);
   }
   const stored = JSON.parse(before);
-  delete stored.implement;
-  delete stored.implement_profile;
+  delete stored.impl;
+  delete stored.impl_profile;
   writeFileSync(w.file('settings.json'), JSON.stringify(stored));
-  assert.equal(w.cli('config').out.settings.implement, 'claude');
+  assert.equal(w.cli('config').out.settings.impl, 'claude');
   assert.equal(w.cli('config', 'implement_profile=writer').code, 2);
   file({ implement_profile: 'invalid.profile' });
   assert.equal(w.cli('ask', 'init', 'implement_profile=none').code, 2);
@@ -1554,6 +1554,12 @@ const timer = setInterval(() => {
 
 processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and stop target one attempt', () => {
   const w = codexWorld();
+  delete w.env.DEV_BATCH_IMPLEMENT;
+  delete w.env.DEV_BATCH_IMPLEMENT_PROFILE;
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'shared.json');
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({
+    roles: { impl: { agent: 'codex', profile: 'batch', model: 'impl-model', effort: 'high' } },
+  }));
   const libTask = { ...T41, repo: LIB };
   const init = w.initWith([T41, libTask]);
   assert.equal(init.code, 0, init.text);
@@ -1570,7 +1576,9 @@ processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and
     assert.equal(rec.transport, 'codex');
     assert.equal(rec.profile, 'batch');
     assert.ok(call.argv.includes('--json'));
-    assert.ok(call.argv.includes('model="test-model"'));
+    assert.ok(call.argv.includes('model="impl-model"'));
+    assert.ok(call.argv.includes('model_reasoning_effort="high"'));
+    assert.equal(rec.effort, 'high');
     assert.ok(call.argv.includes('model_provider="test-provider"'));
     assert.ok(call.argv.some((arg) => arg.startsWith('model_providers.test-provider=') && arg.includes('https://example.invalid/api')));
     assert.equal(Number(readFileSync(join(w.root, `world.json.${rec.sessionId}`), 'utf8')), rec.pid);
@@ -1594,7 +1602,8 @@ processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and
   assert.equal(second.repo, LIB);
   assert.notEqual(second.worktree, first.worktree);
   assert.equal(w.calls('codex', 'exec')[1].cwd, second.worktree);
-  w.set((v) => { v.finish = [second.sessionId]; });
+  const running = waitForAttempt(w, second.id, 'sessionId');
+  w.set((v) => { v.finish = [running.sessionId]; });
   assert.equal(w.cli('pause').code, 0);
   waitForAttempt(w, second.id, 'endedAt');
   const r = launch(`${LIB}#41`);
@@ -1807,8 +1816,8 @@ test('Claude remains the default implement worker and handles refine when Codex 
     const w = world();
     assert.equal(w.init().code, 0);
     const s = json(w.file('settings.json'));
-    if (transport) s.implement = transport;
-    else { delete s.implement; delete s.implement_profile; }
+    if (transport) s.impl = transport;
+    else { delete s.impl; delete s.impl_profile; }
     writeFileSync(w.file('settings.json'), JSON.stringify(s));
     if (transport !== 'codex') w.set((v) => { v.node = { ...refinedNode(REPO, 41), closedByPullRequestsReferences: { nodes: [] } }; });
     const result = w.cli('tick');
@@ -1884,7 +1893,7 @@ test('explicit Codex implementation requires a current ready verdict and an issu
 });
 
 test('malformed stored implement settings cannot launch a fallback worker', () => {
-  for (const pair of [{ implement: 'other' }, { implement: 'claude', implement_profile: 'batch' }, { implement_profile: 'not/valid' }]) {
+  for (const pair of [{ impl: 'other' }, { impl: 'claude', impl_profile: 'batch' }, { impl_profile: 'not/valid' }]) {
     const w = codexWorld();
     assert.equal(w.initWith([T41]).code, 0);
     writeFileSync(w.file('settings.json'), JSON.stringify({ ...json(w.file('settings.json')), ...pair }));
@@ -1925,4 +1934,59 @@ test('shared settings supply stored values and sources but cannot authorize a la
   const [{ argv }] = w.calls('claude', '--bg');
   assert.equal(argv[argv.indexOf('--model') + 1], '$(touch sentinel)');
   assert.equal(existsSync(join(w.checkout, 'sentinel')), false);
+});
+
+test('shared Claude routes use eligible role accounts and leave coordinator selection explicit', () => {
+  for (const stage of ['implement', 'review']) {
+    const w = world({ accounts: ['A1', 'A2', 'A3'] });
+    delete w.env.DEV_BATCH_ACCOUNTS;
+    w.env.DEV_SKILLS_CONFIG = join(w.root, 'roles.json');
+    writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ accounts: w.accts, roles: {
+      coordinator: { agent: 'claude', accounts: ['A3'] },
+      impl: { agent: 'claude', accounts: ['A2', 'A3'], model: 'build-model', effort: 'low' },
+      reviewer: { agent: 'claude', accounts: ['A2', 'A3'], model: 'check-model', effort: 'high' },
+      fixer: { agent: 'codex', profile: 'fix-profile', effort: 'medium' },
+    } }));
+    w.set((v) => {
+      v.loggedOut = [w.accts[1].dir];
+      v.node = refinedNode(REPO, 41);
+      if (stage === 'implement') v.node.closedByPullRequestsReferences.nodes = [];
+    });
+    assert.equal(w.init().code, 0);
+    const stored = json(w.file('settings.json'));
+    assert.deepEqual([stored.impl, stored.fixer, stored.roleAccounts.impl, stored.sources.accounts],
+      ['claude', 'codex', ['A2', 'A3'], 'shared']);
+    assert.equal(w.ledger().header.alias, 'A1');
+    assert.equal(w.cli('handover').code, 1);
+    writeFileSync(w.env.DEV_SKILLS_CONFIG, '{}');
+    assert.equal(w.cli('tick').code, 0);
+    const [call] = w.calls('claude', '--bg');
+    assert.equal(call.env.CLAUDE_CONFIG_DIR, w.accts[2].dir);
+    if (stage === 'implement') {
+      assert.equal(call.argv[call.argv.indexOf('--model') + 1], 'build-model');
+      assert.equal(call.argv[call.argv.indexOf('--effort') + 1], 'low');
+    } else {
+      assert.match(call.argv.at(-1), /10 claude codex$/);
+      assert.deepEqual([call.env.DEV_REVIEW_PR_FIXER_PROFILE, call.env.DEV_REVIEW_PR_FIXER_EFFORT,
+        call.env.DEV_REVIEW_PR_REVIEWER_MODEL], ['fix-profile', 'medium', 'check-model']);
+    }
+  }
+});
+
+test('a batch saved with legacy role and source names keeps its choices across config', () => {
+  const w = world();
+  assert.equal(w.init().code, 0);
+  const saved = json(w.file('settings.json'));
+  for (const key of ['impl', 'impl_profile', 'fixer', 'fixer_profile']) {
+    delete saved[key];
+    delete saved.sources[key];
+  }
+  Object.assign(saved, { implement: 'codex', implement_profile: 'legacy-impl', writer: 'codex', writer_profile: 'legacy-fix' });
+  saved.sources.writer = 'argument';
+  writeFileSync(w.file('settings.json'), JSON.stringify(saved));
+  const result = w.cli('config', 'cap=3');
+  assert.equal(result.code, 0, result.text);
+  const { settings, sources } = result.out;
+  assert.deepEqual([settings.impl, settings.impl_profile, settings.fixer, settings.fixer_profile, sources.fixer],
+    ['codex', 'legacy-impl', 'codex', 'legacy-fix', 'argument']);
 });

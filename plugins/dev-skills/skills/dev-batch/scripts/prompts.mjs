@@ -62,14 +62,14 @@ export function stagePrompt({ stage, issue, pr, goal, codex, settings = {}, auth
     case 'refine': return `/dev-refine-issue ${issue}\n\n${DECISION_POLICY}`;
     case 'implement':
       // A saved batch may predate these keys. Refuse a malformed saved route before either CLI launches.
-      resolveSettings({ implement: settings.implement, implement_profile: settings.implement_profile ?? undefined }, {});
+      resolveSettings({ impl: settings.impl, impl_profile: settings.impl_profile ?? undefined }, {});
       if (typeof goal !== 'string' || !goal.startsWith('/goal ')) throw new Error('the issue has no /goal line to launch');
       if (!codex) {
         const length = goalConditionLength(goal);
         if (length > GOAL_LIMIT) throw new Error(`the /goal condition is ${length} characters; Claude Code takes at most ${GOAL_LIMIT}`);
       }
       return goal;
-    case 'review': return `/dev-review-pr pr=${pr} ${settings.rounds} ${settings.reviewer} ${settings.writer}`;
+    case 'review': return `/dev-review-pr pr=${pr} ${settings.rounds} ${settings.reviewer} ${settings.fixer}`;
     case 'merge':
       if (!authorization || !ledgerUrl) throw new Error('a merge prompt needs authorization and ledgerUrl');
       return `/dev-merge pr=${pr} issues=${issue} cleanup=own -- Squash merge PR #${pr} under the owner authorization quoted here: "${authorization}" (${ledgerUrl}). Leave the dev-batch ledger region between its markers unchanged; the batch loop updates it.`;
@@ -88,7 +88,7 @@ export function appendedScope({ stage, issue, settings = {}, authorization, extr
   if (stage === 'refine') parts.push(`As your last step post exactly one verdict comment whose first line is <!-- dev-batch:verdict issue=${issue} revision=<R> state=ready|owner|not-ready --> (R is the revision of the task comment you refined), followed by one plain sentence.`);
   if (stage === 'review') {
     const c = (k) => ['profile', 'model', 'effort'].map((f) => settings[`${k}_${f}`] && `${f} ${settings[`${k}_${f}`]}`).filter(Boolean).join(', ') || 'the CLI defaults';
-    parts.push(`The owner's choice for the review phases: reviewer ${settings.reviewer}: ${c('reviewer')}; writer ${settings.writer}: ${c('writer')}.`);
+    parts.push(`The owner's choice for the review phases: reviewer ${settings.reviewer}: ${c('reviewer')}; fixer ${settings.fixer}: ${c('fixer')}.`);
   }
   if (extra) parts.push(extra);
   return parts.join('\n\n');

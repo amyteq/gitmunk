@@ -53,7 +53,7 @@ It never deletes a branch, runs `git worktree prune` or `--force`, or touches an
 
 ## Settings
 
-Flags win over `DEV_CLEAN_*` environment variables, followed by the `dev-clean` section of `DEV_SKILLS_CONFIG` and the defaults; an invalid value stops the run with exit `2` before anything is listed. The timer reads the same variables from `~/.config/dev-clean.env`, one `KEY=value` per line; write that file only when the user asks. To select the JSON for the installed copy, add `DEV_SKILLS_CONFIG=<absolute path to the JSON file>` there, replacing the placeholder with the file's actual path. The service passes the path through its existing `EnvironmentFile`. Python reads and validates the file directly. See [shared JSON settings](../../README.md#shared-json-settings).
+Flags win over `DEV_CLEAN_*` environment variables, followed by the `dev-clean` section of `DEV_SKILLS_CONFIG` and the defaults; an invalid value stops the run with exit `2` before anything is listed. The timer reads the same variables from `~/.config/dev-clean.env`, one `KEY=value` per line; write that file only when the user asks. To select the JSON for the installed copy, add `DEV_SKILLS_CONFIG=<absolute path to the JSON file>` there, replacing the placeholder with the file's actual path. The service passes the path through its existing `EnvironmentFile`. Python uses the same default file under the XDG or home config directory. An explicitly empty selector disables discovery. See [shared JSON settings](../../README.md#shared-json-settings).
 
 | JSON key and type | Flag | Variable | Default | Meaning |
 |---|---|---|---|---|

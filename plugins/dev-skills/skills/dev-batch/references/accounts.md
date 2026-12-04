@@ -2,7 +2,7 @@
 
 ## Accounts
 
-- **`accounts`** (`DEV_BATCH_ACCOUNTS`) lists Claude config directories: a JSON array of paths or of `{ "alias": "A1", "dir": "<config dir>" }` objects, or a comma-separated list of paths. They are shown as A1, A2, … in that order unless an entry names its alias. The default is the current `CLAUDE_CONFIG_DIR`, else `~/.claude`. The list is fixed at `init` and changes only through `config`.
+- **`accounts`** (`DEV_BATCH_ACCOUNTS`) lists Claude config directories: a JSON array of paths or of `{ "alias": "A1", "dir": "<config dir>" }` objects, or a comma-separated list of paths. They are shown as A1, A2, … in that order unless an entry names its alias. The per-skill account list overrides the shared JSON pool. Without either, the default is the current `CLAUDE_CONFIG_DIR`, else `~/.claude`. Claude implementation and review roles can limit eligible accounts to declared aliases. The list is fixed at `init` and changes only through `config`.
 - Only aliases reach GitHub; directories stay in the local state.
 - **Validity** is `claude auth status --json` run with that `CLAUDE_CONFIG_DIR`, reading `loggedIn` and `apiProvider`. `init` warns about an account that is not logged in, `handover` refuses one, and the loop checks before choosing a launch or interpreting a blocked worker. It shares one probe per account within a tick and can reuse it for display for an hour. Failed probes and invalid JSON make the account ineligible.
 - An account whose `claude agents --json --all` fails is **unreadable**. Its sessions show as unknown until it answers, nothing relaunches over them, and one `account-unreadable` event is logged.

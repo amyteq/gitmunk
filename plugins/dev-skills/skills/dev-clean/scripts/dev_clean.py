@@ -631,30 +631,49 @@ def port_list(value):
 
 # The timer installs this script alone. The cross-runtime test compares this inventory with the Node reader's.
 SETTINGS_SCHEMA = {
+  "accounts": {"type":"accounts"},
+  "roles": {
+    "names": ["coordinator", "impl", "fixer", "reviewer"],
+    "fields": {
+      "agent": {"enum":["codex","claude"]},
+      "model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
+      "effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
+      "profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+      "accounts": {"type":"aliases"}
+    }
+  },
   "dev-batch": {
     "cap": {"type":"integer","min":1},
     "usage_cap": {"type":"integer","min":1,"max":100},
     "accounts": {"type":"accounts"},
     "first_party_provider": {"pattern":"\\S"},
     "merge": {"enum":["auto","off"]},
-    "implement": {"enum":["codex","claude"]},
+    "implement": {"aliasFor":"impl"},
     "reviewer": {"enum":["codex","claude"]},
-    "writer": {"enum":["codex","claude"]},
+    "writer": {"aliasFor":"fixer"},
     "rounds": {"type":"integer","min":1},
     "model": {"pattern":"\\S"},
     "effort": {"pattern":"\\S"},
     "reviewer_model": {"pattern":"\\S"},
     "reviewer_effort": {"pattern":"\\S"},
-    "writer_model": {"pattern":"\\S"},
-    "writer_effort": {"pattern":"\\S"},
-    "implement_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "writer_model": {"aliasFor":"fixer_model"},
+    "writer_effort": {"aliasFor":"fixer_effort"},
+    "implement_profile": {"aliasFor":"impl_profile"},
     "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
-    "writer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "writer_profile": {"aliasFor":"fixer_profile"},
     "autocompact": {"pattern":"^(auto|0*[1-9][0-9]{2,}k)$"},
     "abbr": {"pattern":"^[A-Za-z0-9]{1,8}$"},
     "mcp": {"pattern":"^(none|inherit|(?!.*(?:^|/)\\.\\.(?:/|$)).*\\.json)$"},
     "slots": {"type":"string"},
-    "cost_alert": {"type":"cost"}
+    "cost_alert": {"type":"cost"},
+    "impl": {"enum":["codex","claude"]},
+    "impl_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "fixer": {"enum":["codex","claude"]},
+    "fixer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "fixer_model": {"pattern":"\\S"},
+    "fixer_effort": {"pattern":"\\S"},
+    "impl_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
+    "impl_effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"}
   },
   "dev-clean": {
     "min_age_hours": {"type":"number","min":0},
@@ -670,11 +689,27 @@ SETTINGS_SCHEMA = {
     "lang": {"type":"string"},
     "branch_helper": {"type":"boolean"}
   },
-  "dev-interview": {"ask-lang":{"type":"string"}, "note-lang":{"type":"string"}},
+  "dev-interview": {
+    "ask-lang": {"aliasFor":"ask_lang"},
+    "note-lang": {"aliasFor":"note_lang"},
+    "ask_lang": {"type":"string"},
+    "note_lang": {"type":"string"}
+  },
   "dev-merge": {"rebuildable":{"type":"string"}, "scratch":{"type":"string"}},
   "dev-export": {"out":{"type":"string"}, "labels":{"type":"string"}},
   "dev-eval": {"accounts":{"type":"accounts"}},
-  "dev-review-pr": {"run_dir_helper":{"type":"boolean"}},
+  "dev-review-pr": {
+    "run_dir_helper": {"type":"boolean"},
+    "reviewer": {"enum":["codex","claude"]},
+    "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "reviewer_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
+    "reviewer_effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
+    "fixer": {"enum":["codex","claude"]},
+    "fixer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "fixer_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
+    "fixer_effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
+    "rounds": {"type":"integer","min":1}
+  },
   "dev-analyse-rp": {"root":{"pattern":"\\S"}},
   "dev-compact": {"wrap":{"pattern":"^(?:[Ss][Oo][Ff][Tt]|[Kk][Ee][Ee][Pp])$"}, "threshold":{"type":"integer","min":1}},
   "dev-reply": {"since":{"pattern":"^[1-9][0-9]{0,3}[dh]$"}},
@@ -706,6 +741,8 @@ def valid_setting(rule, value):
     if "pattern" in rule:
         return isinstance(value, str) and re.search(rule["pattern"], value) is not None
     kind = rule["type"]
+    if kind == "aliases":
+        return isinstance(value, list) and bool(value) and all(isinstance(v, str) and v for v in value) and len(set(value)) == len(value)
     if kind == "accounts":
         return accounts_valid(value)
     if kind == "boolean":
@@ -737,17 +774,47 @@ def read_settings(path):
         raise ValueError(f"{path}: cannot read settings ({exc.strerror})") from exc
     if not isinstance(settings, dict):
         raise ValueError(f"{path}: expected a JSON object")
+
+    def check_fields(location, fields, rules):
+        if not isinstance(fields, dict):
+            raise ValueError(f"{path}: {location} must be an object")
+        for key, value in fields.items():
+            rule = rules.get(key)
+            if rule is None:
+                raise ValueError(f"{path}: unknown setting {location}.{key}")
+            if "aliasFor" in rule:
+                new = rule["aliasFor"]
+                if new in fields:
+                    raise ValueError(f"{path}: {location}: specify only one of {key} and {new}")
+                print(f"{path}: {location}.{key} is deprecated for one release. Use {new}.", file=sys.stderr)
+                rule = rules[new]
+            if not valid_setting(rule, value):
+                raise ValueError(f"{path}: {location}.{key}: expected {rule.get('type') or rule.get('enum') or rule['pattern']}")
+
+    if "accounts" in settings and not accounts_valid(settings["accounts"]):
+        raise ValueError(f"{path}: accounts: expected distinct account aliases and directories")
+    declared = {a.get("alias", f"A{i}") if isinstance(a, dict) else f"A{i}"
+                for i, a in enumerate(settings.get("accounts", []), 1)}
     for skill, section in settings.items():
         if skill not in SETTINGS_SCHEMA:
             raise ValueError(f"{path}: unknown section {skill}")
-        if not isinstance(section, dict):
-            raise ValueError(f"{path}: {skill} must be an object")
-        for key, value in section.items():
-            rule = SETTINGS_SCHEMA[skill].get(key)
-            if rule is None:
-                raise ValueError(f"{path}: unknown setting {skill}.{key}")
-            if not valid_setting(rule, value):
-                raise ValueError(f"{path}: {skill}.{key}: expected {rule.get('type') or rule.get('enum') or rule['pattern']}")
+        if skill == "accounts":
+            continue
+        if skill == "roles":
+            if not isinstance(section, dict):
+                raise ValueError(f"{path}: roles must be an object")
+            for name, role in section.items():
+                if name not in SETTINGS_SCHEMA["roles"]["names"]:
+                    raise ValueError(f"{path}: unknown role {name}")
+                check_fields(f"roles.{name}", role, SETTINGS_SCHEMA["roles"]["fields"])
+                if role.get("profile") and (role.get("agent") == "claude" or "accounts" in role):
+                    raise ValueError(f"{path}: roles.{name}.profile requires Codex")
+                if "accounts" in role and role.get("agent") == "codex":
+                    raise ValueError(f"{path}: roles.{name}.accounts requires Claude")
+                if set(role.get("accounts", [])) - declared:
+                    raise ValueError(f"{path}: roles.{name}.accounts references an undeclared alias")
+        else:
+            check_fields(skill, section, SETTINGS_SCHEMA[skill])
     clean = settings.get("dev-clean", {})
     for key, parser in (("tmp_names", expressions), ("server_ports", port_list)):
         if key in clean:
@@ -773,7 +840,8 @@ def parse_args(argv=None, env=None):
         prog="dev-clean", description=__doc__.splitlines()[0],
         epilog="Each option's default comes from the environment variable in brackets when it is set.")
     try:
-        file = read_settings(env.get("DEV_SKILLS_CONFIG"))
+        config_home = env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".config")
+        file = read_settings(env.get("DEV_SKILLS_CONFIG", os.path.join(config_home, "gitmunk", "dev-skills.json")))
     except ValueError as exc:
         ap.error(str(exc))
     ap.add_argument("--dry-run", action="store_true", help="list what would go and why the rest stays; change nothing")

@@ -1,3 +1,4 @@
+import { savedSettings, stageAccounts, reviewEnvironment, stageModels } from './config.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
 // advances each row, stops and launches sessions, writes events and metrics, and splices the ledger back. `run`
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
@@ -182,7 +183,8 @@ const outcomeOf = (rec, status) => (status === 'removed' ? 'removed'
  * → { wrote, launched, stopped, events, complete, githubDown? }: `githubDown` when a GitHub call aborted the tick.
  */
 export function tick(ctx) {
-  const { dir, settings: s, gh, now } = ctx;
+  const { dir, gh, now } = ctx;
+  const s = savedSettings(ctx.settings);
   const key = basename(dir);
   const at = (name) => join(dir, name);
   const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
@@ -485,7 +487,7 @@ export function tick(ctx) {
         return { alias, loggedIn, metered, listedWorker: metered && hasListedWorker(agents[alias], known) };
       });
     }
-    const choice = onCodex ? { alias: null } : chooseAccount({ accounts: choosable, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
+    const choice = onCodex ? { alias: null } : chooseAccount({ accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
       occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) });
     if (!onCodex && !choice.alias) {
       keep();
@@ -505,15 +507,15 @@ export function tick(ctx) {
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
     const name = nextFreeName(first, taken);
-    const opts = { name, model: s.model, effort: s.effort, autocompact: stage === 'merge' ? null : s.autocompact, mcp: s.mcp ?? 'none', // missing fails closed
+    const opts = { name, ...stageModels(s, stage), autocompact: onCodex || stage === 'merge' ? null : s.autocompact, mcp: s.mcp ?? 'none', // missing fails closed
       scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
       effort: opts.effort, autocompact: opts.autocompact, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
-    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.implement_profile), { effort: null, autocompact: null });
+    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded
     let launched;
-    try { launched = onCodex ? codex.launch(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
+    try { launched = onCodex ? codex.launch(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), env: reviewEnvironment(s, stage), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
     const route = onCodex ? 'codex' : choice.alias;
     if (launched.error) {
       records.splice(records.indexOf(rec), 1);
@@ -702,7 +704,8 @@ export async function run(ctx) {
  * redoes only the missing step from GitHub's facts. → the tick's result plus { adopted, unknown }.
  */
 export function reconcile(ctx) {
-  const { dir, settings: s, gh, now } = ctx;
+  const { dir, gh, now } = ctx;
+  const s = savedSettings(ctx.settings);
   const adopted = [];
   const unknown = [];
   let body = null;

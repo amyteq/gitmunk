@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const worker = fileURLToPath(new URL('./codex-worker.py', import.meta.url));
 const journal = (dir, id) => join(dir, 'codex', `${id}.json`);
-export const usesCodex = (s, stage) => stage === 'implement' && s.implement === 'codex';
+export const usesCodex = (s, stage) => stage === 'implement' && s.impl === 'codex';
 
 // Restore any attempt missing from the session index, including across a takeover. An unreadable record refuses the read.
 export function records(dir) {

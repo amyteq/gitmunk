@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.6 discovers a user settings file and shares named roles and Claude account pools across batch, review and evaluation (#134). Batch supports implementation model and effort overrides. The previous batch role and interview language keys warn for one release. Existing batches keep their saved choices.
+
 - Installer (#3): choose Claude Code settings to merge from the stable or beta template. Plugins unchanged.
   - `--settings` previews additions for the selected groups and preserves existing values. The personal `profile` group is available at user scope.
   - `--lovable` adds deny rules for pushes to `lovable`. At project or local scope, `--ask-callers` copies missing Ask workflow callers and enables `protected_branches: develop,lovable` in those copies when Lovable is selected.

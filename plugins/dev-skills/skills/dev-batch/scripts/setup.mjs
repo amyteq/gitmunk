@@ -1,4 +1,5 @@
 // Plans and applies the per-account change to a Claude Code user settings.json.
+import { BATCH_ENV_ALIASES } from './config.mjs';
 import { copyFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,12 @@ export function planSetup({ settings, configDir, env = {} }) {
     if (typeof next.statusLine?.command === 'string' && !next.statusLine.command.includes(MARK)) chain = next.statusLine.command;
     next.statusLine = { ...next.statusLine, type: 'command', command };
     changes.push(chain ? `statusLine: dev-batch usage status line, chaining "${chain}"` : 'statusLine: dev-batch usage status line');
+  }
+  for (const [old, key] of Object.entries(BATCH_ENV_ALIASES)) {
+    if (Object.hasOwn(env, key) && Object.hasOwn(next.env ?? {}, old)) {
+      delete next.env[old];
+      changes.push(`replace deprecated ${old} with ${key}`);
+    }
   }
   for (const [k, v] of Object.entries(env)) {
     if (next.env?.[k] === v) continue;

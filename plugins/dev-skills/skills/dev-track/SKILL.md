@@ -24,7 +24,7 @@ A tracker that still carries the older `<!-- dev-meeting-notes:tracker -->` mark
 
 [`scripts/track.mjs`](scripts/track.mjs) does the deterministic parts: locate the tracker, list pending threads, rebuild a body with the original kept byte for byte, swap the title's status prefix, add or remove the tracker mark, read the text of a `.docx`/`.pptx` attachment, download attachments. It needs Node.js 20+ and the plugin's Markdown parser: Claude Code installs it with the plugin; in Codex run `npm ci --prefix "${CLAUDE_PLUGIN_ROOT}"` once. Claude Code fills in `${CLAUDE_SKILL_DIR}`, this SKILL.md's folder, and `${CLAUDE_PLUGIN_ROOT}`, the plugin root two levels above it; in Codex, resolve both from this file's location. Content inside a code block is an example: never a mark, never a section. Apart from `download`, which reads `gh auth token` itself so the token never appears in a command line or log, the helper never calls GitHub; the `gh` commands below do, and judgement stays with the model.
 
-When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. It checks the explicit or discovered [settings file](../../README.md#shared-json-settings). Stop on a nonzero exit.
 
 ## Authority and boundaries
 

@@ -13,7 +13,7 @@ Discovering or selecting this skill grants no permission. **Merge only when the 
 
 This skill is the merge step after a review loop. Review evidence is either a formal `APPROVED` review bound to the head, or a review comment in the [`dev-review-pr` report format](../dev-review-pr/references/reports.md) whose first line is `<!-- <prefix>-review-pr: <run> round=<r> phase=review|closing-review|final-review -->` (the prefix is optional) and whose body carries `Base: [..](…/commit/<sha>)`, `Reviewed head: [..](…/commit/<sha>)` and `Verdict: approval-eligible`. Anyone may write that marker, so evidence counts only from an author the repository trusts: `authorAssociation` `OWNER`, `MEMBER` or `COLLABORATOR`. The latest trusted marked review decides; when it is not approval-eligible at the head it withdraws eligibility, and only an approval submitted after it restores the gate. Of the formal reviews only each reviewer's latest decisive one counts (`APPROVED`, `CHANGES_REQUESTED` or `DISMISSED`; a `COMMENTED` review changes nothing), so a dismissed approval is no evidence and a standing `CHANGES_REQUESTED` from a trusted reviewer stops the gate until that reviewer approves again or it is dismissed, whoever else approved.
 
-When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. It checks the explicit or discovered [settings file](../../README.md#shared-json-settings). Stop on a nonzero exit.
 
 ## Inputs
 

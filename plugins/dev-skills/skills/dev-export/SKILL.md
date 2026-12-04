@@ -15,7 +15,7 @@ Write one local zip of this account's Claude Code session records, in archive fo
 
 Claude Code only: it reads Claude Code transcripts of the current config dir (`CLAUDE_CONFIG_DIR`, else `~/.claude`). Codex session files, other accounts' config dirs and `dev-batch`'s state files are not read.
 
-When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. It checks the explicit or discovered [settings file](../../README.md#shared-json-settings). Stop on a nonzero exit.
 
 ## Inputs
 

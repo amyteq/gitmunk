@@ -35,28 +35,46 @@ The skills also need `gh` (authenticated), and `dev-review-pr` needs the `claude
 
 ## Shared JSON settings
 
-Set `DEV_SKILLS_CONFIG` to the path of a UTF-8 JSON file. Use an absolute path for sessions or timers with different working directories. Each top-level property names a skill. All sections and settings are optional.
+With `DEV_SKILLS_CONFIG` unset, helpers read `${XDG_CONFIG_HOME:-~/.config}/gitmunk/dev-skills.json`. Set the variable to an explicit path to select another file, or to an empty string to disable discovery. Use absolute paths across working directories. A missing selected file uses defaults. An unreadable or malformed file, an unknown key anywhere, or a value of the wrong type stops the operation. The file must be UTF-8 JSON.
 
 ```json
 {
-  "dev-batch": { "cap": 2, "reviewer": "codex", "reviewer_profile": "review-example" },
-  "dev-clean": { "min_age_hours": 24 },
-  "dev-explain": { "lang": "en" }
+  "accounts": [
+    { "alias": "Alpha", "dir": "/example/accounts/alpha" },
+    { "alias": "Beta", "dir": "/example/accounts/beta" }
+  ],
+  "roles": {
+    "coordinator": { "agent": "claude", "accounts": ["Alpha"], "model": "opus", "effort": "high" },
+    "impl": { "agent": "codex", "profile": "build" },
+    "fixer": { "agent": "codex", "profile": "fix" },
+    "reviewer": { "agent": "claude", "accounts": ["Beta"], "model": "opus", "effort": "high" }
+  },
+  "dev-batch": { "cap": 2 },
+  "dev-review-pr": { "rounds": 5 }
 }
 ```
 
-For each setting, the invocation wins, followed by the existing environment variable, the file value and the skill's usual default. An unset variable or a missing file skips the file layer. Helpers never search the working directory. Other read errors, malformed JSON, unknown sections or keys, and incorrect JSON types stop the operation, even when the bad key belongs to another skill.
+Each key resolves independently. Invocation arguments take priority, followed by the skill's environment variable, its JSON section, a shared role or account pool, and the built-in default. All sections are optional. A role names its agent, model, effort, Codex profile or Claude account aliases. Declare each referenced alias in the shared pool. The checker validates the file offline. Put provider URLs and key-variable names in the provider configuration, and keep credentials in their existing stores. The advisory `coordinator` role describes a preference. The active session and explicit `handover acct=…` select the coordinator.
+
+For one release, these old spellings produce a deprecation warning and resolve to the corresponding new key. Using both spellings in one invocation, environment or JSON section is an error.
+
+| Surface | Old spelling | New spelling |
+| --- | --- | --- |
+| Batch arguments and JSON | `implement`, `implement_profile` | `impl`, `impl_profile` |
+| Batch arguments and JSON | `writer`, `writer_model`, `writer_effort`, `writer_profile` | `fixer`, `fixer_model`, `fixer_effort`, `fixer_profile` |
+| Batch environment | `DEV_BATCH_IMPLEMENT`, `DEV_BATCH_IMPLEMENT_PROFILE`, `DEV_BATCH_WRITER` and its suffixes | `DEV_BATCH_IMPL`, `DEV_BATCH_IMPL_PROFILE`, `DEV_BATCH_FIXER` and the corresponding `_MODEL`, `_EFFORT`, `_PROFILE` suffixes |
+| Interview arguments and JSON | `ask-lang`, `note-lang` | `ask_lang`, `note_lang`. The existing variables are `DEV_INTERVIEW_ASK_LANG` and `DEV_INTERVIEW_NOTE_LANG`. |
 
 | Section | JSON keys and types |
 | --- | --- |
-| `dev-batch` | Positive integers `cap`, `rounds`, and `usage_cap` (1–100). An account array for `accounts`. A nonblank string for `first_party_provider`. A number greater than 1 or the string `"off"` for `cost_alert`. Strings for `merge`, `implement`, `implement_profile`, `reviewer`, `writer`, `model`, `effort`, `reviewer_model`, `reviewer_effort`, `writer_model`, `writer_effort`, `reviewer_profile`, `writer_profile`, `autocompact`, `abbr`, `mcp` and `slots`. Each role profile requires that role to resolve to `codex`. |
+| `dev-batch` | Positive integers `cap`, `rounds`, and `usage_cap` (1–100). An account array for `accounts`. A nonblank string for `first_party_provider`. A number greater than 1 or the string `"off"` for `cost_alert`. Strings for `merge`, `impl`, `impl_profile`, `impl_model`, `impl_effort`, `reviewer`, `fixer`, `model`, `effort`, `reviewer_model`, `reviewer_effort`, `fixer_model`, `fixer_effort`, `reviewer_profile`, `fixer_profile`, `autocompact`, `abbr`, `mcp` and `slots`. Each role profile requires that role to resolve to `codex`. |
 | `dev-clean` | Nonnegative numbers for `min_age_hours`, `container_age_days` and `server_age_hours`. Boolean `docker`. Strings for `tmp_names`, `docker_protect` and `server_ports`, using the flag's list syntax. |
 | `dev-explain` | Strings `type` and `lang`. Boolean `branch_helper` also controls the branch lookup used by `dev-interview`. |
-| `dev-interview` | Language-tag strings `ask-lang` and `note-lang`. |
+| `dev-interview` | Language-tag strings `ask_lang` and `note_lang`. |
 | `dev-merge` | Strings `rebuildable` and `scratch` hold comma-separated cleanup patterns. Review cleanup uses the same lists and protected paths. |
 | `dev-export` | Strings `out` and `labels`. Labels use the existing comma-separated mapping and also apply to local evaluation records. |
-| `dev-eval` | An account array for `accounts`. Email lookup checks `DEV_EVAL_ACCOUNTS`, `DEV_BATCH_ACCOUNTS`, `dev-eval.accounts`, then `dev-batch.accounts` before the current config directory. |
-| `dev-review-pr` | Boolean `run_dir_helper`. |
+| `dev-eval` | An account array for `accounts`. Email lookup checks `DEV_EVAL_ACCOUNTS`, `DEV_BATCH_ACCOUNTS`, `dev-eval.accounts`, `dev-batch.accounts`, then shared `accounts` before the current config directory. |
+| `dev-review-pr` | Boolean `run_dir_helper`, positive integer `rounds`, and strings `reviewer` and `fixer` with optional `_model`, `_effort` and `_profile` keys for each. The corresponding environment variables start with `DEV_REVIEW_PR_`. |
 | `dev-analyse-rp` | String `root`, the parent directory for result packets. |
 | `dev-compact` | String `wrap` (`soft` or `keep`) and positive integer `threshold`. The invocation selects the target and the level of content removal. |
 | `dev-reply` | String `since` for the lookback, such as `"12h"` or `"5d"`. The invocation selects reply and copy destinations. |

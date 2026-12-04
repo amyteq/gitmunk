@@ -2116,7 +2116,7 @@ test('a Log the base wrote turns newest first at its next write with no row drop
 test('selecting Codex for implementation preserves the Claude review roles and merge command', () => {
   const w = world({ rows: [row(1, 41), row(2, 42)] });
   const settings = w.ctx(T(10)).settings;
-  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...settings, implement: 'codex', reviewer_profile: 'test-review' }));
+  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...settings, impl: 'codex', reviewer_profile: 'test-review' }));
   w.issues[41] = { pr: { number: 50 } };
   w.issues[42] = { pr: { number: 51, approved: true } };
   w.tick(T(10));
@@ -2149,7 +2149,7 @@ else if (argv.at(-1) === 'HEAD') console.log('${HEAD}');
 else process.exitCode = 1;`);
   stubBin(bin, 'codex');
   const settings = w.ctx(T(10)).settings;
-  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...settings, implement: 'codex', cwd: checkout }));
+  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...settings, impl: 'codex', cwd: checkout }));
   const log = join(w.root, 'calls.jsonl');
   const env = process.env;
   try {

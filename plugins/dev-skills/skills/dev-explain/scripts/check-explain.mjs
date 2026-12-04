@@ -1,4 +1,4 @@
-import { readSettings } from '../../../scripts/settings.mjs';
+import { readSettings, settingsPath } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -378,7 +378,7 @@ export function main(argv) {
   let proceed, output;
   try {
     const file = readSettings()['dev-explain'] ?? {};
-    if (file.lang !== undefined && !canonicalLanguage(file.lang)) throw new Error(`${process.env.DEV_SKILLS_CONFIG}: dev-explain.lang ${REJECTION.lang(file.lang)}`);
+    if (file.lang !== undefined && !canonicalLanguage(file.lang)) throw new Error(`${settingsPath()}: dev-explain.lang ${REJECTION.lang(file.lang)}`);
     if (argv[0] === 'branch' && argv[1] === '--dir') {
       const { use, warning } = branchHelper(process.env.DEV_EXPLAIN_BRANCH_HELPER ?? (file.branch_helper === false ? '0' : '1'));
       if (warning) console.error(`check-explain: ${warning}`);

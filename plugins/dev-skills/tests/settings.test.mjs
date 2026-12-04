@@ -50,7 +50,7 @@ function checkPrecedence(t) {
     assert.equal(clean[0], age);
     if (source === 'file') {
       assert.deepEqual(clean.slice(1), [9, 2, [8080, 8081], true, ['demo'], ['sample-[0-9]+']]);
-      assert.deepEqual([ask.settings.reviewer_profile, ask.settings.writer_profile], ['review-example', 'write-example']);
+      assert.deepEqual([ask.settings.reviewer_profile, ask.settings.fixer_profile], ['review-example', 'write-example']);
     }
   }
 }
@@ -177,7 +177,15 @@ with zipfile.ZipFile("archive.zip") as z:
   const data = JSON.parse(readFileSync(fixture, 'utf8'));
   delete data['dev-eval'];
   writeFileSync(fallback, JSON.stringify(data));
+  const shared = join(dir, 'pool.json');
+  data.accounts = [{ alias: 'shared', dir: 'eval-records' }];
+  delete data['dev-batch'].accounts;
+  writeFileSync(shared, JSON.stringify(data));
+  const override = join(dir, 'override.json');
+  data['dev-eval'] = { accounts: [{ alias: 'per-skill', dir: 'eval-records' }] };
+  writeFileSync(override, JSON.stringify(data));
   for (const [file, extra, expected] of [
+    [shared, {}, 'shared'], [override, {}, 'per-skill'],
     [fixture, {}, 'eval-example'], [fallback, {}, 'batch-example'],
     [fixture, { DEV_BATCH_ACCOUNTS: '[{"alias":"batch-env","dir":"eval-records"}]' }, 'batch-env'],
     [fixture, { DEV_BATCH_ACCOUNTS: 'batch-records', DEV_EVAL_ACCOUNTS: '[{"alias":"eval-env","dir":"eval-records"}]' }, 'eval-env'],
@@ -196,8 +204,147 @@ test('one JSON file resolves settings through the skill entry points', async (t)
   ]) await t.test(families, check);
 });
 
+const pool = [{ alias: 'Alpha', dir: 'account-one' }, { alias: 'Beta', dir: 'account-two' }];
+const roles = {
+  coordinator: { agent: 'claude', accounts: ['Alpha'], model: 'opus', effort: 'high' },
+  impl: { agent: 'codex', profile: 'offline-profile' },
+  fixer: { agent: 'codex', profile: 'fix-profile' },
+  reviewer: { agent: 'claude', accounts: ['Beta'], model: 'review-model', effort: 'high' },
+};
+
+test('JavaScript and standalone Python discover, override and disable the same file', (t) => {
+  const { dir, run, exec } = workspace(t);
+  const xdg = join(dir, 'xdg');
+  const config = (root) => join(root, 'gitmunk', 'dev-skills.json');
+  const write = (path, n) => writeFileSync(path, JSON.stringify({ 'dev-batch': { cap: n }, 'dev-clean': { min_age_hours: n } }));
+  for (const root of [xdg, join(dir, '.config')]) mkdirSync(join(root, 'gitmunk'), { recursive: true });
+  const env = { XDG_CONFIG_HOME: xdg, DEV_SKILLS_CONFIG: undefined };
+  const js = [batch, 'ask', 'init'];
+  const py = [...parseClean, cleaner];
+  function check(vars, cap, age = cap) {
+    assert.equal(JSON.parse(run(process.execPath, js, vars)).settings.cap, cap);
+    assert.equal(JSON.parse(run('python3', py, vars))[0], age);
+  }
+  check(env, 4, 72);
+  write(config(xdg), 2);
+  write(config(join(dir, '.config')), 3);
+  check(env, 2);
+  check({ ...env, XDG_CONFIG_HOME: undefined }, 3);
+  const explicit = join(dir, 'explicit.json');
+  write(explicit, 5);
+  check({ ...env, DEV_SKILLS_CONFIG: explicit }, 5);
+  for (const selector of ['', join(dir, 'absent')]) check({ ...env, DEV_SKILLS_CONFIG: selector }, 4, 72);
+  writeFileSync(config(xdg), '{');
+  for (const [cmd, args] of [[process.execPath, js], ['python3', py]]) {
+    const result = exec(cmd, args, env);
+    assert.equal(result.status, 2);
+    assert.ok((result.stdout + result.stderr).includes(config(xdg)));
+  }
+});
+
+test('the offline checker and installed cleaner validate roles, pool entries and references', (t) => {
+  const { dir, exec, run } = workspace(t);
+  const python = run('python3', ['-I', '-c', 'import sys; print(sys.executable)']);
+  const path = join(dir, 'example.json');
+  const checker = fileURLToPath(new URL('../scripts/check-settings.mjs', import.meta.url));
+  const cases = [
+    [{ accounts: pool, roles }, true],
+    [{ roles: { writer: {} } }], [{ roles: { impl: { typo: 'x' } } }],
+    ...['base_url', 'env_key', 'api_key', 'model_provider'].map((key) => [{ roles: { impl: { [key]: 'example' } } }]),
+    [{ roles: { impl: { model: 'https://example.invalid' } } }],
+    [{ roles: { impl: { agent: 'claude', profile: 'x' } } }],
+    [{ roles: { impl: { profile: 'bad/path' } } }],
+    [{ accounts: [{ ...pool[0], token: 'example' }] }],
+    [{ accounts: [pool[0], { ...pool[1], alias: 'Alpha' }] }],
+    [{ accounts: [pool[0], { ...pool[1], dir: pool[0].dir }] }],
+    [{ accounts: pool, roles: { reviewer: { accounts: ['Unknown'] } } }],
+    [{ accounts: pool, roles: { reviewer: { agent: 'codex', accounts: ['Beta'] } } }],
+  ];
+  for (const [document, ok] of cases) {
+    writeFileSync(path, JSON.stringify(document));
+    for (const [cmd, args] of [[process.execPath, [checker]], [python, [...parseClean, cleaner]]]) {
+      const r = exec(cmd, args, { DEV_SKILLS_CONFIG: path, PATH: dir });
+      assert.equal(r.status, ok ? 0 : 2, JSON.stringify(document) + r.stderr);
+    }
+  }
+});
+
+test('batch resolves an implementation preference independently at each level', (t) => {
+  const { dir, run } = workspace(t);
+  const path = join(dir, 'role.json');
+  for (const [arg, variable, section, shared, value, source] of [
+    ['command', 'variable', 'section', 'role', 'command', 'argument'],
+    [null, 'variable', 'section', 'role', 'variable', 'environment'],
+    [null, null, 'section', 'role', 'section', 'file'],
+    [null, null, null, 'role', 'role', 'shared'],
+    [null, null, null, null, null, 'default'],
+  ]) {
+    writeFileSync(path, JSON.stringify({ roles: { impl: shared ? { model: shared } : {} }, 'dev-batch': section ? { impl_model: section } : {} }));
+    const result = JSON.parse(run(process.execPath, [batch, 'ask', 'init', ...(arg ? ['impl_model=' + arg] : [])],
+      { DEV_SKILLS_CONFIG: path, DEV_BATCH_IMPL_MODEL: variable ?? undefined }));
+    assert.deepEqual([result.settings.impl_model, result.sources.impl_model], [value, source]);
+  }
+});
+
+test('every batch alias warns alone and conflicts with its replacement within the same input', (t) => {
+  const { dir, exec } = workspace(t);
+  const path = join(dir, 'aliases.json');
+  const invoke = (fields, env, args) => {
+    writeFileSync(path, JSON.stringify({ 'dev-batch': { ...fields } }));
+    return exec(process.execPath, [batch, 'ask', 'init', ...args], { DEV_SKILLS_CONFIG: path, ...env });
+  };
+  for (const [old, key, value] of [
+    ['implement', 'impl', 'codex'], ['implement_profile', 'impl_profile', 'sample'],
+    ['writer', 'fixer', 'codex'], ['writer_profile', 'fixer_profile', 'sample'],
+    ['writer_model', 'fixer_model', 'sample-model'], ['writer_effort', 'fixer_effort', 'high'],
+  ]) {
+    for (const layer of ['argument', 'environment', 'file']) {
+      for (const spellings of [[old], [key], [old, key]]) {
+        const entries = Object.fromEntries(spellings.map((name) => [name, value]));
+        const fields = key.endsWith('_profile') ? { [key.split('_')[0]]: 'codex' } : {};
+        const variable = (k) => 'DEV_BATCH_' + k.toUpperCase();
+        const result = invoke({ ...fields, ...(layer === 'file' && entries) },
+          layer === 'environment' ? Object.fromEntries(spellings.map((k) => [variable(k), value])) : {},
+          layer === 'argument' ? spellings.map((k) => k + '=' + value) : []);
+        const out = JSON.parse(result.stdout);
+        if (spellings.length === 2) {
+          assert.equal(result.status, 2);
+          assert.match(out.detail, /specify only one/);
+        } else {
+          assert.equal(result.status, 0, result.stderr);
+          assert.deepEqual([out.settings[key], out.sources[key]], [value, layer]);
+          assert.equal(result.stderr.includes('deprecated'), spellings[0] === old);
+        }
+      }
+    }
+  }
+});
+
 test('the standalone Python inventory matches every shipped setting', (t) => {
   const { run } = workspace(t);
   const schema = JSON.parse(run('python3', ['-I', '-c', 'import json,runpy,sys; print(json.dumps(runpy.run_path(sys.argv[1])["SETTINGS_SCHEMA"]))', cleaner]));
   assert.deepEqual(schema, JSON.parse(readFileSync(new URL('../scripts/settings-schema.json', import.meta.url))));
+});
+
+test('legacy interview JSON keys warn, agree with their replacements and reject collisions in both readers', (t) => {
+  const { dir, exec } = workspace(t);
+  const path = join(dir, 'languages.json');
+  const input = join(dir, 'args.json');
+  writeFileSync(input, JSON.stringify({ repo, text: '#1', candidates: [], askEnv: '', noteEnv: '', sessionText: '' }));
+  const cli = join(skills, 'dev-interview/scripts/check-interview.mjs');
+  for (const key of ['ask', 'note']) {
+    const old = key + '-lang', current = key + '_lang';
+    for (const names of [[old], [current], [old, current]]) {
+      writeFileSync(path, JSON.stringify({ 'dev-interview': Object.fromEntries(names.map((name) => [name, 'de'])) }));
+      for (const [cmd, args] of [[process.execPath, [cli, 'args', '--input', input]], ['python3', [...parseClean, cleaner]]]) {
+        const result = exec(cmd, args, { DEV_SKILLS_CONFIG: path });
+        assert.equal(result.status, names.length === 2 ? 2 : 0);
+        if (names.length === 2) assert.match(result.stderr, /specify only one/);
+        else {
+          assert.equal(result.stderr.includes('deprecated'), names[0] === old);
+          if (cmd === process.execPath) assert.deepEqual(JSON.parse(result.stdout)[key], { value: 'de', source: 'file' });
+        }
+      }
+    }
+  }
 });

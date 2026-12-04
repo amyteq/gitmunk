@@ -1,5 +1,40 @@
 // The timer's Python entry point consumes the same key and type inventory.
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const schema = JSON.parse(readFileSync(new URL('./settings-schema.json', import.meta.url), 'utf8'));
+
+export function settingsPath(env = process.env) {
+  return env.DEV_SKILLS_CONFIG ?? join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), '.config'), 'gitmunk', 'dev-skills.json');
+}
+
+export function aliasesFor(skill) {
+  return Object.fromEntries(Object.entries(schema[skill]).filter(([, rule]) => rule.aliasFor).map(([old, rule]) => [old, rule.aliasFor]));
+}
+
+// Normalize each input layer independently so a higher-priority override can use the new spelling.
+export function normalizeAliases(input, aliases, label, warn = console.error) {
+  const result = { ...input };
+  for (const [old, key] of Object.entries(aliases)) {
+    if (!Object.hasOwn(input, old)) continue;
+    if (Object.hasOwn(input, key)) throw new SettingsError(`${label}: specify only one of ${old} and ${key}`);
+    warn(`${label}: ${old} is deprecated for one release. Use ${key}.`);
+    result[key] = input[old];
+    delete result[old];
+  }
+  return result;
+}
+
+export function roleDefaults(settings, roles) {
+  const values = {};
+  for (const role of roles) {
+    for (const [field, value] of Object.entries(settings.roles?.[role] ?? {})) {
+      values[field === 'agent' ? role : `${role}_${field}`] = value;
+    }
+  }
+  return values;
+}
 
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonempty = (v) => typeof v === 'string' && v.length > 0;
@@ -20,6 +55,7 @@ function accounts(value) {
 function valid(rule, value) {
   if (rule.enum) return rule.enum.includes(value);
   if (rule.pattern) return typeof value === 'string' && new RegExp(rule.pattern).test(value);
+  if (rule.type === 'aliases') return Array.isArray(value) && value.length > 0 && value.every(nonempty) && new Set(value).size === value.length;
   if (rule.type === 'accounts') return accounts(value);
   if (rule.type === 'cost') return value === 'off' || (Number.isFinite(value) && value > 1);
   if (rule.type === 'integer' || rule.type === 'number') {
@@ -32,7 +68,7 @@ function valid(rule, value) {
 export class SettingsError extends Error {}
 
 export function readSettings(env = process.env) {
-  const path = env.DEV_SKILLS_CONFIG;
+  const path = settingsPath(env);
   if (!path) return {};
   let bytes;
   try { bytes = readFileSync(path); } catch (error) {
@@ -43,15 +79,34 @@ export function readSettings(env = process.env) {
   try { settings = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)); }
   catch { throw new SettingsError(`${path}: invalid JSON (expected UTF-8)`); }
   const fail = (message) => { throw new SettingsError(`${path}: ${message}`); };
-  const schema = JSON.parse(readFileSync(new URL('./settings-schema.json', import.meta.url), 'utf8'));
   if (!object(settings)) fail('expected a JSON object');
+  function checkFields(location, fields, rules) {
+    if (!object(fields)) fail(`${location} must be an object`);
+    for (const [key, value] of Object.entries(fields)) {
+      if (!Object.hasOwn(rules, key)) fail(`unknown setting ${location}.${key}`);
+      const rule = rules[key];
+      if (!valid(rule, value)) fail(`${location}.${key}: expected ${rule.type ?? rule.enum?.join(' or ') ?? rule.pattern}`);
+    }
+  }
+
+  if ('accounts' in settings && !accounts(settings.accounts)) fail('accounts: expected distinct account aliases and directories');
+  const declared = new Set((settings.accounts ?? []).map((a, i) => a.alias ?? `A${i + 1}`));
   for (const [skill, section] of Object.entries(settings)) {
     if (!Object.hasOwn(schema, skill)) fail(`unknown section ${skill}`);
+    if (skill === 'accounts') continue;
     if (!object(section)) fail(`${skill} must be an object`);
-    for (const [key, value] of Object.entries(section)) {
-      if (!Object.hasOwn(schema[skill], key)) fail(`unknown setting ${skill}.${key}`);
-      const rule = schema[skill][key];
-      if (!valid(rule, value)) fail(`${skill}.${key}: expected ${rule.type ?? rule.enum?.join(' or ') ?? rule.pattern}`);
+    if (skill === 'roles') {
+      for (const [name, role] of Object.entries(section)) {
+        if (!schema.roles.names.includes(name)) fail(`unknown role ${name}`);
+        checkFields(`roles.${name}`, role, schema.roles.fields);
+        if (role.profile && (role.agent === 'claude' || role.accounts)) fail(`roles.${name}.profile requires Codex`);
+        if (role.accounts && role.agent === 'codex') fail(`roles.${name}.accounts requires Claude`);
+        if (role.accounts?.some((alias) => !declared.has(alias))) fail(`roles.${name}.accounts references an undeclared alias`);
+      }
+    } else {
+      const fields = normalizeAliases(section, aliasesFor(skill), `${path}: ${skill}`);
+      checkFields(skill, fields, schema[skill]);
+      settings[skill] = fields;
     }
   }
   return settings;

@@ -15,7 +15,7 @@ In human-facing tables and lists, mark status with ✅ done or passed, 🔄 in p
 
 Most of this procedure is judgment. Only the bookkeeping that prose cannot do reliably — declared field types, identifier integrity, coverage arithmetic, repository-path/glob checks, forbidden planning-state assertions, CLI usage, cycle detection and batch computation — is delegated to [check-proposal.mjs](check-proposal.mjs) and [planning-index.mjs](planning-index.mjs).
 
-When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. It checks the explicit or discovered [settings file](../../README.md#shared-json-settings). Stop on a nonzero exit.
 
 ## 1. Bind one target and one baseline
 

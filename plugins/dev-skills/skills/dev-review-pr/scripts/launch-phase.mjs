@@ -1,4 +1,4 @@
-import { readSettings } from '../../../scripts/settings.mjs';
+import { readSettings, roleDefaults } from '../../../scripts/settings.mjs';
 import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -669,7 +669,7 @@ const FLAGS = {
   run: ['provider', 'role', 'phase', 'run-id', 'round', 'attempt', 'worktree', 'expected-head', 'prompt', 'output', 'meta', 'record', 'report', 'timeout'],
   attribute: ['record', 'operation', 'sha'],
 };
-const positive = (value, flag) => (/^[1-9]\d*$/.test(value) ? Number(value) : fail(`--${flag} must be a positive integer`));
+const positive = (value, flag) => (/^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : fail(`--${flag} must be a positive integer`));
 const absolute = (value, flag) => (isAbsolute(value) ? value : fail(`--${flag} must be an absolute path`));
 // Checked before the phase is spent, because a destination that fails only at the final write loses the whole record.
 const destination = (value, flag) => { const path = absolute(value, flag);
@@ -677,6 +677,46 @@ const destination = (value, flag) => { const path = absolute(value, flag);
   if (exists && statSync(path).isDirectory()) fail(`--${flag} must name a file, not a directory`);
   try { accessSync(exists ? path : dirname(path), constants.W_OK); } catch { fail(`--${flag} must name a writable file in an existing directory`); }
   return value; };
+
+// Resolve the public positional arguments once, before choosing worktrees or launching a phase.
+function reviewSettings(argv, file, env) {
+  const args = [...argv];
+  const target = args[0]?.startsWith('pr=') ? args.shift().slice(3) : undefined;
+  if (target !== undefined) positive(target, 'pr');
+  if (args.length > 3) fail('expected [pr=<n>] [rounds] [reviewer] [fixer]');
+  const shared = roleDefaults(file, ['reviewer', 'fixer']);
+  const section = file['dev-review-pr'] ?? {};
+  function value(key, fallback) {
+    const variable = env[`DEV_REVIEW_PR_${key.toUpperCase()}`];
+    return variable || section[key] || shared[key] || fallback;
+  }
+  const rounds = positive(args[0] ?? value('rounds', 10), 'rounds');
+  function phase(role, position, fallback) {
+    const provider = args[position] ?? value(role, fallback);
+    if (!Object.hasOwn(ROUTES, provider)) fail(`${role} must be codex or claude`);
+    const route = { provider };
+    for (const field of ['model', 'effort', 'profile']) {
+      const key = `${role}_${field}`;
+      const selected = env[`DEV_REVIEW_PR_${key.toUpperCase()}`] ?? value(key);
+      if (selected && !(field === 'profile' && selected === 'none')) route[field] = selected;
+    }
+    checkRoute(route);
+    const aliases = shared[`${role}_accounts`];
+    if (provider === 'claude' && aliases) {
+      const pool = file.accounts.map((a, i) => typeof a === 'string' ? { alias: `A${i + 1}`, dir: a } : { alias: `A${i + 1}`, ...a });
+      route.accounts = pool.filter((a) => aliases.includes(a.alias));
+    }
+    return route;
+  }
+  return { pr: target === undefined ? null : Number(target), rounds,
+    reviewer: phase('reviewer', 1, 'codex'), fixer: phase('fixer', 2, 'claude') };
+}
+
+function checkRoute(given) {
+  if (given.model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/.test(given.model)) fail('--model must be one installed CLI model identifier');
+  if (given.effort !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(given.effort)) fail('--effort must be one installed CLI effort value');
+  if (given.profile !== undefined && (given.provider !== 'codex' || !/^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}|[A-Za-z0-9_-]{1,64})$/.test(given.profile))) fail('--profile names one existing Codex configuration profile');
+}
 
 function readInput(argv) {
   const [command, ...args] = argv;
@@ -703,9 +743,7 @@ function readInput(argv) {
   if (!/^[0-9a-f]{40}$/.test(given['expected-head'])) fail('--expected-head must be a full 40-character commit SHA');
   if (!existsSync(absolute(given.worktree, 'worktree')) || !statSync(given.worktree).isDirectory()) fail('--worktree must be an existing directory');
   if (!existsSync(absolute(given.prompt, 'prompt')) || !statSync(given.prompt).isFile()) fail('--prompt must be an existing file');
-  if (given.model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/.test(given.model)) fail('--model must be one installed CLI model identifier');
-  if (given.effort !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(given.effort)) fail('--effort must be one installed CLI effort value');
-  if (given.profile !== undefined && (given.provider !== 'codex' || !/^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}|[A-Za-z0-9_-]{1,64})$/.test(given.profile))) fail('--profile names one existing Codex configuration profile');
+  checkRoute(given);
   if (Object.hasOwn(given, 'push') && (given.role !== 'writer' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(given.push))) fail('--push names one remote a writer phase is authorized to push to');
   return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'],
     round: positive(given.round, 'round'), attempt: positive(given.attempt, 'attempt'), timeout: positive(given.timeout, 'timeout'),
@@ -720,7 +758,12 @@ const redact = (text, secrets) => secrets.reduce((value, secret) => value.split(
 async function main(argv) {
   let request;
   try {
-    const file = readSettings()['dev-review-pr'];
+    const settings = readSettings();
+    if (argv[0] === 'settings') {
+      console.log(JSON.stringify(reviewSettings(argv.slice(1), settings, process.env)));
+      return 0;
+    }
+    const file = settings['dev-review-pr'];
     if (argv[0] === 'run-dir') {
       const [code, line] = await runDir(argv.slice(1), file);
       if (code === 0) console.log(line); else console.error(`launch-phase: ${line}`);
