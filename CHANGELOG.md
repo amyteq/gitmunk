@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.1 discovers a user settings file and shares named roles and Claude account pools across batch, review and evaluation (#134). Batch supports implementation model and effort overrides. The previous batch role and interview language keys warn for one release. Existing batches keep their saved choices.
+- `dev-skills` 0.10.2 discovers a user settings file and shares named roles and Claude account pools across batch, review and evaluation (#134). Batch supports implementation model and effort overrides. The previous batch role and interview language keys warn for one release. Existing batches keep their saved choices.
+
+- `dev-skills` 0.10.1 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
 
 - `dev-skills` 0.10.0: new `dev-github` skill that plans one repository's GitHub setup and applies only the steps its user approves by name from that plan (#4). It asks for the long-lived branches to protect from deletion (by default the default branch, plus `develop` when it exists), the Ask agents to turn on (none by default) and whether to create labels. The plan covers discussions, the wiki, squash-only merges, automatic deletion of head branches and the update-branch button; the `dev-github: pull requests` ruleset on the default branch and the `dev-github: no deletion` ruleset on the listed branches; the Ask switch variables and the Actions permissions the Ask workflow needs; and the six labels the skills hard-code (`feat`, `story`, `task`, `ready`, `blocked`, `tracking`). A run is a dry run that sends only `GET` requests. Applying takes the approved steps from the plan run's `--json` output, re-reads each step before its write, and stops at the first refusal or at any difference from the approved step. For a missing secret the plan prints `gh secret set NAME --repo OWNER/REPO` for the user to run; missing Ask callers are reported, and no secret value is read, printed, stored or set.
 
