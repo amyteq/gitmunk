@@ -2,6 +2,7 @@
 import { aliasesFor, normalizeAliases, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
 
 export class InputError extends Error {}
 const fail = (message) => { throw new InputError(message); };
@@ -12,24 +13,6 @@ const int = (name, min, max = Infinity) => (value) => {
 };
 const oneOf = (name, ...allowed) => (value) => allowed.includes(value) ? value : fail(`${name} must be ${allowed.join(' or ')}: ${value}`);
 const text = (name) => (value) => value.trim() ? value.trim() : fail(`${name} must not be empty`);
-
-// Accepts a JSON array of directories or { alias, dir } objects, or a comma-separated list of directories.
-function parseAccounts(value) {
-  let items;
-  if (value.trim().startsWith('[')) {
-    try { items = JSON.parse(value); } catch { fail(`accounts is not valid JSON: ${value}`); }
-  } else items = value.split(',').map((dir) => dir.trim());
-  if (!Array.isArray(items) || items.length === 0) fail('accounts needs at least one config directory');
-  const accounts = items.map((item, i) => {
-    const entry = typeof item === 'string' ? { dir: item } : item;
-    if (typeof entry?.dir !== 'string' || !entry.dir || (entry.alias !== undefined && (typeof entry.alias !== 'string' || !entry.alias)))
-      fail(`accounts entry ${i + 1} must be a directory or { "alias", "dir" }`);
-    return { alias: entry.alias ?? `A${i + 1}`, dir: entry.dir };
-  });
-  for (const key of ['alias', 'dir'])
-    if (new Set(accounts.map((a) => a[key])).size !== accounts.length) fail(`accounts has a duplicate ${key}`);
-  return accounts;
-}
 
 // `none`, or `<name>=<count>[:<stage>+<stage>…]`, comma-separated → [{ name, count, stages }]; no stage list is every stage.
 const STAGES = ['refine', 'implement', 'review', 'merge'];
@@ -58,7 +41,7 @@ export const SETTINGS = [
   { key: 'first_party_provider', env: 'DEV_BATCH_FIRST_PARTY_PROVIDER', default: FIRST_PARTY_PROVIDER, parse: text('first_party_provider') },
   { key: 'cap', env: 'DEV_BATCH_CAP', default: 4, parse: int('cap', 1) },
   { key: 'usage_cap', env: 'DEV_BATCH_USAGE_CAP', default: 80, parse: int('usage_cap', 1, 100) },
-  { key: 'accounts', env: 'DEV_BATCH_ACCOUNTS', default: (env) => [{ alias: 'A1', dir: env.CLAUDE_CONFIG_DIR || join(home(env), '.claude') }], parse: parseAccounts },
+  { key: 'accounts', env: 'DEV_BATCH_ACCOUNTS', default: defaultAccounts, parse: parseAccounts },
   { key: 'merge', env: 'DEV_BATCH_MERGE', default: 'auto', parse: oneOf('merge', 'auto', 'off') },
   { key: 'impl', env: 'DEV_BATCH_IMPL', default: 'claude', parse: oneOf('impl', 'claude', 'codex') },
   { key: 'reviewer', env: 'DEV_BATCH_REVIEWER', default: 'codex', parse: oneOf('reviewer', 'codex', 'claude') },
@@ -183,8 +166,7 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
       else if (raw !== undefined) values[key] = parse(String(raw));
       else values[key] = typeof dflt === 'function' ? dflt(env) : dflt;
     } catch (error) {
-      if (error instanceof InputError && source === 'environment') error.message = `${name}: ${error.message}`;
-      throw error;
+      fail(source === 'environment' ? `${name}: ${error.message}` : error.message);
     }
     sources[key] = source;
   }

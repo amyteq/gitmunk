@@ -1,28 +1,9 @@
-// Session names and launch prompts (spec §9, §11). Pure functions.
+// Stage prompts and scope (spec §9, §11). Pure functions.
 import { resolveSettings } from './config.mjs';
 import { GOAL_LIMIT, goalConditionLength } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 
-const SUFFIX = { refine: (n) => `i${n}r`, implement: (n) => `i${n}a`, review: (_, m) => `pr${m}`, merge: (_, m) => `pr${m}m` };
-const tail = (attempt) => (attempt > 1 ? String(attempt) : '');
-
-export function sessionName({ abbr, stage, issue, pr, attempt = 1 }) {
-  if (!SUFFIX[stage]) throw new Error(`unknown stage: ${stage}`);
-  return `${abbr}-${SUFFIX[stage](issue, pr)}${tail(attempt)}`;
-}
-
-/** A comment source is named after its parent issue or discussion (src.parent). */
-export function coordinatorName({ abbr, src, k = 1 }) {
-  const s = src.kind === 'comment' ? src.parent : src;
-  if (!s) throw new Error('a comment source needs a parent');
-  return `${abbr}-${s.kind === 'discussion' ? 'd' : 'i'}${s.number}c${k > 1 ? k : ''}`;
-}
-
-export function nextFreeName(base, takenNames) {
-  let name = base;
-  for (let n = 2; takenNames.has(name); n++) name = `${base}${n}`;
-  return name;
-}
+export { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 
 export const DECISION_POLICY =
   'Decision policy: for a decision that can be reversed and stays inside the issue\'s scope, take the recommended option, record it on the issue as "default in use until the owner changes it", and continue. Stop with state=owner for a decision that deletes data, spends money, touches security or credentials, deploys, or widens the scope.';

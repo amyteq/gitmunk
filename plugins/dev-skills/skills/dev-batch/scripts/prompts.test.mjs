@@ -15,6 +15,8 @@ test('names', () => {
   assert.equal(coordinatorName({ abbr, src: { kind: 'discussion', number: 40 }, k: 2 }), 'er-d40c2');
   assert.equal(coordinatorName({ abbr, src: { kind: 'comment', id: 9, parent: { kind: 'discussion', number: 7 } } }), 'er-d7c');
   assert.equal(nextFreeName('er-pr55m', new Set(['er-pr55m'])), 'er-pr55m2');
+  assert.equal(coordinatorName({ abbr, src: { kind: 'comment', id: 9, parent: { kind: 'issue', number: 7 } } }), 'er-i7c');
+  assert.equal(nextFreeName('er-pr55m', new Set(['er-pr55m', 'er-pr55m2'])), 'er-pr55m3');
   assert.equal(nextFreeName('er-pr55m', new Set()), 'er-pr55m');
 });
 

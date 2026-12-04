@@ -12,7 +12,8 @@ import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeL
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
-import { appendedScope, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
+import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
+import { appendedScope, coveredRepos, grantsMerge, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
 
@@ -458,7 +459,7 @@ export function tick(ctx) {
     const pr = d.next.pr;
     const first = sessionName({ abbr: abbrOf(s, repo), stage, issue, pr, attempt });
     let orphan = null;
-    for (let n = 1, name = first; !orphan && taken.has(name); name = `${first}${++n}`) orphan = inRepo(repo, adoptable.get(name)?.agent) ? adoptable.get(name) : null;
+    for (let n = 1, name = first; !orphan && taken.has(name); name = attemptName(first, ++n)) orphan = inRepo(repo, adoptable.get(name)?.agent) ? adoptable.get(name) : null;
     if (orphan) {
       const { alias, agent } = orphan;
       adoptable.delete(agent.name);
