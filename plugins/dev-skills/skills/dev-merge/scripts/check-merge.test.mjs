@@ -62,6 +62,11 @@ test('AC-2e issues, tracker and next take repository-local targets only', () => 
   assert.deepEqual(args.tracker, [71]);
   assert.deepEqual(args.next, { issue: 71, comment: 6617205486 });
   assert.deepEqual(parseArgs('pr=1 next=96', REPO).args.next, { issue: 96 });
+  assert.deepEqual(parseArgs('pr=1 next=#7', REPO).args.next, { issue: 7 });
+  for (const next of ['#07', `https://github.com/${REPO.toUpperCase()}/issues/7#issuecomment-17`,
+    `https://github.com/${REPO}/pull/7#issuecomment-17`, `https://github.com/${REPO}/issues/7#issuecomment-017`]) {
+    assert.equal(parseArgs(`pr=1 next=${next}`, REPO).reason, 'usage', next);
+  }
   for (const text of ['pr=1 issues=abc', 'pr=1 issues=', 'pr=1 tracker=0', 'pr=1 next=https://github.com/other/repo/issues/1#issuecomment-2', 'pr=1 issues=1 issues=2']) {
     assert.equal(parseArgs(text, REPO).ok, false, text);
   }
