@@ -23,6 +23,52 @@ const report = (round, phase, verdict, head = SHA1, at = '2026-01-03T00:00:00Z')
 });
 const pr = (node) => node.closedByPullRequestsReferences.nodes[0];
 
+test('review progress uses the current run, its reported budget and its reviewer ledger across both transports', () => {
+  const raw = build();
+  const p = pr(raw.repository.issue_41);
+  const observe = (sessions = []) => {
+    const { run, round, budget, reopens } = facts(raw, { sessions }).pr;
+    return [run, round, budget, reopens];
+  };
+  const publish = (id, phase, round, text, extra = {}) => {
+    const entry = comment(`<!-- dev-review-pr: ${id} round=${round} phase=${phase} -->\n${text}`, extra);
+    p.comments.nodes.push(entry);
+    return entry;
+  };
+  publish('old', 'review', 7, '## Review 7/10\nLedger: F009 reopens=9');
+  publish('current', 'review', 3, '~~~~md\r\n## Review 3/90\r\nLedger: F001 reopens=99\r\n~~~\r\nLedger: none\r\n~~~~');
+  publish('other', 'review', 6, 'Ledger: F999 reopens=10', { author: { login: 'other' }, authorAssociation: 'NONE' });
+  assert.deepEqual(observe(), ['current', 3, null, null]);
+  const launch = { stage: 'review', pr: 50, runId: 'current', rounds: 8 };
+  assert.deepEqual(observe([launch]), ['current', 3, 8, null]);
+  assert.deepEqual(observe([{ ...launch, runId: 'old' }]), ['current', 3, null, null]);
+  publish('current', 'review', 3, 'Ledger: [F001](#earlier) `reopens=2` resolved');
+  assert.deepEqual(observe(), ['current', 3, null, null]);
+  publish('current', 'review', 3, '## Revisión — ronda 3 / 8\nLedger: none');
+  assert.deepEqual(observe(), ['current', 3, 8, 0]);
+  publish('current', 'review', 3, '## Revisión — ronda 3 / 8\nRegistro: F001 reopens=1 abierto · F002 reopens=2 [resuelto](#anterior)\nVerdict: continue');
+  assert.deepEqual(observe(), ['current', 3, 8, 2]);
+  publish('current', 'writer', 3, 'Ledger: F001 reopens=50');
+  assert.deepEqual(observe(), ['current', 3, 8, 2]);
+  publish('current', 'closing-review', 8, 'Ledger: F001 reopens=1 · F002 reopens=2');
+  assert.deepEqual(observe(), ['current', 8, 8, 2]);
+  const url = `https://github.com/${REPO}/pull/50#pullrequestreview-1`;
+  p.reviews.nodes.push({ state: 'APPROVED', submittedAt: '2026-01-04T00:00:00Z', url, author: { login: 'reviewer' },
+    authorAssociation: 'MEMBER', commit: { oid: SHA1 }, body: `<!-- dev-review-pr: current round=8 phase=final-review -->
+## Revisión final — 8 / 8
+Base: ${SHA2} · Reviewed head: ${SHA1}
+Ledger: F001 reopens=1 resuelto · F002 reopens=3 resuelto
+Verdict: approval-eligible
+
+---
+🔎 codex·example·high · APPROVED` });
+  assert.deepEqual(observe(), ['current', 8, 8, 3]);
+  assert.equal(facts(raw).pr.observations.at(-1).url, url);
+  assert.equal(facts(raw).pr.evidence.kind, 'approved-review');
+  assert.match(factsQuery(REPO, [41]).query, /reviews\([^)]*\) \{ nodes \{ body /);
+  assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
+});
+
 test('priorityOf: common label conventions, the highest wins, none is null', () => {
   const cases = [
     [['P0'], 0], [['priority:P1'], 1], [['priority: P2', 'bug'], 2], [['Priority/High'], 1], [['priority-critical'], 0],
@@ -86,6 +132,22 @@ test('PR by another login is not the task\'s PR', () => {
 const LAUNCHED = [{ stage: 'refine', startedAt: '2026-01-01T09:00:00Z', endedAt: '2026-01-01T09:30:00Z' }, { stage: 'implement', startedAt: '2026-01-02T00:00:00Z', endedAt: null }];
 const prNode = (number, over = {}) => ({ ...pr(base().data.repository.issue_41), number, ...over });
 const xref = (source, willCloseTarget = false) => ({ willCloseTarget, source });
+
+test('C1: historical plain references on a hand-resumed issue need a verified closing relationship', () => {
+  const raw = build((n) => { n.closedByPullRequestsReferences.nodes = []; });
+  const refs = raw.repository.issue_41.timelineItems.nodes;
+  refs.push(xref(prNode(51)));
+  assert.equal(facts(raw).pr, null);
+  refs.push(xref(prNode(52)));
+  assert.equal(facts(raw).pr, null);
+  assert.equal(facts(raw, { pr: 51 }).pr.number, 51);
+  refs[0].willCloseTarget = true;
+  assert.equal(facts(raw).pr.number, 51);
+  refs[0].source.author = { login: 'other-author' };
+  assert.equal(facts(raw).pr, null);
+  refs[0].source = prNode(51, { baseRepository: { nameWithOwner: 'example-org/other-repo' } });
+  assert.equal(facts(raw).pr, null);
+});
 
 test('C1: a PR that only mentions the issue is not its PR', () => {
   // An old merged PR by the same login that mentions #41: no PR, so the row never turns merged unworked.

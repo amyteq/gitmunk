@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.7 fixes squash verification in `dev-merge` when a clean PR head diverges from the current base tip named in its review. In that case the gate uses the merge tree for the expected squash and checks base-branch changes since the merge-base to decide whether to verify (#69).
+- `dev-skills` 0.10.9 fixes squash verification in `dev-merge` when a clean PR head diverges from the current base tip named in its review. In that case the gate uses the merge tree for the expected squash and checks base-branch changes since the merge-base to decide whether to verify (#69).
+
+- `dev-skills` 0.10.8 shows the review round, run budget and highest finding reopen count in the batch ledger. The coordinator receives one advisory per long review run. Review launches check both subscription usage windows against the configured review cap (#142).
+
+- `dev-skills` 0.10.7 shortens the routing text loaded for `dev-track` in each enabled session. It keeps the cues for meeting-note digests, duplicate TODOs and category trackers, along with the default preview and explicit `--apply` behavior (#72).
 
 - `dev-skills` 0.10.6 adds an opt-in, five-minute Linux user timer for Codex batch coordinators. It checks local judgment queues and sends one wake to the registered idle thread on its existing app server. An uncertain submission waits for reconciliation (#143).
 

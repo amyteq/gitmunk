@@ -50,6 +50,7 @@ function checkPrecedence(t) {
     assert.equal(clean[0], age);
     if (source === 'file') {
       assert.deepEqual(clean.slice(1), [9, 2, [8080, 8081], true, ['demo'], ['sample-[0-9]+']]);
+      assert.deepEqual([ask.settings.review_long_round, ask.settings.review_long_reopens, ask.settings.review_usage_cap], [6, 3, 70]);
       assert.deepEqual([ask.settings.reviewer_profile, ask.settings.fixer_profile], ['review-example', 'write-example']);
     }
   }
@@ -80,6 +81,10 @@ test('both readers reject the whole document before touching state or calling ex
     ['{"dev-reply":{"sinc":"2d"}}', /dev-reply\.sinc/], ['{"dev-batch":{"cap":{}}}', /dev-batch\.cap/],
     ['{"dev-batch":{"authorization":"yes"}}', /dev-batch\.authorization/],
     ['{"dev-batch":{"usage_cap":101}}', /dev-batch\.usage_cap/],
+    ['{"dev-batch":{"review_usage_cap":101}}', /dev-batch\.review_usage_cap/],
+    ['{"dev-batch":{"review_long_round":0}}', /dev-batch\.review_long_round/],
+    ['{"dev-batch":{"review_long_round":9007199254740992}}', /dev-batch\.review_long_round/],
+    ['{"dev-batch":{"review_long_reopens":2.5}}', /dev-batch\.review_long_reopens/],
     ['{"dev-clean":{"docker":1}}', /dev-clean\.docker/],
     ['{"dev-track":{"tracker":1}}', /dev-track\.tracker/],
   ]) {

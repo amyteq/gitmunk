@@ -1,7 +1,7 @@
 ---
 name: dev-track
-description: Collect every unprocessed discussion of one category into that category's tracker discussion. Find the tracker through an invisible mark by number and/or category (one → process, none → offer to create, several → pick one and merge its duplicates); per discussion apply the category playbook (meeting digest with TODO merge) plus any extra prompt, register it in the tracker, add a done mark and a status-emoji title prefix, and close it. Works on English and Chinese discussions. Drafts and diffs by default; writes only with --apply.
-when_to_use: Use when meeting notes or a similar series of discussions have piled up and are not yet registered in their tracker, when a tracker's TODO list needs merging and de-duplication, or to create a tracker for a discussion category. Triggers — "digest the new meeting notes into their tracker", "/dev-track --cat meetings", "de-duplicate the TODOs", "create a tracker for Meeting Notes".
+description: Track English or Chinese GitHub discussions by category. Preview by default and write only with --apply.
+when_to_use: Use to digest meeting notes into a tracker, merge duplicate TODOs, or create a tracker for a discussion category.
 argument-hint: '[N] [--cat <cat>] [--apply] [--only <n>] [--keep-open]'
 arguments:
   - target

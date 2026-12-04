@@ -21,7 +21,7 @@ import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fe
 import { findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
 import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
-import { appendedScope, coveredRepos, grantsMerge, stagePrompt } from './prompts.mjs';
+import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
 import { applySetup, planSetup } from './setup.mjs';
@@ -634,10 +634,12 @@ function launchStage(dir, flags) {
     const choice = onCodex ? { alias: null } : chooseAccount({
       accounts: stageAccounts(s, stage, accounts),
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
-      cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
+      cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap,
+      reviewUsageCap: stage === 'review' ? s.review_usage_cap : null, coordinatorAlias: base.header.alias, now,
       occupied: new Set(running.map((r) => r.account)),
     });
-    const account = onCodex ? null : s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', { detail: 'every account is at its cap, cooling or logged out', ...choice });
+    const account = onCodex ? null : s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', {
+      detail: stage === 'review' ? 'no eligible account for review' : 'every account is at its cap, cooling or logged out', ...choice });
     const taken = new Set([...records.map((r) => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
       ...[...lists.values()].flatMap((l) => (Array.isArray(l) ? l.map((x) => x.name) : []))]);
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
@@ -657,11 +659,12 @@ function launchStage(dir, flags) {
     const autocompact = onCodex || stage === 'merge' ? null : s.autocompact;
     const { model, effort } = stageModels(s, stage);
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact };
+    Object.assign(rec, reviewRun(stage, s));
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
     const opts = { name, model, effort, autocompact,
-      mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt };
+      mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: rec.runId }), prompt };
     const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
     if (launched.error) {
       writeJson(join(dir, 'sessions.json'), records);
@@ -670,7 +673,8 @@ function launchStage(dir, flags) {
     }
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
       { ...rec, id: launched.id }]);
-    changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '' }));
+    changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '',
+      ...(stage === 'review' && { reviewProgress: null }) }));
     events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias, detail: 'relaunched by the coordinator' }, now);
     return { launched: name, account: choice.alias, tick: tickNow(dir) };
   });

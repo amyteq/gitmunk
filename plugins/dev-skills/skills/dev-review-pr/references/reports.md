@@ -1,6 +1,6 @@
 # Review and disposition reports
 
-Write the prose, headings and table labels in the language of the PR body; the English placeholders below only instruct the agent. Keep the `Base:`, `Reviewed head:` and `Verdict:` labels in English exactly as shown, because a merge gate such as `dev-merge` parses them, and keep markers, IDs, phase/status tokens and CLI metadata unchanged.
+Write the prose, headings and table labels in the language of the PR body; the English placeholders below only instruct the agent. Keep the `Base:`, `Reviewed head:`, `Ledger:` and `Verdict:` labels in English exactly as shown, because the batch and merge helpers parse them, and keep markers, IDs, phase/status tokens and CLI metadata unchanged.
 
 Use these formats as Markdown comments. Replace placeholders with observed facts; omit no-findings rows rather than inventing findings. Empty tables may be replaced by "No new findings" / "No fixes required" plus the ledger summary. Escape pipes inside table cells. Link exact file lines at the reviewed commit, tests, and prior comments. Include the run/round/phase marker to reconcile uncertain publication.
 
@@ -78,7 +78,7 @@ Base: [BASE_SHA_SHORT](BASE_COMMIT_URL) · Reviewed head: [HEAD_SHA_SHORT](HEAD_
 |---|---|---|---|---|
 | F001 | P1 | Trigger, resulting defect and smallest remedy | file:line + test/reproduction | open |
 
-Ledger: settled IDs — resolved, accepted rebuttals and accepted deferrals with residual severity — each linked to the review that settled it or marked settled by this review; pending/reopened IDs and new evidence. Include reopens=N for every settled and unsettled ID in the published terminal comment or signed terminal review.
+Ledger: Start each settled or unsettled entry with two plain-text fields, e.g. F001 reopens=2. Keep both fields outside Markdown links and code spans. Follow them with the status, residual severity or new evidence as applicable. Link the status words to the settling review or mark the entry settled by this review. For an empty ledger write exactly “Ledger: none”.
 Invariant: for each P1, the invariant it breaks; for the first P1 against that invariant, also its sibling instances in the same function.
 Growth: PERCENT non-test added lines over the first reviewed head (FIRST_COUNT → CURRENT_COUNT).
 Validation: the coordinator-run exact-head checks with exit codes, labelled coordinator-run, plus any probe this review ran; a check that could not run is `not run` with its reason, never a pass. Name only tools and commands that actually ran — an invented tool, harness or wrapper name is a defect in the report itself.
@@ -91,7 +91,23 @@ Unresolved P0/P1: IDs or none. Residual P2/P3: IDs or none.
 
 In round 1 write `previous review: none` and `writer disposition: none` as plain text rather than empty links, and drop the delta range from a full review. Write exactly one `Verdict:` line, outside any code block: a merge gate reads the verdict and both SHAs from the report.
 
-The findings table shows only unsettled work: one row for each ID in `open` (new or reopened), `fixed-pending-review`, `rebutted-pending-review`, `deferred-pending-review` or `residual`. `resolved`, `rebuttal-accepted` and `deferred-accepted` IDs appear only on the `Ledger:` line, each linked to the review that settled it or marked as settled by this review, and never return as rows without new evidence that reopens them. An accepted deferred P0/P1 also stays on the `Unresolved P0/P1:` line, because deferral is not resolution.
+The findings table shows only unsettled work: one row for each ID in `open` (new or reopened), `fixed-pending-review`, `rebutted-pending-review`, `deferred-pending-review` or `residual`. `resolved`, `rebuttal-accepted` and `deferred-accepted` IDs appear only on the `Ledger:` line and return as rows only on new evidence that reopens them. An accepted deferred P0/P1 also stays on the `Unresolved P0/P1:` line, because deferral is not resolution.
+
+For historical or malformed ledgers, batch progress shows the highest readable count observed in the same run. If some entries are unreadable, that count is a lower bound. It stays unknown until a reviewer supplies a readable pair or an explicit `Ledger: none`.
+
+Keep the observed `R / LIMIT` in the first report heading in every language. Here is a continuing reviewer comment with localized prose. F002 still contributes its two reopens after settlement.
+
+```markdown
+<!-- dev-review-pr: sample round=3 phase=review -->
+## Revisión — ronda 3 / 8 — delta
+
+| ID | Prioridad | Hallazgo | Evidencia | Estado |
+|---|---|---|---|---|
+| F001 | P1 | Un resultado anterior sustituye al más reciente. | La prueba de orden falla. | open |
+
+Ledger: F001 reopens=1 abierto · F002 reopens=2 [resuelto en la ronda anterior](https://github.com/example-org/example-repo/pull/2#issuecomment-2)
+Verdict: continue
+```
 
 ### Terminal reopen history
 
@@ -106,6 +122,8 @@ Keep the literal `reopens=` spelling in every language. The [ledger rules](../SK
 The following excerpt shows the terminal comment after those adjudications. The findings table has one row. The `Ledger:` line retains all three counts. For a clean run with no IDs, write “No new findings” and “Ledger: none” with no finding rows.
 
 <!-- dev-review-pr: sample round=5 phase=review -->
+## PR review — round 5 / 8 — full
+
 Base: [bbbbbbb](https://github.com/example-org/example-repo/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb) · Reviewed head: [aaaaaaa](https://github.com/example-org/example-repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) · [Scope / AC](https://github.com/example-org/example-repo/issues/1)
 
 | ID | Priority | Finding / concrete impact / smallest remedy | Evidence at reviewed head | Ledger state / adjudication |
@@ -138,7 +156,7 @@ Cover every open finding handed to this phase. Prefer removal or narrowing to a 
 ✏️ ACTUAL_AGENT·ACTUAL_MODEL·ACTUAL_EFFORT · head: [RESULT_SHA_SHORT](RESULT_COMMIT_URL) · context: OBSERVED_CONTEXT_OR_NA · STARTED_TIMESTAMP TZ · MEASURED_ELAPSED · USAGE
 ```
 
-The closing phases keep `round=LIMIT` under their own tokens: `closing-review` and `final-review` carry the `closing-full` and `final-full` labels, and `closing-writer` heads its report `## Fix dispositions — closing`. Every published report therefore has one marker identity to reconcile an uncertain write against.
+The closing phases keep `round=LIMIT` under their own tokens: `closing-review` and `final-review` carry the `closing-full` and `final-full` labels, and `closing-writer` heads its report `## Fix dispositions — closing — R / LIMIT`. Every published report therefore has one marker identity to reconcile an uncertain write against.
 
 ## Signature fields
 

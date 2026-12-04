@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync,
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { resolveSettings } from './config.mjs';
-import { takeLease } from './events.mjs';
+import { takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { reconcile, run, tick } from './loop.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
@@ -2221,9 +2221,165 @@ const roundReport = (repo, pr, round, minute) => ({
   authorAssociation: 'OWNER', author: { login: LOGIN }, createdAt: new Date(T(10, minute)).toISOString(),
   url: `https://github.com/${repo}/pull/${pr}#issuecomment-${round}`,
 });
+
+function reviewWorld(options = {}) {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' })] });
+  w.agent('er-pr50', { state: 'working', stage: 'review', issue: 41, pr: 50 });
+  const reports = [];
+  w.issues[41] = { pr: { number: 50, reports } };
+  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...w.ctx(T(10)).settings, ...options }));
+  w.report = (round, ledger, { run = 'example', phase = 'review', budget = 10 } = {}) => {
+    const report = roundReport(REPO, 50, round, reports.length + 1);
+    report.url = `https://github.com/${REPO}/pull/50#issuecomment-${reports.length + 1}`;
+    report.body = `<!-- dev-review-pr: ${run} round=${round} phase=${phase} -->\n## Review — ${round} / ${budget}\n${ledger}`;
+    reports.push(report);
+    return report;
+  };
+  return w;
+}
+
+test('each long-review threshold fires independently on the first qualifying observation', () => {
+  for (const [round, count, settings, alerts] of [
+    [5, 0, {}, 1], [3, 2, {}, 1], [4, 1, {}, 0], [7, null, {}, 1],
+    [5, 2, { review_long_round: 6, review_long_reopens: 3 }, 0],
+    [6, 2, { review_long_round: 6, review_long_reopens: 3 }, 1],
+    [5, 3, { review_long_round: 6, review_long_reopens: 3 }, 1],
+  ]) {
+    const w = reviewWorld(settings);
+    w.report(round, count == null ? '' : count === 0 ? 'Ledger: none' : `Ledger: F001 reopens=${count}`);
+    const tick = w.tick(T(11));
+    assert.deepEqual([tick.launched, tick.stopped, w.pending().length], [[], [], alerts]);
+    assert.equal(w.ledger().rows[0].reviewProgress, `round ${round}/10 · max reopens ${count ?? 'unknown'}`);
+    assert.equal(w.ledger().rows[0].status, 'reviewing');
+    if (alerts) assert.equal(w.pending()[0].type, 'review-long');
+  }
+});
+
+test('a held review shows its final budget and counts beside the head without waking the coordinator', () => {
+  const w = reviewWorld({ rounds: 12 });
+  w.edit((ledger) => { ledger.rows[0].held = true; });
+  w.report(8, 'Ledger: F001 reopens=2 resolved', { phase: 'final-review', budget: 8 });
+  const tick = w.tick(T(11));
+  const [r] = w.ledger().rows;
+  assert.deepEqual([r.status, r.held, r.reviewProgress], ['reviewing', true, 'round 8/8 · max reopens 2']);
+  assert.deepEqual([tick.launched, tick.stopped, w.pending()], [[], [], []]);
+});
+
+test('automatic review uses one metered-only slot while the next review waits', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'metered' });
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { pr: { number: 51 } };
+  assert.deepEqual(w.tick(T(10)).launched, ['er-pr50']);
+  assert.deepEqual(w.tick(T(10, 5)).launched, []);
+  assert.deepEqual(w.status(), { 41: 'reviewing', 42: 'queued' });
+});
+
+test('automatic review defers for missing subscription windows', () => {
+  const w = world({ rows: [row(1, 41)] });
+  w.issues[41] = { pr: { number: 50 } };
+  rmSync(join(w.accts[0].dir, 'dev-batch-usage.json'));
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  const judgment = w.pending().find((e) => e.type === 'accounts-at-cap');
+  assert.match(judgment.detail, /five-hour and seven-day usage/);
+});
+
+test('review headroom queues one judgment across an implement launch and rearms after recovery', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { refined: true };
+  configure(w, { review_usage_cap: '70', usage_cap: '80' });
+  const usageUntil = (reset) => writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: 72, resets_at: reset / 1000 }, seven_day: { used_percentage: 10 } }));
+  usageUntil(T(10, 10));
+
+  const first = w.tick(T(10));
+  assert.deepEqual(first.events.filter((e) => ['accounts-at-cap', 'launch'].includes(e.type)).map((e) => e.type), ['accounts-at-cap', 'launch']);
+  assert.deepEqual(first.launched, ['er-i42a']);
+  const retry = w.tick(T(10, 5));
+  assert.deepEqual(retry.launched, []);
+  assert.equal(w.pending().length, 1, 'the same deferred review should still have one pending judgment');
+  const [judgment] = w.pending();
+  assert.match(judgment.detail, /review.*70%/);
+  assert.ok(judgment.detail.includes(new Date(T(10, 10)).toISOString()));
+  assert.ok(logEvents(w.body).includes(judgment.detail));
+
+  assert.deepEqual(w.tick(T(10, 10)).launched, ['er-pr50']);
+  w.issues[42].pr = { number: 51 };
+  w.set('er-i42a', 'done');
+  usageUntil(T(11));
+  assert.deepEqual(w.tick(T(10, 15)).launched, []);
+  assert.equal(w.pending().filter((e) => e.type === 'accounts-at-cap').length, 2);
+});
+
+test('a logged-out account keeps the shared general-cap judgment across a legacy loop restart', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.issues[41] = { pr: { number: 50 } };
+  w.issues[42] = { refined: true };
+  w.auth[w.accts[0].dir] = ok({ loggedIn: false });
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.deepEqual(w.pending().map((e) => e.type), ['accounts-at-cap']);
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ atCap: true }));
+  assert.deepEqual(w.tick(T(10, 5)).events, []);
+});
+
+test('long-review judgment survives pending and delivered restarts and links the first crossing', async () => {
+  const w = reviewWorld({ rounds: 12 });
+  w.report(3, 'Ledger: F001 reopens=1 open · F002 reopens=2 resolved', { budget: 8 });
+  const first = w.issues[41].pr.reports[0];
+  w.report(3, 'Ledger: F001 reopens=9', { phase: 'writer', budget: 8 });
+  w.tick(T(11));
+  assert.equal(w.ledger().rows[0].reviewProgress, 'round 3/8 · max reopens 2');
+  assert.equal(w.pending().length, 1);
+  const [event] = w.pending();
+  assert.deepEqual([event.type, event.repo, event.task, event.stage, event.detail],
+    ['review-long', REPO, 41, 'review', { pr: 50, run: 'example', round: 3, phase: 'review', budget: 8, reopens: 2, url: first.url }]);
+  const restart = () => {
+    rmSync(join(w.dir, 'loop.json'));
+    return w.tick(T(11, 5));
+  };
+  assert.deepEqual(restart().events, []);
+  w.report(8, 'Ledger: F001 reopens=1 · F002 reopens=2', { phase: 'final-review', budget: 8 });
+  w.tick(T(11, 6));
+  assert.equal(w.ledger().rows[0].reviewProgress, 'round 8/8 · max reopens 2');
+  assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events, [event]);
+  restart();
+  assert.deepEqual(w.pending(), []);
+  w.report(5, 'Ledger: F003 reopens=2', { run: 'another' });
+  w.tick(T(11, 10));
+  assert.equal(w.pending().length, 1);
+  assert.equal(w.pending()[0].detail.run, 'another');
+  assert.equal(w.events().filter((e) => e.type === 'review-long').length, 2);
+});
+
+test('review replacement waits for headroom and a successful stop before taking the released slot', () => {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', session: 'er-pr50', pr: 50 })], accounts: ['A1', 'A2', 'A3'], cap: 1 });
+  w.issues[41] = { pr: { number: 50 }, labels: ['slot:reviews'] };
+  const id = w.agent('er-pr50', { state: 'blocked', stage: 'review', issue: 41, pr: 50 });
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  const set = w.ctx(T(10)).settings;
+  writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...set, review_usage_cap: 70, slots: [{ name: 'reviews', count: 1, stages: ['review'] }] }));
+  w.auth[w.accts[2].dir] = ok({ loggedIn: true, apiProvider: 'metered' });
+  const snapshot = (pct) => writeFileSync(join(w.accts[1].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: 69 }, seven_day: { used_percentage: pct } }));
+  snapshot(70);
+  const deferred = w.tick(T(12));
+  assert.deepEqual([deferred.launched, deferred.stopped], [[], []]);
+  assert.ok(w.pending().some((e) => e.type === 'accounts-at-cap'));
+  snapshot(69);
+  w.stopFails = true;
+  assert.deepEqual(w.tick(T(12, 5)).launched, []);
+  assert.ok(w.events().some((e) => e.type === 'stop-failed'));
+  w.stopFails = false;
+  const replaced = w.tick(T(12, 10));
+  assert.deepEqual([replaced.stopped, replaced.launched], [['er-pr50'], ['er-pr502']]);
+  const session = w.sessions().at(-1);
+  assert.deepEqual([session.account, session.slots, session.rounds], ['A2', ['reviews'], 10]);
+  assert.ok(session.runId && w.launches()[0].args.at(-2).includes(session.runId));
+});
 const question41 = () => ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T10:30:00Z');
 
-const pick = (r) => Object.fromEntries(['n', 'repo', 'issue', 'deps', 'batch', 'status', 'held', 'pr', 'head', 'session', 'next'].map((key) => [key, r[key]]));
+const pick = (r) => Object.fromEntries(['n', 'repo', 'issue', 'deps', 'batch', 'status', 'held', 'pr', 'head', 'reviewProgress', 'session', 'next'].map((key) => [key, r[key]]));
 function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], events = [], adopted, allowStageDone = false } = {}) {
   const before = w.events().length;
   const pending = w.pending();
@@ -2240,7 +2396,7 @@ function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], ev
 }
 
 const blocked55 = row(1, 41, { status: 'blocked', pr: 55, head: 'bbbbbbb', session: 'er-pr55', next: 'er-pr55 needs input' });
-const reviewing55 = { ...blocked55, status: 'reviewing', head: head55.slice(0, 7), next: 'round 2 of 10' };
+const reviewing55 = { ...blocked55, status: 'reviewing', head: head55.slice(0, 7), reviewProgress: 'round 2/? · max reopens unknown', next: '' };
 function needsInputWorld(state = 'working') {
   const w = world({ rows: [blocked55] });
   w.issues[41] = { refined: true, comments: [], pr: { number: 55, head: head55, reports: [
@@ -2270,7 +2426,7 @@ test('#127 AC-2 case 4: later activity cannot clear a session still listed block
   const w = needsInputWorld('blocked');
   w.issues[41].pr.reports.push(roundReport(REPO, 55, 3, 45));
   w.issues[41].comments.push({ ...ask('New activity.', '2026-11-19T10:50:00Z'), authorAssociation: 'NONE', author: { login: 'other-dev' } });
-  const rows = [{ ...blocked55, head: head55.slice(0, 7) }];
+  const rows = [{ ...blocked55, head: head55.slice(0, 7), reviewProgress: 'round 3/? · max reopens unknown' }];
   checkTick(w, T(11), rows);
   checkTick(w, T(11, 1), rows, { wrote: false });
   assert.deepEqual(w.pending(), []);
@@ -2351,7 +2507,7 @@ test('#127 AC-5 case 5: takeover preserves an open or merged held cross-referenc
 });
 
 const botReview = row2(1, LIB, 7, {
-  status: 'reviewing', held: true, pr: 21, head: head21.slice(0, 7), session: 'el-pr21', next: 'round 1 of 10',
+  status: 'reviewing', held: true, pr: 21, head: head21.slice(0, 7), session: 'el-pr21', reviewProgress: 'round 1/? · max reopens unknown',
 });
 const libComment = (body, at) => {
   const c = ask(body, at);
@@ -2428,7 +2584,7 @@ test('#127 AC-7 case 1: a new head, report and agent or untrusted comments canno
     { ...ask('Use CSV.', '2026-11-19T10:45:00Z'), authorAssociation: 'NONE', author: { login: 'other-dev' } },
     ask('<!-- dev-review-pr: RUN2 round=2 phase=review -->\nReview update.', '2026-11-19T10:50:00Z'),
   ] };
-  checkTick(w, T(11), [{ ...owner, head: head55.slice(0, 7) }]);
+  checkTick(w, T(11), [{ ...owner, head: head55.slice(0, 7), reviewProgress: 'round 2/? · max reopens unknown' }]);
   assert.deepEqual(w.pending().filter((e) => e.type === 'owner-reply'), []);
 });
 
