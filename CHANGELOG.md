@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.7 fixes squash verification in `dev-merge` when a clean PR diverges from the base named in its review. The gate uses the merge tree for the expected squash and runs verification when the base changed source files since the merge-base (#69).
+- `dev-skills` 0.10.7 fixes squash verification in `dev-merge` when a clean PR head diverges from the current base tip named in its review. In that case the gate uses the merge tree for the expected squash and checks base-branch changes since the merge-base to decide whether to verify (#69).
 
 - `dev-skills` 0.10.6 adds an opt-in, five-minute Linux user timer for Codex batch coordinators. It checks local judgment queues and sends one wake to the registered idle thread on its existing app server. An uncertain submission waits for reconciliation (#143).
 

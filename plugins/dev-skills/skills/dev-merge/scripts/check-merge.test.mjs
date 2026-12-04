@@ -153,7 +153,7 @@ for (const basePath of ['guide.md', 'base.js']) {
     const head = commitFile('feature.js');
     const headTree = run('rev-parse', `${head}^{tree}`);
     const snapshot = (main) => ({
-      pr: pr({ baseRefOid: main, headRefOid: head, comments: [terminal(head, main)] }), main, headTree,
+      pr: pr({ baseRefName: 'main', baseRefOid: fork, headRefOid: head, comments: [terminal(head, main)] }), main, headTree,
       ancestryExit: spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', main, head]).status,
     });
 
@@ -162,8 +162,11 @@ for (const basePath of ['guide.md', 'base.js']) {
     run('switch', '-q', 'main');
     const main = commitFile(basePath);
     const input = snapshot(main);
+    const expected = { head: before.head, main: before.main };
+    assert.equal(gate({ ...input, expected }).reason, 'moved-since-gate');
     const collect = gate(input);
     assert.equal(collect.verdict, 'collect');
+    assert.deepEqual(collect.mainDiffArgs, ['--merge-base', head, main]);
     assert.equal(run('merge-base', head, main), fork);
     const mainChanges = run('diff', '--no-renames', '--name-only', '-z', ...collect.mainDiffArgs, '--').split('\0').slice(0, -1);
     assert.deepEqual(mainChanges, [basePath]);
@@ -176,6 +179,8 @@ for (const basePath of ['guide.md', 'base.js']) {
       result = gate({ ...facts, verifyExit: 0 });
     }
     assert.deepEqual([result.verdict, result.expectedTree], ['pass', tree]);
+    const recheck = gate({ ...snapshot(main), expected: { head: result.head, main: result.main } });
+    assert.deepEqual(recheck, collect);
 
     run('merge', '--squash', '--no-commit', head);
     run('commit', '-qm', 'squash');
