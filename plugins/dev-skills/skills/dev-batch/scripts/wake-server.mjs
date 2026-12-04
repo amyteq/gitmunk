@@ -3,7 +3,6 @@ import { once } from 'node:events';
 import { realpathSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname, isAbsolute } from 'node:path';
-import WebSocket from 'ws';
 
 export const isUuid = (id) => typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
 
@@ -25,6 +24,7 @@ function userSocket(path) {
 }
 
 export async function withServer(binding, action) {
+  const { default: WebSocket } = await import('ws');
   const endpoint = userSocket(binding.socket);
   if (binding.socketId && binding.socketId !== endpoint.socketId) throw new Error('registered socket was replaced');
   const ws = new WebSocket('ws://localhost/', {

@@ -2,14 +2,13 @@ import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { WebSocketServer } from 'ws';
 import { pendingCount, queueJudgment, wait } from './events.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 import { configureWake, invalidateWake, scan } from './wake.mjs';
@@ -247,6 +246,26 @@ linux('a queued server message and a concurrent drain leave zero submissions', a
   assert.equal(a.submissions().length, 0);
 });
 
+linux('manual wait works without ws and timer enablement reports the missing dependency', () => {
+  const home = tempDir();
+  put(home, 'settings.json', { cwd: home });
+  const loader = join(home, 'without-ws.mjs');
+  writeFileSync(loader, `export function resolve(specifier, context, nextResolve) {
+    if (specifier === 'ws') throw new Error('ws unavailable in fixture');
+    return nextResolve(specifier, context);
+  }`);
+  stubBin(home, 'systemctl');
+  const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, 'config'), PATH: withPath(home),
+    STUB_LOG: join(home, 'manager.log'), NODE_OPTIONS: '--no-warnings --experimental-loader=' + pathToFileURL(loader).href };
+  const manual = run(process.execPath, [join(here, 'batch.mjs'), 'wait', '--batch', home, '--timeout', '0'], home, env);
+  assert.equal(manual.status, 3, manual.stdout);
+  assert.deepEqual(JSON.parse(manual.stdout), { timeout: true });
+  const enable = run('bash', [join(here, 'install-wake-timer.sh'), 'enable'], home, env);
+  assert.equal(enable.status, 1, enable.stdout);
+  assert.match(enable.stdout, /ws unavailable in fixture/);
+  assert.equal(existsSync(env.STUB_LOG), false);
+});
+
 linux('installed unit invokes host-wide wake from outside a checkout; opt-in and disable use the user manager', () => {
   const home = tempDir();
   const bin = join(home, 'bin');
@@ -269,18 +288,23 @@ linux('installed unit invokes host-wide wake from outside a checkout; opt-in and
   ]);
 });
 
-linux('native Unix WebSocket reads the loaded thread and queues one separate turn when Desktop wins the race', async (t) => {
+async function registeredUnixServer(t) {
   const f = fixture();
   const a = await f.batch();
-  const socket = join(f.root, 'server.sock');
+  const socketDir = join(f.root, 'socket');
+  const listenerDir = join(socketDir, 'run');
+  mkdirSync(listenerDir, { recursive: true, mode: 0o700 });
+  const socket = join(listenerDir, 's');
   const http = createServer();
   try { http.listen(socket); await once(http, 'listening'); }
   catch (err) {
     if (err.code === 'EPERM' || err.code === 'EACCES') return t.skip('sandbox does not permit listening on a Unix socket');
     throw err;
   }
+  t.after(() => http.close());
+  const { WebSocketServer } = await import('ws');
   const websockets = new WebSocketServer({ server: http });
-  t.after(() => { websockets.close(); http.close(); });
+  t.after(() => websockets.close());
   const received = [];
   websockets.on('connection', (client) => client.on('message', (bytes) => {
     const { id, method, params } = JSON.parse(bytes);
@@ -301,9 +325,43 @@ linux('native Unix WebSocket reads the loaded thread and queues one separate tur
   assert.deepEqual(JSON.parse(stdout), { registered: true });
   assert.equal(json(a.dir, 'wake-binding.json').socket, realpathSync(socket));
   queueJudgment(a.dir, { type: 'stall' });
+  return { f, a, socketDir, socket, http, received };
+}
+
+linux('native Unix WebSocket reads the loaded thread and queues one separate turn when Desktop wins the race', async (t) => {
+  const server = await registeredUnixServer(t);
+  if (!server) return;
+  const { f, a, received } = server;
   const result = await scan(join(f.root, 'dev-batch'));
   assert.equal(result.batches[0].status, 'submitted');
   assert.deepEqual(received.map((r) => r.method), ['initialize', 'initialized', 'thread/read', 'thread/queue/list',
     'initialize', 'initialized', 'thread/queue/list', 'thread/read', 'thread/queue/add']);
   assert.equal(received.at(-1).params.threadId, a.threadId);
+});
+
+async function assertEndpointDeferred({ f, a, received }, reason) {
+  const { batches } = await scan(join(f.root, 'dev-batch'));
+  assert.deepEqual(batches, [{ dir: a.dir, status: 'deferred', reason }]);
+  assert.equal(received.filter(({ method }) => method === 'thread/queue/add').length, 0);
+  assert.equal(pendingCount(a.dir), 1);
+}
+
+linux('wake defers when the registered socket is re-created at the same path', async (t) => {
+  const server = await registeredUnixServer(t);
+  if (!server) return;
+  const { http, socket } = server;
+  renameSync(socket, socket + '.old'); // Keep the registered inode allocated across the restart.
+  t.after(() => unlinkSync(socket + '.old'));
+  await new Promise((resolve) => http.close(resolve));
+  http.listen(socket);
+  await once(http, 'listening');
+  await assertEndpointDeferred(server, 'registered socket was replaced');
+});
+
+linux('wake defers when a registered socket directory becomes group-writable without the sticky bit', async (t) => {
+  const server = await registeredUnixServer(t);
+  if (!server) return;
+  chmodSync(server.socketDir, 0o770);
+  try { await assertEndpointDeferred(server, 'socket directory permits another user to replace the endpoint'); }
+  finally { chmodSync(server.socketDir, 0o700); }
 });

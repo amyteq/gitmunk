@@ -8,7 +8,7 @@ case "${1:-}" in
   enable)
     node_bin=$(node -p 'process.execPath')
     command -v flock >/dev/null
-    (cd "$here" && "$node_bin" --input-type=module -e "await import('./wake.mjs')")
+    (cd "$here" && "$node_bin" --input-type=module -e "await import('ws'); await import('./wake.mjs')")
     install -d "$units" "$helper"
     ln -sfn "$node_bin" "$helper/node"
     ln -sfn "$here/batch.mjs" "$helper/batch.mjs"
