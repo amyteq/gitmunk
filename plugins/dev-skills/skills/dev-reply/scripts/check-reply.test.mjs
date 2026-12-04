@@ -48,7 +48,10 @@ test('a comment URL narrows the run to that comment, without the ignored-fragmen
 });
 
 test('another repository\'s target and two targets stop', () => {
-  assert.equal(args('https://github.com/other-org/other-repo/issues/3').reason, 'bad-target');
+  const foreign = 'example-org/example-lib';
+  const url = `https://github.com/${foreign}/issues/3`;
+  assert.equal(args(url).reason, 'bad-target');
+  assert.deepEqual(args(`cc=${url}`).cc, [{ repo: foreign, number: 3, kind: 'issue-or-pr', here: false }]);
   assert.equal(args('#1 #2').reason, 'ambiguous-target');
 });
 

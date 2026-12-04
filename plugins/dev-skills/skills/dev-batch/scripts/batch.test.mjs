@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -36,8 +36,14 @@ else if (/^repos\\/[^/]+\\/[^/]+$/.test(argv[1] ?? '')) {
   if (v) out(v); else { process.stderr.write('HTTP 404: Not Found'); process.exitCode = 1; }
 } else if (q.includes('issueOrPullRequest')) {
   const t = w.kinds[named && named !== w.repo ? named + '#' + field('number') : field('number')];
-  out({ data: { repository: { issueOrPullRequest: t && t !== 'Discussion' ? { __typename: t } : null, discussion: t === 'Discussion' ? { id: 'D_1' } : null } }, errors: [{ type: 'NOT_FOUND' }] });
+  out({ data: { repository: { issueOrPullRequest: t && t !== 'Discussion' ? { __typename: t, id: t + '_' + field('number') } : null, discussion: t === 'Discussion' ? { id: 'D_1' } : null } }, errors: [{ type: 'NOT_FOUND' }] });
   process.exitCode = 1;
+} else if (w.discussionComment && q.includes('comments(first: 100') && named === w.repo && field('number') === '9') {
+  out({ data: { repository: { discussion: { comments: { nodes: [w.discussionComment], pageInfo: { hasNextPage: false } } } } } });
+} else if (w.discussionComment && field('id') === w.discussionComment.id && q.includes('node(id:')) {
+  out({ data: { node: w.discussionComment } });
+} else if (w.discussionComment && field('id') === w.discussionComment.id && q.includes('updateDiscussionComment')) {
+  w.discussionComment.body = body(); save(); out({ data: { updateDiscussionComment: { comment: w.discussionComment } } });
 } else if (q.includes(': issue(number') && w.factsDown) process.exitCode = 1;
 else if (q.includes(': repository(owner: $owner_')) {
   out({ data: Object.fromEntries(q.split(/(?=repo_\\d+: repository)/).slice(1).map((part) => {
@@ -203,6 +209,30 @@ test('init refuses a pull request, another repository and a malformed source', (
     assert.deepEqual([r.code, r.out?.error], [1, 'bad-source'], `${src}: ${r.text}`);
   }
   assert.equal(existsSync(join(w.root, 'state')), false);
+});
+
+test('source refusals check the repository and fragment before numeric IDs, and the comment ID before its parent', () => {
+  const w = world();
+  const foreign = 'https://github.com/example-org/example-lib/issues/0';
+  for (const [src, detail] of [
+    [foreign, `not an issue, discussion or comment of ${REPO}: ${foreign}`],
+    [`https://github.com/${REPO}/issues/000#issuecomment-00`, 'not a number: 00'],
+    [`https://github.com/${REPO}/issues/000#issuecomment-7`, 'not a number: 000'],
+  ]) {
+    const r = w.cli('status', `src=${src}`);
+    assert.deepEqual([r.code, r.out], [1, { error: 'bad-source', detail }]);
+  }
+});
+
+test('init uses the discussion comment as its source and keeps the parent number', () => {
+  const w = world();
+  w.set((v) => { v.discussionComment = { id: 'DC_456', databaseId: 456, body: 'Comment.', authorAssociation: 'OWNER', author: { login: LOGIN } }; });
+  const r = w.init(`HTTPS://GITHUB.COM/${REPO.toUpperCase()}/discussions/009#discussioncomment-0456`);
+  assert.equal(r.code, 0, r.text);
+  assert.equal(r.out.src, `https://github.com/${REPO}/discussions/9#discussioncomment-456`);
+  assert.deepEqual(json(join(r.out.dir, 'settings.json')).src,
+    { kind: 'comment', id: 456, nodeId: 'DC_456', parent: { kind: 'discussion', number: 9 } });
+  assert.match(w.get().discussionComment.body, /dev-batch:ledger/);
 });
 
 test('the batch is found by src=, session= or as the only active one', () => {
@@ -1677,11 +1707,17 @@ processTest('an ambiguous Codex worker cannot be signalled or replaced', () => {
   assert.deepEqual(w.cli('rm', '--task', '41', '--stop').out.stopped, [record.name]);
 });
 
-processTest('Codex exits retry once without a PR, then queue one failure judgment', () => {
+processTest('Codex retries once through a linked batch state directory, then queues one failure judgment', () => {
   const w = codexWorld();
+  const storage = join(w.root, 'state-storage');
+  mkdirSync(storage);
+  symlinkSync(storage, w.env.XDG_STATE_HOME, 'dir');
   assert.equal(w.initWith([T41]).code, 0);
   const tick = () => w.cli('tick').out;
   const first = tick().launched[0];
+  const saved = json(w.file('sessions.json'))[0].worktree;
+  assert.equal(saved, join(w.dir, 'worktrees', REPO, '41'));
+  writeFileSync(join(saved, 'draft'), 'retain on retry');
   const finish = (exitCode) => {
     tick();
     const record = json(w.file('sessions.json')).at(-1);
@@ -1692,6 +1728,8 @@ processTest('Codex exits retry once without a PR, then queue one failure judgmen
   };
   const retry = finish(0).launched[0];
   assert.ok(first && retry && first !== retry);
+  assert.equal(json(w.file('sessions.json')).at(-1).worktree, saved);
+  assert.equal(readFileSync(join(saved, 'draft'), 'utf8'), 'retain on retry');
   assert.ok(finish(7).events.some((e) => e.type === 'stage-failed'));
   tick();
   assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.attempt, x.exitCode]), [[1, 0], [2, 7]]);

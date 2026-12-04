@@ -2,8 +2,9 @@
 // the process that owns the child writes a separate journal for its immutable attempt ID.
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
+import { delimiter, isAbsolute, join, sep } from 'node:path';
+import { addIssueWorktree, issueWorktree } from '../../../scripts/worktree.mjs';
 import { fileURLToPath } from 'node:url';
 
 const worker = fileURLToPath(new URL('./codex-worker.py', import.meta.url));
@@ -29,7 +30,7 @@ export function records(dir) {
 
 export function attempt(dir, repo, issue, profile) {
   return { transport: 'codex', repo, profile: profile ?? null, id: randomUUID(), account: null,
-    worktree: join(dir, 'worktrees', repo, String(issue)) };
+    worktree: issueWorktree(dir, repo, issue) };
 }
 
 export function launch(dir, checkout, rec, opts, facts) {
@@ -44,22 +45,9 @@ export function launch(dir, checkout, rec, opts, facts) {
     return r.stdout.trim();
   };
   try {
-    if (!existsSync(rec.worktree)) {
-      mkdirSync(dirname(rec.worktree), { recursive: true });
-      git(['worktree', 'add', '--detach', rec.worktree, 'HEAD']);
-    }
-    const root = realpathSync(rec.worktree);
-    const dotGit = join(root, '.git');
-    const pointer = lstatSync(dotGit).isFile() && /^gitdir: (.+)\n?$/.exec(readFileSync(dotGit, 'utf8'))?.[1];
-    const admin = pointer && resolve(root, pointer);
-    const common = realpathSync(git(['rev-parse', '--path-format=absolute', '--git-common-dir']));
-    if (root !== join(realpathSync(dir), 'worktrees', rec.repo, String(rec.issue))
-      || !admin || dirname(admin) !== join(common, 'worktrees') || realpathSync(admin) !== admin
-      || resolve(admin, readFileSync(join(admin, 'gitdir'), 'utf8').trimEnd()) !== dotGit) {
-      return { error: 'the saved Codex worktree does not belong to the row checkout' };
-    }
-    rec.startHead = git(['-C', rec.worktree, 'rev-parse', 'HEAD']);
-    rec.gitDir = admin;
+    const wt = addIssueWorktree({ batch: dir, repo: rec.repo, issue: rec.issue, path: rec.worktree }, git);
+    rec.startHead = wt.head;
+    rec.gitDir = wt.gitDir;
     rec.commentId = facts.task.commentId;
     rec.revision = facts.task.revision;
     const r = spawnSync('python3', ['-I', worker], { cwd: checkout, env, encoding: 'utf8',

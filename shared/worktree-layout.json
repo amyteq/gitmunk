@@ -1,0 +1,4 @@
+{
+  "prDirectory": ".claude/worktrees",
+  "prRoles": ["check", "review", "writer"]
+}

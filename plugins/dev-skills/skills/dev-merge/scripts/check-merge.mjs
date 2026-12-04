@@ -1,7 +1,9 @@
 // Decision helpers for /dev-merge. Every exported function is pure: it reads JSON the agent or
 // apply-cleanup.mjs collected and returns one decision. Only the `edit` subcommand talks to GitHub,
 // through the injected runner in runGuardedEdit. Exit 0 proceeds, 1 stops, 2 the check did not run.
+import { prWorktreeRoot, underPrDirectory } from '../../../scripts/worktree-layout.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
+import { parse, positiveNumber } from '../../../scripts/target.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
@@ -37,17 +39,20 @@ export function detectLang(text = '', none = 'en') {
 const KEYS = ['mode', 'cleanup', 'issues', 'tracker', 'next'];
 const CHOICES = { mode: ['closeout', 'handover'], cleanup: ['stale', 'own', 'none'] };
 
+// Merge has historically accepted decimal identifiers beyond the safe-integer range.
+const mergeNumbers = { safeNumbers: false };
+
 function issueList(value) {
-  const items = value.split(',').map((item) => item.trim().replace(/^#/, ''));
-  if (!items.length || items.some((item) => !/^[1-9]\d*$/.test(item))) return null;
-  return [...new Set(items.map(Number))];
+  const items = value.split(',').map((item) => positiveNumber(item.trim().replace(/^#/, ''), mergeNumbers));
+  return items.includes(null) ? null : [...new Set(items)];
 }
 
 function nextTarget(value, repo) {
-  const bare = value.replace(/^#/, '');
-  if (/^[1-9]\d*$/.test(bare)) return { issue: Number(bare) };
-  const match = value.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/([1-9]\d*)#issuecomment-([1-9]\d*)$/);
-  if (match && match[1] === repo) return { issue: Number(match[2]), comment: Number(match[3]) };
+  const target = parse(value, repo, mergeNumbers);
+  if (target.kind === null) return { issue: target.number };
+  if (target.repo === repo && target.kind === 'issue' && target.comment?.kind === 'issue-comment') {
+    return { issue: target.number, comment: target.comment.id };
+  }
   return null;
 }
 
@@ -62,8 +67,8 @@ export function parseArgs(text = '', repo = '') {
   for (const [index, token] of tokens.entries()) {
     if (token.startsWith('pr=')) {
       if (index !== 0) return fail('usage', 'pr=<n> is accepted only as the first token, once');
-      if (!/^[1-9]\d*$/.test(token.slice(3))) return fail('usage', `pr= takes a bare positive number such as pr=<n>, not ${token.slice(3) || 'an empty value'}`);
-      args.pr = Number(token.slice(3));
+      args.pr = positiveNumber(token.slice(3), mergeNumbers);
+      if (args.pr === null) return fail('usage', `pr= takes a bare positive number such as pr=<n>, not ${token.slice(3) || 'an empty value'}`);
       continue;
     }
     if (token === 'dry-run') {
@@ -233,10 +238,7 @@ export function verifyMerge({ parents = [], tree, expectedParent, expectedTree }
 
 // ---------- AC-5: cleanup plan ----------
 
-const ownPrefix = (n) => new RegExp(`^pr${n}(?![0-9])`);
 const inside = (path, root) => path === root || path.startsWith(`${root.replace(/\/$/, '')}/`);
-// A pr<n>* entry directly under root, such as $TMPDIR/pr<n> or .claude/worktrees/pr<n>-review.
-const ownUnder = (path, root, n) => Boolean(root) && inside(path, root) && ownPrefix(n).test(path.slice(root.replace(/\/$/, '').length + 1));
 const finished = (state) => state === 'MERGED' || state === 'CLOSED';
 
 /**
@@ -261,8 +263,8 @@ export function planCleanup(inv) {
     finished(inv.prsByHead?.[item.head]?.state));
   // The worktree this run was launched from is own only when it matches this PR too: an explicit pr=<n>
   // may target another PR, and `own` must never discard an unrelated session checkout.
-  const isOwnWorktree = (wt) => ownUnder(wt.path, inv.scratchRoot, n) ||
-    ownUnder(wt.path, `${inv.mainCheckout}/.claude/worktrees`, n) || (wt.branch && ownBranch(wt.branch));
+  const isOwnWorktree = (wt) => underPrDirectory(wt.path, inv.scratchRoot, n) ||
+    underPrDirectory(wt.path, prWorktreeRoot(inv.mainCheckout), n) || (wt.branch && ownBranch(wt.branch));
   const kept = new Set();
   for (const wt of inv.worktrees) {
     const own = isOwnWorktree(wt);
@@ -310,7 +312,7 @@ export function planCleanup(inv) {
   // directory holding nothing but worktrees this run removes. An owner's same-named files keep it.
   const goes = new Set(remove.filter((item) => item.kind === 'worktree' || item.kind === 'exit-worktree').map((item) => item.target));
   for (const dir of inv.scratch ?? []) {
-    if (!ownUnder(dir.path, inv.scratchRoot, n)) continue;
+    if (!underPrDirectory(dir.path, inv.scratchRoot, n)) continue;
     const why = inv.worktrees.some((wt) => inside(wt.path, dir.path) && skip.some((s) => s.target === wt.path)) ? 'holds-skipped-worktree'
       : dir.directory !== true ? 'not-a-directory'
       : !Array.isArray(dir.entries) ? 'state-unknown'

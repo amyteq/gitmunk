@@ -36,6 +36,8 @@ Usage: `/dev-clean [mode] [flags…]` in Claude Code, or `$dev-clean …` in Cod
 
 ## What it removes
 
+The Python worktree scan reads the PR worktree directory from the installed shared `scripts/worktree-layout.json`. It also checks legacy names under its existing roots.
+
 Each kind is judged on its own; anything it cannot read or judge stays. The idle threshold is `--min-age-hours` (72 by default) for `/tmp` entries, worktrees and scratch run directories.
 
 | Kind | Told stale when | Kept when |
