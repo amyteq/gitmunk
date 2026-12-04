@@ -9,6 +9,18 @@ export function fakeGitHub(s, { failWrite = {}, failRead = {}, onGet } = {}) {
   const notFound = (message = 'Not Found') => json(404, { message });
   const page = (items, q) => (Number(q.get('page') ?? 1) > 1 ? [] : items);
 
+  // GitHub's rules for a branch: every rule of an active branch ruleset that includes it and does not exclude it, plus
+  // any rule a test sets in branchRules (an organization ruleset the repository list does not hold, say).
+  const glob = (x) => new RegExp(`^${x.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('**', '\0').replaceAll('*', '[^/]*').replaceAll('?', '[^/]').replaceAll('\0', '.*')}$`);
+  const matches = (x, b) => x === '~ALL' || (x === '~DEFAULT_BRANCH' ? b === s.repo.default_branch : x.startsWith('refs/heads/') && glob(x.slice(11)).test(b));
+  function rulesFor(b) {
+    const found = s.rulesets.filter((r) => (r.target ?? 'branch') === 'branch' && r.enforcement === 'active'
+      && (r.conditions?.ref_name?.include ?? []).some((x) => matches(x, b)) && !(r.conditions?.ref_name?.exclude ?? []).some((x) => matches(x, b)))
+      .flatMap((r) => (r.rules ?? []).map((x) => ({ ...structuredClone(x), ruleset_source_type: r.source_type, ruleset_source: r.source, ruleset_id: r.id })));
+    const extra = (s.branchRules[b] ?? []).filter((x) => !found.some((y) => y.ruleset_id === x.ruleset_id && y.type === x.type));
+    return [...found, ...structuredClone(extra)];
+  }
+
   function read(p, q) {
     let m;
     if (p === BASE) return json(200, structuredClone(s.repo));
@@ -20,7 +32,7 @@ export function fakeGitHub(s, { failWrite = {}, failRead = {}, onGet } = {}) {
       const found = s.rulesets.find((r) => r.id === Number(m[1]));
       return found ? json(200, structuredClone(found)) : notFound();
     }
-    if ((m = p.match(/\/rules\/branches\/([^/]+)$/))) return json(200, structuredClone(s.branchRules[decodeURIComponent(m[1])] ?? []));
+    if ((m = p.match(/\/rules\/branches\/([^/]+)$/))) return json(200, rulesFor(decodeURIComponent(m[1])));
     if ((m = p.match(/\/branches\/([^/]+)\/protection$/))) {
       const b = decodeURIComponent(m[1]);
       return s.protection[b] ? json(200, s.protection[b]) : notFound('Branch not protected');

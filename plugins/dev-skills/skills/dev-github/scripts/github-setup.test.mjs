@@ -641,7 +641,8 @@ test('AC-12 case 1: apply without the approved plan, with one that cannot be par
   const notPlan = join(TMP, 'not-plan.json');
   writeFileSync(notPlan, JSON.stringify({ repo: REPO, steps: [] }));
   const other = join(TMP, 'other.json');
-  writeFileSync(other, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), repo: 'example-org/other-repo' }));
+  // Another repository's plan run, as written: its repository and its write paths name that repository.
+  writeFileSync(other, readFileSync(file, 'utf8').replaceAll(REPO, 'example-org/other-repo'));
   for (const [args, message] of [
     [['--apply', 'repo.has_wiki'], /needs --plan FILE/],
     [['--plan', join(TMP, 'missing.json'), '--apply', 'repo.has_wiki'], /cannot be read/],
@@ -679,13 +680,35 @@ test('AC-12 case 1: a plan that lacks or adds a field, or whose steps are renumb
   edit('a step without its group', (p) => { delete p.steps[1].group; });
   edit('an inherited agent name', (p) => { p.agents = ['constructor']; });
   edit('another visibility', (p) => { p.visibility = 'internal'; });
+  // Nested records whose types differ from what a plan run writes.
+  const wiki = (p) => p.steps.find((x) => x.id === 'repo.has_wiki');
+  const actions = (p) => p.steps.find((x) => x.id === 'actions.selected');
+  edit('a write without its body', (p) => { delete wiki(p).writes[0].body; });
+  edit('a write body that is not an object', (p) => { wiki(p).writes[0].body = null; });
+  edit('a write body that is a list', (p) => { wiki(p).writes[0].body = [{ has_wiki: true }]; });
+  edit('a write method that is not text', (p) => { wiki(p).writes[0].method = 1; });
+  edit('a write without its path', (p) => { delete wiki(p).writes[0].path; });
+  edit('a write with another field', (p) => { wiki(p).writes[0].merge = false; });
+  edit('a write outside the closed list', (p) => { wiki(p).writes[0].method = 'DELETE'; });
+  edit('a write to another repository', (p) => { wiki(p).writes[0].path = '/repos/example-org/other-repo'; });
+  edit('a step without writes', (p) => { wiki(p).writes = []; });
+  edit('a write that is not a record', (p) => { actions(p).writes = [null]; });
+  edit('blocked holding null', (p) => { p.blocked = [null]; });
+  edit('a blocked entry without its message', (p) => { p.blocked = [{ group: 'group 2' }]; });
+  edit('a blocked entry of no group', (p) => { p.blocked = [{ group: 'group 9', message: 'x' }]; });
+  edit('a step in another group', (p) => { wiki(p).group = 'group 3'; });
+  edit('a group that is not text', (p) => { wiki(p).group = 1; });
+  edit('a current value that is not text', (p) => { wiki(p).current = false; });
+  edit('a proposed value that is not text', (p) => { wiki(p).proposed = null; });
+  edit('a warning that is not text', (p) => { wiki(p).note = 1; });
   const applied = run(base(), ['--plan', file, '--apply', 'repo.has_wiki', '--json']);
   assert.equal(applied.code, 0, applied.text);
   variants.push(['an apply run\'s output', JSON.parse(applied.text)]);
   for (const [i, [label, p]] of variants.entries()) {
     const f = join(TMP, `shape-${i}.json`);
     writeFileSync(f, JSON.stringify(p, null, 2));
-    const r = run(base(), ['--plan', f, '--apply', 'repo.has_wiki']);
+    // An earlier, well-formed step is named too: no request may reach it.
+    const r = run(base(), ['--plan', f, '--apply', 'repo.has_discussions,repo.has_wiki']);
     assert.equal(r.code, 2, `${label}: ${r.text}`);
     assert.deepEqual(r.requests, [], label);
     assert.match(r.text, /is not the --json output of a dev-github plan run/, label);
@@ -807,6 +830,46 @@ test('AC-12 case 4: an exclusion that could match a listed branch, a tag target 
   }
 });
 
+test('AC-12 case 4: auto-delete stops at the PATCH when GitHub\'s rules for a listed branch lack the deletion rule, or the detail omits bypass actors', () => {
+  const del = (s) => s.rulesets.find((x) => x.name === RULESETS.deletion);
+  const changes = {
+    // Disabled after the detail read: the detail still says active, and the rules of each listed branch read after it do not.
+    'disabled before the rules of main are read': [`${BASE}/rules/branches/main`, (x) => { x.enforcement = 'disabled'; }, '`main`, `develop`'],
+    'disabled before the rules of develop are read': [`${BASE}/rules/branches/develop`, (x) => { x.enforcement = 'disabled'; }, '`develop`'],
+    'a detail without bypass actors': ['detail', (x) => { delete x.bypass_actors; }, '`main`, `develop`'],
+    // Another ruleset's deletion rule is not the skill's: it can change or go without dev-github seeing it.
+    'disabled, with another ruleset\'s deletion rule on each branch': [`${BASE}/rules/branches/main`, (x, s) => {
+      x.enforcement = 'disabled';
+      for (const b of ['main', 'develop']) s.branchRules[b] = [{ type: 'deletion', ruleset_source_type: 'Organization', ruleset_source: 'example-org', ruleset_id: 30 }];
+    }, '`main`, `develop`'],
+  };
+  for (const [label, [path, change, named]] of Object.entries(changes)) {
+    const at = (p, s) => del(s) && p === (path === 'detail' ? `${BASE}/rulesets/${del(s).id}` : path);
+    const note = new RegExp(`; now repo\\.delete_branch_on_merge: false -> true \\(Until the deletion ruleset protects ${named}, merging`);
+    // Protection in place at approval, changed at the re-read before the PATCH.
+    const u = settled();
+    u.repo.delete_branch_on_merge = false;
+    const w = approve(u, [], ['repo.delete_branch_on_merge'], { onGet: (p, s) => { if (at(p, s)) change(del(s), s); } });
+    assert.equal(step(w.approved, 'repo.delete_branch_on_merge').note, undefined, label);
+    assert.equal(w.code, 1, `${label}: ${w.text}`);
+    assert.deepEqual(w.writes, [], label);
+    assert.match(w.text, note, label);
+    assert.equal(u.repo.delete_branch_on_merge, false, label);
+    // Protection put in place by the approved create earlier in the run, changed before the PATCH.
+    const c = base();
+    const q = approve(c, [], ['ruleset.deletion', 'repo.delete_branch_on_merge'], { onGet: (p, s) => { if (at(p, s)) change(del(s), s); } });
+    assert.equal(q.code, 1, `${label}: ${q.text}`);
+    assert.deepEqual(q.writes.map((x) => `${x.method} ${x.path}`), [`POST ${BASE}/rulesets`], label);
+    assert.match(q.text, note, label);
+    assert.equal(c.repo.delete_branch_on_merge, false, label);
+  }
+  // A plan that reads such a ruleset warns about every listed branch.
+  const t = settled();
+  t.repo.delete_branch_on_merge = false;
+  delete t.rulesets[1].bypass_actors;
+  assert.match(step(plan(t).plan, 'repo.delete_branch_on_merge').note, /^Until the deletion ruleset protects `main`, `develop`, merging/);
+});
+
 test('AC-12 case 5: auto-delete follows the deletion ruleset and warns about each listed branch it leaves unprotected, and apply compares that warning', () => {
   const p = plan(base()).plan;
   assert.ok(ids(p).indexOf('ruleset.deletion') < ids(p).indexOf('repo.delete_branch_on_merge'));
@@ -865,6 +928,39 @@ test('AC-12 case 6: a skill ruleset read under another name than the list gave s
   assert.ok(p.reports.some((line) => line.startsWith(`Ruleset 2 was listed as "${RULESETS.deletion}" and then read as "Release approvals"`)), p.reports.join('\n'));
   assert.ok(p.reports.some((line) => line.startsWith('Ruleset "Release approvals" (id 2,')), p.reports.join('\n'));
   assert.deepEqual(p.steps.filter((x) => x.group === 'group 2'), []);
+});
+
+test('AC-12 case 6: a skill ruleset read under the other fixed name stops an approved create or update of either name', () => {
+  const keys = ['pull-requests', 'deletion'];
+  for (const [from, to] of [['pull-requests', 'deletion'], ['deletion', 'pull-requests']]) {
+    const id = keys.indexOf(from) + 1;
+    const rename = (p, s) => { if (p === `${BASE}/rulesets/${id}`) s.rulesets.find((x) => x.id === id).name = RULESETS[to]; };
+    // An approved update of either name, and an approved create of the name the other ruleset is read under.
+    const cases = keys.map((key) => {
+      const s = settled();
+      s.rulesets[keys.indexOf(key)].conditions.ref_name.include = ['refs/heads/x'];
+      return [s, `ruleset.${key}@${keys.indexOf(key) + 1}`];
+    });
+    const c = settled();
+    c.rulesets = c.rulesets.filter((x) => x.id === id);
+    cases.push([c, `ruleset.${to}`]);
+    for (const [s, approvedId] of cases) {
+      const label = `${from} read as ${to}: ${approvedId}`;
+      const count = s.rulesets.length;
+      const r = approve(s, [], [approvedId], { onGet: rename });
+      assert.equal(r.code, 1, `${label}: ${r.text}`);
+      assert.deepEqual(r.writes, [], label);
+      assert.match(r.text, new RegExp(`changed since the approved plan: approved ${escape(approvedId)}: .*; now no such step \\(Ruleset ${id} was listed as "${escape(RULESETS[from])}" and then read as "${escape(RULESETS[to])}": .* so it plans no step for "${escape(RULESETS['pull-requests'])}" or "${escape(RULESETS.deletion)}"; plan again`), label);
+      assert.equal(s.rulesets.length, count, label);
+    }
+  }
+  // An approved auto-delete stops too: the deletion ruleset it relies on was read under another name.
+  const t = settled();
+  t.repo.delete_branch_on_merge = false;
+  const r = approve(t, [], ['repo.delete_branch_on_merge'], { onGet: (p, s) => { if (p === `${BASE}/rulesets/1`) s.rulesets[0].name = RULESETS.deletion; } });
+  assert.equal(r.code, 1, r.text);
+  assert.deepEqual(r.writes, []);
+  assert.match(r.text, /; now repo\.delete_branch_on_merge: false -> true \(Until the deletion ruleset protects `main`, `develop`/);
 });
 
 test('AC-12 case 7: SKILL.md plans once with --json and applies that same output with the approved ids', () => {
@@ -1242,6 +1338,45 @@ test('Actions turned off or set to another policy after the first Actions write 
   }
 });
 
+test('a default branch or visibility changed after the first Actions write stops before the selected-actions write', () => {
+  for (const [change, now] of [[(r) => { r.default_branch = 'develop'; }, 'public, default branch develop'], [(r) => { r.private = true; }, 'private, default branch main']]) {
+    const s = base();
+    s.actions = { enabled: false };
+    let done = false;
+    const onGet = (p, st) => { if (!done && p === BASE && st.actions.allowed_actions === 'selected') { change(st.repo); done = true; } };
+    const r = approve(s, ['--agents', 'claude'], ['actions.permissions'], { onGet, extra: ['--json'] });
+    assert.equal(r.code, 1, r.text);
+    assert.deepEqual(r.writes.map((w) => `${w.method} ${w.path}`), [`PUT ${BASE}/actions/permissions`], now);
+    const [result] = JSON.parse(r.text).results;
+    assert.equal(result.status, 'changed', now);
+    assert.equal(result.message, `changed since the approved plan: the repository was public, default branch main and is now ${now}; this step's first write already succeeded; plan again and approve it`);
+    assert.deepEqual(s.selected, { github_owned_allowed: false, verified_allowed: false, patterns_allowed: [] }, now);
+  }
+});
+
+test('the policy GitHub returns while Actions is disabled is part of the approved step, so a change to it stops both writes', () => {
+  for (const when of ['between', 'onGet']) {
+    const s = base();
+    s.actions = { enabled: false, allowed_actions: 'all' };
+    const change = (st) => { st.actions.allowed_actions = 'local_only'; };
+    const r = approve(s, ['--agents', 'claude'], ['actions.permissions'],
+      when === 'between' ? { between: change } : { onGet: (p, st) => { if (p === `${BASE}/actions/permissions`) change(st); } });
+    assert.equal(step(r.approved, 'actions.permissions').current, 'Actions disabled, allowed_actions all', when);
+    assert.equal(r.code, 1, `${when}: ${r.text}`);
+    assert.deepEqual(r.writes, [], when);
+    assert.match(r.text, /approved actions\.permissions: Actions disabled, allowed_actions all -> .*; now actions\.permissions: Actions disabled, allowed_actions local_only -> /, when);
+    assert.deepEqual(s.actions, { enabled: false, allowed_actions: 'local_only' }, when);
+  }
+  // Unchanged, and when GitHub returns no policy for disabled Actions, both writes are sent.
+  for (const actions of [{ enabled: false, allowed_actions: 'all' }, { enabled: false }]) {
+    const s = base();
+    s.actions = actions;
+    const r = approve(s, ['--agents', 'claude'], ['actions.permissions']);
+    assert.equal(r.code, 0, r.text);
+    assert.deepEqual(r.writes.map((w) => w.path), [`${BASE}/actions/permissions`, `${BASE}/actions/permissions/selected-actions`]);
+  }
+});
+
 test('re-enabling Actions sends no second write when the saved policy already allows GitHub-owned actions and Ask', () => {
   for (const failWrite of [{}, { 2: 403 }]) {
     const s = base();
@@ -1331,6 +1466,28 @@ test('--agents takes none alone, or a list of supported agents, and anything els
   for (const [agents, want] of [['none', []], ['NONE', []], ['claude,claude', ['claude']], ['codex, claude', ['codex', 'claude']]]) {
     assert.deepEqual(plan(base(), ['--agents', agents]).plan.agents, want, agents);
   }
+});
+
+test('AC-4 case 7: a repeated --branches or --agents exits 2 before the checkout lookup or any request, in plan and apply runs', () => {
+  const repeats = [['--branches=a*b', '--branches=main'], ['--branches=main', '--branches=develop'], ['--agents=constructor', '--agents=codex'],
+    ['--agents', 'claude', '--agents', 'codex'], ['--branches', 'main', '--agents', 'claude', '--agents', 'claude']];
+  let lookups = 0;
+  for (const args of repeats) {
+    const r = run(base(), args);
+    assert.equal(r.code, 2, args.join(' '));
+    assert.deepEqual(r.requests, [], args.join(' '));
+    assert.match(r.text, /^--(branches|agents) is given more than once; give one comma-separated list$/m, args.join(' '));
+    const gh = fakeGitHub(base());
+    const repoOf = () => { lookups += 1; return `https://github.com/${REPO}`; };
+    assert.equal(main([...args, '--json'], { api: gh.api, out: () => {}, err: () => {}, repoOf }), 2, args.join(' '));
+    assert.deepEqual(gh.requests, [], args.join(' '));
+  }
+  assert.equal(lookups, 0);
+  const { file } = savePlan(base());
+  const q = run(base(), ['--plan', file, '--apply', 'repo.has_wiki', '--branches', 'main', '--branches', 'develop']);
+  assert.equal(q.code, 2, q.text);
+  assert.deepEqual(q.requests, []);
+  assert.match(q.text, /--branches is given more than once/);
 });
 
 test('a refused read of develop for the default branch list blocks group 2 only; auto-delete waits for it, and the other groups apply', () => {
