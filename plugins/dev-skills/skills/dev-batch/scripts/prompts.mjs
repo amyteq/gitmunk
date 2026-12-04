@@ -2,6 +2,7 @@
 import { resolveSettings } from './config.mjs';
 import { GOAL_LIMIT, goalConditionLength } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
+import { randomUUID } from 'node:crypto';
 
 export { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 
@@ -58,7 +59,10 @@ export function stagePrompt({ stage, issue, pr, goal, codex, settings = {}, auth
   }
 }
 
-export function appendedScope({ stage, issue, settings = {}, authorization, extra, coordinator = false }) {
+// Store these launch fields together on the session and give the reporting coordinator the same ID.
+export const reviewRun = (stage, settings) => stage === 'review' ? { runId: randomUUID(), rounds: settings.rounds } : {};
+
+export function appendedScope({ stage, issue, settings = {}, authorization, extra, coordinator = false, runId }) {
   const parts = [];
   if (authorization) parts.push(`Owner authorization, quoted verbatim: "${authorization}". It covers every action of this stage and no other.`);
   else parts.push('No owner authorization is recorded: take no action that needs one.');
@@ -68,6 +72,7 @@ export function appendedScope({ stage, issue, settings = {}, authorization, extr
     : `To ask the owner a question, post it on the issue with the first line <!-- dev-batch:owner issue=${issue} --> and end your session; do not wait for an answer.`);
   if (stage === 'refine') parts.push(`As your last step post exactly one verdict comment whose first line is <!-- dev-batch:verdict issue=${issue} revision=<R> state=ready|owner|not-ready --> (R is the revision of the task comment you refined), followed by one plain sentence.`);
   if (stage === 'review') {
+    if (runId) parts.push(`Use ${runId} as the run ID for this review and its published report markers.`);
     const c = (k) => ['profile', 'model', 'effort'].map((f) => settings[`${k}_${f}`] && `${f} ${settings[`${k}_${f}`]}`).filter(Boolean).join(', ') || 'the CLI defaults';
     parts.push(`The owner's choice for the review phases: reviewer ${settings.reviewer}: ${c('reviewer')}; fixer ${settings.fixer}: ${c('fixer')}.`);
   }

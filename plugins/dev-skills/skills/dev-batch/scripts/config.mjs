@@ -36,11 +36,18 @@ const home = (env) => env.HOME || homedir();
 
 export const FIRST_PARTY_PROVIDER = 'firstParty';
 
+const reviewSettings = [
+  { key: 'review_usage_cap', env: 'DEV_BATCH_REVIEW_USAGE_CAP', default: (_env, values) => values.usage_cap, parse: int('review_usage_cap', 1, 100) },
+  { key: 'review_long_round', env: 'DEV_BATCH_REVIEW_LONG_ROUND', default: 5, parse: int('review_long_round', 1, Number.MAX_SAFE_INTEGER) },
+  { key: 'review_long_reopens', env: 'DEV_BATCH_REVIEW_LONG_REOPENS', default: 2, parse: int('review_long_reopens', 1, Number.MAX_SAFE_INTEGER) },
+];
+
 /** Every §8 key. `default` may be a function of the environment. */
 export const SETTINGS = [
   { key: 'first_party_provider', env: 'DEV_BATCH_FIRST_PARTY_PROVIDER', default: FIRST_PARTY_PROVIDER, parse: text('first_party_provider') },
   { key: 'cap', env: 'DEV_BATCH_CAP', default: 4, parse: int('cap', 1) },
   { key: 'usage_cap', env: 'DEV_BATCH_USAGE_CAP', default: 80, parse: int('usage_cap', 1, 100) },
+  ...reviewSettings,
   { key: 'accounts', env: 'DEV_BATCH_ACCOUNTS', default: defaultAccounts, parse: parseAccounts },
   { key: 'merge', env: 'DEV_BATCH_MERGE', default: 'auto', parse: oneOf('merge', 'auto', 'off') },
   { key: 'impl', env: 'DEV_BATCH_IMPL', default: 'claude', parse: oneOf('impl', 'claude', 'codex') },
@@ -78,7 +85,15 @@ export function savedSettings(stored) {
     }
     return result;
   }
-  return { impl: 'claude', ...migrate(stored), sources: migrate(stored.sources ?? {}) };
+  const values = { impl: 'claude', ...migrate(stored), sources: migrate(stored.sources ?? {}) };
+  for (const { key, default: dflt, parse } of reviewSettings) {
+    if (Object.hasOwn(stored, key)) values[key] = parse(stored[key]);
+    else {
+      values[key] = typeof dflt === 'function' ? dflt({}, values) : dflt;
+      values.sources[key] = 'default';
+    }
+  }
+  return values;
 }
 
 // For one release a running pre-upgrade loop can still read its role choices after a settings write.
@@ -173,7 +188,7 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
     try {
       if (source === 'file' || source === 'shared') values[key] = fileValue;
       else if (raw !== undefined) values[key] = parse(String(raw));
-      else values[key] = typeof dflt === 'function' ? dflt(env) : dflt;
+      else values[key] = typeof dflt === 'function' ? dflt(env, values) : dflt;
     } catch (error) {
       fail(source === 'environment' ? `${name}: ${error.message}` : error.message);
     }
@@ -216,6 +231,11 @@ export function resolveConfig(saved, args, env, file, shared = {}) {
     if (changed.includes(key)) continue;
     if (!(key in stored)) resolved.values[key] = saved[key] ?? null;
     resolved.sources[key] = key in stored ? 'stored' : saved.sources?.[key] ?? 'stored';
+  }
+  if (changed.includes('usage_cap') && !changed.includes('review_usage_cap') && saved.sources?.review_usage_cap === 'default') {
+    resolved.values.review_usage_cap = resolved.values.usage_cap;
+    resolved.sources.review_usage_cap = 'default';
+    changed.push('review_usage_cap');
   }
   return { ...resolved, changed };
 }
