@@ -36,17 +36,20 @@ export function chooseAccount({ accounts, snapshots = {}, cooling = new Map(), u
   const available = subscriptions.filter((a) => !(cooling.get(a.alias) > now));
   const known = available.filter((a) => snapshots[a.alias]);
   const limit = Math.min(usageCap, reviewUsageCap ?? usageCap);
-  const below = known.filter(({ alias }) => {
-    const s = snapshots[alias];
-    return high(s) < limit && (reviewUsageCap == null || (s.five != null && s.seven != null));
-  });
+  const underCap = known.filter(({ alias }) => high(snapshots[alias]) < limit);
+  const below = reviewUsageCap == null ? underCap
+    : underCap.filter(({ alias }) => snapshots[alias].five != null && snapshots[alias].seven != null);
   const coord = below.find((a) => a.alias === coordinatorAlias);
   if (coord) return { alias: coord.alias };
   if (below.length) return { alias: below.reduce((m, a) => (high(snapshots[a.alias]) < high(snapshots[m.alias]) ? a : m)).alias };
   const unknown = available.find((a) => !snapshots[a.alias] && !occupied.has(a.alias));
   if (unknown && reviewUsageCap == null) return { alias: unknown.alias };
+  const missing = unknown ?? underCap[0]; // Any remaining under-cap subscription lacks a review window.
+  if (missing) {
+    return { none: 'review-usage-unknown', detail: `no eligible account for review: ${missing.alias} needs both five-hour and seven-day usage readings` };
+  }
   // Use a metered slot only if the general cap and snapshot rules already allowed that fallback.
-  const generalSubscription = unknown || known.some((a) => high(snapshots[a.alias]) < usageCap);
+  const generalSubscription = known.some((a) => high(snapshots[a.alias]) < usageCap);
   const fallback = !generalSubscription && accounts.find((a) => a.loggedIn && a.metered && !occupied.has(a.alias) && !a.listedWorker);
   if (fallback) return { alias: fallback.alias };
   // Free again when every window at the cap has reset (or cooling ends); wait for the earliest account.

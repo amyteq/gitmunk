@@ -42,9 +42,11 @@ test('review progress uses the current run, its reported budget and its reviewer
   const launch = { stage: 'review', pr: 50, runId: 'current', rounds: 8 };
   assert.deepEqual(observe([launch]), ['current', 3, 8, null]);
   assert.deepEqual(observe([{ ...launch, runId: 'old' }]), ['current', 3, null, null]);
+  publish('current', 'review', 3, 'Ledger: [F001](#earlier) `reopens=2` resolved');
+  assert.deepEqual(observe(), ['current', 3, null, null]);
   publish('current', 'review', 3, '## Revisión — ronda 3 / 8\nLedger: none');
   assert.deepEqual(observe(), ['current', 3, 8, 0]);
-  publish('current', 'review', 3, '## Revisión — ronda 3 / 8\nRegistro: F001 reopens=1 abierto · F002 reopens=2 resuelto\nVerdict: continue');
+  publish('current', 'review', 3, '## Revisión — ronda 3 / 8\nRegistro: F001 reopens=1 abierto · F002 reopens=2 [resuelto](#anterior)\nVerdict: continue');
   assert.deepEqual(observe(), ['current', 3, 8, 2]);
   publish('current', 'writer', 3, 'Ledger: F001 reopens=50');
   assert.deepEqual(observe(), ['current', 3, 8, 2]);

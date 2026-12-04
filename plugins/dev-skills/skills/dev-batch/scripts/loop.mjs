@@ -496,7 +496,7 @@ export function tick(ctx) {
       occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) });
     if (!onCodex && !choice.alias) {
       keep();
-      const detail = choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session';
+      const detail = choice.detail ?? (choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session');
       if (!st.atCap) ev({ type: 'accounts-at-cap', detail, judgment: true }, 'no account is free: launches wait');
       st.atCap = true;
       continue;
@@ -692,6 +692,8 @@ export async function run(ctx) {
   }
   if (!lease.ok) return lease.busy ? { busy: true } : { held: lease.held };
   try {
+    // Survives lease release and distinguishes outages even if a whole run fell between timer ticks.
+    writeJson(join(dir, 'loop-generation.json'), lease.nonce);
     for (;;) {
       if (readJson(join(dir, 'lease.json'), {}).nonce !== lease.nonce) return { lost: true };
       const text = read(join(dir, 'settings.json'));

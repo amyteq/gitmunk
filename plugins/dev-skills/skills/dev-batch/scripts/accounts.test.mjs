@@ -27,6 +27,21 @@ test('review headroom requires both observed windows and preserves existing mete
   assert.equal(choose({}, { accounts: [{ ...metered, listedWorker: true }] }).alias, undefined);
 });
 
+test('missing review windows are distinct from a known cap or reset', () => {
+  const choose = (pool, snapshots) => chooseAccount({ ...base, accounts: pool, snapshots, reviewUsageCap: 80 });
+  const [a1, a2] = accounts;
+  for (const missing of [null, snap(null, 30), snap(30, null)]) {
+    for (const pool of [[a1], [a1, a2]]) {
+      const choice = choose(pool, { A1: missing, A2: snap(80) });
+      assert.equal(choice.none, 'review-usage-unknown');
+      assert.match(choice.detail, /A1 needs both five-hour and seven-day usage/);
+      assert.equal(choice.waitUntil, undefined);
+    }
+  }
+  assert.deepEqual(choose([a1], { A1: snap(80, null) }), { waitUntil: now + 3600_000 });
+  assert.deepEqual(choose([a1], { A1: snap(80, 0, null) }), { none: 'all-at-cap' });
+});
+
 test("coordinator's account first when below the cap", () => {
   assert.deepEqual(chooseAccount({ ...base, coordinatorAlias: 'A2', snapshots: { A1: snap(10), A2: snap(50), A3: snap(20) } }), { alias: 'A2' });
 });

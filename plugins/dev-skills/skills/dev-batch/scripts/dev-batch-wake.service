@@ -1,0 +1,6 @@
+[Unit]
+Description=Check local batches for a pending Codex coordinator judgment
+
+[Service]
+Type=oneshot
+ExecStart="%h/.local/share/gitmunk/dev-batch-wake/node" "%h/.local/share/gitmunk/dev-batch-wake/batch.mjs" wake

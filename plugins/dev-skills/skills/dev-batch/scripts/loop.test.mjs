@@ -2275,6 +2275,15 @@ test('automatic review uses one metered-only slot while the next review waits', 
   assert.deepEqual(w.status(), { 41: 'reviewing', 42: 'queued' });
 });
 
+test('automatic review defers for missing subscription windows', () => {
+  const w = world({ rows: [row(1, 41)] });
+  w.issues[41] = { pr: { number: 50 } };
+  rmSync(join(w.accts[0].dir, 'dev-batch-usage.json'));
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  const judgment = w.pending().find((e) => e.type === 'accounts-at-cap');
+  assert.match(judgment.detail, /five-hour and seven-day usage/);
+});
+
 test('long-review judgment survives pending and delivered restarts and links the first crossing', async () => {
   const w = reviewWorld({ rounds: 12 });
   w.report(3, 'Ledger: F001 reopens=1 open · F002 reopens=2 resolved', { budget: 8 });

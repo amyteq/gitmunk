@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.6 shows the review round, run budget and highest finding reopen count in the batch ledger. The coordinator receives one advisory per long review run. Review launches check both subscription usage windows against the configured review cap (#142).
+- `dev-skills` 0.10.7 shows the review round, run budget and highest finding reopen count in the batch ledger. The coordinator receives one advisory per long review run. Review launches check both subscription usage windows against the configured review cap (#142).
+
+- `dev-skills` 0.10.6 adds an opt-in, five-minute Linux user timer for Codex batch coordinators. It checks local judgment queues and sends one wake to the registered idle thread on its existing app server. An uncertain submission waits for reconciliation (#143).
 
 - `dev-skills` 0.10.5 lets a batch-selected Codex implementation profile run in its issue worktree with network off even when the host config adds writable roots and enables network access (#144). The launcher refuses a profile's network request when the host names a permissions policy.
 
