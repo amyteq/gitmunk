@@ -6,6 +6,8 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { addIssueWorktree } from '../scripts/worktree.mjs';
+import { attempt } from '../skills/dev-batch/scripts/codex.mjs';
 
 const helper = fileURLToPath(new URL('../scripts/worktree.mjs', import.meta.url));
 const asyncExec = promisify(execFile);
@@ -18,7 +20,7 @@ function fixture(t) {
   mkdirSync(batch);
   const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8' }).trim();
   git(repo, 'init', '-q');
-  writeFileSync(join(repo, '.gitignore'), '.claude/worktrees/\n.env\n');
+  writeFileSync(join(repo, '.gitignore'), '.claude/worktrees/\n.env\nnode_modules/\n');
   git(repo, 'add', '.gitignore');
   git(repo, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture');
   const head = git(repo, 'rev-parse', 'HEAD');
@@ -26,6 +28,7 @@ function fixture(t) {
   const refuse = (...args) => {
     const r = spawnSync(process.execPath, [helper, ...args], { cwd: repo, encoding: 'utf8' });
     assert.equal(r.status, 1, r.stderr || r.error);
+    return r.stderr;
   };
   return { dir, repo, batch, head, git, call, refuse };
 }
@@ -43,10 +46,17 @@ test('PR roles can reuse their own clean checkout; concurrent runs get different
   const fresh = call(...args, 'first');
   assert.match(fresh.path, /pr7-review-3$/);
   const check = call('add', '--pr', '7', '--role', 'check', '--run', 'first').path;
-  const writer = call('add', '--pr', '7', '--role', 'writer', '--run', 'first').path;
+  const writerArgs = ['add', '--pr', '7', '--role', 'writer', '--run', 'first'];
+  const writer = call(...writerArgs).path;
   git(writer, 'switch', '-qc', 'task-writer');
-  assert.equal(call('add', '--pr', '7', '--role', 'writer', '--run', 'first').path, writer);
+  mkdirSync(join(writer, 'node_modules'));
+  writeFileSync(join(writer, 'node_modules', 'output'), 'build output');
+  assert.deepEqual(call(...writerArgs), { path: writer, head, reused: true });
   assert.equal(git(writer, 'branch', '--show-current'), 'task-writer');
+  const protectedFile = join(writer, 'node_modules', '.env');
+  writeFileSync(protectedFile, 'keep');
+  assert.equal(call(...writerArgs).path, writer + '-2');
+  assert.equal(readFileSync(protectedFile, 'utf8'), 'keep');
   const otherPr = call('add', '--pr', '70', '--role', 'check', '--run', 'first').path;
   const result = call('remove', '--pr', '7', '--ref', head, '--run', 'first');
   const outcome = (path) => result.find(r => r.path === path);
@@ -62,25 +72,35 @@ test('PR roles can reuse their own clean checkout; concurrent runs get different
 
 test('issue recovery keeps a registered path and edits, distinguishes repositories and verifies the backlink', (t) => {
   const { dir, repo, batch, head, git, call, refuse } = fixture(t);
-  const spec = ['--issue', '7', '--repo', 'example-org/example-repo', '--batch', batch];
+  const state = join(dir, 'linked-state');
+  symlinkSync(batch, state, 'dir');
+  const saved = attempt(state, 'example-org/example-repo', 7);
+  const spec = ['--issue', '7', '--repo', saved.repo, '--batch', state];
   const expected = join(batch, 'worktrees', 'example-org', 'example-repo', '7');
-  const added = call('add', ...spec, '--role', 'implement', '--ref', head);
+  const recover = (path) => addIssueWorktree({ batch: state, repo: saved.repo, issue: 7, path }, args => git(repo, ...args));
+  assert.equal(saved.worktree, join(state, 'worktrees', saved.repo, '7'));
+  assert.throws(() => recover(undefined), /does not match the issue/);
+  assert.throws(() => recover(join(state, 'different-issue')), /does not match the issue/);
+  assert.equal(existsSync(expected), false);
+  const added = recover(saved.worktree);
   assert.equal(added.path, expected);
+  assert.equal(readFileSync(join(added.gitDir, 'gitdir'), 'utf8').trimEnd(), join(expected, '.git'));
   assert.equal(git(expected, 'branch', '--show-current'), '');
   assert.equal(added.head, head);
   writeFileSync(join(expected, 'draft'), 'keep me');
+  assert.deepEqual(recover(saved.worktree), added);
   assert.deepEqual(call('add', ...spec, '--role', 'implement'), added);
   assert.equal(readFileSync(join(expected, 'draft'), 'utf8'), 'keep me');
   assert.equal(call('remove', ...spec, '--ref', head)[0].reason, 'batch-recovery');
 
-  const other = ['--issue', '7', '--repo', 'example-org/example-lib', '--batch', batch, '--run', 'job'];
-  const owned = call('add', ...other, '--role', 'implement').path;
-  assert.notEqual(owned, expected);
-  writeFileSync(join(owned, '.env'), 'keep');
-  assert.equal(call('remove', ...other, '--ref', head)[0].reason, 'ignored-files');
-  rmSync(join(owned, '.env'));
-  assert.equal(call('remove', ...other, '--ref', head)[0].outcome, 'removed');
-  assert.ok(existsSync(expected));
+  const other = ['--issue', '7', '--repo', 'example-org/example-lib', '--batch', batch];
+  assert.match(refuse('add', ...other, '--role', 'implement', '--run', 'job'), /--run applies only to PR/);
+  assert.equal(existsSync(join(batch, 'worktrees', 'example-org', 'example-lib')), false);
+  const clean = call('add', ...other, '--role', 'implement', '--ref', head);
+  assert.notEqual(clean.path, expected);
+  assert.match(refuse('remove', ...other, '--run', 'job', '--ref', head), /--run applies only to PR/);
+  assert.deepEqual(call('remove', ...other), [{ path: clean.path, outcome: 'kept', reason: 'batch-recovery' }]);
+  assert.deepEqual(call('add', ...other, '--role', 'implement'), clean);
 
   for (const args of [
     ['--pr', '7', ...spec, '--role', 'implement'],
@@ -97,6 +117,15 @@ test('issue recovery keeps a registered path and edits, distinguishes repositori
   writeFileSync(join(added.gitDir, 'gitdir'), join(repo, '.git') + '\n');
   refuse('add', ...spec, '--role', 'implement');
   assert.equal(readFileSync(join(expected, 'draft'), 'utf8'), 'keep me');
+});
+
+test('PR add names the missing ignore rule before creating a worktree directory', t => {
+  const { repo, git, refuse } = fixture(t);
+  writeFileSync(join(repo, '.gitignore'), '');
+  const before = git(repo, 'worktree', 'list', '--porcelain');
+  assert.match(refuse('add', '--pr', '7', '--role', 'check', '--run', 'job'), /does not ignore \.claude\/worktrees\//);
+  assert.equal(existsSync(join(repo, '.claude', 'worktrees')), false);
+  assert.equal(git(repo, 'worktree', 'list', '--porcelain'), before);
 });
 
 test('a redirected parent is refused before an add reaches its target', t => {

@@ -40,34 +40,32 @@ export function registration(git, path) {
   return admin;
 }
 
-export function addIssueWorktree({ batch, repo, issue, path, ref = 'HEAD', run }, git) {
+export function addIssueWorktree(spec, git) {
+  const { batch, repo, issue, path, ref = 'HEAD' } = spec;
   const root = realpathSync(batch);
   const expected = issueWorktree(root, repo, issue);
-  if (path !== undefined && path !== expected) throw new Error('the saved Codex worktree does not match the issue');
+  // The attempt records the configured batch path, which can reach its state directory through a symlink.
+  if ('path' in spec && path !== expected && path !== issueWorktree(batch, repo, issue)) {
+    throw new Error('the saved Codex worktree does not match the issue');
+  }
   directory(root, 'worktrees/' + repo);
-  const create = !exists(expected);
-  if (create) {
-    // An explicitly owned checkout stays locked until its run receipt is in Git's admin directory.
-    const lock = run ? ['--lock', '--reason', 'recording worktree owner'] : [];
-    git(['worktree', 'add', '--detach', ...lock, expected, ref]);
-  }
+  if (!exists(expected)) git(['worktree', 'add', '--detach', expected, ref]);
   const gitDir = registration(git, expected);
-  if (create && run) {
-    recordOwner(gitDir, run, expected);
-    git(['worktree', 'unlock', expected]);
-  }
-  if (owner(gitDir, expected) !== (run ?? null) || exists(join(gitDir, 'locked'))) throw new Error('issue worktree belongs to a different run or is locked');
+  if (owner(gitDir, expected) !== null || exists(join(gitDir, 'locked'))) throw new Error('issue worktree belongs to a different run or is locked');
   const head = git(['-C', expected, 'rev-parse', 'HEAD']);
   if (ref !== 'HEAD' && head !== ref) throw new Error('existing issue worktree has a different head');
   return { path: expected, gitDir, head };
 }
 
-function gitAt(cwd) {
-  return (args) => {
-    const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8' });
-    if (r.status !== 0) throw new Error(r.error?.message || r.stderr.trim() || 'git command failed');
-    return r.stdout.trimEnd();
-  };
+function runGit(command, args, options) {
+  return spawnSync(command, ['-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8', ...options });
+}
+
+function git(args, exitOneMessage) {
+  const r = runGit('git', args);
+  if (r.status === 1 && exitOneMessage) throw new Error(exitOneMessage);
+  if (r.status !== 0) throw new Error(r.error?.message || r.stderr.trim() || 'git command failed');
+  return r.stdout.trimEnd();
 }
 
 function recordOwner(admin, run, path) {
@@ -88,14 +86,14 @@ function hasHiddenEntries(git, path) {
   return git(['-C', path, 'ls-files', '-v', '-z']).split('\0').some(entry => /^[a-zS] /.test(entry));
 }
 
-function hasChanges(git, path, extra = []) {
+function hasChanges(git, path) {
   return hasHiddenEntries(git, path) || Boolean(git(['-C', path, '-c', 'core.ignoreCase=false', 'status',
-    '--porcelain', '--untracked-files=all', '--ignore-submodules=none', ...extra]));
+    '--porcelain', '--untracked-files=all', '--ignore-submodules=none']));
 }
 
-function addPr(git, main, head, { pr, role, run }) {
+function addPr(git, main, head, { pr, role, run }, ignoredOf) {
   // check-ignore resolves the repository's own exclude rules even before this directory exists.
-  git(['-C', main, 'check-ignore', '-q', '--', layout.prDirectory + '/']);
+  git(['-C', main, 'check-ignore', '-q', '--', layout.prDirectory + '/'], `the repository does not ignore ${layout.prDirectory}/`);
   directory(main, layout.prDirectory);
   const root = prWorktreeRoot(main);
   for (let k = 1; ; k++) {
@@ -111,7 +109,7 @@ function addPr(git, main, head, { pr, role, run }) {
       if (owner(admin, path) !== run || exists(join(admin, 'locked'))) continue;
       const detached = git(['-C', path, 'rev-parse', '--abbrev-ref', 'HEAD']) === 'HEAD';
       if ((detached || role === 'writer') && git(['-C', path, 'rev-parse', 'HEAD']) === head
-          && !hasChanges(git, path, ['--ignored=matching'])) {
+          && !hasChanges(git, path) && ignoredOf(path, runGit) === false) {
         return { path, head, reused: true };
       }
       continue;
@@ -170,28 +168,24 @@ async function runCli(argv) {
   if (tokens.length !== Object.keys(values).length || !['add', 'remove'].includes(command)
       || ('pr' in values) === ('issue' in values) || !positive(values.pr ?? values.issue)) throw new Error('select one PR or issue');
   if (values.ref !== undefined && !/^[a-f0-9]{40}$/.test(values.ref)) throw new Error('--ref requires a full commit SHA');
-  const git = gitAt(process.cwd());
   if ('run' in values && (!/^[\w.-]{1,64}$/.test(values.run) || ['.', '..'].includes(values.run))) throw new Error('invalid run ID');
   if ('issue' in values) {
     if ((values.role ?? (command === 'remove' ? 'implement' : '')) !== 'implement') throw new Error('expected issue role implement');
-    const { batch, repo, issue, ref, run } = values;
+    if ('run' in values) throw new Error('--run applies only to PR worktrees');
+    const { batch, repo, issue, ref } = values;
+    if (command === 'add') return addIssueWorktree({ batch, repo, issue, ref }, git);
     const path = issueWorktree(realpathSync(batch), repo, issue);
-    if (command === 'add') return addIssueWorktree({ batch, repo, issue, path, ref, run }, git);
-    const receipt = owner(registration(git, path), path);
-    if (!receipt) return [{ path, outcome: 'kept', reason: 'batch-recovery' }];
-    if (receipt !== run) return [{ path, outcome: 'kept', reason: 'different-run' }];
-    if (!ref) throw new Error('issue removal requires the retained commit in --ref');
-    git(['rev-parse', '--verify', ref + '^{commit}']);
-    return [await removeOwned(git, path, ref, run)];
+    registration(git, path);
+    return [{ path, outcome: 'kept', reason: 'batch-recovery' }];
   }
   if (values.batch !== undefined || values.repo !== undefined || !values.run || (command === 'add' || 'role' in values) && !layout.prRoles.includes(values.role)) {
     throw new Error('expected a review --run and PR role check, review or writer');
   }
   const head = git(['rev-parse', '--verify', (values.ref ?? 'HEAD') + '^{commit}']);
-  const { parseWorktrees } = await import('../skills/dev-merge/scripts/apply-cleanup.mjs');
+  const { parseWorktrees, ignoredOf } = await import('../skills/dev-merge/scripts/apply-cleanup.mjs');
   const list = parseWorktrees(git(['worktree', 'list', '--porcelain']));
   const main = realpathSync(list[0].path);
-  if (command === 'add') return addPr(git, main, head, values);
+  if (command === 'add') return addPr(git, main, head, values, ignoredOf);
   if (!values.ref) throw new Error('PR removal requires the reviewed head in --ref');
   return removePr(git, main, list, values);
 }

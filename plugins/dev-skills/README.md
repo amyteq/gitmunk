@@ -75,7 +75,7 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/worktree.mjs" remove --pr 7 --ref "$pr_head"
 
 Add returns the registered path and head as JSON. PR roles are `check`, `review` and `writer`. Removal can select one role with `--role`. The run’s clean, detached check and review worktrees can go at closeout. Writer worktrees remain eligible for the separate merge cleanup. The removal results give an outcome and, for a retained path, its reason.
 
-The issue form uses `--issue <n> --role implement --batch <state-dir> --repo <owner/repo>`. A batch recovers its existing registration, including edits from a previous attempt. A removal request keeps that path for recovery. A separate caller can use `--run` on both add and remove to clean up a checkout it explicitly created, supplying the retained commit in `--ref` on remove.
+The issue form uses `--issue <n> --role implement --batch <state-dir> --repo <owner/repo>`. A batch recovers its existing registration, including edits from a previous attempt. Issue removal reports `batch-recovery` and keeps the registered worktree.
 
 ## Check quoted evidence
 
