@@ -115,9 +115,18 @@ export function reviewEnvironment(s, stage) {
 }
 
 // Review phases run in the outer Claude session's account. Apply each active Claude role's allowlist.
+const stageRoles = { implement: ['impl'], review: ['reviewer', 'fixer'] };
 export function stageAccounts(s, stage, pool) {
-  const roles = stage === 'implement' ? ['impl'] : stage === 'review' ? ['reviewer', 'fixer'] : [];
+  const roles = stageRoles[stage] ?? [];
   return pool.filter(({ alias }) => roles.every((role) => s[role] !== 'claude' || !s.roleAccounts?.[role] || s.roleAccounts[role].includes(alias)));
+}
+
+export function validateStageAccounts(s) {
+  for (const [stage, roles] of Object.entries(stageRoles)) {
+    if (stageAccounts(s, stage, s.accounts).length) continue;
+    const lists = roles.filter((role) => s[role] === 'claude' && s.roleAccounts?.[role]).map((role) => `roles.${role}.accounts`);
+    fail(`${stage}: no batch account satisfies ${lists.join(' and ')}`);
+  }
 }
 
 const SUBS = ['status', 'init', 'add', 'rm', 'pause', 'resume', 'config', 'clear', 'handover', 'takeover', 'setup'];
@@ -181,6 +190,34 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
   values.roleAccounts = Object.fromEntries(['impl', 'reviewer', 'fixer'].filter((role) => shared[`${role}_accounts`])
     .map((role) => [role, shared[`${role}_accounts`]]));
   return { values, sources, warnings };
+}
+
+// Preview and apply the same edits to the batch snapshot. Only inherited role fields follow an agent change.
+export function resolveConfig(saved, args, env, file, shared = {}) {
+  const stored = {};
+  const changed = Object.keys(args);
+  for (const role of ['impl', 'reviewer', 'fixer']) {
+    stored[role] = saved[role] ?? 'none';
+    stored[`${role}_profile`] = saved[`${role}_profile`] ?? 'none';
+    if (args[role] === undefined || args[role] === saved[role]) continue;
+    for (const field of ['model', 'effort', 'profile']) {
+      const key = `${role}_${field}`;
+      const source = saved.sources?.[key];
+      const inherited = source === 'shared' || (source === 'default' && sharedSetting(shared, key, args) !== undefined);
+      if (!(key in args) && inherited) {
+        delete stored[key];
+        changed.push(key);
+      }
+    }
+  }
+  const resolved = resolveSettings({ ...stored, ...args }, env, file, shared);
+  resolved.values.roleAccounts = saved.roleAccounts ?? {};
+  for (const { key } of SETTINGS) {
+    if (changed.includes(key)) continue;
+    if (!(key in stored)) resolved.values[key] = saved[key] ?? null;
+    resolved.sources[key] = key in stored ? 'stored' : saved.sources?.[key] ?? 'stored';
+  }
+  return { ...resolved, changed };
 }
 
 /** Initials of the hyphen/underscore/dot-separated words; one word gives its first two letters. */

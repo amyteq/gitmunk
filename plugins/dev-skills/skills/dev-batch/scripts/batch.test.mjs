@@ -1985,6 +1985,61 @@ test('shared Claude routes use eligible role accounts and leave coordinator sele
   }
 });
 
+test('config follows a provider switch for inherited role fields and preserves explicit overrides', () => {
+  const w = world();
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'roles.json');
+  const claude = { agent: 'claude', model: 'opus', effort: 'high' };
+  const roles = { reviewer: claude, impl: claude, fixer: { agent: 'codex', profile: 'fix' } };
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ roles, 'dev-batch': { impl_effort: 'low' } }));
+  assert.equal(w.init().code, 0);
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ roles }));
+  const args = ['reviewer=codex', 'impl=codex', 'fixer=claude', 'fixer_model=custom'];
+  for (const argv of [['ask', 'config', ...args], ['config', ...args], ['config']]) {
+    const r = w.cli(...argv);
+    assert.equal(r.code, 0, r.text);
+    const { settings: s, sources } = r.out;
+    assert.deepEqual([s.reviewer_model, s.reviewer_effort, s.impl_model, s.fixer_profile], [null, null, null, null]);
+    assert.deepEqual([sources.reviewer_model, sources.reviewer_effort, s.impl_effort, sources.impl_effort, s.fixer_model],
+      ['default', 'default', 'low', 'file', 'custom']);
+  }
+  const back = w.cli('config', 'reviewer=claude', 'reviewer_effort=medium');
+  assert.equal(back.code, 0, back.text);
+  assert.deepEqual([back.out.settings.reviewer_model, back.out.sources.reviewer_model, back.out.settings.reviewer_effort, back.out.sources.reviewer_effort],
+    ['opus', 'shared', 'medium', 'config']);
+});
+
+test('init and config refuse an empty Claude account intersection before writing settings', () => {
+  const w = world({ accounts: ['Alpha', 'Beta'] });
+  delete w.env.DEV_BATCH_ACCOUNTS;
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'roles.json');
+  const beta = { agent: 'claude', accounts: ['Beta'] };
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ accounts: w.accts, roles: {
+    impl: beta, reviewer: beta, fixer: { agent: 'claude', accounts: ['Alpha'] },
+  } }));
+  const refused = (result, reason) => {
+    assert.equal(result.code, 2, result.text);
+    assert.match(result.out.detail, reason);
+  };
+  const review = /review:.*roles\.reviewer\.accounts and roles\.fixer\.accounts/;
+  const impl = /implement:.*roles\.impl\.accounts/;
+  refused(w.init(), review);
+  w.env.DEV_BATCH_REVIEWER = 'codex';
+  w.env.DEV_BATCH_ACCOUNTS = JSON.stringify([w.accts[0]]);
+  refused(w.init(), impl);
+  assert.equal(existsSync(w.dir), false);
+  delete w.env.DEV_BATCH_ACCOUNTS;
+  assert.equal(w.init().code, 0);
+  const path = w.file('settings.json');
+  const before = readFileSync(path, 'utf8');
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, '{}');
+  refused(w.cli('ask', 'config reviewer=claude'), review);
+  refused(w.cli('config', 'reviewer=claude'), review);
+  const pool = `accounts=${JSON.stringify([w.accts[0]])}`;
+  refused(w.cli('config', pool), impl);
+  assert.equal(readFileSync(path, 'utf8'), before);
+  assert.equal(w.cli('config', pool, 'impl=codex').code, 0);
+});
+
 test('config, pause and resume preserve the settings read by a pre-upgrade loop', () => {
   const w = world();
   assert.equal(w.init().code, 0);

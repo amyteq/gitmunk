@@ -12,8 +12,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { layers } from './advance.mjs';
-import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings,
-  reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageModels, stateDir } from './config.mjs';
+import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
+  reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import * as events from './events.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, foldEarlierList, parseLedger, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
@@ -379,24 +379,13 @@ function mergeGate({ merge, authorization }) {
 
 // ---- Sub-commands ----
 
-// #103: `config` and its ask check a profile against the located batch's stored roles and profiles (an unset one as `none`), not the environment's.
-const storedRoles = (s) => Object.fromEntries(['impl', 'reviewer', 'fixer', 'impl_profile', 'reviewer_profile', 'fixer_profile'].map((k) => [k, String(s[k] ?? 'none')]));
 function ask(words, flags = {}) {
   const { sub, args, extra } = parseInvocation(words.join(' '));
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
   if (sub !== 'config' && flags.batch) bad('ask takes --batch <dir> only before a config invocation');
   const saved = sub === 'config' ? settingsOf(locate(flags, args)) : null;
-  const stored = saved ? storedRoles(saved) : {};
-  const resolved = resolveSettings({ ...stored, ...args }, env, batchFile, sharedDefaults);
-  for (const k of Object.keys(stored)) if (args[k] === undefined) resolved.sources[k] = 'stored';
-  if (saved) {
-    resolved.values.roleAccounts = saved.roleAccounts ?? {};
-    for (const { key } of SETTINGS) {
-      if (args[key] !== undefined || key in stored) continue;
-      resolved.values[key] = saved[key] ?? null;
-      resolved.sources[key] = saved.sources?.[key] ?? 'stored';
-    }
-  }
+  const resolved = saved ? resolveConfig(saved, args, env, batchFile, sharedDefaults) : resolveSettings(args, env, batchFile, sharedDefaults);
+  if (sub === 'init' || sub === 'config') validateStageAccounts(resolved.values);
   const context = { args };
   if (sub === 'handover') {
     context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));
@@ -438,6 +427,7 @@ function init(flags) {
   try { args = JSON.parse(flags.settings); } catch (e) { bad(`--settings: ${e.message}`); }
   if (!args || typeof args !== 'object' || Array.isArray(args)) bad('--settings must be a JSON object of the key=value arguments');
   const { values, sources, warnings } = resolveSettings(settingArgs(args), env, batchFile, sharedDefaults);
+  validateStageAccounts(values);
   const extra = args.extra ? String(args.extra) : null;
   const authorization = flags.authorization === undefined ? null : authLine(flags.authorization);
   mergeGate({ merge: values.merge, authorization });
@@ -735,6 +725,7 @@ function rebuild(text, settingWords) {
   const needsMerge = !!header.mergeClause && args.merge === undefined;
   if (needsMerge) args.merge = 'off';
   const { values, sources } = resolveSettings(args, env, batchFile, sharedDefaults);
+  validateStageAccounts(values);
   if (needsMerge) sources.merge = 'needs-owner';
   for (const k of fromLedger) sources[k] = 'ledger';
   const dir = stateDir({ owner, repo: name, src }, env);
@@ -864,11 +855,11 @@ function config(dir, flags, words) {
     ...(s.repos && { repos: s.repos }) });
   if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
-  const { values } = resolveSettings({ ...storedRoles(s), ...args }, env, batchFile, sharedDefaults);
-  s.sources = { ...s.sources };
-  for (const k of Object.keys(args)) {
+  const { values, sources, changed } = resolveConfig(s, args, env, batchFile, sharedDefaults);
+  validateStageAccounts(values);
+  for (const k of changed) {
     s[k] = values[k];
-    s.sources[k] = 'config';
+    s.sources[k] = k in args ? 'config' : sources[k];
   }
   if (extra !== undefined) s.extra = extra || null;
   if (flags.authorization !== undefined) s.authorization = authLine(flags.authorization);
@@ -876,7 +867,9 @@ function config(dir, flags, words) {
   if (flags.authorization !== undefined) setAuthorizationLine(s);
   if (checkouts) s.repos = checkouts;
   saveSettings(dir, s);
-  const changed = [...Object.keys(args), ...(extra === undefined ? [] : ['extra']), ...(flags.authorization === undefined ? [] : ['authorization']), ...(checkouts ? ['checkout'] : [])];
+  if (extra !== undefined) changed.push('extra');
+  if (flags.authorization !== undefined) changed.push('authorization');
+  if (checkouts) changed.push('checkout');
   events.appendEvent(dir, { type: 'setting-change', detail: `config: ${changed.join(', ')}` });
   return { changed, ...show() };
 }

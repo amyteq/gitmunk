@@ -64,6 +64,25 @@ test('name refuses an unavailable or unreadable inventory even when another acco
   assert.ok(f.calls().every((c) => c.argv[0] === 'agents'));
 });
 
+test('name and launch use the discovered shared pool until the batch overrides it', (t) => {
+  const f = fixture(t);
+  delete f.env.DEV_SKILLS_CONFIG;
+  f.env.XDG_CONFIG_HOME = f.root;
+  const dir = join(f.root, 'gitmunk');
+  mkdirSync(dir);
+  const settings = { accounts: [{ alias: 'review', dir: f.account }] };
+  const file = join(dir, 'dev-skills.json');
+  writeFileSync(file, JSON.stringify(settings));
+  f.reply({ inventory: { [f.account]: [{ name: 'er-pr52' }] } });
+  assert.equal(f.run(...nameArgs).stdout, 'er-pr522\n');
+  assert.equal(f.launch('review', 'er-pr522').status, 0);
+  settings['dev-batch'] = { accounts: [{ alias: 'review', dir: f.root }] };
+  writeFileSync(file, JSON.stringify(settings));
+  assert.equal(f.run(...nameArgs).stdout, 'er-pr52\n');
+  assert.equal(f.launch().status, 0);
+  assert.deepEqual(f.calls().map((call) => call.env.CLAUDE_CONFIG_DIR), [f.account, f.account, f.root, f.root]);
+});
+
 test('name uses the source issue for a coordinator', (t) => {
   const f = fixture(t);
   const r = f.run('name', '--abbr', 'er', '--stage', 'coordinator', '--issue', '40');

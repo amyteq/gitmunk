@@ -49,7 +49,8 @@ export function parseAccounts(value) {
 }
 
 function configuredAccounts() {
-  const file = readSettings()['dev-batch']?.accounts;
+  const settings = readSettings();
+  const file = settings['dev-batch']?.accounts ?? settings.accounts;
   const fromFile = file && parseAccounts(JSON.stringify(file));
   if (process.env.DEV_BATCH_ACCOUNTS) return parseAccounts(process.env.DEV_BATCH_ACCOUNTS);
   return fromFile ?? defaultAccounts(process.env);
