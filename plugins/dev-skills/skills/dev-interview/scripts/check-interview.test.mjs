@@ -41,6 +41,12 @@ test('AC-2.1 #N, N and this repository\'s issue, PR and discussion URLs resolve 
   }
 });
 
+test('an ignored issue fragment keeps the interview on the parent and warns once', () => {
+  const result = proceed(`${BASE}/issues/7#issuecomment-17`);
+  assert.deepEqual(result.target, { number: 7, kind: 'issue-or-pr', source: 'argument' });
+  assert.deepEqual(result.warnings, ['ignored the URL fragment "#issuecomment-17"']);
+});
+
 test('AC-2.1 another repository\'s URL, #0 and two targets stop', () => {
   assert.equal(args('https://github.com/other-org/other-repo/issues/12').reason, 'bad-target');
   assert.equal(args('#0').reason, 'bad-target');
