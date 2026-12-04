@@ -2,11 +2,13 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.7 shares GitHub target parsing across `dev-batch`, `dev-refine-issue`, `dev-explain` (including `dev-interview`), `dev-reply`, `dev-merge` and `dev-compact`. Batch uses the shared read-only resolver for source kinds and discussion comment IDs (#137).
+
+- `dev-skills` 0.9.6 shares session naming and Claude background launches between `dev-batch`, `dev-schedule` and manual batch coordinators (#136). The installed `scripts/session.mjs name` command checks occupied names across configured accounts. Its `launch` command starts an authorized prompt under a canonical batch name and reports the observed attach ID. Scheduled jobs keep their user-chosen names and one-shot receipts.
+
 - Installer (#3): choose Claude Code settings to merge from the stable or beta template. Plugins unchanged.
   - `--settings` previews additions for the selected groups and preserves existing values. The personal `profile` group is available at user scope.
   - `--lovable` adds deny rules for pushes to `lovable`. At project or local scope, `--ask-callers` copies missing Ask workflow callers and enables `protected_branches: develop,lovable` in those copies when Lovable is selected.
-
-- `dev-skills` 0.9.6 shares GitHub target parsing across `dev-batch`, `dev-refine-issue`, `dev-explain` (including `dev-interview`), `dev-reply`, `dev-merge` and `dev-compact`. Batch uses the shared read-only resolver for source kinds and discussion comment IDs (#137).
 
 - `dev-skills` 0.9.5 shows a PR from another repository in a `dev-batch` `v=2` ledger as `[owner/repo#N](https://github.com/owner/repo/issues/N)`, followed by its head when known (#128). Source rows and `v=1` ledgers keep `#N`. The parser accepts a link only when its label and destination name the row's repository and the same PR number. It still reads an older numeric cell as the row's own PR. The first tick that successfully writes the upgrade converts all affected cells in one edit. For a ledger in an issue or discussion body, this fires one `issues: edited` or `discussion: edited` event. A ledger in a comment produces the corresponding comment edit event.
 
