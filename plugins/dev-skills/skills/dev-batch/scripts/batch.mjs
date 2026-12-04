@@ -4,7 +4,7 @@
 // 2 bad flags or input, 3 a `wait` timeout. The decisions live in the modules; this file wires them to gh, claude
 // and the batch's state directory.
 import { parseParts, positiveNumber } from '../../../scripts/target.mjs';
-import { readSettings, SettingsError } from '../../../scripts/settings.mjs';
+import { readSettings, roleDefaults, normalizeAliases, SettingsError } from '../../../scripts/settings.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { layers } from './advance.mjs';
-import { InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, stateDir } from './config.mjs';
+import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
+  reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import * as events from './events.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
@@ -27,7 +28,7 @@ import { applySetup, planSetup } from './setup.mjs';
 const SELF = fileURLToPath(import.meta.url);
 const HOST = hostname();
 const env = process.env;
-let batchFile;
+let batchFile, sharedDefaults;
 const STAGES = { refine: 'refining', implement: 'implementing', review: 'reviewing', merge: 'merging' };
 const PIPELINE = ['refining', 'implementing', 'reviewing', 'merging', 'merged'];
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
@@ -56,9 +57,9 @@ const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, nu
 function settingsOf(dir) {
   const path = join(dir, 'settings.json');
   const stored = readJson(path) ?? refuse('bad-settings', { detail: `${path} is unreadable` });
-  return { implement: 'claude', ...stored };
+  return savedSettings(stored);
 }
-const saveSettings = (dir, settings) => writeJson(join(dir, 'settings.json'), settings); // the loop applies it within 15 s
+const saveSettings = (dir, settings) => writeJson(join(dir, 'settings.json'), settingsForDisk(settings)); // the loop applies it within 15 s
 // The rows the loop decides from: decisions not yet written (ledger.next.md), else the region it last wrote.
 const ledgerOf = (dir) => parseLedger(read(join(dir, 'ledger.next.md')) ?? read(join(dir, 'ledger.last.md')) ?? '', { repo: settingsOf(dir).repo }).ledger;
 // Changes those rows; the next tick writes them, applying owner edits made on GitHub since on top (loop.mjs).
@@ -359,7 +360,7 @@ const sameTask = (s, task) => (x) => x.issue === task.issue && (x.repo ?? s.repo
 // The ask round's `model_effort` answer ("opus high") is two settings; `keep` leaves a setting as it is.
 function settingArgs(args) {
   const out = {};
-  for (const [key, value] of Object.entries(args)) {
+  for (const [key, value] of Object.entries(normalizeAliases(args, BATCH_ALIASES, 'invocation'))) {
     const namedTransport = key.endsWith('_profile') || key === 'first_party_provider';
     const text = typeof value === 'string' ? value : namedTransport ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
     if (text === 'keep' && !namedTransport) continue; // Providers and profiles can be named `keep`.
@@ -382,23 +383,13 @@ function mergeGate({ merge, authorization }) {
 
 // ---- Sub-commands ----
 
-// #103: `config` and its ask check a profile against the located batch's stored roles and profiles (an unset one as `none`), not the environment's.
-const storedRoles = (s) => Object.fromEntries(['implement', 'reviewer', 'writer', 'implement_profile', 'reviewer_profile', 'writer_profile'].map((k) => [k, String(s[k] ?? 'none')]));
 function ask(words, flags = {}) {
   const { sub, args, extra } = parseInvocation(words.join(' '));
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
   if (sub !== 'config' && flags.batch) bad('ask takes --batch <dir> only before a config invocation');
   const saved = sub === 'config' ? settingsOf(locate(flags, args)) : null;
-  const stored = saved ? storedRoles(saved) : {};
-  const resolved = resolveSettings({ ...stored, ...args }, env, batchFile);
-  for (const k of Object.keys(stored)) if (args[k] === undefined) resolved.sources[k] = 'stored';
-  if (saved) {
-    for (const { key } of SETTINGS) {
-      if (args[key] !== undefined || key in stored || !(saved.sources?.[key] === 'file' || Object.hasOwn(batchFile ?? {}, key))) continue;
-      resolved.values[key] = saved[key];
-      resolved.sources[key] = saved.sources?.[key] ?? 'stored';
-    }
-  }
+  const resolved = saved ? resolveConfig(saved, args, env, batchFile, sharedDefaults) : resolveSettings(args, env, batchFile, sharedDefaults);
+  if (sub === 'init' || sub === 'config') validateStageAccounts(resolved.values);
   const context = { args };
   if (sub === 'handover') {
     context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));
@@ -440,7 +431,8 @@ function init(flags) {
   let args;
   try { args = JSON.parse(flags.settings); } catch (e) { bad(`--settings: ${e.message}`); }
   if (!args || typeof args !== 'object' || Array.isArray(args)) bad('--settings must be a JSON object of the key=value arguments');
-  const { values, sources, warnings } = resolveSettings(settingArgs(args), env, batchFile);
+  const { values, sources, warnings } = resolveSettings(settingArgs(args), env, batchFile, sharedDefaults);
+  validateStageAccounts(values);
   const extra = args.extra ? String(args.extra) : null;
   const authorization = flags.authorization === undefined ? null : authLine(flags.authorization);
   mergeGate({ merge: values.merge, authorization });
@@ -639,7 +631,7 @@ function launchStage(dir, flags) {
     const held = retiring.find((r) => accounts.some((a) => a.alias === r.account && a.metered));
     if (held) refuse('session-working', { detail: `${held.name} holds its metered account: stop it and tick before relaunching` });
     const choice = onCodex ? { alias: null } : chooseAccount({
-      accounts,
+      accounts: stageAccounts(s, stage, accounts),
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
       cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
       occupied: new Set(running.map((r) => r.account)),
@@ -661,14 +653,15 @@ function launchStage(dir, flags) {
       }
       Object.assign(r, { state: 'stopped', limited: true }); // no endedAt yet: the next tick records its end and metrics
     }
-    const autocompact = stage === 'merge' ? null : s.autocompact;
-    const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort: s.effort, autocompact };
-    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.implement_profile), { effort: null, autocompact: null });
+    const autocompact = onCodex || stage === 'merge' ? null : s.autocompact;
+    const { model, effort } = stageModels(s, stage);
+    const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact };
+    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
-    const opts = { name, model: s.model, effort: s.effort, autocompact,
+    const opts = { name, model, effort, autocompact,
       mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt };
-    const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), cwd: checkout }, opts);
+    const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
     if (launched.error) {
       writeJson(join(dir, 'sessions.json'), records);
       if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo);
@@ -735,7 +728,8 @@ function rebuild(text, settingWords) {
   for (const k of fromLedger) args[k] = String(header[k]);
   const needsMerge = !!header.mergeClause && args.merge === undefined;
   if (needsMerge) args.merge = 'off';
-  const { values, sources } = resolveSettings(args, env, batchFile);
+  const { values, sources } = resolveSettings(args, env, batchFile, sharedDefaults);
+  validateStageAccounts(values);
   if (needsMerge) sources.merge = 'needs-owner';
   for (const k of fromLedger) sources[k] = 'ledger';
   const dir = stateDir({ owner, repo: name, src }, env);
@@ -865,11 +859,11 @@ function config(dir, flags, words) {
     ...(s.repos && { repos: s.repos }) });
   if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
-  const { values } = resolveSettings({ ...storedRoles(s), ...args }, env, batchFile);
-  s.sources = { ...s.sources };
-  for (const k of Object.keys(args)) {
+  const { values, sources, changed } = resolveConfig(s, args, env, batchFile, sharedDefaults);
+  validateStageAccounts(values);
+  for (const k of changed) {
     s[k] = values[k];
-    s.sources[k] = 'config';
+    s.sources[k] = k in args ? 'config' : sources[k];
   }
   if (extra !== undefined) s.extra = extra || null;
   if (flags.authorization !== undefined) s.authorization = authLine(flags.authorization);
@@ -877,14 +871,16 @@ function config(dir, flags, words) {
   if (flags.authorization !== undefined) setAuthorizationLine(s);
   if (checkouts) s.repos = checkouts;
   saveSettings(dir, s);
-  const changed = [...Object.keys(args), ...(extra === undefined ? [] : ['extra']), ...(flags.authorization === undefined ? [] : ['authorization']), ...(checkouts ? ['checkout'] : [])];
+  if (extra !== undefined) changed.push('extra');
+  if (flags.authorization !== undefined) changed.push('authorization');
+  if (checkouts) changed.push('checkout');
   events.appendEvent(dir, { type: 'setting-change', detail: `config: ${changed.join(', ')}` });
   return { changed, ...show() };
 }
 
 function setup(flags, words) {
   const args = settingArgs(words);
-  const { values } = resolveSettings(args, env, batchFile);
+  const { values } = resolveSettings(args, env, batchFile, sharedDefaults);
   const chosen = Object.fromEntries(Object.entries(args).map(([k, v]) => [SETTINGS.find((x) => x.key === k).env, v]));
   const picks = flags.acct ?? ['all'];
   const accounts = values.accounts.filter((a) => picks.some((p) => p === 'all' || p === a.alias || resolve(a.dir) === (p === 'this' ? currentDir() : resolve(p))));
@@ -969,7 +965,7 @@ const FLAGS = {
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { force: B },
   pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S },
 };
-const SETTING_WORDS = [...SETTINGS.map((s) => s.key), 'model_effort'];
+const SETTING_WORDS = [...SETTINGS.map((s) => s.key), ...Object.keys(BATCH_ALIASES), 'model_effort'];
 const WORDS = { config: [...SETTING_WORDS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };
 function setPaused(dir, paused) {
   saveSettings(dir, { ...settingsOf(dir), paused });
@@ -984,7 +980,10 @@ const HANDLERS = {
 };
 
 async function main([sub, ...argv]) {
-  batchFile = readSettings(env)['dev-batch'];
+  const settings = readSettings(env);
+  batchFile = settings['dev-batch'];
+  sharedDefaults = roleDefaults(settings, ['impl', 'reviewer', 'fixer']);
+  if (settings.accounts) sharedDefaults.accounts = settings.accounts;
   if (!Object.hasOwn(FLAGS, sub ?? '')) bad(`expected a sub-command: ${Object.keys(FLAGS).join(', ')}`);
   if (sub === 'ask') return argv[0] === '--batch' ? ask(argv.slice(2), { batch: argv[1] || bad('ask --batch needs a directory') }) : ask(argv);
   const located = Object.hasOwn(HANDLERS, sub);

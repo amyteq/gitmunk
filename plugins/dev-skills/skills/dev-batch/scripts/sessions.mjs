@@ -19,7 +19,10 @@ function batchOptions(options) {
 }
 
 export const launchArgs = (options) => backgroundArgs(batchOptions(options));
-export const launch = (ctx, options) => launchReceipt(launchClaude(ctx, batchOptions(options)));
+export function launch(ctx, options) {
+  const env = { ...process.env, ...ctx.env };
+  return launchReceipt(launchClaude({ ...ctx, env }, batchOptions(options)));
+}
 
 export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;
 export const logs = (ctx, id) => callClaude(ctx, ['logs', id]).stdout ?? '';

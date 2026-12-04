@@ -1,5 +1,5 @@
 // Settings, invocation parsing, state paths and the ask round of /dev-batch (spec §6, §8).
-// Pure over its inputs: nothing here reads process.env or the filesystem.
+import { aliasesFor, normalizeAliases, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
@@ -43,15 +43,15 @@ export const SETTINGS = [
   { key: 'usage_cap', env: 'DEV_BATCH_USAGE_CAP', default: 80, parse: int('usage_cap', 1, 100) },
   { key: 'accounts', env: 'DEV_BATCH_ACCOUNTS', default: defaultAccounts, parse: parseAccounts },
   { key: 'merge', env: 'DEV_BATCH_MERGE', default: 'auto', parse: oneOf('merge', 'auto', 'off') },
-  { key: 'implement', env: 'DEV_BATCH_IMPLEMENT', default: 'claude', parse: oneOf('implement', 'claude', 'codex') },
+  { key: 'impl', env: 'DEV_BATCH_IMPL', default: 'claude', parse: oneOf('impl', 'claude', 'codex') },
   { key: 'reviewer', env: 'DEV_BATCH_REVIEWER', default: 'codex', parse: oneOf('reviewer', 'codex', 'claude') },
-  { key: 'writer', env: 'DEV_BATCH_WRITER', default: 'claude', parse: oneOf('writer', 'codex', 'claude') },
+  { key: 'fixer', env: 'DEV_BATCH_FIXER', default: 'claude', parse: oneOf('fixer', 'codex', 'claude') },
   { key: 'rounds', env: 'DEV_BATCH_ROUNDS', default: 10, parse: int('rounds', 1) },
   { key: 'model', env: 'DEV_BATCH_MODEL', default: 'opus', parse: text('model') },
   { key: 'effort', env: 'DEV_BATCH_EFFORT', default: 'xhigh', parse: text('effort') },
-  ...['reviewer_model', 'reviewer_effort', 'writer_model', 'writer_effort']
+  ...['impl_model', 'impl_effort', 'reviewer_model', 'reviewer_effort', 'fixer_model', 'fixer_effort']
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null, parse: text(key) })),
-  ...['implement_profile', 'reviewer_profile', 'writer_profile'] // #103: a Codex profile for that role's `/dev-review-pr` phases (`launch-phase.mjs --profile`); `none` clears it.
+  ...['impl_profile', 'reviewer_profile', 'fixer_profile'] // A Codex profile for the role. `none` clears it.
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
       parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
   { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: '300k',
@@ -63,10 +63,76 @@ export const SETTINGS = [
   { key: 'cost_alert', env: 'DEV_BATCH_COST_ALERT', default: 'off', parse: costAlert },
 ];
 
+export const BATCH_ALIASES = aliasesFor('dev-batch');
+const envName = (key) => `DEV_BATCH_${key.toUpperCase()}`;
+export const BATCH_ENV_ALIASES = Object.fromEntries(Object.entries(BATCH_ALIASES).map(([old, key]) => [envName(old), envName(key)]));
+
+export function savedSettings(stored) {
+  function migrate(input) {
+    const result = { ...input };
+    for (const [old, key] of Object.entries(BATCH_ALIASES)) {
+      if (!Object.hasOwn(input, old)) continue;
+      if (Object.hasOwn(input, key) && input[old] !== input[key]) fail(`saved batch: conflicting values for ${old} and ${key}`);
+      result[key] = input[old];
+      delete result[old];
+    }
+    return result;
+  }
+  return { impl: 'claude', ...migrate(stored), sources: migrate(stored.sources ?? {}) };
+}
+
+// For one release a running pre-upgrade loop can still read its role choices after a settings write.
+export function settingsForDisk(settings) {
+  function withAliases(fields) {
+    const result = { ...fields };
+    for (const [old, key] of Object.entries(BATCH_ALIASES)) {
+      if (Object.hasOwn(fields, key)) result[old] = fields[key];
+    }
+    return result;
+  }
+  return { ...withAliases(settings), sources: withAliases(settings.sources ?? {}) };
+}
+
+export function stageModels(s, stage) {
+  if (stage !== 'implement') return { model: s.model, effort: s.effort };
+  return {
+    model: s.impl_model ?? (s.impl === 'codex' ? null : s.model),
+    effort: s.impl_effort ?? (s.impl === 'codex' ? null : s.effort),
+  };
+}
+
+// The review session inherits the batch snapshot, including its choice to use a CLI default.
+export function reviewEnvironment(s, stage) {
+  if (stage !== 'review') return {};
+  const env = {};
+  for (const role of ['fixer', 'reviewer']) {
+    for (const field of ['model', 'effort', 'profile']) {
+      const key = `${role}_${field}`;
+      env[`DEV_REVIEW_PR_${key.toUpperCase()}`] = s[key] ?? '';
+    }
+  }
+  return env;
+}
+
+// Review phases run in the outer Claude session's account. Apply each active Claude role's allowlist.
+const stageRoles = { implement: ['impl'], review: ['reviewer', 'fixer'] };
+export function stageAccounts(s, stage, pool) {
+  const roles = stageRoles[stage] ?? [];
+  return pool.filter(({ alias }) => roles.every((role) => s[role] !== 'claude' || !s.roleAccounts?.[role] || s.roleAccounts[role].includes(alias)));
+}
+
+export function validateStageAccounts(s) {
+  for (const [stage, roles] of Object.entries(stageRoles)) {
+    if (stageAccounts(s, stage, s.accounts).length) continue;
+    const lists = roles.filter((role) => s[role] === 'claude' && s.roleAccounts?.[role]).map((role) => `roles.${role}.accounts`);
+    fail(`${stage}: no batch account satisfies ${lists.join(' and ')}`);
+  }
+}
+
 const SUBS = ['status', 'init', 'add', 'rm', 'pause', 'resume', 'config', 'clear', 'handover', 'takeover', 'setup'];
 // #56: `checkout=owner/repo=<dir>` and `repo_abbr=owner/repo=<abbr>` name a repository's checkout and abbreviation (D4, D5).
 const SUB_KEYS = ['src', 'label', 'milestone', 'pos', 'deps', 'task', 'stop', 'acct', 'session', 'force', 'apply', 'confirm', 'checkout', 'repo_abbr'];
-const KEYS = new Set([...SETTINGS.map((s) => s.key), ...SUB_KEYS]);
+const KEYS = new Set([...SETTINGS.map((s) => s.key), ...SUB_KEYS, ...Object.keys(BATCH_ALIASES)]);
 
 /** `<sub> key=value… extra="…"` → { sub, args, extra }. Unknown sub-commands and keys throw. */
 export function parseInvocation(input) {
@@ -84,23 +150,28 @@ export function parseInvocation(input) {
     else if (KEYS.has(key)) args[key] = value;
     else fail(`unknown key "${key}"`);
   }
-  return { sub, args, extra };
+  return { sub, args: normalizeAliases(args, BATCH_ALIASES, 'invocation'), extra };
 }
 
-/** args (strings from the invocation) > env > file > default. Returns parsed values, where each came from, and warnings. */
-export function resolveSettings(args, env, file = {}) {
+/** args (strings from the invocation) > env > skill section > shared settings > default. Returns parsed values, where each came from, and warnings. */
+export function resolveSettings(args, env, file = {}, shared = {}) {
+  args = normalizeAliases(args, BATCH_ALIASES, 'invocation');
+  env = normalizeAliases(env, BATCH_ENV_ALIASES, 'environment');
   const values = {}; const sources = {}; const warnings = [];
   for (const { key, env: name, default: dflt, parse } of SETTINGS) {
+    const fileSource = Object.hasOwn(file, key) ? 'file' : 'shared';
+    // SETTINGS resolves each role's agent before its model, effort and profile.
+    const configured = fileSource === 'file' ? file[key] : sharedSetting(shared, key, values);
     let fileValue;
-    if (Object.hasOwn(file, key)) {
-      try { fileValue = parse(key === 'accounts' ? JSON.stringify(file[key]) : String(file[key])); }
-      catch (error) { fail(`${env.DEV_SKILLS_CONFIG}: dev-batch.${key}: ${error.message}`); }
+    if (configured !== undefined) {
+      try { fileValue = parse(key === 'accounts' ? JSON.stringify(configured) : String(configured)); }
+      catch (error) { fail(`${settingsPath(env)}: dev-batch.${key}: ${error.message}`); }
     }
     const [raw, source] = args[key] !== undefined ? [args[key], 'argument']
       : env[name] !== undefined && env[name] !== '' ? [env[name], 'environment']
-      : fileValue !== undefined ? [undefined, 'file'] : [undefined, 'default'];
+      : fileValue !== undefined ? [undefined, fileSource] : [undefined, 'default'];
     try {
-      if (source === 'file') values[key] = fileValue;
+      if (source === 'file' || source === 'shared') values[key] = fileValue;
       else if (raw !== undefined) values[key] = parse(String(raw));
       else values[key] = typeof dflt === 'function' ? dflt(env) : dflt;
     } catch (error) {
@@ -108,14 +179,45 @@ export function resolveSettings(args, env, file = {}) {
     }
     sources[key] = source;
   }
-  for (const role of ['implement', 'reviewer', 'writer']) // #103: a profile only for a role on Codex
+  for (const role of ['impl', 'reviewer', 'fixer']) // #103: a profile only for a role on Codex
     if (values[`${role}_profile`] && values[role] !== 'codex') {
-      const key = [`${role}_profile`, role].find((k) => sources[k] === 'file');
-      const location = key ? `${env.DEV_SKILLS_CONFIG}: dev-batch.${key}: ` : '';
+      const key = [`${role}_profile`, role].find((k) => ['file', 'shared'].includes(sources[k]));
+      const path = sources[key] === 'shared' ? `roles.${role}.${key === role ? 'agent' : 'profile'}` : `dev-batch.${key}`;
+      const location = key ? `${settingsPath(env)}: ${path}: ` : '';
       fail(`${location}${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
     }
   if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);
+  values.roleAccounts = Object.fromEntries(['impl', 'reviewer', 'fixer'].filter((role) => shared[`${role}_accounts`])
+    .map((role) => [role, shared[`${role}_accounts`]]));
   return { values, sources, warnings };
+}
+
+// Preview and apply the same edits to the batch snapshot. Only inherited role fields follow an agent change.
+export function resolveConfig(saved, args, env, file, shared = {}) {
+  const stored = {};
+  const changed = Object.keys(args);
+  for (const role of ['impl', 'reviewer', 'fixer']) {
+    stored[role] = saved[role] ?? 'none';
+    stored[`${role}_profile`] = saved[`${role}_profile`] ?? 'none';
+    if (args[role] === undefined || args[role] === saved[role]) continue;
+    for (const field of ['model', 'effort', 'profile']) {
+      const key = `${role}_${field}`;
+      const source = saved.sources?.[key];
+      const inherited = source === 'shared' || (source === 'default' && sharedSetting(shared, key, args) !== undefined);
+      if (!(key in args) && inherited) {
+        delete stored[key];
+        changed.push(key);
+      }
+    }
+  }
+  const resolved = resolveSettings({ ...stored, ...args }, env, file, shared);
+  resolved.values.roleAccounts = saved.roleAccounts ?? {};
+  for (const { key } of SETTINGS) {
+    if (changed.includes(key)) continue;
+    if (!(key in stored)) resolved.values[key] = saved[key] ?? null;
+    resolved.sources[key] = key in stored ? 'stored' : saved.sources?.[key] ?? 'stored';
+  }
+  return { ...resolved, changed };
 }
 
 /** Initials of the hyphen/underscore/dot-separated words; one word gives its first two letters. */

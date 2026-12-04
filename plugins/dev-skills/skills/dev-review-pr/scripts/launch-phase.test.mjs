@@ -1271,3 +1271,44 @@ test('AC2.i.6 a Codex phase records no sandbox or context, and reads no stderr l
   assert.match(run.meta, /^model: stderr-model$/m);
   assert.ok(!run.recordText.includes('stderr-'), run.recordText);
 });
+
+test('review settings supply both bounded phases and explicit positional overrides', () => {
+  const f = fixture();
+  const config = join(f.root, 'roles.json');
+  const account = join(f.home, 'account');
+  mkdirSync(account);
+  writeFileSync(config, JSON.stringify({
+    accounts: [{ alias: 'Test', dir: account }],
+    roles: { reviewer: { agent: 'claude', accounts: ['Test'], model: 'review-model', effort: 'low' },
+      fixer: { agent: 'codex', model: 'write-model', effort: 'medium', profile: 'test-fix' } },
+    'dev-review-pr': { reviewer_effort: 'high', rounds: 4 },
+  }));
+  writeFileSync(join(f.home, '.codex', 'config.toml'), '[profiles.test-fix]\nmodel = "profile-model"\n');
+  function settings(args, env = {}) {
+    const r = spawnSync(process.execPath, [HELPER, 'settings', ...args],
+      { encoding: 'utf8', env: { HOME: f.home, DEV_SKILLS_CONFIG: config, ...env } });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout);
+  }
+  const plan = settings(['pr=7'], { DEV_REVIEW_PR_FIXER_EFFORT: 'high' });
+  assert.deepEqual([plan.pr, plan.rounds, plan.reviewer.accounts], [7, 4, [{ alias: 'Test', dir: account }]]);
+  for (const [key, role] of [['reviewer', 'reviewer'], ['fixer', 'writer']]) {
+    const { provider, accounts, ...flags } = plan[key];
+    const result = launch(f, { provider, role, flags, env: accounts ? { CLAUDE_CONFIG_DIR: accounts[0].dir } : {} });
+    assert.equal(result.code, 0, result.stderr + result.recordText);
+    assert.deepEqual([result.record.role, result.record.phase, result.record.requested], [
+      role, role === 'writer' ? 'writer' : 'review',
+      { model: key === 'fixer' ? 'write-model' : 'review-model', effort: 'high', profile: key === 'fixer' ? 'test-fix' : null },
+    ]);
+  }
+  const override = settings(['2', 'codex', 'claude'], { DEV_REVIEW_PR_ROUNDS: '6' });
+  assert.deepEqual([override.rounds, override.reviewer, override.fixer], [2, { provider: 'codex', effort: 'high' }, { provider: 'claude' }]);
+});
+
+test('invalid settings arguments show the settings command syntax', () => {
+  const r = spawnSync(process.execPath, [HELPER, 'settings', '0'], { encoding: 'utf8', env: { DEV_SKILLS_CONFIG: '' } });
+  assert.equal(r.status, 2);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /rounds must be/);
+  assert.ok(r.stderr.includes('node launch-phase.mjs settings [pr=<n>] [rounds] [reviewer] [fixer]'));
+});

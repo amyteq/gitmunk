@@ -11,7 +11,7 @@ In human-facing tables and lists, mark status with ✅ done or passed, 🔄 in p
 
 Prepare one existing issue so a fresh session can understand its approved task from a real task-comment permalink. Refinement is not dispatch or implementation.
 
-When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. It checks the explicit or discovered [settings file](../../README.md#shared-json-settings). Stop on a nonzero exit.
 
 ## Target and authority
 

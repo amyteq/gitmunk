@@ -16,9 +16,7 @@ for arg; do
   esac
 done
 
-if [ -n "${DEV_SKILLS_CONFIG:-}" ]; then
-  python3 "$here/dev_clean.py" --help >/dev/null || exit $?
-fi
+python3 "$here/dev_clean.py" --help >/dev/null || exit $?
 
 step() {
   echo "+ $*"

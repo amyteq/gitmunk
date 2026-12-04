@@ -21,7 +21,7 @@ A Story usually has one issue. When it needs more, the extra issues are `task` i
 
 In human-facing tables and lists, mark status with ✅ done or passed, 🔄 in progress, ⏳ waiting, ⛔ failed, blocked or stopped, ❓ unknown, ⏭️ skipped or superseded, and ⚠️ needs attention. Keep emoji out of machine markers, parser tokens, AC ids, code, commit messages and branch names.
 
-When `DEV_SKILLS_CONFIG` is set, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. Stop on a nonzero exit.
+Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. It checks the explicit or discovered [settings file](../../README.md#shared-json-settings). Stop on a nonzero exit.
 
 ## Inputs and authority
 

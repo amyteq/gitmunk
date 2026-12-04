@@ -65,6 +65,10 @@ def arguments(request, attempt):
     if set(profile) - supported:
         raise ValueError("the selected Codex profile has unsupported tool or permission settings")
     settings = {k: cfg[k] for k in route if k in cfg}
+    if request.get("model"):
+        settings["model"] = request["model"]
+    if request.get("effort"):
+        settings["model_reasoning_effort"] = request["effort"]
     provider = cfg.get("model_provider")
     providers = cfg.get("model_providers", {})
     if provider in providers:

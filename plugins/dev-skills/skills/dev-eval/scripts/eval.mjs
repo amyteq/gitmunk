@@ -3,7 +3,7 @@
 // ../references/method.md). A local source goes through dev-export's own extractor; a /dev-export zip is read in memory.
 // For dev-batch with a local source it adds a per-stage view of every batch in the dev-batch state root, with
 // read-only `gh api` facts. It prints one JSON result and writes no file. Usage: eval.mjs <arguments file>
-import { readSettings } from '../../../scripts/settings.mjs';
+import { readSettings, settingsPath } from '../../../scripts/settings.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
@@ -100,16 +100,16 @@ function resolveSource(source, env, run, file) {
   if (source.split('@').length === 2) {
     const name = ['DEV_EVAL_ACCOUNTS', 'DEV_BATCH_ACCOUNTS'].find((k) => env[k]);
     const setting = SETTINGS.find((s) => s.key === 'accounts'); // dev-batch's account list format and default
-    const fileAccounts = file['dev-eval']?.accounts ?? file['dev-batch']?.accounts;
+    const fileAccounts = file['dev-eval']?.accounts ?? file['dev-batch']?.accounts ?? file.accounts;
     const raw = name ? env[name] : JSON.stringify(fileAccounts);
     let accounts;
-    try { accounts = raw ? setting.parse(raw) : setting.default(env); } catch (e) { throw usage(`${name ?? env.DEV_SKILLS_CONFIG}: ${e.message}`); }
+    try { accounts = raw ? setting.parse(raw) : setting.default(env); } catch (e) { throw usage(`${name ?? settingsPath(env)}: ${e.message}`); }
     const hits = accounts.filter(({ dir }) => {
       let r;
       try { r = run('claude', ['auth', 'status', '--json'], { env: { ...env, CLAUDE_CONFIG_DIR: expand(dir) } }); } catch { return false; }
       try { return r.code === 0 && String(JSON.parse(r.stdout).email ?? '').toLowerCase() === source.toLowerCase(); } catch { return false; }
     });
-    const list = name ?? (fileAccounts ? env.DEV_SKILLS_CONFIG : 'the current config dir');
+    const list = name ?? (fileAccounts ? settingsPath(env) : 'the current config dir');
     if (hits.length !== 1) throw usage(hits.length ? `${hits.length} config dirs of ${list} report that email; list only one` : `no config dir of ${list} reports that email`);
     return { kind: 'local', via: 'email', account: hits[0].alias, dir: expand(hits[0].dir) };
   }

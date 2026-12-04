@@ -83,8 +83,8 @@ test('AC-2.3 linked and dry-run before the notes are true, absent ones false, in
 });
 
 test('AC-2.3 the first other token starts verbatim notes, so a later flag stays in them', () => {
-  const result = proceed('#1 dry-run only #12 Q2–Q3,  then linked\n  ask-lang=en ');
-  assert.deepEqual([result.dryRun, result.linked, result.notes], [true, false, 'only #12 Q2–Q3,  then linked\n  ask-lang=en']);
+  const result = proceed('#1 dry-run only #12 Q2–Q3,  then linked\n  ask_lang=en ');
+  assert.deepEqual([result.dryRun, result.linked, result.notes], [true, false, 'only #12 Q2–Q3,  then linked\n  ask_lang=en']);
   assert.deepEqual(result.ask, { value: null, source: 'source' });
 });
 
@@ -92,7 +92,7 @@ test('AC-2.3 the first other token starts verbatim notes, so a later flag stays 
 
 test('AC-2.4 the popup language: argument, then DEV_INTERVIEW_ASK_LANG, then session text, then pending', () => {
   const all = { askEnv: 'fr', sessionText: ZH };
-  assert.deepEqual(proceed('#1 ask-lang=en-AU', all).ask, { value: 'en-AU', source: 'argument' });
+  assert.deepEqual(proceed('#1 ask_lang=en-AU', all).ask, { value: 'en-AU', source: 'argument' });
   assert.deepEqual(proceed('#1', all).ask, { value: 'fr', source: 'environment' });
   assert.deepEqual(proceed('#1', { sessionText: ZH }).ask, { value: 'zh-CN', source: 'session' });
   assert.deepEqual(proceed('#1', { sessionText: EN }).ask, { value: 'en', source: 'session' });
@@ -100,7 +100,7 @@ test('AC-2.4 the popup language: argument, then DEV_INTERVIEW_ASK_LANG, then ses
 });
 
 test('AC-2.4 the note language: argument, then DEV_INTERVIEW_NOTE_LANG, then pending; session text never counts', () => {
-  assert.deepEqual(proceed('#1 note-lang=ja', { noteEnv: 'en' }).note, { value: 'ja', source: 'argument' });
+  assert.deepEqual(proceed('#1 note_lang=ja', { noteEnv: 'en' }).note, { value: 'ja', source: 'argument' });
   assert.deepEqual(proceed('#1', { noteEnv: 'zh-TW' }).note, { value: 'zh-TW', source: 'environment' });
   assert.deepEqual(proceed('#1', { sessionText: ZH }).note, { value: null, source: 'source' });
 });
@@ -148,17 +148,17 @@ test('AC-2.5 a bare link or email is not prose, whatever wraps it; the words aro
 });
 
 test('AC-2.6 an invalid or repeated value warns once, naming it, and falls through to the next link', () => {
-  const badArg = proceed('#1 ask-lang=zh_CN note-lang=', { sessionText: EN });
+  const badArg = proceed('#1 ask_lang=zh_CN note_lang=', { sessionText: EN });
   assert.deepEqual([badArg.ask, badArg.note], [{ value: 'en', source: 'session' }, { value: null, source: 'source' }]);
-  assert.deepEqual(badArg.warnings, ['ask-lang="zh_CN" is not a well-formed BCP 47 tag (did you mean "zh-CN"?); ignored',
-    'note-lang="" is not a well-formed BCP 47 tag; ignored']);
+  assert.deepEqual(badArg.warnings, ['ask_lang="zh_CN" is not a well-formed BCP 47 tag (did you mean "zh-CN"?); ignored',
+    'note_lang="" is not a well-formed BCP 47 tag; ignored']);
   const badEnv = proceed('#1', { askEnv: 'xx', noteEnv: 'not a tag', sessionText: ZH });
   assert.deepEqual([badEnv.ask, badEnv.note], [{ value: 'zh-CN', source: 'session' }, { value: null, source: 'source' }]);
   assert.deepEqual(badEnv.warnings, ['DEV_INTERVIEW_ASK_LANG="xx" names no known language; ignored',
     'DEV_INTERVIEW_NOTE_LANG="not a tag" is not a well-formed BCP 47 tag; ignored']);
-  const twice = proceed('#1 note-lang=en note-lang=fr', { noteEnv: 'de' });
+  const twice = proceed('#1 note_lang=en note_lang=fr', { noteEnv: 'de' });
   assert.deepEqual(twice.note, { value: 'de', source: 'environment' });
-  assert.deepEqual(twice.warnings, ['note-lang= was given 2 times ("en", "fr"); ignored']);
+  assert.deepEqual(twice.warnings, ['note_lang= was given 2 times ("en", "fr"); ignored']);
 });
 
 // CLI
@@ -172,4 +172,15 @@ test('CLI: exit 0 proceeds, 1 stops and 2 means the check did not run', () => {
   assert.equal(cli('args', { repo: REPO, text: '#3' }).status, 2, 'missing keys');
   assert.equal(cli('lang', { text: '', extra: 1 }).status, 2, 'unknown key');
   assert.equal(cli('nope', {}).status, 2, 'unknown command');
+});
+
+test('legacy interview arguments warn, and mixing spellings stops before the interview', () => {
+  for (const key of ['ask', 'note']) {
+    const old = key + '-lang';
+    const current = key + '_lang';
+    const legacy = proceed('#1 ' + old + '=de');
+    assert.deepEqual(legacy[key], proceed('#1 ' + current + '=de')[key]);
+    assert.ok(legacy.warnings.some((w) => w.includes(old) && w.includes('deprecated')));
+    assert.equal(args('#1 ' + old + '=de ' + current + '=de').reason, 'conflicting-options');
+  }
 });

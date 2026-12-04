@@ -59,3 +59,13 @@ test('extra statusLine keys survive', () => {
   assert.equal(next.statusLine.padding, 2);
   assert.equal(next.statusLine.command, 'node "/c/dev-batch-statusline.mjs"');
 });
+
+test('setup migrates only the account variables the invocation updates', () => {
+  const settings = { env: { DEV_BATCH_WRITER: 'codex', DEV_BATCH_WRITER_PROFILE: 'existing' } };
+  const choice = { DEV_BATCH_FIXER: 'codex' };
+  const plan = planSetup({ settings, configDir: '/example/account', env: choice });
+  assert.deepEqual(plan.next.env, { DEV_BATCH_FIXER: 'codex', DEV_BATCH_WRITER_PROFILE: 'existing' });
+  assert.ok(plan.changes.some((change) => change.includes('deprecated DEV_BATCH_WRITER')));
+  assert.equal(settings.env.DEV_BATCH_WRITER, 'codex');
+  assert.deepEqual(planSetup({ settings: plan.next, configDir: '/example/account', env: choice }).changes, []);
+});

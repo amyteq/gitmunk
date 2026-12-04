@@ -16,7 +16,7 @@ const argv = process.argv.slice(2);
 const env = process.env;
 const fixture = () => JSON.parse(fs.readFileSync(env.STUB_FIXTURE, 'utf8'));
 if (env.STUB_LOG) fs.appendFileSync(env.STUB_LOG, JSON.stringify({ name: ${JSON.stringify(name)}, argv, cwd: process.cwd(),
-  env: Object.fromEntries(Object.entries(env).filter(([k]) => /^(STUB_|DEV_BATCH_)/.test(k) || k === 'CLAUDE_CONFIG_DIR')) }) + '\\n');
+  env: Object.fromEntries(Object.entries(env).filter(([k]) => /^(STUB_|DEV_BATCH_|DEV_REVIEW_PR_)/.test(k) || k === 'CLAUDE_CONFIG_DIR')) }) + '\\n');
 ${script}
 `);
   chmodSync(path, 0o755);

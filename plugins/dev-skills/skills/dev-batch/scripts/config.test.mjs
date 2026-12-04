@@ -3,16 +3,16 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { readSettings } from '../../../scripts/settings.mjs';
-import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, srcKey, stateDir } from './config.mjs';
+import { readSettings, roleDefaults } from '../../../scripts/settings.mjs';
+import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveSettings, reviewEnvironment, srcKey, stateDir } from './config.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const pick = (obj, keys) => Object.fromEntries(keys.split(' ').map((k) => [k, obj[k]]));
 
 test('defaults match the design', () => {
   const { values, sources } = resolveSettings({}, {});
-  assert.deepEqual(pick(values, 'cap usage_cap merge reviewer writer rounds model effort autocompact mcp'),
-    { cap: 4, usage_cap: 80, merge: 'auto', reviewer: 'codex', writer: 'claude', rounds: 10,
+  assert.deepEqual(pick(values, 'cap usage_cap merge reviewer fixer rounds model effort autocompact mcp'),
+    { cap: 4, usage_cap: 80, merge: 'auto', reviewer: 'codex', fixer: 'claude', rounds: 10,
       model: 'opus', effort: 'xhigh', autocompact: '300k', mcp: 'none' });
   assert.equal(sources.cap, 'default');
 });
@@ -21,6 +21,26 @@ test('argument beats environment beats default', () => {
   const { values, sources } = resolveSettings({ cap: '2' }, { DEV_BATCH_CAP: '6', DEV_BATCH_MODEL: 'claude-opus-5-5' });
   assert.equal(values.cap, 2); assert.equal(sources.cap, 'argument');
   assert.equal(values.model, 'claude-opus-5-5'); assert.equal(sources.model, 'environment');
+});
+
+test('batch provider overrides skip only the shared fields for a different agent', () => {
+  const shared = roleDefaults({ roles: {
+    impl: { agent: 'codex', profile: 'build' },
+    reviewer: { agent: 'claude', model: 'opus', effort: 'high' },
+    fixer: { agent: 'codex', profile: 'fix' },
+  } }, ['impl', 'reviewer', 'fixer']);
+  const { values, sources } = resolveSettings({ impl: 'claude' }, { DEV_BATCH_REVIEWER: 'codex' },
+    { fixer: 'claude', fixer_model: 'sonnet' }, shared);
+  assert.deepEqual([values.impl_profile, values.reviewer_model, values.reviewer_effort, values.fixer_profile], [null, null, null, null]);
+  assert.deepEqual([sources.impl_profile, sources.reviewer_model, sources.reviewer_effort, sources.fixer_profile],
+    ['default', 'default', 'default', 'default']);
+  const phase = reviewEnvironment(values, 'review');
+  assert.deepEqual([phase.DEV_REVIEW_PR_REVIEWER_MODEL, phase.DEV_REVIEW_PR_REVIEWER_EFFORT, phase.DEV_REVIEW_PR_FIXER_MODEL], ['', '', 'sonnet']);
+
+  const env = { DEV_SKILLS_CONFIG: 'roles.json' };
+  assert.throws(() => resolveSettings({}, env, {}, { impl_profile: 'build' }), /roles\.json: roles\.impl\.profile: impl_profile needs impl=codex/);
+  assert.throws(() => resolveSettings({ impl_profile: 'build' }, env, {}, { impl: 'claude' }), /roles\.json: roles\.impl\.agent: impl_profile needs impl=codex/);
+  assert.equal(resolveSettings({ impl: 'codex' }, env, {}, { impl_profile: 'build' }).values.impl_profile, 'build');
 });
 
 test('first_party_provider uses argument, environment, shared file, then default', (t) => {
@@ -130,33 +150,33 @@ test('test helpers: a stub on PATH logs argv and answers from its fixture', () =
   assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')).argv, ['issue', 'list']);
 });
 
-test('reviewer and writer model/effort settings default to null and follow the precedence', () => {
-  const keys = ['reviewer_model', 'reviewer_effort', 'writer_model', 'writer_effort'];
+test('reviewer and fixer model/effort settings default to null and follow the precedence', () => {
+  const keys = ['reviewer_model', 'reviewer_effort', 'fixer_model', 'fixer_effort'];
   const { values, sources } = resolveSettings({}, {});
   for (const key of keys) { assert.equal(values[key], null); assert.equal(sources[key], 'default'); }
-  const r = resolveSettings({ writer_effort: 'high' }, { DEV_BATCH_WRITER_EFFORT: 'low', DEV_BATCH_REVIEWER_MODEL: 'gpt-x', DEV_BATCH_REVIEWER_EFFORT: 'medium', DEV_BATCH_WRITER_MODEL: 'sonnet' });
-  assert.deepEqual(pick(r.values, keys.join(' ')), { reviewer_model: 'gpt-x', reviewer_effort: 'medium', writer_model: 'sonnet', writer_effort: 'high' });
+  const r = resolveSettings({ fixer_effort: 'high' }, { DEV_BATCH_FIXER_EFFORT: 'low', DEV_BATCH_REVIEWER_MODEL: 'gpt-x', DEV_BATCH_REVIEWER_EFFORT: 'medium', DEV_BATCH_FIXER_MODEL: 'sonnet' });
+  assert.deepEqual(pick(r.values, keys.join(' ')), { reviewer_model: 'gpt-x', reviewer_effort: 'medium', fixer_model: 'sonnet', fixer_effort: 'high' });
   assert.deepEqual(keys.map((k) => r.sources[k]), ['environment', 'environment', 'environment', 'argument']);
   assert.throws(() => resolveSettings({ reviewer_effort: ' ' }, {}), InputError);
-  assert.throws(() => resolveSettings({ writer_model: '' }, {}), InputError);
-  assert.deepEqual(parseInvocation('config reviewer_model=x writer_effort=high').args, { reviewer_model: 'x', writer_effort: 'high' });
+  assert.throws(() => resolveSettings({ fixer_model: '' }, {}), InputError);
+  assert.deepEqual(parseInvocation('config reviewer_model=x fixer_effort=high').args, { reviewer_model: 'x', fixer_effort: 'high' });
   assert.ok(!ask('init').some((q) => keys.includes(q.key)));
   assert.ok(!ask('config').some((q) => keys.includes(q.key)));
 });
 
 // #103: a Codex profile per review role.
-test('reviewer_profile and writer_profile follow the precedence, take none to clear, and need that role on codex (#103 AC1, AC2)', () => {
-  const keys = ['reviewer_profile', 'writer_profile'];
+test('reviewer_profile and fixer_profile follow the precedence, take none to clear, and need that role on codex (#103 AC1, AC2)', () => {
+  const keys = ['reviewer_profile', 'fixer_profile'];
   const { values, sources } = resolveSettings({}, {});
   for (const key of keys) { assert.equal(values[key], null); assert.equal(sources[key], 'default'); }
-  const r = resolveSettings({ writer: 'codex', writer_profile: 'azure-x' }, { DEV_BATCH_REVIEWER_PROFILE: 'ro_1', DEV_BATCH_WRITER_PROFILE: 'other' });
-  assert.deepEqual(pick(r.values, keys.join(' ')), { reviewer_profile: 'ro_1', writer_profile: 'azure-x' });
+  const r = resolveSettings({ fixer: 'codex', fixer_profile: 'azure-x' }, { DEV_BATCH_REVIEWER_PROFILE: 'ro_1', DEV_BATCH_FIXER_PROFILE: 'other' });
+  assert.deepEqual(pick(r.values, keys.join(' ')), { reviewer_profile: 'ro_1', fixer_profile: 'azure-x' });
   assert.deepEqual(keys.map((k) => r.sources[k]), ['environment', 'argument']);
-  assert.equal(resolveSettings({ writer: 'codex', writer_profile: 'none' }, { DEV_BATCH_WRITER_PROFILE: 'x' }).values.writer_profile, null);
-  for (const bad of ['', 'a b', 'a.b', 'x'.repeat(65), '"q"']) assert.throws(() => resolveSettings({ writer: 'codex', writer_profile: bad }, {}), InputError);
-  assert.throws(() => resolveSettings({ writer_profile: 'azure-x' }, {}), /writer_profile needs writer=codex: writer is claude/);
-  assert.throws(() => resolveSettings({ reviewer: 'claude', writer: 'codex' }, { DEV_BATCH_REVIEWER_PROFILE: 'x' }), /reviewer_profile needs reviewer=codex/);
-  assert.deepEqual(parseInvocation('config writer_profile=azure-x').args, { writer_profile: 'azure-x' });
+  assert.equal(resolveSettings({ fixer: 'codex', fixer_profile: 'none' }, { DEV_BATCH_FIXER_PROFILE: 'x' }).values.fixer_profile, null);
+  for (const bad of ['', 'a b', 'a.b', 'x'.repeat(65), '"q"']) assert.throws(() => resolveSettings({ fixer: 'codex', fixer_profile: bad }, {}), InputError);
+  assert.throws(() => resolveSettings({ fixer_profile: 'azure-x' }, {}), /fixer_profile needs fixer=codex: fixer is claude/);
+  assert.throws(() => resolveSettings({ reviewer: 'claude', fixer: 'codex' }, { DEV_BATCH_REVIEWER_PROFILE: 'x' }), /reviewer_profile needs reviewer=codex/);
+  assert.deepEqual(parseInvocation('config fixer_profile=azure-x').args, { fixer_profile: 'azure-x' });
 });
 
 test('every profile name in the contract, keep and a leading _ or - included, resolves for both roles and is one launch-phase.mjs --profile takes, which keeps its earlier names and no others (#103 AC1, AC3, F003, F004, F012)', () => {
@@ -167,12 +187,12 @@ test('every profile name in the contract, keep and a leading _ or - included, re
   const parse = (role, name) => spawnSync(process.execPath, [lp, 'run', '--provider', 'codex', '--role', role, '--phase', role === 'writer' ? 'writer' : 'review', '--run-id', 'r1',
     '--round', '0', '--attempt', '1', '--worktree', t, '--expected-head', 'a'.repeat(40), '--prompt', join(t, 'p.md'), '--output', join(t, 'o'), '--meta', join(t, 'm'),
     '--record', join(t, 'r'), '--report', join(t, 'rep'), '--timeout', '5', '--profile', name], { encoding: 'utf8' }).stderr;
-  for (const role of ['reviewer', 'writer']) {
+  for (const role of ['reviewer', 'fixer']) {
     const key = `${role}_profile`;
     for (const name of ['azure-x', 'A', 'a_b-C9', '9z', 'x'.repeat(64), '-x', '_x', '-', '_', '__proto__', 'keep', 'Keep', 'NONE', 'null']) {
       assert.equal(resolveSettings({ [role]: 'codex', [key]: name }, {}).values[key], name, name);
       assert.equal(resolveSettings({ [role]: 'codex' }, { [`DEV_BATCH_${key.toUpperCase()}`]: name }).values[key], name, name);
-      assert.match(parse(role, name), /--round must be a positive integer/, `${role} ${name}`);
+      assert.match(parse(role === 'fixer' ? 'writer' : role, name), /--round must be a positive integer/, `${role} ${name}`);
     }
     for (const name of ['', 'a.b', '.x', 'x'.repeat(65)]) assert.throws(() => resolveSettings({ [role]: 'codex', [key]: name }, {}), new RegExp(`${key} must be none or 1-64 letters, digits, _ or -`), name);
   }

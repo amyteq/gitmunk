@@ -2,7 +2,7 @@
 // dev-export: write one local zip (format dev-export, version 1; see ../references/archive.md) of this account's
 // Claude Code session records. It only reads transcripts and settings files and opens no connection.
 // Usage: export.mjs <session id> [arguments file]. Prints the archive path, a blank line and the report's summary.
-import { readSettings } from '../../../scripts/settings.mjs';
+import { readSettings, settingsPath } from '../../../scripts/settings.mjs';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
@@ -70,7 +70,7 @@ export function exportLabels(env, file) {
   let labels = [];
   if (file?.labels !== undefined) {
     try { labels = parseLabels(file.labels); }
-    catch (error) { throw usage(`${env.DEV_SKILLS_CONFIG}: dev-export.labels: ${error.message}`); }
+    catch (error) { throw usage(`${settingsPath(env)}: dev-export.labels: ${error.message}`); }
   }
   return env.DEV_EXPORT_LABELS === undefined ? labels : parseLabels(env.DEV_EXPORT_LABELS);
 }
