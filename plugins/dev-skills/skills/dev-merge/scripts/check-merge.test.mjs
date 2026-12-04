@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  applyEdits, cleanupOutcome, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, discussionRunner, gate, lintSquashBody, parseArgs, planCleanup,
-  renderCi, renderCloseout, renderReport, resolvePr, runGuardedEdit, t, verifyMerge, warningText,
+  cleanupOutcome, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
+  renderCi, renderCloseout, renderReport, resolvePr, t, verifyMerge, warningText,
 } from './check-merge.mjs';
 import {
   PROTECTED, REBUILDABLE, SCRATCH, apply, commandFor, deniedResults, dirtyOf, execute, ignoredEntries, ignoredOf, listsFrom, matches, mergeResults, parseWorktrees,
@@ -749,6 +749,10 @@ test('AC-8d next updates one next-steps heading, creates one when absent, skips 
   assert.deepEqual(discoverTargets(discovery({ trackerBodies: { 71: `## ${ZH['next.headings'][1]}\n` } })).next, [{ issue: 71, action: 'update', section: ZH['next.headings'][1], was: '' }]);
   assert.deepEqual(discoverTargets(discovery({ trackerBodies: { 71: '```\n## Next steps\n```\n' } })).next[0].action, 'create');
   assert.deepEqual(discoverTargets(discovery({ args: { next: { issue: 71, comment: 9 } } })).next, [{ issue: 71, comment: 9, action: 'update' }]);
+  const nested = '## Current work\n\n```md\n~~~\n## Next steps\n~~~\n```\n\nOwner notes.\n';
+  assert.equal(discoverTargets(discovery({ trackerBodies: { 71: nested } })).next[0].action, 'create');
+  const indented = '## Current work\n\n- x\n\n  ## Next steps\n\n| 1 | a |\n';
+  assert.equal(discoverTargets(discovery({ trackerBodies: { 71: indented } })).next[0].section, 'Next steps');
   // A created heading is written into the tracker, so it follows the language of this run's comments.
   assert.deepEqual(discoverTargets(discovery({ lang: 'zh', trackerBodies: { 71: '## Current work\n' } })).next, [{ issue: 71, action: 'create', section: ZH['next.heading'] }]);
   const zhBody = `${ZH['closeout.checks']} ${ZH['reason.uncommitted-changes']}`;
@@ -758,188 +762,6 @@ test('AC-8d next updates one next-steps heading, creates one when absent, skips 
 test('AC-8e / AC-15 a PR missing a linked issue\'s feat label warns', () => {
   const warnings = discoverTargets(discovery()).warnings;
   assert.ok(warnings.some((w) => w.code === 'feat-label-missing' && w.label === 'area:infra'));
-});
-
-// ---------- AC-9 ----------
-
-function fakeGh(bodies) {
-  const state = { reads: 0, writes: [], bodies: [...bodies] };
-  return {
-    state,
-    get: () => { const value = state.bodies[Math.min(state.reads, state.bodies.length - 1)]; state.reads += 1; return value; },
-    patch: (body) => { state.writes.push(body); state.bodies.splice(state.reads, 0, { body: `${body}\n`, updated_at: 'w' }); },
-  };
-}
-
-test('AC-9a unchanged target: exact-once section replace, write, newline-tolerant readback', () => {
-  const gh = fakeGh([{ body: NEXT_BODY, updated_at: 't1' }, { body: NEXT_BODY, updated_at: 't1' }]);
-  const result = runGuardedEdit({ edits: [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b（{{now}}） |' }], gh, now: () => 'NOW' });
-  assert.equal(result.status, 'written');
-  assert.ok(gh.state.writes[0].includes('| 1 | b（NOW） |'));
-});
-
-test('AC-9a a wrong readback or dry-run never counts as written', () => {
-  const edits = [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b |' }];
-  const lying = { reads: 0, get() { this.reads += 1; return this.reads < 3 ? { body: NEXT_BODY, updated_at: 't' } : { body: 'other', updated_at: 'w' }; }, patch() {} };
-  assert.equal(runGuardedEdit({ edits, gh: lying }).reason, 'readback-mismatch');
-  const never = { get: () => ({ body: NEXT_BODY, updated_at: 't' }), patch: () => assert.fail('must not write') };
-  const planned = runGuardedEdit({ edits, gh: never, dryRun: true });
-  assert.equal(planned.status, 'planned');
-  assert.ok(planned.body.includes('| 1 | b |'));
-});
-
-test('AC-9b drift rebuilds on the fresh body and stops after two retries', () => {
-  const edits = [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b |' }];
-  const recovered = fakeGh([{ body: NEXT_BODY, updated_at: 't1' }, { body: NEXT_BODY, updated_at: 't2' }, { body: NEXT_BODY, updated_at: 't2' }, { body: NEXT_BODY, updated_at: 't2' }]);
-  assert.equal(runGuardedEdit({ edits, gh: recovered }).attempts, 2);
-  let tick = 0;
-  const moving = { get: () => ({ body: NEXT_BODY, updated_at: `t${tick += 1}` }), patch: () => assert.fail('must not write') };
-  assert.equal(runGuardedEdit({ edits, gh: moving }).reason, 'drift');
-});
-
-test('AC-9b a section replacement keeps human edits made since its draft: it stops instead of retrying over them', () => {
-  const edits = [{ section: 'Next steps', content: '| 1 | done |', was: NEXT_WAS }];
-  const added = NEXT_BODY.replace('| 1 | a |\n', '| 1 | a |\n| 2 | human |\n');
-  // The follow-up lands during the freshness read; the retry must not write the stale draft over it.
-  const raced = fakeGh([{ body: NEXT_BODY, updated_at: 't1' }, { body: added, updated_at: 't2' }, { body: added, updated_at: 't2' }]);
-  assert.equal(runGuardedEdit({ edits, gh: raced }).reason, 'section-changed');
-  assert.deepEqual(raced.state.writes, []);
-  // The same holds when the change landed before the first read.
-  assert.equal(runGuardedEdit({ edits, gh: fakeGh([{ body: added, updated_at: 't2' }]) }).reason, 'section-changed');
-  assert.equal(applyEdits(NEXT_BODY, [{ section: 'Next steps', content: 'x' }], 'n').reason, 'base-missing');
-  const written = runGuardedEdit({ edits, gh: fakeGh([{ body: NEXT_BODY, updated_at: 't1' }, { body: NEXT_BODY, updated_at: 't1' }]) });
-  assert.equal(written.status, 'written');
-  assert.ok(written.body.includes('| 1 | done |'));
-});
-
-// A fake `gh api graphql --input FILE` holding one discussion body or comment.
-function fakeGraphql({ drift = false, lie = false } = {}) {
-  const state = { body: NEXT_BODY, updatedAt: 't1', reads: 0, writes: [] };
-  const run = (args) => {
-    assert.deepEqual(args.slice(0, 3), ['api', 'graphql', '--input']);
-    const { query, variables } = JSON.parse(readFileSync(args[3], 'utf8'));
-    if (query.startsWith('mutation')) {
-      state.writes.push({ id: variables.id, update: /updateDiscussion\w*/.exec(query)[0] });
-      state.body = lie ? 'other' : variables.body;
-      state.updatedAt = 'w';
-      return JSON.stringify({ data: { done: true } });
-    }
-    state.reads += 1;
-    if (drift) state.updatedAt = `t${state.reads}`;
-    const node = { id: 'D_1', body: state.body, updatedAt: state.updatedAt };
-    return JSON.stringify({ data: variables.n ? { repository: { discussion: node } } : { node } });
-  };
-  return { state, run };
-}
-
-test('AC-9 a discussion body or comment goes through the same guarded sequence over GraphQL', () => {
-  const edits = [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b |' }];
-  for (const [target, id, update] of [[{ discussion: 7 }, 'D_1', 'updateDiscussion'], [{ discussionComment: 'DC_1' }, 'DC_1', 'updateDiscussionComment']]) {
-    const runner = (options) => { const fake = fakeGraphql(options); return [fake.state, discussionRunner({ repo: REPO, ...target }, fake.run)]; };
-    let [state, gh] = runner();
-    assert.equal(runGuardedEdit({ edits, gh }).status, 'written');
-    assert.deepEqual(state.writes, [{ id, update }]);
-    assert.ok(state.body.includes('| 1 | b |'));
-    [state, gh] = runner({ drift: true });
-    assert.equal(runGuardedEdit({ edits, gh }).reason, 'drift');
-    assert.deepEqual(state.writes, []);
-    [state, gh] = runner({ lie: true });
-    assert.equal(runGuardedEdit({ edits, gh }).reason, 'readback-mismatch');
-    [state, gh] = runner();
-    assert.equal(runGuardedEdit({ edits, gh, dryRun: true }).status, 'planned');
-    assert.deepEqual(state.writes, []);
-  }
-  // A missing node or a GraphQL error is a failed read, never an empty body.
-  assert.throws(() => discussionRunner({ repo: REPO, discussionComment: 'X' }, () => '{"data":{"node":null}}').get(), /no discussion comment X/);
-  assert.throws(() => discussionRunner({ repo: REPO, discussion: 7 }, () => '{"errors":[{"message":"nope"}]}').get(), /GraphQL failed/);
-});
-
-test('AC-9c a missing or repeated anchor, or a missing section, stops without writing', () => {
-  assert.equal(applyEdits(NEXT_BODY, [{ section: 'Next steps', find: 'zzz', replace: 'y' }], 'n').reason, 'anchor-missing');
-  assert.equal(applyEdits(NEXT_BODY, [{ section: 'Next steps', find: '|', replace: 'y' }], 'n').reason, 'anchor-duplicate');
-  assert.equal(applyEdits(NEXT_BODY, [{ section: 'Nope', find: 'a', replace: 'y' }], 'n').reason, 'section-missing');
-  assert.equal(applyEdits('## A\n\n## A\n', [{ section: 'A', content: 'x' }], 'n').reason, 'section-duplicate');
-});
-
-test('AC-9d the freshness read happens before the write and never alongside it', () => {
-  const calls = [];
-  const gh = { get: () => { calls.push('get'); return { body: NEXT_BODY, updated_at: 't' }; }, patch: () => calls.push('patch') };
-  runGuardedEdit({ edits: [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b |' }], gh });
-  assert.deepEqual(calls, ['get', 'get', 'patch', 'get']);
-});
-
-test('AC-9e bytes outside the edited section, including <details> history, stay identical', () => {
-  const body = '## Current work\n\n<details><summary>History</summary>\n\nold\n\n</details>\n\n## Next steps\n\nold table\n\n## Open questions\n\n- q\n\n<!-- AUTO:BEGIN -->\nx\n<!-- AUTO:END -->\n';
-  const result = applyEdits(body, [{ section: 'Next steps', content: 'new table', was: 'old table' }], 'n');
-  const [before, after] = body.split('old table');
-  assert.ok(result.body.startsWith(before.replace(/\n+$/, '')));
-  assert.ok(result.body.endsWith(after.replace(/^\n+/, '')));
-  assert.ok(result.body.includes('new table'));
-  const created = applyEdits('## Current work\n\n- x\n\n<!-- AUTO:BEGIN -->\nx\n<!-- AUTO:END -->\n', [{ create: { heading: '## Next steps', content: '| # |' } }], 'n').body;
-  assert.ok(created.indexOf('## Next steps') < created.indexOf('<!-- AUTO:BEGIN -->'));
-  assert.ok(created.endsWith('<!-- AUTO:BEGIN -->\nx\n<!-- AUTO:END -->\n'));
-});
-
-test('AC-9g a heading inside a code fence is never a section, so owner content survives', () => {
-  // A ~~~ line inside a backtick fence is content, not a close, so the heading under it is not real.
-  const nested = '## Current work\n\n```md\n~~~\n## Next steps\n~~~\n```\n\nOwner notes.\n';
-  assert.equal(applyEdits(nested, [{ section: 'Next steps', content: 'x' }], 'n').reason, 'section-missing');
-  assert.equal(discoverTargets(discovery({ trackerBodies: { 71: nested } })).next[0].action, 'create');
-  // A longer opener is not closed by a shorter fence; an unclosed one runs to the end and makes the body unsafe to edit at all.
-  assert.equal(applyEdits('````\n```\n## Next steps\n````\n', [{ section: 'Next steps', content: 'x' }], 'n').reason, 'section-missing');
-  assert.equal(applyEdits('```\n## Next steps\n', [{ section: 'Next steps', content: 'x' }], 'n').reason, 'unclosed-fence');
-  // A closed example before the real section still leaves that section editable, fence bytes intact.
-  const real = `${nested}\n## Next steps\n\n| 1 | a |\n`;
-  const edited = applyEdits(real, [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b |' }], 'n');
-  assert.ok(edited.ok);
-  assert.ok(edited.body.startsWith(nested), 'the code block and the owner notes stay byte-for-byte');
-  assert.ok(edited.body.endsWith('## Next steps\n\n| 1 | b |\n'));
-});
-
-test('AC-9g an ATX heading indented up to three spaces is the same section, so nothing is duplicated', () => {
-  const body = '## Current work\n\n- x\n\n  ## Next steps\n\n| 1 | a |\n';
-  const edited = applyEdits(body, [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b |' }], 'n');
-  assert.ok(edited.ok);
-  assert.equal(edited.body, body.replace('| 1 | a |', '| 1 | b |'), 'the section is edited in place, indentation and all');
-  assert.equal(applyEdits(body, [{ create: { heading: '## Next steps', content: '| # |' } }], 'n').reason, 'section-exists');
-  assert.equal(discoverTargets(discovery({ trackerBodies: { 71: body } })).next[0].section, 'Next steps');
-  // Four spaces is an indented code block, not a heading.
-  assert.equal(applyEdits('## A\n\n    ## Next steps\n', [{ section: 'Next steps', content: 'x' }], 'n').reason, 'section-missing');
-});
-
-test('AC-9h an AUTO:BEGIN inside a code fence bounds no section and takes no insertion', () => {
-  const fenced = '## Next steps\n\n| 1 | a |\n\n```md\n<!-- AUTO:BEGIN -->\nexample\n<!-- AUTO:END -->\n```\n\n## Open questions\n\n- q\n';
-  // The example marker must not end the section, so a replacement never cuts the fence in half.
-  const replaced = applyEdits(fenced, [{ section: 'Next steps', content: 'new', was: fenced.slice(14, fenced.indexOf('## Open')) }], 'n');
-  assert.ok(replaced.ok);
-  assert.ok(replaced.body.endsWith('## Open questions\n\n- q\n'));
-  assert.ok(!replaced.body.includes('```'), 'no orphaned half of the fenced example survives');
-  const anchored = applyEdits(fenced, [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b |' }], 'n');
-  assert.equal(anchored.body, fenced.replace('| 1 | a |', '| 1 | b |'), 'the fenced example stays byte-for-byte');
-
-  // With no real marker, the created section is appended after the example and is a real one, so a second run sees it.
-  const example = '## Current work\n\n```md\n<!-- AUTO:BEGIN -->\nexample\n<!-- AUTO:END -->\n```\n';
-  const created = applyEdits(example, [{ create: { heading: '## Next steps', content: '| # |' } }], 'n');
-  assert.ok(created.body.startsWith(example) && created.body.endsWith('## Next steps\n\n| # |\n'));
-  assert.equal(applyEdits(created.body, [{ create: { heading: '## Next steps', content: '| # |' } }], 'n').reason, 'section-exists');
-  // The real marker still bounds the insertion, below the example that merely mentions one.
-  const placed = applyEdits(`${example}\n<!-- AUTO:BEGIN -->\nreal\n<!-- AUTO:END -->\n`, [{ create: { heading: '## Next steps', content: '| # |' } }], 'n');
-  assert.ok(placed.body.indexOf('## Next steps') > placed.body.indexOf('```md'));
-  assert.ok(placed.body.endsWith('<!-- AUTO:BEGIN -->\nreal\n<!-- AUTO:END -->\n'));
-
-  // A body that ends inside an open fence hides whatever follows, so neither an edit nor a creation touches it.
-  const unclosed = '## Next steps\n\n| 1 | a |\n\n```md\n<!-- AUTO:BEGIN -->\n';
-  assert.equal(applyEdits(unclosed, [{ section: 'Next steps', content: 'x' }], 'n').reason, 'unclosed-fence');
-  assert.equal(applyEdits(unclosed, [{ create: { heading: '## Later', content: 'x' } }], 'n').reason, 'unclosed-fence');
-  // Whatever the placement, the created heading has to end up as exactly one real section.
-  assert.equal(applyEdits('## Current work\n\n- x\n', [{ create: { heading: '## Next steps', content: '## Next steps\n\n- y' } }], 'n').reason, 'create-unverified');
-});
-
-test('AC-9f the {{now}} stamp is taken at write time, once per attempt', () => {
-  let n = 0;
-  const gh = fakeGh([{ body: NEXT_BODY, updated_at: 't1' }, { body: NEXT_BODY, updated_at: 't1' }]);
-  runGuardedEdit({ edits: [{ section: 'Next steps', find: '| 1 | a |', replace: '{{now}}' }], gh, now: () => `S${n += 1}` });
-  assert.ok(gh.state.writes[0].includes('S1'));
 });
 
 // ---------- AC-10, AC-11 ----------
@@ -967,6 +789,52 @@ test('AC-11 the report lists gaps and warnings first, then merge, links, owner c
 // ---------- CLI ----------
 
 const SCRIPT = fileURLToPath(new URL('./check-merge.mjs', import.meta.url));
+
+test('the edit alias names the merge script in its usage', () => {
+  const result = spawnSync(process.execPath, [SCRIPT, 'edit', '--bad-flag'], { encoding: 'utf8' });
+  assert.equal(result.status, 2);
+  assert.equal(result.stderr.trimEnd(), 'Usage: node check-merge.mjs edit --input FILE.json [--out FILE]');
+});
+
+test('edit and the shared CLI produce the same decisions, exit codes and output file', (t) => {
+  const shared = fileURLToPath(new URL('../../../scripts/edit-body.mjs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'edit-body-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const inputFile = join(dir, 'input.json');
+  const out = join(dir, 'out.json');
+  const settingsFile = join(dir, 'settings.json');
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh
+[ "$*" = "api repos/example-org/example-repo/issues/7" ] || exit 1
+echo '{"body":"original","updated_at":"t"}'
+`, { mode: 0o755 });
+  const env = { ...process.env, PATH: dir + ':' + process.env.PATH, DEV_SKILLS_CONFIG: settingsFile };
+  const expected = { ok: true, status: 'planned', attempts: 1, body: 'revised', before: 'original' };
+  for (const prefix of [[shared], [SCRIPT, 'edit']]) {
+    const run = (...flags) => spawnSync(process.execPath, [...prefix, '--input', inputFile, ...flags], { encoding: 'utf8', env });
+    const input = { repo: REPO, issue: 7, dryRun: true, edits: [{ find: 'original', replace: 'revised' }] };
+    writeFileSync(settingsFile, '{}');
+    writeFileSync(inputFile, JSON.stringify(input));
+    let result = run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), expected);
+    result = run('--out', out);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { ok: true, out, status: 'planned' });
+    assert.equal(readFileSync(out, 'utf8'), JSON.stringify(expected, null, 2) + '\n');
+    rmSync(out);
+    input.edits[0].find = 'missing';
+    writeFileSync(inputFile, JSON.stringify(input));
+    result = run();
+    assert.equal(result.status, 1);
+    assert.deepEqual(JSON.parse(result.stdout), { ok: false, reason: 'anchor-missing', detail: 'missing' });
+    writeFileSync(settingsFile, '{"unknown": {}}');
+    assert.equal(run().status, 2, 'invalid settings stop the edit');
+    writeFileSync(settingsFile, '{}');
+    writeFileSync(inputFile, 'invalid json');
+    assert.equal(run().status, 2, 'invalid input fails before the edit');
+  }
+});
+
 function cli(command, input) {
   const dir = mkdtempSync(join(tmpdir(), 'dev-merge-cli-'));
   try {
