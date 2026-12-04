@@ -14,7 +14,7 @@ const REPO = 'example-org/example-repo';
 const LOGIN = 'bot-user';
 const AUTH = "Owner authorization (2026-11-19 09:00 UTC, coordinator session `er-i40c`, owner's invocation `/dev-batch init src=40`): for every task in this ledger, refine, implement, review, and squash merge each approval-eligible PR.";
 const ISSUE = `repos/${REPO}/issues/40`;
-const PLAIN = { body: 'Plain issue.', comments: { totalCount: 0, nodes: [] }, closedByPullRequestsReferences: { nodes: [] }, timelineItems: { nodes: [] } };
+const PLAIN = { __typename: 'Issue', labels: { totalCount: 0, nodes: [] }, body: 'Plain issue.', comments: { totalCount: 0, nodes: [] }, closedByPullRequestsReferences: { nodes: [] }, timelineItems: { nodes: [] } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const lines = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
@@ -29,12 +29,26 @@ const field = (k) => argv.find((a) => a.startsWith(k + '='))?.slice(k.length + 1
 const body = () => fs.readFileSync(field('body').slice(1), 'utf8');
 const named = field('owner') && \`\${field('owner')}/\${field('name')}\`; // #56: another repository's issues are keyed "owner/repo#N"
 const nodeOf = (repo, n) => (repo === w.repo ? w.node : w.nodes?.[repo + '#' + n] ?? w.node);
-if (argv[0] === 'repo') out({ nameWithOwner: w.repo });
+const prOf = (repo, n) => w.prs?.[repo + '#' + n] ?? nodeOf(repo, n).closedByPullRequestsReferences.nodes.find((p) => p.number === Number(n));
+const nodes = (repo, text) => Object.fromEntries([
+  ...[...text.matchAll(/issue_(\\d+): issueOrPullRequest/g)].map((m) => ['issue_' + m[1], nodeOf(repo, m[1])]),
+  ...[...text.matchAll(/pr_(\\d+): pullRequest/g)].map((m) => ['pr_' + m[1], prOf(repo, m[1])]),
+]);
+if (argv[1] === '--paginate') {
+  if (w.requireLaunchLease) {
+    const lease = JSON.parse(fs.readFileSync(env.XDG_STATE_HOME + '/dev-batch/' + w.repo + '/i40/lease.json', 'utf8'));
+    require('node:assert/strict').equal(lease.holder, 'cli');
+  }
+  const [repo, n] = argv.at(-1).slice(6).split('/issues/');
+  const number = n.split('/')[0];
+  out(w.labelPages?.[repo + '#' + number] ?? [(prOf(repo, number) ?? nodeOf(repo, number)).labels.nodes]);
+}
+else if (argv[0] === 'repo') out({ nameWithOwner: w.repo });
 else if (argv[1] === 'user') out({ login: w.login });
 else if (/^repos\\/[^/]+\\/[^/]+$/.test(argv[1] ?? '')) {
   const v = w.repoInfo?.[argv[1].slice(6)];
   if (v) out(v); else { process.stderr.write('HTTP 404: Not Found'); process.exitCode = 1; }
-} else if (q.includes('issueOrPullRequest')) {
+} else if (q.includes('issueOrPullRequest') && !q.includes('issue_')) {
   const t = w.kinds[named && named !== w.repo ? named + '#' + field('number') : field('number')];
   out({ data: { repository: { issueOrPullRequest: t && t !== 'Discussion' ? { __typename: t, id: t + '_' + field('number') } : null, discussion: t === 'Discussion' ? { id: 'D_1' } : null } }, errors: [{ type: 'NOT_FOUND' }] });
   process.exitCode = 1;
@@ -44,15 +58,15 @@ else if (/^repos\\/[^/]+\\/[^/]+$/.test(argv[1] ?? '')) {
   out({ data: { node: w.discussionComment } });
 } else if (w.discussionComment && field('id') === w.discussionComment.id && q.includes('updateDiscussionComment')) {
   w.discussionComment.body = body(); save(); out({ data: { updateDiscussionComment: { comment: w.discussionComment } } });
-} else if (q.includes(': issue(number') && w.factsDown) process.exitCode = 1;
+} else if (q.includes(': issueOrPullRequest(number') && w.factsDown) process.exitCode = 1;
 else if (q.includes(': repository(owner: $owner_')) {
   out({ data: Object.fromEntries(q.split(/(?=repo_\\d+: repository)/).slice(1).map((part) => {
     const i = part.match(/^repo_(\\d+)/)[1];
     const repo = field('owner_' + i) + '/' + field('name_' + i);
-    return ['repo_' + i, Object.fromEntries([...part.matchAll(/issue_(\\d+): issue/g)].map((m) => ['issue_' + m[1], nodeOf(repo, m[1])]))];
+    return ['repo_' + i, nodes(repo, part)];
   })) });
 }
-else if (q.includes(': issue(number')) out({ data: { repository: Object.fromEntries([...q.matchAll(/issue_(\\d+): issue/g)].map((m) => ['issue_' + m[1], nodeOf(named || w.repo, m[1])])) } });
+else if (q.includes(': issueOrPullRequest(number') || q.includes(': pullRequest(number')) out({ data: { repository: nodes(named, q) } });
 else if (argv.includes('POST')) { w.comments.push(body()); save(); out({ id: 900 }); }
 else if (argv.includes('PATCH')) { w.sources[argv[3]].body = body(); w.writes?.push(w.sources[argv[3]].body); save(); out({}); }
 else if (w.sources[argv[1]]) out(w.sources[argv[1]]);
@@ -597,7 +611,7 @@ test('takeover with no local state preserves legacy rows, merge text and every i
     .replace('| 2 | #42 Import |', `${unreadable.join('\n')}\n| 5 | https://github.com/${REPO}/issues/42 Import | last |`)
     .replace(/<details><summary>Log, newest first<\/summary>[\s\S]*?<\/details>/,
       ['<details><summary>Log</summary>', '', '| Time (UTC) | Event |', '|---|---|', ...entries, '', '</details>'].join('\n'));
-  w.set((v) => { v.factsDown = false; v.writes = []; v.sources[ISSUE].body = `Before.\n\n${legacy}\n\nAfter.  \n`; });
+  w.set((v) => { v.prs = { [REPO + '#7']: { ...refinedNode(REPO, 41).closedByPullRequestsReferences.nodes[0], number: 7 } }; v.factsDown = false; v.writes = []; v.sources[ISSUE].body = `Before.\n\n${legacy}\n\nAfter.  \n`; });
   w.env.DEV_BATCH_MERGE = 'auto'; // a default cannot answer the owner's question
   const r = w.cli('takeover', 'src=40', '--force');
   assert.equal(r.code, 0, r.text);
@@ -631,7 +645,7 @@ test('takeover with no local state preserves legacy rows, merge text and every i
     assert.ok(recent.some((line) => !entries.includes(line))); // the takeover logs its own events
     assert.deepEqual([...recent.filter((line) => entries.includes(line)), ...eventRows(earlier)], entries);
   }
-  const queries = w.calls('gh').flatMap((c) => c.argv.filter((arg) => arg.includes(': issue(number')));
+  const queries = w.calls('gh').flatMap((c) => c.argv.filter((arg) => arg.includes(': issueOrPullRequest(number')));
   const queried = new Set(queries.flatMap((q) => [...q.matchAll(/issue_(\d+): issue/g)].map((m) => m[1])));
   assert.deepEqual(queried, new Set(['41', '42']));
   assert.deepEqual(w.calls('claude', '--bg'), []);
@@ -840,6 +854,7 @@ test('a merge launch claims the merge lock as the loop does: renews its own, ref
   w.init();
   w.cli('pause');
   const l = parseLedger(readFileSync(w.file('ledger.last.md'), 'utf8')).ledger;
+  w.set((v) => { v.node = refinedNode(REPO, 41); });
   l.rows[0].pr = 50;
   writeFileSync(w.file('ledger.last.md'), renderLedger(l));
   const lock = join(dirname(w.dir), 'merge.lock');
@@ -1046,7 +1061,7 @@ test('launch refuses slot-full naming the slot and its holders; its retired reco
   w.cli('pause');
   assert.equal(w.cli('config', 'slots=e2e=1').code, 0);
   const refined = json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41; // task comment, ready, /goal line
-  w.set((v) => { v.node = { ...refined, labels: { nodes: [{ name: 'slot:e2e' }] } }; });
+  w.set((v) => { v.node = { ...refined, labels: { totalCount: 1, nodes: [{ name: 'slot:e2e' }] } }; });
   const rec = (name, stage, issue, state, id = null) => ({ name, stage, issue, pr: null, attempt: 1, account: id && 'A1', id, sessionId: null,
     startedAt: '2026-11-19T09:00:00.000Z', endedAt: null, state, slots: ['e2e'] });
   // #41's earlier implement record (retired by the launch) and its limited refine session (stopped by it) each hold e2e too.
@@ -1072,7 +1087,7 @@ test('launch counts a session adopted at takeover, its labels not yet read, as h
   w.cli('pause');
   assert.equal(w.cli('config', 'slots=e2e=1').code, 0);
   const refined = json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41;
-  w.set((v) => { v.node = { ...refined, labels: { nodes: [{ name: 'slot:e2e' }] } }; });
+  w.set((v) => { v.node = { ...refined, labels: { totalCount: 1, nodes: [{ name: 'slot:e2e' }] } }; });
   writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i43a', stage: 'implement', issue: 43, pr: null, attempt: 1, account: 'A1', id: 'er-i43a',
     sessionId: null, startedAt: '2026-11-19T09:00:00.000Z', endedAt: null, state: 'working', slots: null }]));
   const r = w.cli('launch', '--task', '41', '--stage', 'implement');
@@ -1085,7 +1100,7 @@ test('launch refuses slot-full before it stops a running loop or takes its lease
   w.cli('pause');
   assert.equal(w.cli('config', 'slots=e2e=1').code, 0);
   const refined = json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41;
-  w.set((v) => { v.node = { ...refined, labels: { nodes: [{ name: 'slot:e2e' }] } }; });
+  w.set((v) => { v.node = { ...refined, labels: { totalCount: 1, nodes: [{ name: 'slot:e2e' }] } }; });
   writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i43a', stage: 'implement', issue: 43, pr: null, attempt: 1, account: 'A1', id: 'er-i43a',
     sessionId: null, startedAt: '2026-11-19T09:00:00.000Z', endedAt: null, state: 'working', slots: ['e2e'] }]));
   const before = readFileSync(w.file('sessions.json'), 'utf8');
@@ -1126,7 +1141,7 @@ const P3 = { repo: PRIV, issue: 3, title: 'Keys', deps: [] };
 // The refined facts fixture as another issue's: its task comment, `ready` verdict and /goal line name that issue.
 const refinedNode = (repo, n, labels = []) => ({
   ...JSON.parse(JSON.stringify(json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41).replaceAll(REPO, repo).replaceAll('/issues/41', `/issues/${n}`).replaceAll('issue=41', `issue=${n}`)),
-  labels: { nodes: labels.map((name) => ({ name })) },
+  labels: { totalCount: labels.length, nodes: labels.map((name) => ({ name })) },
 });
 
 // world() plus checkouts of example-lib and example-private, the visibility of each repository and their issues' kinds.
@@ -2139,4 +2154,47 @@ test('config, pause and resume preserve the settings read by a pre-upgrade loop'
     assert.deepEqual([view.settings.impl, view.settings.fixer, view.settings.fixer_effort, view.sources.fixer], ['codex', 'codex', effort, 'argument']);
     assert.equal(disk.sources.writer_effort, view.sources.fixer_effort);
   }
+});
+
+test('#74 AC-1 and AC-4 CLI launch checks all four stages under its lease before replacing any attempt', () => {
+  for (const stage of ['refine', 'implement', 'review', 'merge']) {
+    const w = world();
+    const init = w.init();
+    assert.equal(init.code, 0, init.text);
+    const pr = ['merge', 'review'].includes(stage);
+    w.set((v) => {
+      const ready = refinedNode(REPO, 41);
+      if (!pr) ready.closedByPullRequestsReferences.nodes = [];
+      v.node = stage === 'refine' ? PLAIN : ready;
+      v.requireLaunchLease = true;
+      // The initial snapshot is clear. The paginated launch-boundary read sees the label.
+      v.labelPages = { [REPO + '#' + (pr ? 50 : 41)]: [[{ name: 'hold' }]] };
+    });
+    const name = { refine: 'er-i41r', implement: 'er-i41a', review: 'er-pr50', merge: 'er-pr50m' }[stage];
+    const records = [{ name, issue: 41, stage, pr: pr ? 50 : null, account: 'A1', attempt: 2, id: 'feed0001',
+      sessionId: 'fixture-session', state: stage === 'refine' ? 'stopped' : 'limited', slots: ['build'], startedAt: '2026-11-19T09:00:00Z' }];
+    writeFileSync(w.file('sessions.json'), JSON.stringify(records));
+    const result = w.cli('launch', '--task', '41', '--stage', stage);
+    assert.deepEqual([result.code, result.out?.error, result.out?.detail], [1, 'hold-label', `${pr ? 'PR' : 'issue'} ${REPO}#${pr ? 50 : 41}`], result.text);
+    assert.deepEqual(json(w.file('sessions.json')), records);
+    assert.deepEqual([w.calls('claude', '--bg'), w.calls('claude', 'stop')], [[], []]);
+    assert.equal(existsSync(join(dirname(w.dir), 'merge.lock')), false);
+  }
+});
+
+test('#74 AC-1 CLI refuses incomplete label reads and a recorded-only PR cannot authorize review', () => {
+  const w = world();
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  const l = w.ledger();
+  l.rows[0].pr = 51;
+  writeFileSync(w.file('ledger.last.md'), renderLedger(l));
+  const rec = { ...refinedNode(REPO, 41).closedByPullRequestsReferences.nodes[0], number: 51 };
+  w.set((v) => { v.prs = { [REPO + '#51']: { ...rec, labels: null } }; });
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'review').out.error, 'github-unavailable');
+  w.set((v) => { v.prs[REPO + '#51'] = rec; });
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'review').out.error, 'no-pr');
+  w.set((v) => { v.labelPages = { [REPO + '#41']: [null] }; });
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.error, 'github-unavailable');
+  assert.deepEqual([w.calls('claude', '--bg'), w.calls('claude', 'stop')], [[], []]);
 });

@@ -67,7 +67,7 @@ Repositories: er example-org/example-repo (source) · el example-org/example-lib
 - **Coordinator line and roll call** are those of `v=1`: `cap N workers` counts the worker sessions of every repository together, and the roll call counts every row in one line.
 - **Checkouts**: each repository other than the source's has its own checkout, recorded locally (`settings.json` `repos`). A row's sessions run in its repository's checkout, and a listed session binds to a row only when it runs there. A row whose repository has no recorded checkout, or whose checkout is gone, waits and raises one `checkout-missing` judgment; the other repositories' rows go on.
 - **Dependencies** may name a row of any repository of the batch. One that is not a row counts as met, as in `v=1`.
-- **Facts and trust** are read in each row's own repository, with one GitHub request per tick for every repository; an error anywhere in it makes the tick GitHub-unavailable for all.
+- **Facts and trust** for active rows are read in each row's own repository, in one grouped query, with further reads for overflowing pages and the final label check before each launch. A failed dispatch fact read makes the tick GitHub-unavailable.
 - **Authorization**: the line covers the repositories it names as `owner/repo`, Markdown emphasis, a code span or a link's text (inline or by reference) allowed, never in a URL (with or without a scheme, its query included), a link destination or inside a longer path. A line that names none covers only the source's repository, so a row of a repository the line does not name waits at 👤 "waiting for the owner's authorization", with one `authorization-missing` judgment, until the owner's own `config` names it ([prompts.md](prompts.md#authorization-line)).
 
 ## Extra columns
@@ -116,15 +116,17 @@ The loop keeps each row's extra cells and never fills them, and a row `add` adds
 | ⏸️ on hold | Not dispatched; follow-ups start here | The owner, `add --hold` |
 | ⏭️ removed | Out of the batch; a running session finishes | `rm`, the owner deleting the row |
 
-A held row without a recorded PR shows ⏸️ alone. The number in the PR · head cell identifies the recorded PR. When the loop finds that PR among the issue's references with the row's repository as its base, the row shows its progress beside the hold.
+A manually held row without a recorded PR shows ⏸️ alone. The number in the PR · head cell identifies the recorded PR. The loop reads that PR by number in the row’s repository and shows its progress beside the hold.
 
 - `🔄 ⏸️` while the issue and PR are open.
 - `👤 ⏸️` while both are open and a trusted owner question on the issue waits for an answer. The question must be newer than the row's latest session start unless the row has no session record.
 - `🔀 ⏸️` once the PR merges and the issue is still open.
 
-While the row is held, the loop launches nothing for it, takes no merge lock and stops no session. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the loop cannot find the recorded PR, the PR closed unmerged, or the issue closed without meeting the completion rule, the row keeps its last status.
+While the row is held, new launches wait. The loop reconciles the task worker at its stage checkpoint. A PR read for display alone supplies no stage authority. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the loop cannot find the recorded PR, the PR closed unmerged, or the issue closed without meeting the completion rule, the row keeps its last status.
 
 With `merge=off`, an approval-eligible row stays 👤 "waiting for merge authorization": the owner merges by hand (the row turns ✅ from the fact) or grants `config merge=auto`.
+
+The exact GitHub label `hold` is independent of the manual Status hold. Next names each labelled issue and PR in its repository and retains the checkpoint text, including a pending coordinator handoff. Label-held rows are polled even before they have a PR. Clearing one label removes that item’s reason. Once all reasons clear, the loop checks the current stage, dependencies, authorization, capacity and merge lock again.
 
 ## Dispatch order
 
@@ -150,7 +152,7 @@ A ⛔ stalled row that the owner sets back to 🆕 while its session is still wo
 
 The loop owns Status for every other transition, and PR · head, Session and Next. Any other change inside the region, by anyone, is overwritten by the next write; `/dev-merge` editing ledger rows of a tracker is one such change. Text outside the region is never touched.
 
-In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. Only readable issues enter fact queries and stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
+In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. The loop reads the labels of an identifiable PR in the source repository and adds any hold to its inspection note. If that lookup fails, the note keeps the last observed hold and the batch continues. Clearing the label leaves the original row available for inspection. Only issue tasks enter stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
 
 A hand edit from GitHub's web editor is read tolerantly: CRLF line endings, extra spaces, a missing pipe and reordered rows are fine. A row whose Task cell or Status emoji cannot be read, or whose cell count is wrong while an extra column follows `Next`, keeps its previous value and raises a `ledger-unreadable-row` event; it is never dropped.
 

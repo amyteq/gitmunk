@@ -157,6 +157,14 @@ Each event names its `type`, `task` and `detail`. Most ⛔ rows wait for you. Th
 
 Post one comment on the task's issue whose first line is `<!-- dev-batch:owner issue=<N> -->`, then the question and your recommendation; keep waiting. The owner answers by setting the row back to 🆕, or by a comment on a 👤 row. Post nothing unmarked on a task issue: the owner and the workers usually share one login, so an unmarked comment reads as the owner's answer. A question about the whole batch goes on the source.
 
+### Pausing a row with a label
+
+The exact GitHub label `hold` on the issue, its recorded PR or its selected task PR suspends the next stage, retries and coordinator PR delivery. The ledger’s Next cell names each labelled item alongside the stage checkpoint. A running worker finishes its stage. The loop continues to poll the row and can use its freed slot for another task. An identifiable imported PR shows its label in its inspection note.
+
+`B launch` checks labels under its lease and refuses with `hold-label` before replacing a worker or claiming a merge lock. An unavailable label read defers dispatch. A label can change after the last read and before the worker starts. The merge worker also performs its own final gate.
+
+Removing the last label returns the row to the normal dispatch rules. An owner’s ⏸️ in the ledger stays effective until the owner sets it to 🆕. Before acting on a handoff event, including one already delivered before takeover, follow the fresh checks in [Coordinator PR handoff](references/prompts.md#coordinator-pr-handoff).
+
 ### Relaunching a stage
 
 `B launch` refuses with `session-working` while a session of that stage is recorded as working, with `at-cap` while other running sessions fill every `cap` slot, with `slot-full` while other running sessions fill a named slot the stage needs (it names the slot and the sessions that hold it), and with `stop-failed` while a limited session of the row cannot be stopped. To stop a Codex worker, run `B stop --attempt <id>` using its attempt ID from `B status`. To stop a Claude worker, run `claude stop <id>` with `CLAUDE_CONFIG_DIR` set to its account's directory (the id from `claude agents --json`). Then run `B tick`, so the loop records the stop, and `B launch`. A ⛔ stalled row that the owner sets back to 🆕 while its session still works stalls again at once.

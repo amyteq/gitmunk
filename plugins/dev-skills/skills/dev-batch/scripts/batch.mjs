@@ -16,8 +16,8 @@ import { layers } from './advance.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import * as events from './events.mjs';
-import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
+import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
+import { isHeld, findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
 import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, stagePrompt } from './prompts.mjs';
@@ -498,6 +498,8 @@ function add(dir, flags) {
   const mine = tasks.filter((t) => (t.repo ?? s.repo) === s.repo); // another repository's were checked by joinRepos
   if (mine.length) {
     const { repository } = fetchFacts({ repo: s.repo, issues: mine.map((t) => t.issue), gh });
+    const pr = mine.find((t) => repository[`issue_${t.issue}`].__typename === 'PullRequest');
+    if (pr) refuse('not-an-issue', { task: pr.issue, detail: `#${pr.issue} is a pull request` });
     const closed = mine.filter((t) => repository[`issue_${t.issue}`].state === 'CLOSED').map((t) => t.issue);
     if (closed.length) refuse('issue-closed', { issues: closed, detail: 'already closed: drop them from the tasks' });
   }
@@ -600,11 +602,16 @@ function launchStage(dir, flags) {
     }
     const checkout = loop.checkoutOf(s, repo); // D5: the source's was checked on entry
     if (!checkout || !existsSync(checkout)) refuse('checkout-missing', { repo, detail: `${repo} has no checkout on this machine: record one with config --checkout ${repo}=<absolute dir>` });
-    const facts = issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { repo, login: s.login, pr: row.pr, sessions: records.filter(same) });
+    const live = onGithub.rows.find(same);
+    if (!live || [row, live].some((r) => isHeld(r) || r.status === 'removed' || r.status === 'merged')) refuse('row-inactive', { detail: `${ref} is held, removed or complete` });
+    const raw = fetchFacts({ repo, issues: [issue], prs: row.pr == null ? [] : [row.pr], gh });
+    const facts = issueFacts(raw, issue, { repo, login: s.login, pr: row.pr, sessions: records.filter(same), gh });
+    if (facts.labelHolds.length) refuse('hold-label', { detail: facts.labelHolds.join(', ') });
+    if (facts.directPr) refuse('not-an-issue', { detail: `inspect PR ${ref}` });
     if (facts.closedAs) refuse('issue-closed', { detail: `${ref} is closed (${facts.closedAs}): nothing to launch` });
     const slots = loop.slotsNeeded(s, facts.labels, stage);
     slotCheck(s, records, same, stage, facts.labels);
-    const pr = facts.pr?.number ?? row.pr;
+    const pr = facts.pr?.number ?? null;
     if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });
     const onCodex = codex.usesCodex(s, stage);
     let prompt;
@@ -642,6 +649,8 @@ function launchStage(dir, flags) {
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
     // The row's repository's one-merge lock (§9), claimed as the loop claims it: refused while another row or batch holds it.
     const lockRepo = repo === s.repo ? undefined : repo;
+    const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
+    if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
     const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const startedAt = new Date(now).toISOString();
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
@@ -811,8 +820,8 @@ function status(dir) {
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
     dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall,
-    rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason }) =>
-      line ? { n, line, reason } : { n, ...(repo && { repo }), issue, title, status: st, pr, session, next }),
+    rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason, labelHolds }) =>
+      line ? { n, line, reason, ...(labelHolds && { labelHolds }) } : { n, ...(labelHolds && { labelHolds }), ...(repo && { repo }), issue, title, status: st, pr, session, next }),
     sessions: codex.observedRecords(dir)
       .filter((r) => !ENDED.has(r.state)).map(({ name, stage, repo, issue, account, state, startedAt, transport, id, sessionId, pid, worktree, lastActivity }) =>
         ({ name, stage, ...(repo && { repo }), issue, account: accountLabel(account), state, startedAt, ...(transport === 'codex' && { transport, id, sessionId, pid, worktree, lastActivity }) })),
