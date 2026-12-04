@@ -45,7 +45,7 @@ claude --bg --name <name> --model <model> --effort <effort> [--autocompact <wind
 
 ## Codex implementation
 
-`implement=codex` runs one detached `codex exec --json` for each attempt. Both automatic dispatch and `B launch --stage implement` use the issue's trusted, current Goal and task URL. The helper passes the Goal, its selected task comment and the appended scope as literal prompt text. Each repository and issue gets a linked Git worktree starting at its recorded checkout's HEAD. Retries reuse that worktree and preserve local edits.
+`implement=codex` runs one detached `codex exec --json` for each attempt. Both automatic dispatch and `B launch --stage implement` use the issue's trusted, current Goal and task URL. The helper passes the Goal, its selected task comment and the appended scope as literal prompt text. Each repository and issue gets a linked Git worktree starting at its recorded checkout's HEAD. The adapter creates or recovers that path through the installed `${CLAUDE_PLUGIN_ROOT}/scripts/worktree.mjs`. Retries reuse that worktree and preserve local edits. Batch recovery keeps ownership of these issue worktrees.
 
 The host needs Linux with procfs, Python 3.11 or newer, Git, and a Codex CLI supporting the sandbox probe, JSON events, a prompt with additional task text on stdin, final-message output, `--ignore-user-config` and `--ignore-rules`. The launcher reads the selected `<profile>.config.toml` file or the legacy `[profiles.<name>]` table in the Codex user configuration. It passes the model and provider settings as explicit CLI overrides. Providers can refer to credentials through environment keys. Profiles with unsupported settings or provider definitions are refused.
 

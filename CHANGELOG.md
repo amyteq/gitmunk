@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.6 shares PR and issue worktree management across review, merge, batch and cleanup. Review records run ownership and allocates suffixes for occupied names. Codex retries retain their existing batch worktrees (#139).
+
 - Installer (#3): choose Claude Code settings to merge from the stable or beta template. Plugins unchanged.
   - `--settings` previews additions for the selected groups and preserves existing values. The personal `profile` group is available at user scope.
   - `--lovable` adds deny rules for pushes to `lovable`. At project or local scope, `--ask-callers` copies missing Ask workflow callers and enables `protected_branches: develop,lovable` in those copies when Lovable is selected.

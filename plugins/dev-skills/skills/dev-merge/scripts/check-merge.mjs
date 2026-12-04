@@ -1,6 +1,7 @@
 // Decision helpers for /dev-merge. Every exported function is pure: it reads JSON the agent or
 // apply-cleanup.mjs collected and returns one decision. Only the `edit` subcommand talks to GitHub,
 // through the injected runner in runGuardedEdit. Exit 0 proceeds, 1 stops, 2 the check did not run.
+import { prWorktreeRoot, underPrDirectory } from '../../../scripts/worktree-layout.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -233,10 +234,7 @@ export function verifyMerge({ parents = [], tree, expectedParent, expectedTree }
 
 // ---------- AC-5: cleanup plan ----------
 
-const ownPrefix = (n) => new RegExp(`^pr${n}(?![0-9])`);
 const inside = (path, root) => path === root || path.startsWith(`${root.replace(/\/$/, '')}/`);
-// A pr<n>* entry directly under root, such as $TMPDIR/pr<n> or .claude/worktrees/pr<n>-review.
-const ownUnder = (path, root, n) => Boolean(root) && inside(path, root) && ownPrefix(n).test(path.slice(root.replace(/\/$/, '').length + 1));
 const finished = (state) => state === 'MERGED' || state === 'CLOSED';
 
 /**
@@ -261,8 +259,8 @@ export function planCleanup(inv) {
     finished(inv.prsByHead?.[item.head]?.state));
   // The worktree this run was launched from is own only when it matches this PR too: an explicit pr=<n>
   // may target another PR, and `own` must never discard an unrelated session checkout.
-  const isOwnWorktree = (wt) => ownUnder(wt.path, inv.scratchRoot, n) ||
-    ownUnder(wt.path, `${inv.mainCheckout}/.claude/worktrees`, n) || (wt.branch && ownBranch(wt.branch));
+  const isOwnWorktree = (wt) => underPrDirectory(wt.path, inv.scratchRoot, n) ||
+    underPrDirectory(wt.path, prWorktreeRoot(inv.mainCheckout), n) || (wt.branch && ownBranch(wt.branch));
   const kept = new Set();
   for (const wt of inv.worktrees) {
     const own = isOwnWorktree(wt);
@@ -310,7 +308,7 @@ export function planCleanup(inv) {
   // directory holding nothing but worktrees this run removes. An owner's same-named files keep it.
   const goes = new Set(remove.filter((item) => item.kind === 'worktree' || item.kind === 'exit-worktree').map((item) => item.target));
   for (const dir of inv.scratch ?? []) {
-    if (!ownUnder(dir.path, inv.scratchRoot, n)) continue;
+    if (!underPrDirectory(dir.path, inv.scratchRoot, n)) continue;
     const why = inv.worktrees.some((wt) => inside(wt.path, dir.path) && skip.some((s) => s.target === wt.path)) ? 'holds-skipped-worktree'
       : dir.directory !== true ? 'not-a-directory'
       : !Array.isArray(dir.entries) ? 'state-unknown'
