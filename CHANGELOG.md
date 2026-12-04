@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.7 shortens the routing text loaded for `dev-track` in each enabled session. It keeps the cues for meeting-note digests, duplicate TODOs and category trackers, along with the default preview and explicit `--apply` behavior (#72).
+
 - `dev-skills` 0.10.6 adds an opt-in, five-minute Linux user timer for Codex batch coordinators. It checks local judgment queues and sends one wake to the registered idle thread on its existing app server. An uncertain submission waits for reconciliation (#143).
 
 - `dev-skills` 0.10.5 lets a batch-selected Codex implementation profile run in its issue worktree with network off even when the host config adds writable roots and enables network access (#144). The launcher refuses a profile's network request when the host names a permissions policy.
