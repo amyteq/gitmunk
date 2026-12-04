@@ -22,7 +22,7 @@ The scripts use only the Python standard library.
 
 ## Set up a repository
 
-These steps set up the Ask workflow only; to install the gitmunk plugins in Claude Code or Codex, see the [install guide](../../docs/install.md).
+These steps set up the Ask workflow only; to install the gitmunk plugins in Claude Code or Codex, see the [install guide](../../docs/install.md). With the `dev-skills` plugin, [`/dev-github`](../../plugins/dev-skills/skills/dev-github/SKILL.md) (`$dev-github` in Codex) plans steps 3 and 4 for a repository, reports a missing caller or secret from steps 1 and 2, and applies only the steps you approve; it writes no file and no secret.
 
 1. Copy `templates/github/ask-claude.yml` and/or `ask-codex.yml` into `.github/workflows/` and merge them into the **default branch**; issue, comment and discussion events only fire from workflow files there.
 2. Add Actions secrets for the agents you use: `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), and `CODEX_AUTH_JSON` (the whole `~/.codex/auth.json` written by `codex login`) or `OPENAI_API_KEY`. Codex prefers OAuth when both exist. The caller passes each secret by name because `secrets: inherit` does not cross organizations.
@@ -40,7 +40,7 @@ All inputs except `agent` are optional and go under the caller's `with:`.
 | --- | --- | --- |
 | `agent` | required | `claude` or `codex` |
 | `base_branch` | default branch | Branch issue and discussion work starts from and its draft PR targets |
-| `protected_branches` | empty | Comma-separated branches never pushed to; a PR whose head is one of them is read-only. The default branch is always protected. Example for a project whose integration owns a branch: `develop,lovable` |
+| `protected_branches` | empty | Comma-separated branches never pushed to; a PR whose head is one of them is read-only. The default branch is always protected. Example for a project with long-lived `develop` and `release` branches: `develop,release` |
 | `project_rules` | empty | Extra rules text appended to the prompt's repository rules (checks to run, reply language, ...) |
 | `project_rules_file` | empty | Path in the repository the agent must read first, in addition to `AGENTS.md`, `README.md` and `CLAUDE.md` |
 | `skill_label` | `ask-<agent>` | Skill shown in the reply signature when the request invokes no repository skill |

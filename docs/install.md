@@ -2,7 +2,7 @@
 
 This guide covers installing, updating and removing the gitmunk plugins in Claude Code and Codex, and where the Ask workflows are set up. The README's [Install](../README.md#install) section keeps only the shortest commands.
 
-gitmunk is one marketplace with two plugins: `dev-skills` (fifteen skills, for Claude Code and Codex) and `dev-hooks` (guardrail hooks, for Claude Code only). Both come from one of two channels: stable from the head of `main`, and beta from the head of `develop`.
+gitmunk is one marketplace with two plugins: `dev-skills` (seventeen skills, for Claude Code and Codex) and `dev-hooks` (guardrail hooks, for Claude Code only). Both come from one of two channels: stable from the head of `main`, and beta from the head of `develop`.
 
 ## Installer
 
@@ -20,8 +20,7 @@ Press Enter at each question to accept its default.
 2. **Scope:** `user` (default), `project` or `local`, which says where Claude Code records the plugins; see [Scopes](#scopes).
 3. **Agents:** `claude`, `codex` or both. The default is every one of the two CLIs it finds on `PATH`.
 4. **Settings groups.** If you selected Claude Code, enter comma-separated groups or `none` (default). For example, `--settings rules,sandbox` selects the permission rules and sandbox configuration. The [Templates](#templates) table lists all five groups.
-5. **Lovable.** At project or local scope, answer whether the project is Lovable-connected (default no). A yes or `--lovable` adds five Claude Code deny rules for Git pushes targeting `lovable`, including branch names, refspecs and explicit `refs/heads/lovable` references. Any new Ask callers also list `develop` and `lovable` as protected branches. See the [Lovable rules](../templates/claude/lovable.json).
-6. **Ask workflow callers.** At project or local scope, choose `claude`, `codex`, `claude,codex` or `none` (default). The equivalent flag is `--ask-callers`. You can copy a caller independently of the agents you install. See [Ask workflows](#ask-workflows).
+5. **Ask workflow callers.** At project or local scope, choose `claude`, `codex`, `claude,codex` or `none` (default). The equivalent flag is `--ask-callers`. You can copy a caller independently of the agents you install. See [Ask workflows](#ask-workflows).
 
 It then prints every command and settings change as a numbered plan, asks once (`[Y/n]`) and runs the steps in order. It stops at the first step that fails.
 
@@ -142,7 +141,7 @@ To move to the other branch, remove the marketplace first, as in [Moving from be
 
 ## Ask workflows
 
-Run the installer from the project root. At project or local scope, `--ask-callers claude,codex` copies both templates into `.github/workflows/ask-claude.yml` and `.github/workflows/ask-codex.yml`. Choose one agent to copy just its caller. With `--lovable`, each new caller enables the template's `protected_branches: develop,lovable` line. This applies even if you install only Codex. Identical callers are skipped. For a different existing caller, the plan prints `keep` and its path. You can also copy the [caller templates](../templates/github) by hand.
+Run the installer from the project root. At project or local scope, `--ask-callers claude,codex` copies both templates into `.github/workflows/ask-claude.yml` and `.github/workflows/ask-codex.yml`. Choose one agent to copy just its caller. Identical callers are skipped. For a different existing caller, the plan prints `keep` and its path. You can also copy the [caller templates](../templates/github) by hand.
 
 Commit the callers to the default branch and set the repository variables and secrets by hand. Each agent stays off until its repository variable, `CLAUDE_ACTION_ENABLED` or `CODEX_ACTION_ENABLED`, is `true` and its secret is set: `CLAUDE_CODE_OAUTH_TOKEN` for Claude Code, and `CODEX_AUTH_JSON` or `OPENAI_API_KEY` for Codex. The steps are in [Set up a repository](../scripts/github-agent/README.md#set-up-a-repository).
 

@@ -1,6 +1,6 @@
 # dev-skills
 
-Sixteen agent skills for development work in Claude Code and Codex.
+Seventeen agent skills for development work in Claude Code and Codex.
 
 | Skill | Use it to |
 | --- | --- |
@@ -20,6 +20,7 @@ Sixteen agent skills for development work in Claude Code and Codex.
 | `dev-eval` | Evaluate how one skill performs from Claude Code session records, read from an account's local transcripts or a `/dev-export` zip: goal met, tokens, cost, active and elapsed time, approvals and errors per session, and for `dev-batch` with a local source a per-stage view of each batch (time without the owner's waits, tokens, approvals, review rounds, rework) next to anonymised baselines. An offline script counts; no report is written, posted or uploaded. Claude Code only. |
 | [`dev-cloud-bills`](skills/dev-cloud-bills/SKILL.md) | Prints three months of cloud bills or updates a discussion ledger. Includes a monthly systemd timer. |
 | [`dev-schedule`](skills/dev-schedule/SKILL.md) | Schedule one literal prompt or slash command for a fresh named local Claude Code session, with a model-free terminal entry point. |
+| [`dev-github`](skills/dev-github/SKILL.md) | Plan one repository's GitHub setup (features and merge settings, two rulesets, the Ask workflow's switch variables and Actions permissions, and the six labels these skills use) and apply only the steps you approve by name. A dry run by default; it never reads, prints or sets a secret value. |
 
 `dev-analyse-rp` and `dev-refine-story` follow the `ft-sty` work model: feats (`docs/feats/FT_<n>_<slug>.md`) and stories (`docs/stories/STY_<n>_<slug>.md`) are source-controlled, and each feat has a GitHub tracking issue with sub-issues and labels. Decisions go in `docs/adrs/`, designs in `docs/specs/`. Paths, labels and key formats are fixed to the `ft-sty` defaults; see [`references/work-model.md`](references/work-model.md).
 
