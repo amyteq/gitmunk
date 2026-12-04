@@ -1,3 +1,4 @@
+import { parse } from '../../../scripts/target.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +16,7 @@ const ACS_BEGIN = '<!-- acs:begin -->';
 const ACS_END = '<!-- acs:end -->';
 const EXECUTION = '## Execution';
 const POINTER = '**Current task:**';
-const COMMENT_LINK = /https:\/\/github\.com\/([^/\s()]+\/[^/\s()]+)\/issues\/(\d+)#issuecomment-(\d+)/g;
+const COMMENT_LINK = /https:\/\/github\.com\/[^/\s()]+\/[^/\s()]+\/issues\/\d+#issuecomment-(\d+)/g;
 export const GOAL_LIMIT = 4000;
 
 export function goalConditionLength(line) {
@@ -242,15 +243,15 @@ export function selectTask({ repo, issue, login, scanComplete, issueBody, commen
     return { action: 'publish-revision-1', foreign };
   }
   if (scanComplete === true && pointers?.length === 1 && links.length === 1) {
-    const [, linkRepo, linkIssue, linkId] = links[0];
-    const target = comments.find((entry) => entry.id === Number(linkId));
+    const link = parse(links[0][0], repo, { leadingZeros: true });
+    const target = comments.find((entry) => entry.id === link.comment?.id);
     const revision = target ? markerRevision(firstLine(target), repo, issue) : null;
-    if (linkRepo === repo && Number(linkIssue) === issue && target?.author === login &&
+    if (link.repo === repo && link.number === issue && target?.author === login &&
         revision !== null && !own.some((entry) => entry.id > target.id)) {
       return { action: 'use-current', commentId: target.id, revision, foreign };
     }
   }
-  const commentIds = [...new Set([...links.map((link) => Number(link[3])), ...own.map((entry) => entry.id)])]
+  const commentIds = [...new Set([...links.map((link) => Number(link[1])), ...own.map((entry) => entry.id)])]
     .sort((a, b) => a - b);
   return { action: 'stop', reason: 'ambiguous', commentIds, foreign };
 }

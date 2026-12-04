@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.9.7 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
+- `dev-skills` 0.9.8 moves the guarded GitHub body editor to `scripts/edit-body.mjs`. `dev-interview` uses the shared command to record decisions. The `dev-merge` command `check-merge.mjs edit` remains available as an alias for one release (#138).
+
+- `dev-skills` 0.9.7 shares GitHub target parsing across `dev-batch`, `dev-refine-issue`, `dev-explain` (including `dev-interview`), `dev-reply`, `dev-merge` and `dev-compact`. Batch uses the shared read-only resolver for source kinds and discussion comment IDs (#137).
 
 - `dev-skills` 0.9.6 shares session naming and Claude background launches between `dev-batch`, `dev-schedule` and manual batch coordinators (#136). The installed `scripts/session.mjs name` command checks occupied names across configured accounts. Its `launch` command starts an authorized prompt under a canonical batch name and reports the observed attach ID. Scheduled jobs keep their user-chosen names and one-shot receipts.
 

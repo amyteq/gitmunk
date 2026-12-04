@@ -256,6 +256,9 @@ test('case 6: one matching pointer to our exact marker with no later own task gi
   const decision = selectTask(selection({ issueBody: refined(pointer(10)), comments }));
   assert.deepEqual(decision, { action: 'use-current', commentId: 10, revision: 1, foreign: [12] });
   const revised = selectTask(selection({ issueBody: refined(pointer(20)), comments: [task(10), task(20, 2)] }));
+  const padded = URL('010', REPO, `0${ISSUE}`);
+  assert.deepEqual(selectTask(selection({ issueBody: refined(`${EXECUTION}**Current task:** [t](${padded})`), comments: [task(10)] })),
+    { action: 'use-current', commentId: 10, revision: 1, foreign: [] });
   assert.deepEqual(revised, { action: 'use-current', commentId: 20, revision: 2, foreign: [] });
   const copied = selectTask(selection({ issueBody: `${pointer(99)}\n${refined(pointer(10))}`, comments }));
   assert.deepEqual(copied, { action: 'use-current', commentId: 10, revision: 1, foreign: [12] });
@@ -282,6 +285,7 @@ test('case 8: every other state returns one stop: ambiguous that lists the relev
     'own malformed marker without a pointer': [selection({ comments: [comment(10, `${marker(0)}\n`)] }), [10]],
     'pointer to a missing comment': [selection({ issueBody: refined(pointer(10)) }), [10]],
     'pointer to another repository': [selection({ issueBody: refined(`${EXECUTION}**Current task:** [t](${URL(10, 'other/repo')})`), comments: [task(10)] }), [10]],
+    'repository case differs': [selection({ issueBody: refined(`${EXECUTION}**Current task:** [t](${URL(10, REPO.toUpperCase())})`), comments: [task(10)] }), [10]],
     'pointer to another issue': [selection({ issueBody: refined(`${EXECUTION}**Current task:** [t](${URL(10, REPO, 1)})`), comments: [task(10)] }), [10]],
     'pointer to a non-task comment': [selection({ issueBody: refined(pointer(10)), comments: [comment(10, 'Plain.')] }), [10]],
     'pointer to a marker for another issue': [selection({ issueBody: refined(pointer(10)), comments: [comment(10, `${marker(1, REPO, 1)}\n`)] }), [10]],

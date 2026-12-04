@@ -3,6 +3,7 @@ import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { editCli, headings, sectionRange, unfenced } from '../../../scripts/edit-body.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
+import { parse, positiveNumber } from '../../../scripts/target.mjs';
 
 // Keep the original module exports during the edit command's transition release.
 export { applyEdits, discussionRunner, headings, runGuardedEdit, sectionRange } from '../../../scripts/edit-body.mjs';
@@ -37,17 +38,20 @@ export function detectLang(text = '', none = 'en') {
 const KEYS = ['mode', 'cleanup', 'issues', 'tracker', 'next'];
 const CHOICES = { mode: ['closeout', 'handover'], cleanup: ['stale', 'own', 'none'] };
 
+// Merge has historically accepted decimal identifiers beyond the safe-integer range.
+const mergeNumbers = { safeNumbers: false };
+
 function issueList(value) {
-  const items = value.split(',').map((item) => item.trim().replace(/^#/, ''));
-  if (!items.length || items.some((item) => !/^[1-9]\d*$/.test(item))) return null;
-  return [...new Set(items.map(Number))];
+  const items = value.split(',').map((item) => positiveNumber(item.trim().replace(/^#/, ''), mergeNumbers));
+  return items.includes(null) ? null : [...new Set(items)];
 }
 
 function nextTarget(value, repo) {
-  const bare = value.replace(/^#/, '');
-  if (/^[1-9]\d*$/.test(bare)) return { issue: Number(bare) };
-  const match = value.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/([1-9]\d*)#issuecomment-([1-9]\d*)$/);
-  if (match && match[1] === repo) return { issue: Number(match[2]), comment: Number(match[3]) };
+  const target = parse(value, repo, mergeNumbers);
+  if (target.kind === null) return { issue: target.number };
+  if (target.repo === repo && target.kind === 'issue' && target.comment?.kind === 'issue-comment') {
+    return { issue: target.number, comment: target.comment.id };
+  }
   return null;
 }
 
@@ -62,8 +66,8 @@ export function parseArgs(text = '', repo = '') {
   for (const [index, token] of tokens.entries()) {
     if (token.startsWith('pr=')) {
       if (index !== 0) return fail('usage', 'pr=<n> is accepted only as the first token, once');
-      if (!/^[1-9]\d*$/.test(token.slice(3))) return fail('usage', `pr= takes a bare positive number such as pr=<n>, not ${token.slice(3) || 'an empty value'}`);
-      args.pr = Number(token.slice(3));
+      args.pr = positiveNumber(token.slice(3), mergeNumbers);
+      if (args.pr === null) return fail('usage', `pr= takes a bare positive number such as pr=<n>, not ${token.slice(3) || 'an empty value'}`);
       continue;
     }
     if (token === 'dry-run') {

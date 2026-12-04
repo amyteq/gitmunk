@@ -1,3 +1,4 @@
+import { parse, threadKind } from '../../../scripts/target.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -10,9 +11,6 @@ import { pickTarget, splitInvocation } from '../../dev-explain/scripts/check-exp
 
 export const DEFAULT_SINCE = '5d';
 const SINCE = /^([1-9]\d{0,3})([dh])$/;
-// A comment URL of an issue or PR: dev-explain's parser ignores these fragments, dev-reply narrows to them.
-const COMMENT_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull)\/([1-9]\d*)#(issuecomment-|discussion_r)([1-9]\d*)$/;
-const CC_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(issues|pull|discussions)\/([1-9]\d*)(#\S*)?$/;
 // The Ask workflow starts an agent on `@claude` or `@codex` followed by a word boundary (agent_lib.py).
 const AGENT_TRIGGER = /^(claude|codex)\b/i;
 
@@ -29,12 +27,17 @@ const hoursOf = (since) => { const [, n, unit] = SINCE.exec(since); return Numbe
 
 /** One `cc=` item: #N or N of this repository, or an issue, PR or discussion URL of any repository. */
 export function parseCc(item, repo) {
-  const local = /^#?([1-9]\d*)$/.exec(item);
-  if (local) return Number.isSafeInteger(Number(local[1])) ? { repo, number: Number(local[1]), kind: 'any', here: true } : null;
-  const url = CC_URL.exec(item);
-  if (!url || !Number.isSafeInteger(Number(url[3]))) return null;
-  const here = url[1].toLowerCase() === repo.toLowerCase();
-  return { repo: here ? repo : url[1], number: Number(url[3]), kind: url[2] === 'discussions' ? 'discussion' : 'issue-or-pr', here };
+  const parsed = parse(item, repo, { allowForeign: true });
+  if (parsed.reason) return null;
+  const here = parsed.repo.toLowerCase() === repo.toLowerCase();
+  return { repo: here ? repo : parsed.repo, number: parsed.number, kind: threadKind(parsed.kind), here };
+}
+
+function selectComment({ kind, comment }, token) {
+  if (!comment) return;
+  if (kind === 'issue' && comment.kind === 'review-comment') return { commentError: `"${token}" names a review comment on an issue` };
+  if ((kind === 'discussion') !== (comment.kind === 'discussion-comment')) return;
+  return { comment: comment.id, commentKind: comment.kind };
 }
 
 /**
@@ -42,28 +45,14 @@ export function parseCc(item, repo) {
  * means every open issue, PR and discussion of the repository. A comment URL narrows the run to that comment.
  */
 export function resolveArgs({ repo, text, now }, file = {}) {
-  const split = splitInvocation(text, repo, { options: ['cc', 'since'], flags: ['dry-run'] });
+  const split = splitInvocation(text, repo, { options: ['cc', 'since'], flags: ['dry-run'], selectComment });
   if (split.action === 'stop') return split;
+  const invalid = split.targets.find((t) => t.commentError);
+  if (invalid) return stop('bad-target', invalid.commentError);
   const warnings = [];
-  const head = split.notes ? text.slice(0, text.lastIndexOf(split.notes)) : text;
-  const fragments = new Map();
-  for (const token of head.match(/\S+/g) ?? []) {
-    const m = COMMENT_URL.exec(token);
-    if (m && m[1].toLowerCase() === repo.toLowerCase() && Number.isSafeInteger(Number(m[5]))) {
-      if (m[4] === 'discussion_r' && m[2] !== 'pull') return stop('bad-target', `"${token}" names a review comment on an issue`);
-      fragments.set(Number(m[3]), { comment: Number(m[5]), commentKind: m[4] === 'discussion_r' ? 'review-comment' : 'issue-comment' });
-    }
-  }
-  const targets = split.targets.map((t) => {
-    const fragment = t.kind === 'issue-or-pr' ? fragments.get(t.number) : undefined;
-    if (t.kind === 'discussion' && t.comment) return { ...t, commentKind: 'discussion-comment' };
-    if (!fragment) return t;
-    const { warning, ...rest } = t;
-    return { ...rest, ...fragment };
-  });
   let target = null;
-  if (targets.length) {
-    target = pickTarget(targets, [], warnings);
+  if (split.targets.length) {
+    target = pickTarget(split.targets, [], warnings);
     if (target.action === 'stop') return target;
   }
   const cc = [];
