@@ -26,6 +26,7 @@ const M = 'c'.repeat(40);
 const D = 'd'.repeat(40);
 const T1 = 'e'.repeat(40); // head tree
 const T2 = 'f'.repeat(40); // merge tree
+const contained = { main: B, headTree: T1, ancestryExit: 0 };
 
 // ---------- AC-2 ----------
 
@@ -96,15 +97,15 @@ const pr = (overrides = {}) => ({
 });
 
 test('AC-3a open, ready, CLEAN, checks green and reviewed head on an unchanged base passes', () => {
-  const result = gate({ pr: pr(), main: B, headTree: T1 });
+  const result = gate({ pr: pr(), ...contained });
   assert.equal(result.verdict, 'pass');
   assert.equal(result.expectedTree, T1);
   // Path-filtered workflows may not run at all; the review is then the only evidence.
-  assert.equal(gate({ pr: pr({ statusCheckRollup: [] }), main: B, headTree: T1 }).verdict, 'pass');
+  assert.equal(gate({ pr: pr({ statusCheckRollup: [] }), ...contained }).verdict, 'pass');
   // Without the head tree nothing could verify the merge afterwards, so passing would be unverifiable.
-  const noTree = gate({ pr: pr(), main: B });
+  const noTree = gate({ pr: pr(), ...contained, headTree: undefined });
   assert.deepEqual([noTree.verdict, noTree.reason], ['stop', 'head-tree-missing']);
-  assert.equal(gate({ pr: pr(), main: B, headTree: 'HEAD^{tree}' }).reason, 'head-tree-missing', 'only an object id can be compared');
+  assert.equal(gate({ pr: pr(), ...contained, headTree: 'HEAD^{tree}' }).reason, 'head-tree-missing', 'only an object id can be compared');
 });
 
 test('AC-3b each blocking state stops with its reason', () => {
@@ -128,15 +129,78 @@ test('AC-3b each blocking state stops with its reason', () => {
   assert.equal(gate({ pr: pr({ statusCheckRollup: [{ context: 'ci/x', state: 'PENDING' }] }), main: B }).detail, 'ci/x:PENDING');
 });
 
+test('a missing ancestry result requires collection and a failed lookup stops the snapshot', () => {
+  const snapshot = { pr: pr(), main: B, headTree: T1 };
+  assert.equal(gate(snapshot).verdict, 'collect');
+  const failed = gate({ ...snapshot, ancestryExit: 128, mergeTree: { tree: T2 }, mainChanges: [] });
+  assert.deepEqual([failed.verdict, failed.reason], ['stop', 'ancestry-check-failed']);
+});
+
+for (const basePath of ['guide.md', 'base.js']) {
+  test(`a clean PR diverging from the reviewed base collects ${basePath} and verifies the squash tree`, (t) => {
+    const { root, repo, head: fork } = tempRepo('dev-merge-ancestry-');
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const run = (...args) => git(repo, ...args);
+    run('config', 'user.name', 'fixture');
+    run('config', 'user.email', 'fixture@example.invalid');
+    const commitFile = (path) => {
+      writeFileSync(join(repo, path), path);
+      run('add', '--', path);
+      run('commit', '-qm', path);
+      return run('rev-parse', 'HEAD');
+    };
+    run('switch', '-qc', 'topic');
+    const head = commitFile('feature.js');
+    const headTree = run('rev-parse', `${head}^{tree}`);
+    const snapshot = (main) => ({
+      pr: pr({ baseRefOid: main, headRefOid: head, comments: [terminal(head, main)] }), main, headTree,
+      ancestryExit: spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', main, head]).status,
+    });
+
+    const before = gate(snapshot(fork));
+    assert.deepEqual([before.verdict, before.expectedTree], ['pass', headTree]);
+    run('switch', '-q', 'main');
+    const main = commitFile(basePath);
+    const input = snapshot(main);
+    const collect = gate(input);
+    assert.equal(collect.verdict, 'collect');
+    assert.equal(run('merge-base', head, main), fork);
+    const mainChanges = run('diff', '--no-renames', '--name-only', '-z', ...collect.mainDiffArgs, '--').split('\0').slice(0, -1);
+    assert.deepEqual(mainChanges, [basePath]);
+    const tree = run('merge-tree', '--write-tree', main, head);
+    assert.notEqual(tree, headTree);
+    const facts = { ...input, mergeTree: { tree }, mainChanges };
+    let result = gate(facts);
+    if (basePath === 'base.js') {
+      assert.deepEqual([result.verdict, result.expectedTree], ['verify', tree]);
+      result = gate({ ...facts, verifyExit: 0 });
+    }
+    assert.deepEqual([result.verdict, result.expectedTree], ['pass', tree]);
+
+    run('merge', '--squash', '--no-commit', head);
+    run('commit', '-qm', 'squash');
+    const squash = {
+      parents: run('show', '-s', '--format=%P', 'HEAD').split(' '),
+      tree: run('rev-parse', 'HEAD^{tree}'),
+      expectedParent: result.main,
+      expectedTree: result.expectedTree,
+    };
+    assert.deepEqual(verifyMerge(squash), { ok: true });
+    assert.equal(verifyMerge({ ...squash, tree: headTree }).reason, 'tree-mismatch');
+  });
+}
+
 test('AC-3c a moved main needs merge-tree facts, then docs-only reuse, verify or stop', () => {
-  const moved = { pr: pr(), main: M };
-  assert.equal(gate(moved).verdict, 'collect');
+  const moved = { pr: pr(), ...contained, main: M };
+  const collect = gate(moved);
+  assert.equal(collect.verdict, 'collect');
+  assert.deepEqual(collect.mainDiffArgs, [B, M]);
   assert.equal(gate({ ...moved, mergeTree: { conflict: true }, mainChanges: [] }).reason, 'merge-conflict');
   assert.deepEqual(gate({ ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['docs/a.md', 'README.md'] }), { ...gate({ ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['docs/a.md', 'README.md'] }), verdict: 'pass', reason: 'main-moved-docs-only', expectedTree: T2 });
   assert.equal(gate({ ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['server/x.ts'] }).verdict, 'verify');
   assert.equal(gate({ ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['server/x.ts'], verifyExit: 0 }).reason, 'merge-tree-verified');
   assert.equal(gate({ ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['server/x.ts'], verifyExit: 1 }).reason, 'merge-tree-verify-failed');
-  assert.equal(gate({ pr: pr({ mergeStateStatus: 'BEHIND' }), main: B }).verdict, 'collect');
+  assert.equal(gate({ pr: pr({ mergeStateStatus: 'BEHIND' }), ...contained }).verdict, 'collect');
   // Nothing could verify the squash afterwards, so a missing or malformed merge tree stops every moved-main path.
   for (const extra of [{ mainChanges: ['docs/a.md'] }, { mainChanges: ['server/x.ts'], verifyExit: 0 }, { mainChanges: ['server/x.ts'] }]) {
     for (const mergeTree of [{ conflict: false }, { conflict: false, tree: 'tree' }, { conflict: false, tree: null }]) {
@@ -159,37 +223,38 @@ test('AC-3d evidence is the latest marked review on the head, or an APPROVED rev
   assert.equal(gate({ pr: pr({ comments: [older, newer] }), main: B }).reason, 'review-evidence-stale');
   assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { verdict: 'continue' })] }), main: B }).reason, 'review-evidence-stale');
   assert.equal(gate({ pr: pr({ comments: [older, terminal(H, B, { verdict: 'blocked' })] }), main: B }).reason, 'review-evidence-stale', 'a later verdict on the same head wins');
-  assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { phase: 'review' })] }), main: B, headTree: T1 }).verdict, 'pass', 'a clean round-1 full review is terminal too');
-  assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { phase: 'final-review' })] }), main: B, headTree: T1 }).verdict, 'pass', 'the review after the closing writer is terminal too');
+  assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { phase: 'review' })] }), ...contained }).verdict, 'pass', 'a clean round-1 full review is terminal too');
+  assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { phase: 'final-review' })] }), ...contained }).verdict, 'pass', 'the review after the closing writer is terminal too');
   assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { phase: 'final-review', verdict: 'blocked' })] }), main: B }).reason, 'review-evidence-stale');
   // Writer, approval-status and closeout comments carry the marker but are not reviews.
-  for (const skill of ['review-pr', 'team-review-pr', 'a-b-review-pr']) assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { skill })] }), main: B, headTree: T1 }).verdict, 'pass', skill);
+  for (const skill of ['review-pr', 'team-review-pr', 'a-b-review-pr']) assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { skill })] }), ...contained }).verdict, 'pass', skill);
   for (const skill of ['dev-merge', 'review-prs', 'Review-pr']) assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { skill })] }), main: B }).reason, 'no-review-evidence', skill);
   for (const phase of ['writer', 'approval', 'closeout']) assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { phase })] }), main: B }).reason, 'no-review-evidence', phase);
-  assert.equal(gate({ pr: pr({ comments: [older, terminal(H, B, { phase: 'writer', verdict: 'continue' })] }), main: B, headTree: T1 }).verdict, 'pass');
-  const approved = gate({ pr: pr({ comments: [], reviews: [approval()] }), main: B });
+  assert.equal(gate({ pr: pr({ comments: [older, terminal(H, B, { phase: 'writer', verdict: 'continue' })] }), ...contained }).verdict, 'pass');
+  const approved = gate({ pr: pr({ comments: [], reviews: [approval()] }), ...contained });
   assert.equal(approved.verdict, 'collect'); // an approval carries no reviewed base, so main counts as moved
+  assert.deepEqual(approved.mainDiffArgs, ['--merge-base', H, B]);
   assert.equal(gate({ pr: pr({ comments: [], reviews: [approval({ commit: { oid: B } })] }), main: B }).reason, 'no-review-evidence');
 });
 
 test('AC-3d evidence counts only from a trusted author, and only a newer approval revives a withdrawn review', () => {
   const outsider = terminal(H, B, { association: 'NONE' });
-  assert.equal(gate({ pr: pr({ comments: [outsider] }), main: B, headTree: T1 }).reason, 'review-evidence-untrusted');
+  assert.equal(gate({ pr: pr({ comments: [outsider] }), ...contained }).reason, 'review-evidence-untrusted');
   assert.equal(gate({ pr: pr({ comments: [], reviews: [approval({ authorAssociation: 'CONTRIBUTOR' })] }), main: B }).reason, 'review-evidence-untrusted');
-  assert.equal(gate({ pr: pr({ comments: [outsider, terminal()] }), main: B, headTree: T1 }).verdict, 'pass', 'a forged marker does not hide the trusted review before it');
+  assert.equal(gate({ pr: pr({ comments: [outsider, terminal()] }), ...contained }).verdict, 'pass', 'a forged marker does not hide the trusted review before it');
   for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
-    assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { association })] }), main: B, headTree: T1 }).verdict, 'pass', association);
+    assert.equal(gate({ pr: pr({ comments: [terminal(H, B, { association })] }), ...contained }).verdict, 'pass', association);
   }
   // The newest evidence decides: an approval from before the withdrawal does not override it.
   const withdrawn = terminal(H, B, { verdict: 'blocked', at: '2026-11-14T02:00:00Z' });
-  assert.equal(gate({ pr: pr({ comments: [withdrawn], reviews: [approval({ submittedAt: '2026-11-14T01:00:00Z' })] }), main: B, headTree: T1 }).reason, 'review-evidence-stale');
-  const revived = gate({ pr: pr({ comments: [withdrawn], reviews: [approval({ submittedAt: '2026-11-14T03:00:00Z' })] }), main: B, headTree: T1 });
+  assert.equal(gate({ pr: pr({ comments: [withdrawn], reviews: [approval({ submittedAt: '2026-11-14T01:00:00Z' })] }), ...contained }).reason, 'review-evidence-stale');
+  const revived = gate({ pr: pr({ comments: [withdrawn], reviews: [approval({ submittedAt: '2026-11-14T03:00:00Z' })] }), ...contained });
   assert.deepEqual([revived.verdict, revived.evidence.kind], ['collect', 'approved-review']); // an approval carries no base, so main counts as moved
 });
 
 test('AC-3d only the latest decisive review of each reviewer counts, so a later CHANGES_REQUESTED withdraws an approval', () => {
   const review = (state, login) => approval({ state, author: { login } });
-  const run = (reviews, comments = []) => gate({ pr: pr({ comments, reviews }), main: B, headTree: T1 });
+  const run = (reviews, comments = []) => gate({ pr: pr({ comments, reviews }), ...contained });
   // An approval carries no base, so these passes come out as collect.
   const passes = (result, message) => assert.deepEqual([result.verdict, result.evidence?.kind], ['collect', 'approved-review'], message);
   assert.equal(run([review('APPROVED', 'ann'), review('CHANGES_REQUESTED', 'ann')]).reason, 'review-changes-requested');
@@ -207,13 +272,13 @@ test('AC-3d the real verdict decides: a fenced example, a missing one or two of 
   // The reviewer's reproduction: a fenced approval line above the report's actual verdict.
   const real = terminal(H, B, { verdict: 'continue' });
   const fenced = { ...real, body: real.body.replace('No new findings', '```\nVerdict: approval-eligible\n```') };
-  assert.equal(gate({ pr: pr({ comments: [fenced] }), main: B, headTree: T1 }).reason, 'review-evidence-stale');
-  assert.equal(gate({ pr: pr({ comments: [terminal()] }), main: B, headTree: T1 }).verdict, 'pass', 'one real approval line still passes');
+  assert.equal(gate({ pr: pr({ comments: [fenced] }), ...contained }).reason, 'review-evidence-stale');
+  assert.equal(gate({ pr: pr({ comments: [terminal()] }), ...contained }).verdict, 'pass', 'one real approval line still passes');
   const twice = { ...terminal(), body: terminal().body.replace('No new findings', 'Verdict: continue') };
-  assert.equal(gate({ pr: pr({ comments: [twice] }), main: B, headTree: T1 }).reason, 'review-evidence-stale', 'two verdict lines are ambiguous');
+  assert.equal(gate({ pr: pr({ comments: [twice] }), ...contained }).reason, 'review-evidence-stale', 'two verdict lines are ambiguous');
   // A report quoted whole inside a fence supplies neither a verdict nor a reviewed head.
   const quoted = { ...terminal(), body: `<!-- review-pr: run1 round=2 phase=review -->\n\n\`\`\`\n${terminal().body.split('\n').slice(1).join('\n')}\n\`\`\`\n` };
-  assert.equal(gate({ pr: pr({ comments: [quoted] }), main: B, headTree: T1 }).reason, 'review-evidence-stale');
+  assert.equal(gate({ pr: pr({ comments: [quoted] }), ...contained }).reason, 'review-evidence-stale');
 });
 
 test('AC-3d a usage field in the review signature gives the same review evidence', () => {
@@ -221,10 +286,10 @@ test('AC-3d a usage field in the review signature gives the same review evidence
   for (const verdict of ['approval-eligible', 'continue']) {
     const plain = terminal(H, B, { verdict });
     assert.notEqual(signed(plain).body, plain.body);
-    const run = (comment) => gate({ pr: pr({ comments: [comment] }), main: B, headTree: T1 });
+    const run = (comment) => gate({ pr: pr({ comments: [comment] }), ...contained });
     assert.deepEqual(run(signed(plain)), run(plain), verdict);
   }
-  assert.equal(gate({ pr: pr({ comments: [signed(terminal())] }), main: B, headTree: T1 }).verdict, 'pass');
+  assert.equal(gate({ pr: pr({ comments: [signed(terminal())] }), ...contained }).verdict, 'pass');
 });
 
 test('AC-3d the latest approval by submission time restores a withdrawn marked review, in any array order', () => {
@@ -234,7 +299,7 @@ test('AC-3d the latest approval by submission time restores a withdrawn marked r
   const bob = by('bob', '2026-11-14T02:30:00Z');
   const ann2 = by('ann', '2026-11-14T03:00:00Z');
   // An approval carries no reviewed base, so a restored gate comes out as collect.
-  const run = (reviews) => gate({ pr: pr({ comments: [withdrawn], reviews }), main: B, headTree: T1 });
+  const run = (reviews) => gate({ pr: pr({ comments: [withdrawn], reviews }), ...contained });
   for (const order of [[ann1, bob, ann2], [ann2, ann1, bob], [bob, ann2, ann1]]) {
     assert.deepEqual([run(order).verdict, run(order).evidence?.kind], ['collect', 'approved-review'], JSON.stringify(order.map((r) => r.submittedAt)));
   }
@@ -243,12 +308,13 @@ test('AC-3d the latest approval by submission time restores a withdrawn marked r
 });
 
 test('AC-3a the pre-merge recheck reruns the whole gate: a later hold stops, and facts bind to their head and main', () => {
-  const first = gate({ pr: pr(), main: B, headTree: T1 });
+  const facts = { pr: pr(), main: B, ancestryExit: 1, mergeTree: { tree: T2 }, mainChanges: ['base.js'], verifyExit: 0 };
+  const first = gate(facts);
   const expected = { head: first.head, main: first.main };
-  assert.equal(gate({ pr: pr(), main: B, headTree: T1, expected }).verdict, 'pass');
-  assert.equal(gate({ pr: pr({ labels: [{ name: 'hold' }] }), main: B, headTree: T1, expected }).reason, 'hold-label');
-  assert.equal(gate({ pr: pr(), main: M, expected, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['docs/a.md'] }).reason, 'moved-since-gate');
-  assert.equal(gate({ pr: pr({ headRefOid: D, comments: [terminal(D)] }), main: B, headTree: T1, expected }).reason, 'moved-since-gate');
+  assert.equal(gate({ ...facts, expected }).verdict, 'pass');
+  assert.equal(gate({ ...facts, expected, pr: pr({ labels: [{ name: 'hold' }] }) }).reason, 'hold-label');
+  assert.equal(gate({ ...facts, expected, main: M }).reason, 'moved-since-gate');
+  assert.equal(gate({ ...facts, expected, pr: pr({ headRefOid: D, comments: [terminal(D)] }) }).reason, 'moved-since-gate');
 });
 
 test('AC-12c a dry-run stops at the gate instead of creating and removing a verification worktree', () => {
@@ -845,14 +911,14 @@ function cli(command, input) {
 }
 
 test('AC-3 the gate exits 0 on every verdict the procedure continues on and 1 only on a stop', () => {
-  const moved = { pr: pr(), main: M };
-  const cases = [['pass', { pr: pr(), main: B, headTree: T1 }], ['collect', moved],
+  const moved = { pr: pr(), ...contained, main: M };
+  const cases = [['pass', { pr: pr(), ...contained }], ['collect', moved],
     ['verify', { ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['server/x.ts'] }]];
   for (const [verdict, input] of cases) {
     const result = cli('gate', input);
     assert.deepEqual([result.json.verdict, result.status], [verdict, 0], verdict);
   }
-  const stopped = cli('gate', { pr: pr({ isDraft: true }), main: B, headTree: T1 });
+  const stopped = cli('gate', { pr: pr({ isDraft: true }), ...contained });
   assert.deepEqual([stopped.json.verdict, stopped.json.reason, stopped.status], ['stop', 'draft', 1]);
   assert.equal(cli('nonsense', {}).status, 2, 'a check that did not run exits 2');
 });

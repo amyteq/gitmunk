@@ -181,13 +181,20 @@ export function gate(input) {
   if (red.length) return stop('checks-not-success', red.map((c) => `${c.name ?? c.context}:${c.conclusion || c.status || c.state}`).join(','));
   const evidence = reviewEvidence(pr);
   if (!evidence.ok) return stop(evidence.reason, evidence.detail);
-  const moved = pr.mergeStateStatus === 'BEHIND' || evidence.base !== main;
   if (pr.mergeStateStatus !== 'CLEAN' && pr.mergeStateStatus !== 'BEHIND') return stop(`merge-state-${pr.mergeStateStatus}`);
+  // git merge-base --is-ancestor exits 0 for containment, 1 for divergence or a head behind main.
+  const { ancestryExit } = input;
+  if (ancestryExit !== undefined && ancestryExit !== 0 && ancestryExit !== 1) return stop('ancestry-check-failed', String(ancestryExit));
+  const moved = pr.mergeStateStatus === 'BEHIND' || evidence.base !== main || ancestryExit !== 0;
   const result = { head: pr.headRefOid, main, base: evidence.base, moved, evidence: { kind: evidence.kind, url: evidence.url }, lang };
   // Without the head tree the merge could not be verified afterwards, so the gate stops instead of passing.
   if (!moved) return objectId(input.headTree) ? { verdict: 'pass', reason: 'base-unchanged', expectedTree: input.headTree, ...result } : stop('head-tree-missing');
-  if (!input.mergeTree || !Array.isArray(input.mainChanges)) return { verdict: 'collect', reason: 'main-moved', need: ['mergeTree', 'mainChanges'], ...result };
-  if (input.mergeTree.conflict) return stop('merge-conflict');
+  if (input.mergeTree?.conflict) return stop('merge-conflict');
+  if (!input.mergeTree || !Array.isArray(input.mainChanges)) {
+    // Comparing main to itself would hide every base-side change since the branches diverged.
+    const mainDiffArgs = evidence.base && evidence.base !== main ? [evidence.base, main] : ['--merge-base', pr.headRefOid, main];
+    return { verdict: 'collect', reason: 'main-moved', need: ['mergeTree', 'mainChanges'], mainDiffArgs, ...result };
+  }
   const expectedTree = input.mergeTree.tree;
   // The merge tree is what verify-merge checks the squash against, so no path passes or verifies without it.
   if (!objectId(expectedTree)) return stop('merge-tree-missing');
