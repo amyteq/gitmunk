@@ -2648,18 +2648,30 @@ test('#74 AC-4 a held retry preserves the ended attempt across ticks and takeove
   assert.equal(w.sessions()[1].attempt, 2);
 });
 
+function heldCodexHandoff() {
+  const name = 'er-i41a';
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: name })] });
+  w.issues[41] = { refined: true, labels: ['hold'] };
+  const id = '10000000-0000-4000-a000-000000000001';
+  const rec = { name, id, stage: 'implement', transport: 'codex', issue: 41, repo: REPO, account: null,
+    attempt: 1, startedAt: new Date(T(10)).toISOString(), worktree: join(w.root, 'task'), commentId: 1, revision: 1 };
+  mkdirSync(rec.worktree);
+  writeFileSync(join(rec.worktree, 'change.txt'), 'pending task edit\n');
+  mkdirSync(join(w.dir, 'codex'));
+  writeFileSync(join(w.dir, 'codex', id + '.json'), JSON.stringify({ id, attempt: rec, endedAt: new Date(T(11)).toISOString(),
+    exitCode: 0, handoff: true, sessionId: 'fixture-thread' }));
+  return { w, rec, checkpoint: `coordinator PR handoff for ${name}` };
+}
+
 test('#74 AC-4 takeover defers the saved Codex PR handoff and reconciles an existing PR on release', () => {
   for (const existingPr of [false, true]) {
-    const name = 'er-i41a';
-    const w = world({ rows: [row(1, 41, { status: 'implementing', session: name })] });
-    w.issues[41] = { refined: true, labels: ['hold'] };
-    const id = '10000000-0000-4000-a000-000000000001';
-    const rec = { name, id, stage: 'implement', transport: 'codex', issue: 41, repo: REPO, account: null,
-      attempt: 1, startedAt: new Date(T(10)).toISOString(), worktree: join(w.root, 'task'), commentId: 1, revision: 1 };
-    mkdirSync(join(w.dir, 'codex'));
-    writeFileSync(join(w.dir, 'codex', id + '.json'), JSON.stringify({ id, attempt: rec, endedAt: new Date(T(11)).toISOString(),
-      exitCode: 0, handoff: true, sessionId: 'fixture-thread' }));
-    const checkpoint = `coordinator PR handoff for ${name}`;
+    const { w, rec, checkpoint } = heldCodexHandoff();
+    const assertSavedAttempt = () => {
+      const attempts = w.sessions().filter((s) => s.stage === 'implement');
+      assert.deepEqual(attempts.map((s) => [s.id, s.attempt, s.worktree, s.sessionId, s.exitCode, s.handoff]),
+        [[rec.id, 1, rec.worktree, 'fixture-thread', 0, true]]);
+      assert.equal(readFileSync(join(attempts[0].worktree, 'change.txt'), 'utf8'), 'pending task edit\n');
+    };
     const handover = w.ctx(T(12));
     handover.settings.paused = 'handover';
     for (const poll of [() => w.tick(T(11)), () => tick(handover), () => {
@@ -2670,20 +2682,49 @@ test('#74 AC-4 takeover defers the saved Codex PR handoff and reconciles an exis
       assert.deepEqual(result.launched, []);
       assert.deepEqual(w.pending().filter((e) => e.type === 'implement-handoff'), []);
       assert.deepEqual([w.ledger().rows[0].next, w.ledger().rows[0].labelHolds], [checkpoint, [issueHold(41)]]);
-      assert.deepEqual(w.sessions().map((s) => [s.id, s.attempt, s.worktree, s.sessionId, s.exitCode, s.handoff]),
-        [[id, 1, rec.worktree, 'fixture-thread', 0, true]]);
+      assertSavedAttempt();
     }
     if (existingPr) {
       w.issues[41].pr = { number: 50 };
       assert.deepEqual(w.tick(T(13, 5)).launched, []);
       assert.equal(w.ledger().rows[0].next, checkpoint);
+      assertSavedAttempt();
     }
     w.issues[41].labels = [];
     const released = reconcile(w.ctx(T(14)));
     assert.deepEqual(released.launched, existingPr ? ['er-pr50'] : []);
+    assertSavedAttempt();
     assert.deepEqual(w.tick(T(14, 5)).launched, []);
+    assertSavedAttempt();
     assert.equal(w.pending().filter((e) => e.type === 'implement-handoff').length, existingPr ? 0 : 1);
-    assert.equal(w.sessions().filter((s) => s.stage === 'implement').length, 1);
+  }
+});
+
+test('#74 AC-4 clearing the last label while paused queues the saved handoff once after resume', () => {
+  for (const paused of [true, 'handover']) {
+    const { w, checkpoint } = heldCodexHandoff();
+    const handoffs = () => w.pending().filter((e) => e.type === 'implement-handoff');
+    assert.deepEqual(w.tick(T(11)).launched, []);
+    assert.deepEqual([w.ledger().rows[0].next, w.ledger().rows[0].labelHolds], [checkpoint, [issueHold(41)]]);
+
+    const settingsFile = join(w.dir, 'settings.json');
+    const settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
+    writeFileSync(settingsFile, JSON.stringify({ ...settings, paused }));
+    w.issues[41].labels = [];
+    for (const now of [T(12), T(12, 5)]) {
+      assert.deepEqual(w.tick(now).launched, []);
+      const [row] = w.ledger().rows;
+      assert.deepEqual([row.next, row.labelHolds], [`${checkpoint} (batch paused)`, undefined]);
+      assert.deepEqual(handoffs(), []);
+    }
+
+    writeFileSync(settingsFile, JSON.stringify(settings));
+    assert.deepEqual(w.tick(T(13)).launched, []);
+    assert.equal(w.ledger().rows[0].next, checkpoint);
+    const resumed = handoffs();
+    assert.deepEqual(resumed.map((e) => [e.task, e.detail]), [[41, `#41: ${checkpoint}`]]);
+    assert.deepEqual(w.tick(T(13, 5)).launched, []);
+    assert.deepEqual(handoffs(), resumed);
   }
 });
 

@@ -116,13 +116,15 @@ The loop keeps each row's extra cells and never fills them, and a row `add` adds
 | ⏸️ on hold | Not dispatched; follow-ups start here | The owner, `add --hold` |
 | ⏭️ removed | Out of the batch; a running session finishes | `rm`, the owner deleting the row |
 
-A manually held row without a recorded PR shows ⏸️ alone. The number in the PR · head cell identifies the recorded PR. The loop reads that PR by number in the row’s repository and shows its progress beside the hold.
+A manual hold can show ⏸️ alone before the row has a recorded PR. When the row’s implementation worker reaches its checkpoint, the loop records the task PR selected by rule C1. If the current Codex attempt ended with a handoff and the task still has no PR, Next identifies the attempt for coordinator delivery. Once the PR · head cell names a PR, the loop shows its progress beside the hold.
 
 - `🔄 ⏸️` while the issue and PR are open.
 - `👤 ⏸️` while both are open and a trusted owner question on the issue waits for an answer. The question must be newer than the row's latest session start unless the row has no session record.
 - `🔀 ⏸️` once the PR merges and the issue is still open.
 
-While the row is held, new launches wait. The loop reconciles the task worker at its stage checkpoint. A PR read for display alone supplies no stage authority. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the loop cannot find the recorded PR, the PR closed unmerged, or the issue closed without meeting the completion rule, the row keeps its last status.
+While the row is held, new launches wait. When the issue is closed as completed and the recorded PR has merged, the row turns ✅. Its dependents can dispatch on that tick. If the recorded PR closed unmerged or the issue closed without meeting the completion rule, the held row keeps its last status.
+
+The loop reads each active row’s recorded PR by number in the row’s repository for label checks and held progress, whoever opened the PR. If that PR cannot be resolved or its labels cannot be read conclusively, the loop reports `github-unavailable` and defers the tick for every row. Review and merge use the task PR selected by rule C1. Preserved PR rows use the separate inspection lookup described under [Owner edits that count](#owner-edits-that-count).
 
 With `merge=off`, an approval-eligible row stays 👤 "waiting for merge authorization": the owner merges by hand (the row turns ✅ from the fact) or grants `config merge=auto`.
 
@@ -143,7 +145,7 @@ The loop reads the region at every tick. The owner and the workers usually share
 - **Row order**, **Deps** and **Batch**.
 - **⏸️ holds any row**, alone or beside its progress emoji. Deleting only the ⏸️ beside a progress emoji does not release the row. The loop puts it back at the next write.
 - **👤 or ⛔ back to 🆕** on a row without a hold means answered or unblocked. The loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine. Only a row that its refine verdict stopped is refined again, now with the answer.
-- **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. The loop reads a held row's recorded PR for display only, whoever opened it. After release the normal rules apply again, including rule C1 for the task's PR.
+- **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. After release the normal dispatch rules apply again, including any remaining GitHub `hold` label.
 - **Deleting a row**: the same as `rm`; a running session finishes.
 - **Editing or deleting the authorization line**: nothing new launches until it is restored or the owner runs `config` again.
 - **Extra columns and their cells** ([Extra columns](#extra-columns)): the exception to the overwrite rule below. The loop keeps them as the owner leaves them and never decides from them.
@@ -172,6 +174,9 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `codex/<attempt-id>.json` | Local process identity, row, worktree, native thread ID when emitted, last activity and terminal status of one Codex implement attempt. The helper records each exit in its own journal |
 | `worktrees/<owner>/<repo>/<issue>/` | The Codex worktree shared by attempts of that issue in this batch |
 | `settings.json` | The resolved settings plus `repo`, `src`, `login`, `abbr`, `authorization`, `extra`, `paused`, each setting's source and `cwd`, the checkout (`git rev-parse --show-toplevel`) that the loop and every `claude` call run in. A `v=2` batch adds `repos`, `{ "<owner/repo>": { "cwd": "<absolute dir>", "abbr": "el" } }` for each repository other than the source's. Its presence makes the directory a batch |
+| `wake-binding.json` | Optional local Codex coordinator thread ID, checkout, host and owning Unix socket. Handover, takeover and opt-out invalidate it |
+| `wake.lock`, `wake-attempt.json` | Kernel lock across timer calls and registration changes, and the last attempt's start time, submission state and receipt. An uncertain attempt survives a restart or change of coordinator |
+| `loop-generation.json` | Most recent loop's lease nonce. The timer uses it to identify a missing-loop judgment already pending or delivered for that outage |
 | `ledger.last.md` | The region as last written to GitHub |
 | `ledger.next.md` | Decided changes whose GitHub write was skipped or failed. While it is pending, the next tick writes it |
 | `ledger.seen.md` | The region that `ledger.next.md` was decided from. Owner edits are compared with it, so each applies once |

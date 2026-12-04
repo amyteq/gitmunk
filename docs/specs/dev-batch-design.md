@@ -2,13 +2,14 @@
 title: "dev-batch: design"
 skill: dev-batch
 plugin: dev-skills
-version: 0.3.3
+version: 0.3.4
 status: implemented
 created: 2026-11-18
 updated: 2026-12-04
 issue: 44
 pr: 45
 history:
+  - "0.3.4 (2026-12-04): optional host timer for judgment delivery to an existing Codex coordinator (§10)."
   - "0.3.3 (2026-12-04): initialize trackers with zero tasks and keep the loop idle until the first add (#135)."
   - "0.3.2 (2026-12-01): preserve unreadable legacy rows, merge text and imported Log entries during a v=1 rebuild (#99)."
   - "0.3.1 (2026-12-01): #100, task revision 2: the ledger keeps one authorization line, replaced in place with no history (§7, §11); the Log keeps the newest 30 rows, newest first under the summary `Log, newest first`, which turns a Log written earlier at its next write (§7, §21.7); the owner's steps for an extra column and the coordinator's rule (§21.8). Owner answers OD1–OD5 = A, D1 = A, D2 = A, D3 = newest first; defaults D4–D7"
@@ -268,7 +269,8 @@ Two Claude Code facts the helper respects: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in 
 - Each tick: read the ledger and owner edits → one GraphQL query for issue, PR, review-marker and label facts of all active rows → `claude agents --json --all` once per account → `advance` every row → stop finished sessions → check the issue and PR labels again before each launch → write events → write the ledger if it changed. Ticks run every 5 minutes, and immediately after a setting change, a worker session ending, or `resume`.
 - **Events** go to `events.jsonl`. Those that need judgment (refine `not-ready`, a review that ended blocked, a stall, a failed merge, all accounts at their cap, an owner reply on a 👤 row) are also queued in `pending/`.
 - `batch.mjs wait [--timeout <s>]` returns as soon as `pending/` holds an event, prints the events as JSON, moves them to `delivered/` and exits `0`; it exits `3` on timeout. Every 60 s it also checks the lease: a batch that is active and not paused, whose lease no live loop on this host holds (a loop killed by the OOM killer, a reboot or `kill -9` writes no event), gets one `loop-not-running` judgment per `wait`. In Claude Code the coordinator runs it as a background command, so the session wakes only when it exits. In Codex it runs in the foreground with `--timeout 540` and is re-run after each return.
-- While no `wait` is armed (the coordinator session ended), events stay pending, the coordinator line shows "❗ N events waiting", and the loop keeps doing mechanical work. `takeover` picks the events up.
+- An opted-in Codex coordinator can end its turn. After init or takeover it registers its native thread ID, checkout and existing local app-server socket privately. Handover, takeover and opt-out invalidate the binding. One Linux user timer runs `batch.mjs wake` every five minutes across the host. It checks the existing pending queue, including final completion after loop exit, and queues one missing-loop judgment per unresolved outage. The per-batch lock covers the eligibility check and submission. The five-minute cooldown starts before the server probe. The server queues the fixed wake on the exact idle thread with its current settings. It sequences a concurrent Desktop turn. An uncertain submission requires reconciliation. The awakened coordinator calls `wait --timeout 0` once and ends its turn.
+- While no `wait` is armed, events stay pending, the coordinator line shows "❗ N events waiting", and the loop keeps doing mechanical work. Manual waiting, a registered wake or takeover can pick the events up. Claimed events stay in `delivered/` for recovery.
 - When a batch has at least one row, every row is ✅ or ⏭️, and every session of the batch has ended (an idle one is stopped and measured; one on an unreadable account, or whose stop failed, keeps the batch open), the loop writes a final roll call with stage durations from the event log, raises a `batch-complete` event and exits.
 
 ## 11. Authority and safety
