@@ -65,6 +65,19 @@ For each setting, the invocation wins, followed by the existing environment vari
 
 An account array contains directory strings or objects with a string `dir` and optional string `alias`. Store only preferences in this file. Keep credentials in their existing credential stores. The owner's invocation still supplies all authorization, including the batch merge clause. A batch records its resolved settings and sources at initialization. Use its authorized `config` command to change them.
 
+## Role worktrees
+
+Run the installed helper from the repository checkout. Give each independent PR review a unique run ID and pass its verified head.
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/worktree.mjs" add --pr 7 --role review --ref "$pr_head" --run "$run_id"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/worktree.mjs" remove --pr 7 --ref "$pr_head" --run "$run_id"
+```
+
+Add returns the registered path and head as JSON. PR roles are `check`, `review` and `writer`. Removal can select one role with `--role`. The run’s clean, detached check and review worktrees can go at closeout. Writer worktrees remain eligible for the separate merge cleanup. The removal results give an outcome and, for a retained path, its reason.
+
+The issue form uses `--issue <n> --role implement --batch <state-dir> --repo <owner/repo>`. A batch recovers its existing registration, including edits from a previous attempt. Issue removal reports `batch-recovery` and keeps the registered worktree.
+
 ## Check quoted evidence
 
 To find several literal quotations in saved evidence, write a nonempty JSON array to `checks.json` in the run's private scratch directory.

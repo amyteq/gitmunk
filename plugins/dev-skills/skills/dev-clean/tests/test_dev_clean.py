@@ -586,7 +586,7 @@ class WorktreeTest(unittest.TestCase):
         run_dir = os.path.join(self.scratch, "dev-review-pr7")
         wt = self.add(os.path.join(run_dir, "review-wt"))
         write(os.path.join(run_dir, "prompt.md"), "")
-        claude_wt = self.add(os.path.join(self.repo, ".claude", "worktrees", "issue-1"))
+        claude_wt = self.add(os.path.join(self.repo, ".claude", "worktrees", "pr7-review-2"))
         deep_wt = self.add(os.path.join(self.repo2, ".claude", "worktrees", "issue-2"), self.repo2)
         self.assertEqual(sorted(dev_clean.agent_worktrees(self.home, (self.scratch,))),
                          sorted([wt, claude_wt, deep_wt]))
@@ -615,7 +615,7 @@ class WorktreeTest(unittest.TestCase):
                          sorted([claude_wt, scratch_wt]))
 
     def test_untracked_modified_or_locked_worktrees_are_kept_and_previewed_as_kept(self):  # AC-3 (b), (c)
-        untracked = self.add(os.path.join(self.scratch, "run1", "wt"))
+        untracked = self.add(os.path.join(self.repo, ".claude", "worktrees", "pr7-writer"))
         write(os.path.join(untracked, "notes.md"), "")
         modified = self.add(os.path.join(self.scratch, "run2", "wt"))
         write(os.path.join(modified, "a"), "work in progress")
@@ -672,7 +672,7 @@ class WorktreeTest(unittest.TestCase):
         self.assertIn(f"kept worktree {wt}: not in a merged PR", self.out)
 
     def test_unmerged_unknown_or_non_github_worktrees_are_kept_with_the_reason(self):  # AC-3 (d)
-        wt = self.add(os.path.join(self.scratch, "run", "wt"))
+        wt = self.add(os.path.join(self.repo, ".claude", "worktrees", "pr7-review"))
         for merged, reason in (("0", "not in a merged PR"), ("", "not in a merged PR"), (None, "PR lookup failed")):
             self.merged = merged
             self.assertEqual(self.sweep(), 0)
@@ -712,7 +712,7 @@ class WorktreeTest(unittest.TestCase):
             self.assertEqual(dev_clean.GITHUB.fullmatch(origin)[1], "example-org/example-repo", origin)
 
     def test_recent_activity_or_use_keeps_the_worktree(self):  # AC-3 (a), (e)
-        wt = self.add(os.path.join(self.scratch, "run", "wt"))
+        wt = self.add(os.path.join(self.repo, ".claude", "worktrees", "pr7-check"))
         self.sweep(cutoff=time.time() - 3600)
         self.assertTrue(os.path.exists(wt), "active within the idle window")
         gitdir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=wt, capture_output=True,
@@ -1228,6 +1228,7 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(self.home)), ["stubs"])
             self.assertEqual(self.calls(), [])
         self.assertEqual(self.install("--dry-run").stdout.splitlines(), [
+            f"+ install -Dm644 {SCRIPTS}/../../../scripts/worktree-layout.json {self.home}/.local/share/gitmunk/dev-clean/worktree-layout.json",
             f"+ install -Dm755 {SCRIPTS}/dev_clean.py {self.bin}",
             f"+ install -Dm644 -t {self.units} {SCRIPTS}/dev-clean.service {SCRIPTS}/dev-clean.timer",
             "+ systemctl --user daemon-reload",
