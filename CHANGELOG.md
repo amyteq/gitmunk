@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.5 shortens the routing text loaded for `dev-track` in each enabled session. It keeps the cues for meeting-note digests, duplicate TODOs and category trackers, along with the default preview and explicit `--apply` behavior (#72).
+
 - `dev-skills` 0.10.4 updates `dev-review-pr` to group unspecified orderings under one owner question. A second valid P1 against the same invariant stops the writer for a design decision that includes any needed growth exception. The terminal comment reports how often each finding reopened (#141).
 
 - `dev-skills` 0.10.3 updates `dev-refine-issue` to record which operations can overlap, what result the user can expect and which cases remain untested in each affected acceptance criterion. When the source leaves that choice open, refinement asks the owner and holds dispatch (#140).
