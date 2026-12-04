@@ -691,7 +691,11 @@ test('handover pauses, records the new coordinator in the region and launches it
   assert.match(l.log.at(-1).event, /handover: A1 → A2/);
   const [launch] = w.calls('claude', '--bg');
   assert.equal(launch.env.CLAUDE_CONFIG_DIR, w.accts[1].dir);
-  assert.equal(launch.argv[launch.argv.indexOf('--name') + 1], 'er-i40c2');
+  assert.equal(launch.cwd, w.checkout);
+  assert.deepEqual(launch.argv.slice(0, -2), ['--bg', '--name', 'er-i40c2', '--model', 'opus', '--effort', 'xhigh',
+    '--autocompact', '300k', '--permission-mode', 'auto', '--remote-control', 'er-i40c2', '--append-system-prompt']);
+  assert.ok(launch.argv.at(-2).includes(AUTH));
+  assert.match(launch.argv.at(-2), /Never block on an owner question/);
   assert.equal(launch.argv.at(-1), `/dev-batch takeover src=https://github.com/${REPO}/issues/40`);
 });
 
@@ -787,6 +791,12 @@ test('launch replaces a stuck unknown session record and relaunches the stage', 
   // R9: the new session was recorded before `claude --bg` ran.
   assert.deepEqual(json(join(w.root, 'world.json.launch')).map((x) => [x.name, x.state]), [['er-i41r', 'unknown'], ['er-i41r2', 'working']]);
   const [launch] = w.calls('claude', '--bg');
+  assert.equal(launch.env.CLAUDE_CONFIG_DIR, w.accts[0].dir);
+  assert.deepEqual(launch.argv.slice(0, -2), ['--bg', '--name', 'er-i41r2', '--model', 'opus', '--effort', 'xhigh',
+    '--autocompact', '300k', '--permission-mode', 'auto', '--remote-control', 'er-i41r2', '--strict-mcp-config',
+    '--mcp-config', '{"mcpServers":{}}', '--append-system-prompt']);
+  assert.ok(launch.argv.at(-2).includes(AUTH));
+  assert.match(launch.argv.at(-2), /dev-batch:verdict issue=41/);
   assert.match(launch.argv.at(-1), /^\/dev-refine-issue 41\n/);
   assert.equal(launch.cwd, w.checkout); // I9: wherever the command was run from
   assert.deepEqual([w.ledger().rows[0].status, w.ledger().rows[0].session], ['refining', 'er-i41r2']);

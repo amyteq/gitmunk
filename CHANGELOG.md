@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.9.6 lets `dev-batch init` create a tracker before its first task (#135). The loop waits until the owner adds an issue, then applies the saved settings and authorization.
+- `dev-skills` 0.9.7 lets `dev-batch init` create a tracker before its first task (#135). The loop waits until the owner adds an issue, then applies the saved settings and authorization.
+
+- `dev-skills` 0.9.6 shares session naming and Claude background launches between `dev-batch`, `dev-schedule` and manual batch coordinators (#136). The installed `scripts/session.mjs name` command checks occupied names across configured accounts. Its `launch` command starts an authorized prompt under a canonical batch name and reports the observed attach ID. Scheduled jobs keep their user-chosen names and one-shot receipts.
 
 - Installer (#3): choose Claude Code settings to merge from the stable or beta template. Plugins unchanged.
   - `--settings` previews additions for the selected groups and preserves existing values. The personal `profile` group is available at user scope.

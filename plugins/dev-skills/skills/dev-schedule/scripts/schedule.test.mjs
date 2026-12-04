@@ -128,6 +128,18 @@ test('schedule waits before using Claude and dispatches the captured prompt exac
   assert.equal(existsSync(join(f.root, 'SENTINEL')), false);
 });
 
+test('a fresh user-named job passes ordinary multiline text with its requested UUID', (t) => {
+  const f = fixture(t);
+  const input = 'Check the current branch.\nKeep "quotes" & punctuation.\n';
+  f.seed(-10, { name: 'scheduled-check' });
+  writeFileSync(join(f.job, 'prompt.txt'), input);
+  const result = f.run('wait', f.job);
+  assert.equal(result.status, 0, result.stderr);
+  const receipt = JSON.parse(result.stdout);
+  assert.equal(receipt.sessionId, JSON.parse(readFileSync(join(f.job, 'claim.json'), 'utf8')).expectedSessionId);
+  assertFreshDispatch(f, receipt, 'scheduled-check', input);
+});
+
 test('schedule passes a literal slash command to a fresh named session', (t) => {
   const command = '/rename scheduled-probe';
   const f = fixture(t, 'ok', command);
