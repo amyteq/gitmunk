@@ -17,7 +17,7 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 | # | Task | Deps | Batch | Status | PR · head | Session | Next |
 |---|---|---|---|---|---|---|---|
 | 1 | #41 Export tasks as CSV | — | B1 | ✅ | #52 · `4f2a9c1` | er-pr52m | — |
-| 2 | #42 Import from CSV | #41 | B2 | 🔄 | #55 · `9b0e7d3` | er-pr55 | round 2 of 10 |
+| 2 | #42 Import from CSV | #41 | B2 | 🔄 | #55 · `9b0e7d3` · round 2/10 · max reopens 1 | er-pr55 | — |
 | 3 | #43 Bulk delete | — | B1 | 👤 | — | er-i43r | [decision on #43](<link>) |
 
 <details><summary>Log, newest first</summary>
@@ -34,9 +34,11 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 - **Coordinator line**: the coordinator's account alias, a separate `metered` field when applicable, its session name, the loop's state (🟢 running, 🟡 paused, 🔴 stopped), `cap N workers`, `merge`, and the time of the last write. `cap` is the most worker sessions (refine, implement, review, merge) running at once; the coordinator and `/dev-review-pr`'s own reviewer and writer phases do not count. A ledger written with the earlier `cap N` form reads the same, and the loop writes the new form at its next ledger write.
 - **Owner authorization line**: present only when the owner recorded it; the full template is in [prompts.md](prompts.md#authorization-line).
 - **Roll call**: the count per status, and the judgment events waiting for the coordinator (❗).
-- **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head, the latest session, and Next (a review round, a wait reason or a decision link).
+- **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head with any observed review progress, the latest session, and Next (a wait reason or a decision link).
 - **Log.** The active Log shows the newest 30 events, newest first. In a `v=1` ledger, the helper reads an unmarked `Log` in timestamp order. On the first rewrite it folds imported entries that fall outside the active window into **Earlier log**, including entries displaced by events from the takeover itself. Later writes roll the active window. If the timestamps give conflicting directions, the helper keeps the source intact and asks the owner to put the entries in timestamp order before retrying the import. A `Log, newest first` marker takes precedence over timestamps.
 - Only aliases (A1, A2), session names and GitHub links reach GitHub. Account paths, session ids and the event log stay local.
+
+A trusted report on the PR supplies the round. Its heading or the recorded launch for that run supplies the budget. A missing budget displays as `?`. The maximum includes settled and open findings in the reviewer ledger. An explicitly empty ledger gives 0. A run with no count evidence displays `unknown`. Writer dispositions carry the last reviewer counts forward. Continuing comments and signed formal reviews use the same measurements.
 
 ## Rows from several repositories (`v=2`)
 
@@ -56,7 +58,7 @@ Repositories: er example-org/example-repo (source) · el example-org/example-lib
 | # | Task | Deps | Batch | Status | PR · head | Session | Next |
 |---|---|---|---|---|---|---|---|
 | 1 | example-org/example-repo#7 Export | — | B1 | 🔍 | — | er-i7r | — |
-| 2 | example-org/example-lib#7 Parser | — | B1 | 🔄 | [example-org/example-lib#12](https://github.com/example-org/example-lib/issues/12) · `9b0e7d3` | el-pr12 | round 1 of 10 |
+| 2 | example-org/example-lib#7 Parser | — | B1 | 🔄 | [example-org/example-lib#12](https://github.com/example-org/example-lib/issues/12) · `9b0e7d3` · round 1/10 · max reopens 0 | el-pr12 | — |
 | 3 | example-org/example-lib#9 Lexer | example-org/example-repo#7 | B2 | ⏳ | — | — | — |
 ```
 
@@ -155,6 +157,8 @@ A ⛔ stalled row that the owner sets back to 🆕 while its session is still wo
 The loop owns Status for every other transition, and PR · head, Session and Next. Any other change inside the region, by anyone, is overwritten by the next write; `/dev-merge` editing ledger rows of a tracker is one such change. Text outside the region is never touched.
 
 In a `v=1` Task cell, a bare issue number refers to the source repository. A GitHub issue URL must name that repository, and a numeric Markdown link label must match its destination. A PR or foreign issue triggers a row-specific inspection message. The helper keeps the previous row when available. On rebuild it preserves the original line in place, including extra cells, and lists the reason in the ledger and in `status`. The loop reads the labels of an identifiable PR in the source repository and adds any hold to its inspection note. If that lookup fails, the note keeps the last observed hold and the batch continues. Clearing the label leaves the original row available for inspection. Only issue tasks enter stage launches. When `add` converts a ledger to `v=2`, preserved rows keep their inspection notes.
+
+For hand-resumed work, C1 uses the recorded PR, a verified closing relationship, or a cross-referenced PR created after a tracked implementation began. Candidates must belong to the signed-in login and target the row's repository. A closing PR takes precedence over a mention-only candidate. With no recorded PR or implementation start, even a sole older open PR with `Ref #41` leaves the row without a PR. If that PR should close the issue, establish the closing relationship on GitHub (for example, add `Closes #41` to its body and verify the link), then resume the row. The loop owns the PR cell. Hand-resuming a session grants no authority to launch, replace or merge.
 
 A hand edit from GitHub's web editor is read tolerantly: CRLF line endings, extra spaces, a missing pipe and reordered rows are fine. A row whose Task cell or Status emoji cannot be read, or whose cell count is wrong while an extra column follows `Next`, keeps its previous value and raises a `ledger-unreadable-row` event; it is never dropped.
 

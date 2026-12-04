@@ -10,10 +10,10 @@ import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot }
 import { deriveAbbr } from './config.mjs';
 import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
-import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, spliceLedger, upgradeLedger } from './ledger.mjs';
+import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
-import { appendedScope, coveredRepos, grantsMerge, stagePrompt } from './prompts.mjs';
+import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
 
@@ -194,7 +194,7 @@ export function tick(ctx) {
   const s = savedSettings(ctx.settings);
   const key = basename(dir);
   const at = (name) => join(dir, name);
-  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
+  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
   const out = { wrote: false, launched: [], stopped: [], events: [], complete: false };
   const queued = [];
   const logLines = [];
@@ -450,8 +450,9 @@ export function tick(ctx) {
     if (d.actions.some((a) => a.type === 'lock') && records.some((x) => keyOf(x) === keyOf(d.row) && x.stage === 'merge' && LIVE.has(x.state))) acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
   }
   // #58: one cost-alert per row and batch, recorded by its judgment file in pending/ or delivered/ (none yet: raised again); it changes no row.
-  const alerted = ['pending', 'delivered'].flatMap((d) => (existsSync(at(d)) ? readdirSync(at(d)) : []).filter((n) => n.endsWith('.json'))
-    .map((n) => readJson(join(at(d), n)))).filter((e) => e?.type === 'cost-alert').map((e) => keyOf({ issue: e.task, repo: e.repo }));
+  const judgments = ['pending', 'delivered'].flatMap((d) => (existsSync(at(d)) ? readdirSync(at(d)) : []).filter((n) => n.endsWith('.json'))
+    .map((n) => readJson(join(at(d), n))));
+  const alerted = judgments.filter((e) => e?.type === 'cost-alert').map((e) => keyOf({ issue: e.task, repo: e.repo }));
   // D9: summed by repository and issue in a `v=2` batch, against the median over every row of every repository.
   for (const x of costAlerts(readLines(at('metrics.jsonl')), s.cost_alert, alerted, v2 ? s.repo : null)) {
     const row = { issue: x.task, repo: x.repo };
@@ -518,11 +519,21 @@ export function tick(ctx) {
         return { alias, loggedIn, metered, listedWorker: metered && hasListedWorker(agents[alias], known) };
       });
     }
-    const choice = onCodex ? { alias: null } : chooseAccount({ accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, coordinatorAlias: base.header.alias, now,
-      occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) });
+    const accountOptions = onCodex ? null : { accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap,
+      coordinatorAlias: base.header.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
+    const choice = onCodex ? { alias: null } : chooseAccount({ ...accountOptions, reviewUsageCap: stage === 'review' ? s.review_usage_cap : null });
     if (!onCodex && !choice.alias) {
       keep();
-      const detail = choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session';
+      if (stage === 'review' && chooseAccount(accountOptions).alias) {
+        if (!st.reviewAtCap) {
+          const reset = choice.waitUntil ? ` (earliest known reset ${iso(choice.waitUntil)})` : '';
+          const detail = choice.detail ?? `review waits for five-hour and seven-day usage below ${s.review_usage_cap}%${reset}`;
+          ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
+        }
+        st.reviewAtCap = true;
+        continue;
+      }
+      const detail = choice.detail ?? (choice.waitUntil ? `every account is at its cap or cooling; the earliest is free at ${iso(choice.waitUntil)}` : 'no account can take a session');
       if (!st.atCap) ev({ type: 'accounts-at-cap', detail, judgment: true }, 'no account is free: launches wait');
       st.atCap = true;
       continue;
@@ -543,6 +554,7 @@ export function tick(ctx) {
       Object.assign(d.next, { pr: d.row.pr, head: d.row.head });
       continue;
     }
+    if (!onCodex && stage === 'review') st.reviewAtCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped before its replacement launches.
@@ -553,10 +565,11 @@ export function tick(ctx) {
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
     const name = nextFreeName(first, taken);
+    const run = reviewRun(stage, s);
     const opts = { name, ...stageModels(s, stage), autocompact: onCodex || stage === 'merge' ? null : s.autocompact, mcp: s.mcp ?? 'none', // missing fails closed
-      scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra }), prompt };
+      scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
-      effort: opts.effort, autocompact: opts.autocompact, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
+      ...run, effort: opts.effort, autocompact: opts.autocompact, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded
@@ -582,6 +595,7 @@ export function tick(ctx) {
     free--;
     rec.id = launched.id;
     d.next.session = name;
+    if (stage === 'review') d.startedReview = true; // The new run has yet to report.
     out.launched.push(name);
     ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: onCodex ? { transport: 'codex', profile: rec.profile } : sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${route}`);
   }
@@ -601,6 +615,22 @@ export function tick(ctx) {
 
   // 8. Events: a stage-done for each stage the facts finished, then advance's own events.
   for (const d of decided) {
+    const pr = d.facts?.pr;
+    if (d.facts) {
+      // A final label read can change which PR the ledger shows. Use that PR's own report.
+      const held = isHeld(d.row) || d.next.labelHolds?.length;
+      const recorded = d.facts.recorded;
+      const report = held && recorded?.number === d.next.pr ? recorded : pr;
+      d.next.reviewProgress = !d.startedReview && report?.round && report.number === d.next.pr ? reviewProgressText(report) : null;
+    }
+    if (pr?.run && pr.number === d.next.pr && !isHeld(d.row) && (d.row.status === 'reviewing' || d.next.status === 'reviewing')) {
+      const repo = repoOf(d.row);
+      const seenRun = judgments.some((e) => e?.type === 'review-long' && e.repo === repo && e.task === d.row.issue
+        && e.detail.pr === pr.number && e.detail.run === pr.run);
+      const trigger = pr.observations.find((m) => m.round >= s.review_long_round || m.reopens >= s.review_long_reopens);
+      if (trigger && !seenRun) ev({ type: 'review-long', repo, task: d.row.issue, stage: 'review', judgment: true,
+        detail: { pr: pr.number, run: pr.run, ...trigger } });
+    }
     const from = PIPELINE.indexOf(d.row.status);
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);

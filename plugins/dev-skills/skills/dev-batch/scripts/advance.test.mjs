@@ -111,8 +111,8 @@ const cases = [
   ['implement: open PR while the session still works → wait', { row: at('implementing'), facts: prFacts(), sessions: [ses('er-i41a', 'implement', 'working')] },
     { status: 'implementing' }],
   // review
-  ['review working → next shows the round', { row: at('reviewing'), facts: prFacts({ round: 2 }), sessions: [ses('er-pr55', 'review', 'working')] },
-    { status: 'reviewing', next: 'round 2 of 10' }],
+  ['review working keeps reviewing', { row: at('reviewing'), facts: prFacts({ round: 2 }), sessions: [ses('er-pr55', 'review', 'working')] },
+    { status: 'reviewing' }],
   ['review: approval-eligible at head, checks done, merge=auto, lock free → lock, merge',
     { row: at('reviewing'), facts: APPROVED, sessions: [ses('er-pr55', 'review', 'done')] },
     { status: 'merging', actions: [stop('er-pr55'), LOCK, launch('merge')] }],
@@ -216,7 +216,7 @@ const cases = [
   // #127: only the session named in a needs-input blocker can clear it.
   ['#127 AC-1 case 1: the resumed review shows the current round',
     { row: NEEDS('er-pr55'), facts: prFacts({ round: 3 }), sessions: [ses('er-pr55', 'review', 'working')] },
-    at('reviewing', 'round 3 of 10')],
+    at('reviewing')],
   ['#127 AC-1 case 2: the resumed refine clears its blocker',
     { row: NEEDS('er-i41r'), sessions: [ses('er-i41r', 'refine', 'working')] }, at('refining')],
   ['#127 AC-1 case 2: the resumed implement clears its blocker',
@@ -253,9 +253,9 @@ const cases = [
   // #127: held progress follows the recorded PR without dispatching or stopping sessions.
   ['#127 AC-4 case 1: an open recorded PR shows review without a round',
     { row: heldRow, facts: heldFacts() }, heldProgress('reviewing')],
-  ['#127 AC-4 case 1: the recorded round and head replace held progress',
+  ['#127 AC-4 case 1: the recorded PR head replaces the held head',
     { row: heldReview, facts: heldFacts({ ...prFacts({ number: 56, round: 4 }), recorded: recorded({ round: 2 }) }) },
-    heldProgress('reviewing', 'round 2 of 10')],
+    heldProgress('reviewing')],
   ['#127 AC-4 case 2: a question with no session record needs the owner',
     { row: heldRow, facts: heldFacts(QUESTION) }, { ...heldProgress('owner', DECISION), actions: [event('owner-question', false)] }],
   ['#127 AC-4 case 2: a question after the latest session start needs the owner',

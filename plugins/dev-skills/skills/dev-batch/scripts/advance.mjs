@@ -113,7 +113,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       const raised = row.status === 'owner' && row.next === decision;
       return { ...pr, held: true, ...(raised ? to('owner', decision) : halt('owner', decision, 'owner-question')) };
     }
-    return { ...pr, held: true, ...to('reviewing', recorded.round == null ? '' : `round ${recorded.round} of ${settings.rounds}`) };
+    return { ...pr, held: true, ...to('reviewing') };
   }
   if (isHeld(row)) {
     const progress = manualProgress();
@@ -151,7 +151,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       // The stall clock starts at the newest GitHub activity, but never before the session itself started.
       const since = Math.max(Date.parse(facts.lastActivity) || 0, Date.parse(s.startedAt) || 0);
       if (since && +new Date(now) - since >= STALL_MS) return halt('blocked', `stalled: no GitHub progress for 4 h (${s.name})`, 'stall');
-      return to(STATUS_OF[stage], stage === 'review' && facts.pr?.round ? `round ${facts.pr.round} of ${settings.rounds}` : '');
+      return to(STATUS_OF[stage]);
     }
     // §11: a worker that needs the owner posts its question and ends.
     if (s && !answered && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');

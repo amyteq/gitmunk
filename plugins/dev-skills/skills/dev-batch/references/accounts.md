@@ -36,6 +36,10 @@ For Claude workers, the loop and explicit stage launches skip logged-out and unr
 3. An available subscription with unknown usage, one exploratory worker at a time.
 4. The first free metered account in configured `accounts` order, one worker per account. The coordinator itself uses no worker slot.
 
+For review launches, including explicit launches and replacements, both the five-hour and seven-day percentages must be known and strictly below the smaller of `usage_cap` and `review_usage_cap`. The review cap is an integer from 1 through 100 and inherits the general cap when omitted, including for older batches. For example, with caps of 80 and 70, 69% in both windows qualifies. Either window at 70% defers that subscription. A lower review cap leaves room for a longer run. Snapshots measure usage already observed, so a worker may still reach a limit during review.
+
+If only the review rule excludes an otherwise available subscription, the row waits before using a metered fallback. A configured metered-only pool still offers one worker per free account. The loop retries a deferred review on later ticks. An explicit launch returns `no-account` when the pool has no eligible account.
+
 Cooling subscriptions wait until their reset. An occupied metered account waits until its worker stops. Both kinds of account obey the batch cap and applicable named slots. If no account can take a worker, the loop raises one `accounts-at-cap` judgment and retries on later ticks.
 
 `B status` labels a metered account, for example `A3 metered`. The ledger places `metered` beside the coordinator alias.
