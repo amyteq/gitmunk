@@ -1,8 +1,10 @@
 // The adapter for background Claude Code sessions: launch, list, stop, logs, login check, transcript lookup.
 // One account (config directory) per call; spawns argument arrays, never a shell.
-import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
+
+import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
+export { listAgents } from '../../../scripts/session.mjs';
 
 // C29, §14: a session listed under a batch's name is the batch's only when it runs in the batch's checkout (or a worktree
 // under it): names alone collide across repositories that share an account and an abbreviation.
@@ -12,43 +14,18 @@ export function inCheckout(checkout, agent) {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-const defaultRun = (cmd, args, { env, cwd } = {}) => {
-  const r = spawnSync(cmd, args, { env, cwd, encoding: 'utf8' });
-  return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.error ? String(r.error.message) : (r.stderr ?? '') };
-};
-
-// The child inherits the parent environment; only CLAUDE_CONFIG_DIR is set. `cwd` (#56): the checkout a launch runs in.
-const call = ({ configDir, run = defaultRun, cwd }, args) =>
-  run('claude', args, { env: { ...process.env, CLAUDE_CONFIG_DIR: configDir }, ...(cwd && { cwd }) });
-
-export function launchArgs({ name, model, effort, autocompact, mcp, scope, prompt }) {
-  if (typeof prompt !== 'string' || !prompt.startsWith('/')) throw new Error('launch prompt must start with "/"');
-  const mcpArgs = mcp === 'none' ? ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
-    : mcp && mcp !== 'inherit' ? ['--strict-mcp-config', '--mcp-config', mcp] : [];
-  return ['--bg', '--name', name, '--model', model, '--effort', effort,
-    ...(autocompact ? ['--autocompact', autocompact] : []),
-    '--permission-mode', 'auto', '--remote-control', name, ...mcpArgs, '--append-system-prompt', scope, prompt];
+function batchOptions(options) {
+  return { ...options, permissionMode: 'auto', remoteControl: true, slashCommand: true };
 }
 
-export function launch(ctx, opts) {
-  const r = call(ctx, launchArgs(opts));
-  const id = r.code === 0 ? /\b[0-9a-f]{8}\b/.exec(r.stdout)?.[0] : null;
-  return id ? { id } : { error: (r.stderr || r.stdout || `exit ${r.code}`).trim() };
-}
+export const launchArgs = (options) => backgroundArgs(batchOptions(options));
+export const launch = (ctx, options) => launchReceipt(launchClaude(ctx, batchOptions(options)));
 
-export function listAgents(ctx) {
-  const r = call(ctx, ['agents', '--json', '--all']);
-  if (r.code !== 0) return { error: (r.stderr || `exit ${r.code}`).trim() };
-  try {
-    return JSON.parse(r.stdout).map(({ id, sessionId, name, state, cwd, startedAt }) => ({ id, sessionId, name, state, cwd, startedAt }));
-  } catch { return { error: 'claude agents printed unreadable JSON' }; }
-}
-
-export const stop = (ctx, id) => call(ctx, ['stop', id]).code === 0;
-export const logs = (ctx, id) => call(ctx, ['logs', id]).stdout;
+export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;
+export const logs = (ctx, id) => callClaude(ctx, ['logs', id]).stdout ?? '';
 
 export function authStatus(ctx) {
-  const r = call(ctx, ['auth', 'status', '--json']);
+  const r = callClaude(ctx, ['auth', 'status', '--json']);
   if (r.code === 0) {
     try {
       const { loggedIn, apiProvider } = JSON.parse(r.stdout);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendedScope, coordinatorName, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
+import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
+import { appendedScope, stagePrompt } from './prompts.mjs';
 
 const abbr = 'er';
 const settings = { rounds: 10, reviewer: 'codex', writer: 'claude', reviewer_model: 'gpt-x', reviewer_effort: null, writer_model: null, writer_effort: 'high' };
@@ -15,6 +16,8 @@ test('names', () => {
   assert.equal(coordinatorName({ abbr, src: { kind: 'discussion', number: 40 }, k: 2 }), 'er-d40c2');
   assert.equal(coordinatorName({ abbr, src: { kind: 'comment', id: 9, parent: { kind: 'discussion', number: 7 } } }), 'er-d7c');
   assert.equal(nextFreeName('er-pr55m', new Set(['er-pr55m'])), 'er-pr55m2');
+  assert.equal(coordinatorName({ abbr, src: { kind: 'comment', id: 9, parent: { kind: 'issue', number: 7 } } }), 'er-i7c');
+  assert.equal(nextFreeName('er-pr55m', new Set(['er-pr55m', 'er-pr55m2'])), 'er-pr55m3');
   assert.equal(nextFreeName('er-pr55m', new Set()), 'er-pr55m');
 });
 

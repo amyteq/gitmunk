@@ -53,6 +53,16 @@ Your own calls: `B start` and `B stop [--force]` for the loop, `B wait` for even
 
 **Locating the batch.** Pass `--batch <dir>` (the `dir` that `init` or `status` returns) to every call after `init`, or `src=<…>`, or `session=<coordinator name>`; `ask` takes `--batch <dir>` only before a `config` invocation, and every other `ask` takes the invocation words alone. Without them the helper uses the repository's only active batch; with none or several it exits `1` and lists the `candidates`. A source is `<n>`, `#<n>`, or an issue, discussion, issue-comment or discussion-comment URL of this repository; a pull request is refused.
 
+**Extra Claude sessions.** When the owner authorizes an extra Claude session, a Claude Code or Codex coordinator must choose its name and launch it through `${CLAUDE_PLUGIN_ROOT}/scripts/session.mjs`. Use the row's abbreviation and checkout, the selected account and the exact approved prompt file. The example uses issue 41 and PR 52.
+
+```sh
+helper="${CLAUDE_PLUGIN_ROOT}/scripts/session.mjs"
+name=$(node "$helper" name --abbr er --stage review --issue 41 --pr 52) &&
+  node "$helper" launch --name "$name" --account A1 --cwd "$PWD" --prompt-file "$PROMPT_FILE"
+```
+
+`name` checks `claude agents --json --all` for every configured account and fails if any listing is unavailable. Supply ledger names and earlier attempts with a repeated `--taken NAME` when they may be absent from those listings. The result is a candidate. Lookup reserves nothing, so coordinate concurrent launches. `launch` accepts a batch account alias or an explicit config directory, plus optional `--model` and `--effort`. It prints JSON with the name and the attach ID Claude reported. If the receipt is missing, inspect the account's sessions before any further launch.
+
 **`loop-busy`.** `add`, `rm`, `launch` and `tick` stop the loop for a moment and restart it. When one exits `1` with `loop-busy`, the loop stops after its current tick and nothing restarts it: run the command again, then `B start`. `B stop` answers `loop-busy` while the loop is mid-tick: the loop still exits after that tick and only then releases its lease, so no second loop starts beside it.
 
 **Host sandbox.** Run every `B` call except `ask` outside the host's sandbox, with its normal escalation; `ask config` too, since it reads the batch as `config` does: the state directory is outside the workspace, the lease needs the host's process table, and the loop and the workers are launched from there. Request it once, and report a refusal instead of working around it. `init` refuses with `state-unwritable` before it writes to GitHub when it cannot write the state directory.

@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { stubBin, tempDir, withPath } from '../skills/dev-batch/scripts/test-helpers.mjs';
+
+const cli = fileURLToPath(new URL('../scripts/session.mjs', import.meta.url));
+const prompt = '--literal\n"quoted" $(touch SENTINEL) `cmd` & | ;\r\n';
+const nameArgs = ['name', '--abbr', 'er', '--stage', 'review', '--issue', '41', '--pr', '52'];
+
+function fixture(t) {
+  const root = tempDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const checkout = join(root, 'selected checkout');
+  const account = join(root, 'review profile');
+  mkdirSync(checkout);
+  mkdirSync(account);
+  const promptFile = join(root, 'approved prompt');
+  writeFileSync(promptFile, prompt);
+  const env = { ...process.env, HOME: root, CLAUDE_CONFIG_DIR: root, PATH: withPath(root),
+    STUB_LOG: join(root, 'calls'), STUB_FIXTURE: join(root, 'replies.json'), DEV_SKILLS_CONFIG: join(root, 'settings.json'),
+    DEV_BATCH_ACCOUNTS: '' };
+  writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify({ 'dev-batch': { accounts: [root, { alias: 'review', dir: account }] } }));
+  const reply = (data) => writeFileSync(env.STUB_FIXTURE, JSON.stringify(data));
+  reply({});
+  stubBin(root, 'claude', `
+const fx = fixture();
+if (argv[0] === 'agents') {
+  const listing = fx.inventory?.[env.CLAUDE_CONFIG_DIR] ?? [];
+  if (listing === 'unavailable') process.exit(2);
+  console.log(JSON.stringify(listing));
+} else if (argv[0] === '--bg') {
+  console.log(fx.receipt ?? 'backgrounded · \\x1b[36m1234abcd\\x1b[0m · er-pr52');
+  process.exitCode = fx.exit ?? 0;
+} else process.exitCode = 1;`);
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: root, env, encoding: 'utf8' });
+  const calls = () => existsSync(env.STUB_LOG) ? readFileSync(env.STUB_LOG, 'utf8').trim().split('\n').map(JSON.parse) : [];
+  const launch = (target = 'review', name = 'er-pr52', ...extra) => run('launch', '--name', name, '--account', target,
+    '--cwd', checkout, '--prompt-file', promptFile, ...extra);
+  return { root, env, account, checkout, run, launch, calls, reply };
+}
+
+test('name checks all configured accounts and any supplied ledger or attempt names', (t) => {
+  const f = fixture(t);
+  assert.equal(f.run(...nameArgs).stdout, 'er-pr52\n');
+  f.reply({ inventory: { [f.root]: [{ name: 'er-pr52' }], [f.account]: [{ name: 'er-pr522' }] } });
+  assert.equal(f.run(...nameArgs).stdout, 'er-pr523\n');
+  assert.equal(f.run(...nameArgs, '--taken', 'er-pr523', '--taken', 'er-pr524').stdout, 'er-pr525\n');
+  assert.deepEqual(f.calls().map((c) => c.env.CLAUDE_CONFIG_DIR), Array(3).fill([f.root, f.account]).flat());
+  assert.ok(f.calls().every((c) => c.argv.join(' ') === 'agents --json --all'));
+});
+
+test('name refuses an unavailable or unreadable inventory even when another account answered', (t) => {
+  const f = fixture(t);
+  for (const listing of ['unavailable', {}, [{}]]) {
+    f.reply({ inventory: { [f.account]: listing } });
+    const r = f.run(...nameArgs);
+    assert.notEqual(r.status, 0);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /list sessions for review/);
+  }
+  assert.ok(f.calls().every((c) => c.argv[0] === 'agents'));
+});
+
+test('launch uses a configured alias or an explicit directory with one literal prompt argument', (t) => {
+  const f = fixture(t);
+  for (const target of ['review', f.account]) {
+    const r = f.launch(target, 'er-pr52', '--model', 'opus', '--effort', 'high');
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), { name: 'er-pr52', session: '1234abcd' });
+  }
+  assert.equal(f.calls().length, 2);
+  for (const c of f.calls()) {
+    assert.equal(c.cwd, f.checkout);
+    assert.equal(c.env.CLAUDE_CONFIG_DIR, f.account);
+    assert.deepEqual(c.argv, ['--bg', '--name', 'er-pr52', '--model', 'opus', '--effort', 'high', '--remote-control', 'er-pr52', '--', prompt]);
+  }
+  assert.equal(existsSync(join(f.checkout, 'SENTINEL')), false);
+});
+
+test('the environment account mapping overrides the file and model and effort may be omitted', (t) => {
+  const f = fixture(t);
+  f.env.DEV_BATCH_ACCOUNTS = JSON.stringify([{ alias: 'review', dir: f.root }]);
+  const r = f.launch('review', 'er-d8c10');
+  assert.equal(r.status, 0, r.stderr);
+  const [c] = f.calls();
+  assert.equal(c.env.CLAUDE_CONFIG_DIR, f.root);
+  assert.deepEqual(c.argv, ['--bg', '--name', 'er-d8c10', '--remote-control', 'er-d8c10', '--', prompt]);
+});
+
+test('invalid stage, PR, alias and manual name fail before invoking Claude', (t) => {
+  const f = fixture(t);
+  for (const [r, message] of [
+    [f.run(...nameArgs.slice(0, -2)), /--pr/],
+    [f.run('name', '--abbr', 'er', '--issue', '41', '--stage', 'publish'), /unknown stage/],
+    [f.launch('absent'), /Unknown account alias/],
+    ...['scheduled-check', 'er-i0a', 'er-i1a1', 'er-d2r', 'er-pr3m01'].map((name) => [f.launch('review', name), /canonical batch/]),
+  ]) {
+    assert.notEqual(r.status, 0);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, message);
+  }
+  assert.deepEqual(f.calls(), []);
+});
+
+test('failed or unidentified launches print no success receipt and never launch twice', (t) => {
+  const f = fixture(t);
+  const failures = [{ exit: 2 }, { receipt: 'diagnostic hash 1234abcd' }, { receipt: '' },
+    { receipt: 'note: resumed as a copy\nbackgrounded · 1234abcd' },
+    { receipt: 'backgrounded · 1234abcd\nbackgrounded · aaaabbbb' }];
+  for (const [index, failure] of failures.entries()) {
+    f.reply(failure);
+    const r = f.launch();
+    assert.notEqual(r.status, 0);
+    assert.equal(r.stdout, '');
+    assert.ok(r.stderr.trim());
+    assert.equal(f.calls().length, index + 1);
+  }
+  assert.ok(f.calls().every((c) => c.argv[0] === '--bg'));
+});

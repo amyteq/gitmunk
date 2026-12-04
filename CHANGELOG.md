@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.9.6 shares session naming and Claude background launches between `dev-batch`, `dev-schedule` and manual batch coordinators (#136). The installed `scripts/session.mjs name` command checks occupied names across configured accounts. Its `launch` command starts an authorized prompt under a canonical batch name and reports the observed attach ID. Scheduled jobs keep their user-chosen names and one-shot receipts.
+
 - Installer (#3): choose Claude Code settings to merge from the stable or beta template. Plugins unchanged.
   - `--settings` previews additions for the selected groups and preserves existing values. The personal `profile` group is available at user scope.
   - `--lovable` adds deny rules for pushes to `lovable`. At project or local scope, `--ask-callers` copies missing Ask workflow callers and enables `protected_branches: develop,lovable` in those copies when Lovable is selected.

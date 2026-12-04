@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { setTimeout } from 'node:timers/promises';
+import { callClaude, launchClaude, readPrompt } from '../../../scripts/session.mjs';
 
 const WINDOW_MS = 60_000;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -38,12 +39,6 @@ function validTarget({ name, session }) {
   return session === undefined
     ? typeof name === 'string' && name.trim() && !/[\x00-\x1f\x7f]/.test(name) && !name.startsWith('-')
     : name === undefined && UUID.test(session);
-}
-
-function readPrompt(file) {
-  const prompt = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(file));
-  if (!prompt.trim() || prompt.includes('\0')) throw new Error('Provide a nonempty UTF-8 prompt without NUL bytes.');
-  return prompt;
 }
 
 function createJob(args) {
@@ -112,35 +107,33 @@ function dispatch(job, expectedSessionId) {
   } catch {
     return blocked('The worktree or profile is unavailable.');
   }
-  const env = { ...process.env, CLAUDE_CONFIG_DIR: job.profile };
+  const env = { ...process.env };
   // The scheduler can be started by a Claude Code skill, but dispatch is a separate CLI invocation.
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_ENTRYPOINT;
   delete env.CLAUDE_CODE_SESSION_ID;
-  const claude = (args) => spawnSync('claude', args, {
-    cwd: job.worktree, env, encoding: 'utf8', timeout: 30_000,
-  });
-  const authResult = claude(['auth', 'status', '--json']);
+  const ctx = { configDir: job.profile, cwd: job.worktree, env, timeout: 30_000 };
+  const authResult = callClaude(ctx, ['auth', 'status', '--json']);
   if (authResult.error?.code === 'ENOENT') return blocked('Claude Code is unavailable on PATH.');
   let auth;
-  try { if (authResult.status === 0) auth = JSON.parse(authResult.stdout); } catch {}
+  try { if (authResult.code === 0) auth = JSON.parse(authResult.stdout); } catch {}
   if (!auth?.loggedIn || auth.authMethod !== 'claude.ai' || auth.apiProvider !== 'firstParty') {
     return blocked('The selected profile did not report a first-party Claude subscription login.');
   }
   const prompt = readPrompt(join(job.dir, 'prompt.txt'));
   if (Date.now() - job.due >= WINDOW_MS) return { state: 'missed' };
-  const result = claude(['--bg', '--name', job.target.name, '--session-id', expectedSessionId, '--', prompt]);
+  const result = launchClaude(ctx, { name: job.target.name, sessionId: expectedSessionId, prompt });
   writeFileSync(join(job.dir, 'launch.json'),
-    JSON.stringify({ status: result.status, stdout: result.stdout, stderr: result.stderr }), { flag: 'wx', mode: 0o600 });
+    JSON.stringify({ status: result.code, stdout: result.stdout, stderr: result.stderr }), { flag: 'wx', mode: 0o600 });
   // The CLI colors the printed id.
   const [stdout, stderr] = [result.stdout ?? '', result.stderr ?? ''].map(stripVTControlCharacters);
   const attachId = /^backgrounded · ([a-f0-9]{8})(?: · |$)/m.exec(stdout)?.[1];
-  if (result.status === 0 && attachId && !/^note:/im.test(stdout) && !/^note:/im.test(stderr)) {
+  if (result.code === 0 && attachId && !/^note:/im.test(stdout) && !/^note:/im.test(stderr)) {
     if (attachId === expectedSessionId.slice(0, 8)) return { state: 'submitted', sessionId: expectedSessionId, attachId };
     // `--bg` can start the session under its own ID. Match the printed id, never the name, which `/rename` changes.
-    const listing = claude(['agents', '--json', '--all']);
+    const listing = callClaude(ctx, ['agents', '--json', '--all']);
     let matches = [];
-    try { if (listing.status === 0) matches = JSON.parse(listing.stdout).filter((entry) => entry?.id === attachId); } catch {}
+    try { if (listing.code === 0) matches = JSON.parse(listing.stdout).filter((entry) => entry?.id === attachId); } catch {}
     const sessionId = matches.length === 1 ? matches[0].sessionId : undefined;
     if (typeof sessionId === 'string' && UUID.test(sessionId) && sessionId.startsWith(attachId)) {
       return { state: 'submitted', sessionId, attachId };
@@ -148,7 +141,7 @@ function dispatch(job, expectedSessionId) {
     return { state: 'uncertain', expectedSessionId, attachId,
       reason: 'Claude Code started a session under its own ID, and its agents listing did not identify it.' };
   }
-  if (result.status === 1 && !attachId && /^Workspace not trusted\./.test(stderr)) {
+  if (result.code === 1 && !attachId && /^Workspace not trusted\./.test(stderr)) {
     return blocked('Claude Code has not been granted workspace trust in the selected profile.');
   }
   return { state: 'uncertain', expectedSessionId, reason: 'Claude Code did not confirm dispatch to the expected session.' };
