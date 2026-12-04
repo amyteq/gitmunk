@@ -183,10 +183,10 @@ export function editBody(input, run = ghRun) {
   return runGuardedEdit({ edits: input.edits, gh, dryRun: Boolean(input.dryRun) });
 }
 
-export function editCli(args, command = 'edit-body.mjs') {
+export function editCli(args, command = 'edit-body.mjs', usage = command) {
   const [flag, file, outFlag, out] = args;
   if (flag !== '--input' || !file || (outFlag && outFlag !== '--out')) {
-    console.error(`Usage: node ${command} --input FILE.json [--out FILE]`);
+    console.error(`Usage: node ${usage} --input FILE.json [--out FILE]`);
     return 2;
   }
   try {

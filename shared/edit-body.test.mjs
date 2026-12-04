@@ -24,13 +24,13 @@ test('AC-9a unchanged target: exact-once section replace, write, newline-toleran
 });
 
 test('AC-9a a wrong readback or dry-run never counts as written', () => {
-  const edits = [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b |' }];
+  const edits = [{ section: 'Next steps', find: '| 1 | a |', replace: '| 1 | b {{now}} |' }];
   const lying = { reads: 0, get() { this.reads += 1; return this.reads < 3 ? { body: NEXT_BODY, updated_at: 't' } : { body: 'other', updated_at: 'w' }; }, patch() {} };
   assert.equal(runGuardedEdit({ edits, gh: lying }).reason, 'readback-mismatch');
   const never = { get: () => ({ body: NEXT_BODY, updated_at: 't' }), patch: () => assert.fail('must not write') };
   const planned = runGuardedEdit({ edits, gh: never, dryRun: true });
   assert.equal(planned.status, 'planned');
-  assert.ok(planned.body.includes('| 1 | b |'));
+  assert.match(planned.body, /\| 1 \| b \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC \|/);
 });
 
 test('AC-9b drift rebuilds on the fresh body and stops after two retries', () => {

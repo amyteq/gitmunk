@@ -128,7 +128,9 @@ Report in the popup language: the decisions with links to where they were record
 
 ## Helper
 
-[`scripts/check-interview.mjs`](scripts/check-interview.mjs) holds the deterministic decisions: `args` resolves the invocation and as much of both languages as the arguments, variables and session text settle, and `lang` decides a language from one source's text, else `zh-CN`. It imports target parsing, the type option and the language check from `dev-explain`'s helper and prose detection from `dev-merge`'s helper. It records answers with the shared `edit-body.mjs` command. Exit `0` proceeds, `1` stops, and `2` means the check did not run, which never counts as a pass. It needs Node.js 20+ and, like the publication check, the plugin's locked `mdast-util-from-markdown` (`npm ci --prefix "${CLAUDE_PLUGIN_ROOT}"`). `npm test` in the plugin root runs its tests.
+[`scripts/check-interview.mjs`](scripts/check-interview.mjs) holds the deterministic decisions: `args` resolves the invocation and as much of both languages as the arguments, variables and session text settle, and `lang` decides a language from one source's text, else `zh-CN`. It imports target parsing, the type option and the language check from `dev-explain`'s helper and prose detection from `dev-merge`'s helper. Exit `0` proceeds, `1` stops, and `2` means the check did not run, which never counts as a pass. It needs Node.js 20+ and, like the publication check, the plugin's locked `mdast-util-from-markdown` (`npm ci --prefix "${CLAUDE_PLUGIN_ROOT}"`). `npm test` in the plugin root runs its tests.
+
+Step 4 records answers in place with the shared `${CLAUDE_PLUGIN_ROOT}/scripts/edit-body.mjs` command (`E`).
 
 ## Limits
 

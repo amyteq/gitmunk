@@ -534,7 +534,7 @@ const invoked = () => {
 if (invoked()) {
   const [command, flag, file, outFlag, out] = process.argv.slice(2);
   if (command === 'edit') {
-    process.exitCode = editCli(process.argv.slice(3), 'check-merge edit');
+    process.exitCode = editCli(process.argv.slice(3), 'check-merge edit', 'check-merge.mjs edit');
   } else if (!COMMANDS[command] || flag !== '--input' || !file || (outFlag && outFlag !== '--out')) {
     console.error(`Usage: node check-merge.mjs <${[...Object.keys(COMMANDS), 'edit'].join('|')}> --input FILE.json [--out FILE]`);
     process.exitCode = 2;

@@ -785,6 +785,12 @@ test('AC-11 the report lists gaps and warnings first, then merge, links, owner c
 
 const SCRIPT = fileURLToPath(new URL('./check-merge.mjs', import.meta.url));
 
+test('the edit alias names the merge script in its usage', () => {
+  const result = spawnSync(process.execPath, [SCRIPT, 'edit', '--bad-flag'], { encoding: 'utf8' });
+  assert.equal(result.status, 2);
+  assert.equal(result.stderr.trimEnd(), 'Usage: node check-merge.mjs edit --input FILE.json [--out FILE]');
+});
+
 test('edit and the shared CLI produce the same decisions, exit codes and output file', (t) => {
   const shared = fileURLToPath(new URL('../../../scripts/edit-body.mjs', import.meta.url));
   const dir = mkdtempSync(join(tmpdir(), 'edit-body-cli-'));
