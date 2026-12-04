@@ -47,9 +47,23 @@ Use this rubric for the review loop: a coverage, consistency or decision gap is 
 - A shape outside the task's closed case list that ends in a stop is fail-closed behaviour, not a finding.
 - A merge conflict with the base is a blocking gate routed to the writer, not a severity.
 
+Use `requirement-gap` in the finding column when the approved AC leaves the required ordering unspecified. Give the gap a dash in Priority. Assign each independently evidenced defect its own ID and priority under the rubric. Show both orderings and the owner question under the gap ID, as in the [reviewer packet](agents.md#handoff-packet-both-roles).
+
 ## Growth
 
-Review-driven growth compares the PR's non-test added lines at the current head with the same count at the first reviewed head, as a percentage of the first. Count the added column of `git diff --numstat <base> <head>`, skipping `*.test.*`, `*_test.*` and `*.spec.*` files and anything under a `test/`, `tests/`, `__tests__/` or `fixtures/` directory. Round 1 reports `0%`; a zero first count makes any later non-test line exceed the limit. Above 20% the loop stops for an owner design decision ([SKILL.md](../SKILL.md) step 4).
+Review-driven growth compares the PR's non-test added lines at the current head with the same count at the first reviewed head, as a percentage of the first. Count the added column of `git diff --numstat <base> <head>`, skipping `*.test.*`, `*_test.*` and `*.spec.*` files and anything under a `test/`, `tests/`, `__tests__/` or `fixtures/` directory. Round 1 reports `0%`; a zero first count makes any later non-test line exceed the ordinary limit. The ordinary ceiling is +20%. An explicit owner exception changes the ceiling only for the named structural change in that run. Keep measuring against the first reviewed head. Each later run starts with the ordinary rule.
+
+### Repeated-invariant decision
+
+In this walkthrough, the approved AC requires the newer read's result to survive. The reviewer verified a fix for F001, a P1 where an older successful read overwrote the newer result. In a later round F004, a valid P1 in the error handler, shows an older read timing out and clearing that same result. Both break the same invariant. The coordinator applies [round step 4](../SKILL.md#round-step-4) and reports `blocked` before launching a writer, even though measured growth is only +19%.
+
+With 100 non-test additions at the first reviewed head and 119 now, the coordinator estimates 11 more for a shared queue that handles both success and timeout. The coordinator includes the design and ceiling choices in one question in the terminal review.
+
+> F001 and F004 show that an older read can erase a newer result. I recommend serializing reads through one queue for both completion paths. The first head had 100 non-test additions and this head has 119. The queue would bring the estimated total to 130. May we serialize reads with a one-time ceiling of 130 (+30%) for that change, or would you keep 120 (+20%)? At 120 you can limit the AC to “the newest requested value survives overlapping successful reads, but a timed-out read may clear the display”, or retain the full guarantee and wait for a fix that fits.
+
+Use measured counts and explain the estimate for the actual change. With no answer the ceiling stays at 120 and the writer stays stopped. Explicit approval of the queue and 130 allows that change up to 130 in this run. A recommendation that only narrows the criterion needs an explicit answer on the wording and no ceiling increase.
+
+Two controls under [step 4](../SKILL.md#round-step-4) isolate the invariant trigger. If the second P1 instead shows that retry is disabled after a timeout, the two failed guarantees are independent even when both handlers live in the same file. Ordinary defect review continues within the ceiling. If the only remaining item is an accepted P2 residual for a duplicate status message, proceed to the terminal eligibility check.
 
 ## Reviewer
 
@@ -64,7 +78,7 @@ Base: [BASE_SHA_SHORT](BASE_COMMIT_URL) · Reviewed head: [HEAD_SHA_SHORT](HEAD_
 |---|---|---|---|---|
 | F001 | P1 | Trigger, resulting defect and smallest remedy | file:line + test/reproduction | open |
 
-Ledger: settled IDs — resolved, accepted rebuttals and accepted deferrals with residual severity — each linked to the review that settled it or marked settled by this review; pending/reopened IDs and new evidence. Do not restate accepted requests as new findings.
+Ledger: settled IDs — resolved, accepted rebuttals and accepted deferrals with residual severity — each linked to the review that settled it or marked settled by this review; pending/reopened IDs and new evidence. Include reopens=N for every settled and unsettled ID in the published terminal comment or signed terminal review.
 Invariant: for each P1, the invariant it breaks; for the first P1 against that invariant, also its sibling instances in the same function.
 Growth: PERCENT non-test added lines over the first reviewed head (FIRST_COUNT → CURRENT_COUNT).
 Validation: the coordinator-run exact-head checks with exit codes, labelled coordinator-run, plus any probe this review ran; a check that could not run is `not run` with its reason, never a pass. Name only tools and commands that actually ran — an invented tool, harness or wrapper name is a defect in the report itself.
@@ -78,6 +92,31 @@ Unresolved P0/P1: IDs or none. Residual P2/P3: IDs or none.
 In round 1 write `previous review: none` and `writer disposition: none` as plain text rather than empty links, and drop the delta range from a full review. Write exactly one `Verdict:` line, outside any code block: a merge gate reads the verdict and both SHAs from the report.
 
 The findings table shows only unsettled work: one row for each ID in `open` (new or reopened), `fixed-pending-review`, `rebutted-pending-review`, `deferred-pending-review` or `residual`. `resolved`, `rebuttal-accepted` and `deferred-accepted` IDs appear only on the `Ledger:` line, each linked to the review that settled it or marked as settled by this review, and never return as rows without new evidence that reopens them. An accepted deferred P0/P1 also stays on the `Unresolved P0/P1:` line, because deferral is not resolution.
+
+### Terminal reopen history
+
+Keep the literal `reopens=` spelling in every language. The [ledger rules](../SKILL.md#findings-and-dispositions) give the following counts for this sample history.
+
+| ID | Adjudications in order |
+|---|---|
+| F001 | Opened, fixed and verified. A regression at a later head reopened F001. The reviewer verified the second fix. Quoting that adjudication in this review leaves the count at one. |
+| F002 | Opened. The reviewer rejected a pending rebuttal on a failing case and returned F002 to open (first return). Carrying the open finding into another round kept the count at one. A verified fix settled it. New evidence reopened it (second return), and the reviewer verified the repair in this review. |
+| F003 | Opened in this review for an unspecified ordering. Adding the opposite ordering to the evidence kept it open. |
+
+The following excerpt shows the terminal comment after those adjudications. The findings table has one row. The `Ledger:` line retains all three counts. For a clean run with no IDs, write “No new findings” and “Ledger: none” with no finding rows.
+
+<!-- dev-review-pr: sample round=5 phase=review -->
+Base: [bbbbbbb](https://github.com/example-org/example-repo/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb) · Reviewed head: [aaaaaaa](https://github.com/example-org/example-repo/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa) · [Scope / AC](https://github.com/example-org/example-repo/issues/1)
+
+| ID | Priority | Finding / concrete impact / smallest remedy | Evidence at reviewed head | Ledger state / adjudication |
+|---|---|---|---|---|
+| F003 | — | requirement-gap · AC-Read leaves the winner unspecified. Should the newest request win or may the last completion win? | With A requested before B, A finishing first leaves B visible. B finishing first leaves A visible. | open |
+
+Ledger: F001 reopens=1 [resolved in round 4](https://github.com/example-org/example-repo/pull/2#issuecomment-4) · F002 reopens=2 resolved by this review · F003 reopens=0 open
+
+Verdict: blocked
+
+Unresolved P0/P1: none. Residual P2/P3: none.
 
 ## Writer
 

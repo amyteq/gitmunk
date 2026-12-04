@@ -22,7 +22,7 @@ Fill every slot before publication. Omit genuinely inapplicable sections with a 
 ### Acceptance criteria
 
 <!-- acs:begin -->
-<Preserve the current IDs and text. Add only authorized criteria with unused IDs, each a closed case list. Cite the same canonical AC list carried by the task comment.>
+<Preserve the current IDs and text. Add only authorized criteria with unused IDs, each a closed case list. Include the specified overlap, guaranteed result and known untested limits in each affected AC. Cite the same canonical AC list carried by the task comment.>
 <!-- acs:end -->
 
 ### Plan, validation and evidence

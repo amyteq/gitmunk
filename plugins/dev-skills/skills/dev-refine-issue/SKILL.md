@@ -48,6 +48,10 @@ Keep stable acceptance IDs and their meaning. Reuse existing IDs; append newly a
 
 Write each acceptance criterion as a finite list of named cases, each with its expected outcome and the test or artifact that shows it. Write no universal claim over an open input space ("any", "all", "never", "arbitrary", "prove no …") unless the criterion also says that every unlisted shape stops. Name platform limits, such as having no conditional write, as non-goals. A criterion that no finite set of tests can show is not observable: report the issue **not ready** and propose the closed form.
 
+When a criterion involves unsaved input, a list reread or edits by multiple people, identify the operations whose timing can affect what the user sees. Read terms such as “draft”, “刷新” (refresh) or “concurrent” in context. A criterion that only sets the accessible name of a Refresh button needs no overlap model or owner question.
+
+Use the overlap model specified in the source. In the affected AC itself, say which operations may run together, which must wait or are disabled, what result the user can rely on, and which known cases are outside the tests. The [worked examples](scripts/fixtures/overlap-cases.md) illustrate how the source determines the guarantee.
+
 For a task delivered as a PR, record where each acceptance criterion is shown by ending its first line with `Shown at: PR head.`, `Shown at: review.` or `Shown at: owner.`, and build its launch prompts from these stages (a task not delivered as a PR records no stage and keeps the earlier completion condition):
 
 - A criterion that a test, file or check shows at the PR head, run offline by the implement session, is a goal condition.
@@ -62,6 +66,8 @@ Write English operational content and soft-wrapped Markdown. Leave a blank line 
 ## Readiness is a separate determination
 
 Determine readiness from the user's actual request, repository instructions and available evidence: a current open target; bounded outcome, non-goals and write boundary; observable acceptance criteria; a known base, dependencies and validation; and no unresolved decision or permission needed for the intended implementation. Record an owner or reviewer when one is known, but do not invent one or require repository-specific lifecycle labels that this repository does not use.
+
+If the source leaves an affected AC's overlap model open, ask the owner on the source issue only if the recorded request authorizes that write. Otherwise return the question in the refinement report. Offer concrete alternatives with their observable results and recommend the simplest model that fits. Record the overlap decision as pending and mark both launch prompts as prepared but not dispatchable until the owner settles it. Report **blocked by a material decision** and use the verdict `owner` when refining for a batch. Once the source specifies the model, apply it to the AC and assess the remaining readiness gates.
 
 A task that builds a checker or decision function should state its important invariants, supported cases and stop behavior so its acceptance can be checked. Keep this proportional to the requested change. If the issue contains separable work outside the approved scope, flag it without filing new issues or expanding this work order.
 
