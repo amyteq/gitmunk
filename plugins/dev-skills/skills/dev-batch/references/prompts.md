@@ -43,6 +43,12 @@ claude --bg --name <name> --model <model> --effort <effort> [--autocompact <wind
 - The `launch` event records the full argument list in its `detail`.
 - At handover, the new coordinator gets the same flags with `mcp=inherit`, the coordinator scope, and the prompt `/dev-batch takeover src=<source URL>`.
 
+### Manual account selection
+
+The standalone helper reads `DEV_BATCH_ACCOUNTS`, then `dev-batch.accounts` in the file named by `DEV_SKILLS_CONFIG`. Without either it uses `A1` for `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`. For an active batch, export the `settings.accounts` array from `B config --batch <dir>` as `DEV_BATCH_ACCOUNTS` before running `name` and `launch`. An absolute directory or a relative path such as `./profile` selects the launch account directly. If that directory is outside the batch pool, include it in the exported array as well before looking up the name. Include the authorized scope in the prompt file. The helper passes the file as one literal argument, including newlines and shell punctuation.
+
+The offline fixtures capture the working directory, account, arguments and CLI receipt. Checking what a live session does with the prompt requires a separate authorized run.
+
 ## Codex implementation
 
 `implement=codex` runs one detached `codex exec --json` for each attempt. Both automatic dispatch and `B launch --stage implement` use the issue's trusted, current Goal and task URL. The helper passes the Goal, its selected task comment and the appended scope as literal prompt text. Each repository and issue gets a linked Git worktree starting at its recorded checkout's HEAD. Retries reuse that worktree and preserve local edits.

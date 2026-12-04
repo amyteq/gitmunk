@@ -17,7 +17,8 @@ import * as events from './events.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, foldEarlierList, parseLedger, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
-import { appendedScope, coordinatorName, coveredRepos, grantsMerge, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
+import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
+import { appendedScope, coveredRepos, grantsMerge, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
 import { applySetup, planSetup } from './setup.mjs';
@@ -689,9 +690,8 @@ async function handover(dir, flags) {
   const listed = new Set(s.accounts.flatMap((a) => { const l = sessions.listAgents(cli(a)); return Array.isArray(l) ? l.map((x) => x.name) : []; }));
   const first = coordinatorName({ abbr: s.abbr, src: s.src });
   const current = ledgerOf(dir).header.coordinator ?? '';
-  let k = current.startsWith(first) && /^\d*$/.test(current.slice(first.length)) ? Number(current.slice(first.length) || 1) : 0;
-  let name;
-  do name = coordinatorName({ abbr: s.abbr, src: s.src, k: ++k }); while (listed.has(name));
+  const k = current.startsWith(first) && /^\d*$/.test(current.slice(first.length)) ? Number(current.slice(first.length) || 1) : 0;
+  const name = nextFreeName(first, listed, k + 1);
 
   const out = await underLease(dir, () => {
     const cur = settingsOf(dir);
