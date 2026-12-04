@@ -719,6 +719,118 @@ test('AC-12 case 1: a plan that lacks or adds a field, or whose steps are renumb
   assert.deepEqual(run(base(), ['--plan', copy, '--apply', 'repo.has_wiki']).writes.map((w) => w.body), [{ has_wiki: true }]);
 });
 
+test('AC-12 case 1: a plan whose writes for any step, named or not, are not the ones the helper builds for its id exits 2 before any request', () => {
+  // Two genuine plans that hold every kind of step: creates, and updates of both rulesets and both switches with Actions disabled.
+  const updates = () => {
+    const s = settled();
+    for (const x of s.rulesets) x.conditions.ref_name.include = ['refs/heads/x'];
+    Object.assign(s.repo, { has_wiki: false, allow_squash_merge: false, delete_branch_on_merge: false });
+    Object.assign(s.variables, { CLAUDE_ACTION_ENABLED: 'false', CODEX_ACTION_ENABLED: 'off' });
+    s.actions = { enabled: false };
+    s.workflow.can_approve_pull_request_reviews = false;
+    return s;
+  };
+  const plans = [base, updates].map((state) => ({ state, ...savePlan(state(), ALL) }));
+  const kinds = [...new Set(plans.flatMap(({ plan: p }) => ids(p)))].sort();
+  assert.deepEqual(kinds, [...Object.keys(base().repo).filter((k) => /^(has|allow|delete)_/.test(k)).map((k) => `repo.${k}`),
+    'ruleset.pull-requests', 'ruleset.pull-requests@1', 'ruleset.deletion', 'ruleset.deletion@2', 'var.CLAUDE_ACTION_ENABLED', 'var.CLAUDE_ACTION_ENABLED@update',
+    'var.CODEX_ACTION_ENABLED', 'var.CODEX_ACTION_ENABLED@update', 'actions.permissions', 'actions.selected', 'actions.workflow', ...LABELS.map((l) => `label.${l.name}`)].sort());
+  const firstKey = (o) => Object.keys(o)[0];
+  // Changes to one step's writes; each is applied to every step in turn.
+  const changes = {
+    'a duplicate write': (x) => { x.writes.push(structuredClone(x.writes[0])); },
+    'a write left out': (x) => { x.writes.pop(); },
+    'another step\'s write': (x, p) => { const other = p.steps.filter((y) => y.id !== x.id); x.writes = structuredClone((other.find((y) => y.writes.length === x.writes.length) ?? other[0]).writes); },
+    'another method': (x) => { x.writes[0].method = x.writes[0].method === 'PUT' ? 'POST' : 'PUT'; },
+    'a path on another repository': (x) => { x.writes[0].path = x.writes[0].path.replace(REPO, 'example-org/other-repo'); },
+    'merge on the first write': (x) => { x.writes[0].merge = true; },
+    'a body field added': (x) => { x.writes[0].body.extra = true; },
+    // A string-valued boolean such as has_wiki: "true", or a name given as a list.
+    'a body value of another type': (x) => { const b = x.writes[0].body; const k = firstKey(b); b[k] = typeof b[k] === 'string' ? [b[k]] : String(b[k]); },
+  };
+  for (const k of ['name', 'target', 'enforcement', 'bypass_actors', 'conditions', 'rules', 'value', 'color', 'description', 'enabled', 'allowed_actions',
+    'github_owned_allowed', 'verified_allowed', 'patterns_allowed', 'can_approve_pull_request_reviews', 'has_wiki']) {
+    changes[`a body without ${k}`] = (x) => { const b = x.writes.find((w) => Object.hasOwn(w.body, k))?.body; if (!b) return false; delete b[k]; };
+  }
+  // Changes only some steps can take.
+  const only = (prefix, change) => (x) => (x.id.startsWith(prefix) ? change(x) : false);
+  Object.assign(changes, {
+    'the second Actions write without merge': only('actions.permissions', (x) => { delete x.writes[1].merge; }),
+    'merge on the second Actions write only': only('actions.permissions', (x) => { x.writes[0].merge = true; delete x.writes[1].merge; }),
+    'a selected-actions policy without the Ask patterns': only('actions.', (x) => { const b = x.writes.at(-1).body; b.patterns_allowed = ['example-org/*']; }),
+    'a pull_request parameter as text': only('ruleset.pull-requests', (x) => { x.writes[0].body.rules[0].parameters.dismiss_stale_reviews_on_push = 'false'; }),
+    'one required approval': only('ruleset.pull-requests', (x) => { x.writes[0].body.rules[0].parameters.required_approving_review_count = 1; }),
+    'a pull_request rule without its parameters': only('ruleset.pull-requests', (x) => { delete x.writes[0].body.rules[0].parameters; }),
+    'a ruleset without exclusions': only('ruleset.', (x) => { delete x.writes[0].body.conditions.ref_name.exclude; }),
+    'a ruleset on another branch too': only('ruleset.', (x) => { x.writes[0].body.conditions.ref_name.include.push('refs/heads/release'); }),
+    'a ruleset with a bypass actor': only('ruleset.', (x) => { x.writes[0].body.bypass_actors = [{ actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' }]; }),
+    'a ruleset with a second rule': only('ruleset.', (x) => { x.writes[0].body.rules.push({ type: 'non_fast_forward' }); }),
+    'a ruleset update of another ruleset': only('ruleset.', (x) => { x.writes[0].path = `${BASE}/rulesets/7`; }),
+    'a merge commit setting turned on': only('repo.allow_merge_commit', (x) => { x.writes[0].body.allow_merge_commit = true; }),
+    'a label in another colour': only('label.', (x) => { x.writes[0].body.color = '000000'; }),
+    'a switch set to another value': only('var.', (x) => { x.writes[0].body.value = 'yes'; }),
+    // A create keeps nothing: only an update keeps what GitHub returned.
+    'a pull_request parameter added to a create': only('ruleset.pull-requests', (x) => {
+      if (x.id.includes('@')) return false;
+      x.writes[0].body.rules[0].parameters.allowed_merge_methods = ['squash'];
+    }),
+    'a condition added to a create': only('ruleset.', (x) => {
+      if (x.id.includes('@')) return false;
+      x.writes[0].body.conditions.repository_name = { include: ['~ALL'], exclude: [] };
+    }),
+    'a rule that is not a record': only('ruleset.', (x) => { x.writes[0].body.rules.unshift(null); }),
+    'selected patterns that are not text': only('actions.selected', (x) => { x.writes[0].body.patterns_allowed = [1]; }),
+    'selected patterns given as one text': only('actions.selected', (x) => { x.writes[0].body.patterns_allowed = 'example-org/*'; }),
+  });
+  const drop = (p, re) => { p.steps = p.steps.filter((x) => !re.test(x.id)); p.steps.forEach((x, i) => { x.n = i + 1; }); };
+  // Changes to the plan's answers or repository that rule out the steps it holds whose ids start with the prefix given.
+  const answers = {
+    'a switch step for an agent not chosen': ['var.CODEX', (p) => { p.agents = ['claude']; }],
+    'Actions steps with no agent chosen': ['actions.', (p) => { drop(p, /^var\./); p.agents = []; }],
+    'label steps with labels off': ['label.', (p) => { p.labels = false; }],
+    'a wiki step on a private repository': ['repo.has_wiki', (p) => { p.visibility = 'private'; }],
+    'ruleset steps while the branch list is unknown': ['ruleset.', (p) => { p.branches = null; }],
+    'the pull-request ruleset step while the branch list is unknown': ['ruleset.pull-requests', (p) => { drop(p, /^ruleset\.deletion|^repo\.delete_branch_on_merge$/); p.branches = null; }],
+    'auto-delete while the branch list is unknown': ['repo.delete_branch_on_merge', (p) => { drop(p, /^ruleset\./); p.branches = null; }],
+    'a deletion ruleset of another branch list': ['ruleset.deletion', (p) => { p.branches = ['main']; }],
+    'a deletion ruleset of another default branch': ['ruleset.deletion', (p) => { p.default_branch = 'develop'; }],
+  };
+  let count = 0;
+  const refused = (label, p, genuine, named) => {
+    assert.notEqual(JSON.stringify(p), JSON.stringify(genuine), label);
+    count += 1;
+    const f = join(TMP, `writes-${count}.json`);
+    writeFileSync(f, JSON.stringify(p, null, 2));
+    // A valid step of the same file is named: no request may reach it.
+    const r = run(base(), ['--plan', f, '--apply', named]);
+    assert.equal(r.code, 2, `${label} (applying ${named}): ${r.text}`);
+    assert.deepEqual(r.requests, [], label);
+    assert.match(r.text, /is not the --json output of a dev-github plan run/, label);
+  };
+  for (const { state, file, plan: genuine } of plans) {
+    for (const target of genuine.steps) {
+      for (const [label, change] of Object.entries(changes)) {
+        const p = structuredClone(genuine);
+        if (change(p.steps[target.n - 1], p) === false) continue;
+        refused(`${target.id}: ${label}`, p, genuine, genuine.steps.find((x) => x.id !== target.id).id);
+      }
+    }
+    for (const [label, [prefix, change]] of Object.entries(answers)) {
+      if (!genuine.steps.some((x) => x.id.startsWith(prefix))) continue;
+      const p = structuredClone(genuine);
+      change(p);
+      refused(label, p, genuine, genuine.steps.find((x) => x.id.startsWith('repo.') && x.id !== 'repo.has_wiki' && x.id !== 'repo.delete_branch_on_merge').id);
+    }
+    // The genuine file applies the step named.
+    const s = state();
+    const named = genuine.steps[0];
+    const ok = run(s, ['--plan', file, '--apply', named.id]);
+    assert.equal(ok.code, 0, ok.text);
+    assert.deepEqual(ok.writes.map((w) => w.body), named.writes.map((w) => w.body));
+  }
+  assert.ok(count > 300, String(count));
+});
+
 test('AC-12 case 2: a step id the approved plan does not hold exits 2 before any request', () => {
   const t = settled();
   t.repo.has_wiki = false;
@@ -842,13 +954,21 @@ test('AC-12 case 4: auto-delete stops at the PATCH when GitHub\'s rules for a li
       x.enforcement = 'disabled';
       for (const b of ['main', 'develop']) s.branchRules[b] = [{ type: 'deletion', ruleset_source_type: 'Organization', ruleset_source: 'example-org', ruleset_id: 30 }];
     }, '`main`, `develop`'],
+    // Another active repository ruleset with its own deletion rule and bypass actor, in place all along: after the skill's
+    // is disabled, GitHub's rules for each branch hold only that ruleset's deletion rule, under its own id.
+    'disabled, with another repository ruleset\'s deletion rule on each branch': [`${BASE}/rules/branches/main`, (x) => { x.enforcement = 'disabled'; },
+      '`main`, `develop`', (s) => {
+        s.rulesets.push({ ...ownRuleset(50, 'Release branches', ['~ALL'], [{ type: 'deletion' }]),
+          bypass_actors: [{ actor_id: 5, actor_type: 'RepositoryRole', bypass_mode: 'always' }] });
+      }],
   };
-  for (const [label, [path, change, named]] of Object.entries(changes)) {
+  for (const [label, [path, change, named, setup]] of Object.entries(changes)) {
     const at = (p, s) => del(s) && p === (path === 'detail' ? `${BASE}/rulesets/${del(s).id}` : path);
     const note = new RegExp(`; now repo\\.delete_branch_on_merge: false -> true \\(Until the deletion ruleset protects ${named}, merging`);
     // Protection in place at approval, changed at the re-read before the PATCH.
     const u = settled();
     u.repo.delete_branch_on_merge = false;
+    setup?.(u);
     const w = approve(u, [], ['repo.delete_branch_on_merge'], { onGet: (p, s) => { if (at(p, s)) change(del(s), s); } });
     assert.equal(step(w.approved, 'repo.delete_branch_on_merge').note, undefined, label);
     assert.equal(w.code, 1, `${label}: ${w.text}`);
@@ -857,6 +977,7 @@ test('AC-12 case 4: auto-delete stops at the PATCH when GitHub\'s rules for a li
     assert.equal(u.repo.delete_branch_on_merge, false, label);
     // Protection put in place by the approved create earlier in the run, changed before the PATCH.
     const c = base();
+    setup?.(c);
     const q = approve(c, [], ['ruleset.deletion', 'repo.delete_branch_on_merge'], { onGet: (p, s) => { if (at(p, s)) change(del(s), s); } });
     assert.equal(q.code, 1, `${label}: ${q.text}`);
     assert.deepEqual(q.writes.map((x) => `${x.method} ${x.path}`), [`POST ${BASE}/rulesets`], label);
@@ -1488,6 +1609,44 @@ test('AC-4 case 7: a repeated --branches or --agents exits 2 before the checkout
   assert.equal(q.code, 2, q.text);
   assert.deepEqual(q.requests, []);
   assert.match(q.text, /--branches is given more than once/);
+});
+
+test('AC-12 case 2: any option given more than once exits 2 before the checkout lookup or any request, so no named id or value is dropped', () => {
+  const { file, plan: approved } = savePlan(base());
+  assert.ok(!ids(approved).includes('label.ready') && ids(approved).includes('repo.has_wiki'));
+  // run() names --repo once itself.
+  for (const [args, name, hint] of [
+    [['--plan', file, '--apply', 'label.ready', '--apply', 'repo.has_wiki'], 'apply', 'give one comma-separated list'],
+    [['--plan', file, '--apply', 'repo.has_wiki', '--apply', 'label.ready'], 'apply', 'give one comma-separated list'],
+    [['--plan', file, '--plan', file, '--apply', 'repo.has_wiki'], 'plan', 'give it once'],
+    [['--repo', REPO, '--plan', file, '--apply', 'repo.has_wiki'], 'repo', 'give it once'],
+    [['--plan', file, '--apply', 'repo.has_wiki', '--json', '--json'], 'json', 'give it once'],
+    [['--repo', 'example-org/other-repo', '--json'], 'repo', 'give it once'],
+    [['--labels', 'yes', '--labels', 'no'], 'labels', 'give it once'],
+    [['--labels=no', '--json', '--json'], 'json', 'give it once'],
+  ]) {
+    const r = run(base(), args);
+    assert.equal(r.code, 2, `${args.join(' ')}: ${r.text}`);
+    assert.deepEqual(r.requests, [], args.join(' '));
+    assert.match(r.text, new RegExp(`^--${name} is given more than once; ${hint}$`, 'm'), args.join(' '));
+  }
+  // A plan run checks it before the checkout's repository is looked up.
+  let lookups = 0;
+  for (const args of [['--labels', 'yes', '--labels', 'no'], ['--json', '--json']]) {
+    const gh = fakeGitHub(base());
+    const repoOf = () => { lookups += 1; return `https://github.com/${REPO}`; };
+    assert.equal(main(args, { api: gh.api, out: () => {}, err: () => {}, repoOf }), 2, args.join(' '));
+    assert.deepEqual(gh.requests, [], args.join(' '));
+  }
+  assert.equal(lookups, 0);
+  // The same ids in one list are checked together, and an id given once is applied.
+  const one = run(base(), ['--plan', file, '--apply', 'label.ready,repo.has_wiki']);
+  assert.equal(one.code, 2, one.text);
+  assert.deepEqual(one.requests, []);
+  assert.match(one.text, /Not in the approved plan: label\.ready\./);
+  const s = base();
+  assert.equal(run(s, ['--plan', file, '--apply', 'repo.has_wiki']).code, 0);
+  assert.equal(s.repo.has_wiki, true);
 });
 
 test('a refused read of develop for the default branch list blocks group 2 only; auto-delete waits for it, and the other groups apply', () => {

@@ -28,7 +28,11 @@ const AGENTS = {
     secrets: { CODEX_AUTH_JSON: 'the whole `auth.json` file that `codex login` writes', OPENAI_API_KEY: 'an OpenAI API key' } },
 };
 const ON = new Set(['true', '1', 'yes', 'on']);
-const REPO_FIELDS = ['has_discussions', 'has_wiki', 'allow_squash_merge', 'allow_merge_commit', 'allow_rebase_merge', 'delete_branch_on_merge', 'allow_update_branch'];
+// Group 1's fields and their targets: squash on, merge commits and rebase off (OD-2 as L1 changes it).
+const REPO_TARGETS = { has_discussions: true, has_wiki: true, allow_squash_merge: true, allow_merge_commit: false, allow_rebase_merge: false,
+  delete_branch_on_merge: true, allow_update_branch: true };
+const REPO_FIELDS = Object.keys(REPO_TARGETS);
+const PR_DEFAULTS = { dismiss_stale_reviews_on_push: false, require_code_owner_review: false, require_last_push_approval: false, required_review_thread_resolution: false };
 const ASK_CALLER = 'amyteq/gitmunk/.github/workflows/ask-agent.yml@';
 const SETUP_DOC = 'https://github.com/amyteq/gitmunk/blob/main/scripts/github-agent/README.md#set-up-a-repository';
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -37,8 +41,9 @@ const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const badBranch = (b) => typeof b !== 'string' || b === '' || b === '@' || b === 'HEAD'
   || /^[-/]|^refs\/|[/.]$|\.\.|@\{|\/\/|[*?[~^:\\\s\x00-\x1f\x7f]/.test(b) || b.split('/').some((part) => part.startsWith('.') || part.endsWith('.lock'));
 const isAgent = (a) => Object.hasOwn(AGENTS, a);
-// How a listed branch appears in a ruleset's include list.
+// How a listed branch appears in a ruleset's include list, and the deletion ruleset's include list.
 const refOf = (branch, defaultBranch) => (branch === defaultBranch ? '~DEFAULT_BRANCH' : `refs/heads/${branch}`);
+const deletionInclude = (branches, defaultBranch) => [...new Set(branches.map((b) => refOf(b, defaultBranch)))];
 // Every step id the helper can produce, in plan order. An update adds @ID (a ruleset) or @update (a variable) to its id.
 const STEP_ORDER = [...REPO_FIELDS.filter((f) => f !== 'delete_branch_on_merge').map((f) => `repo.${f}`), 'ruleset.pull-requests', 'ruleset.deletion',
   'repo.delete_branch_on_merge', ...Object.values(AGENTS).map((a) => `var.${a.variable}`), 'actions.permissions', 'actions.selected', 'actions.workflow',
@@ -201,10 +206,35 @@ export function readState(api, repo, answers, area) {
 function rulesetBody(key, include, existing) {
   const type = key === 'deletion' ? 'deletion' : 'pull_request';
   const kept = existing?.rules?.find((x) => x.type === type)?.parameters;
-  const own = type === 'deletion' ? { type } : { type, parameters: { dismiss_stale_reviews_on_push: false, require_code_owner_review: false,
-    require_last_push_approval: false, required_review_thread_resolution: false, ...kept, required_approving_review_count: 0 } };
+  const own = type === 'deletion' ? { type } : { type, parameters: { ...PR_DEFAULTS, ...kept, required_approving_review_count: 0 } };
   return { name: RULESETS[key], target: 'branch', enforcement: 'active', bypass_actors: [], conditions: { ...existing?.conditions, ref_name: { include, exclude: [] } },
     rules: [own] };
+}
+
+// The writes the helper builds for a step, from its id, on `repo`: `include` is the deletion ruleset's include list, and
+// `from` what a ruleset update or actions.selected keeps (the existing ruleset, or the saved selected-actions policy).
+function writesOf(id, repo, { include, from } = {}) {
+  const at = `/repos/${repo}`;
+  const [kind, key, ref] = id.split(/[.@]/);
+  if (kind === 'repo') return [{ method: 'PATCH', path: at, body: { [key]: REPO_TARGETS[key] } }];
+  if (kind === 'ruleset') {
+    const body = rulesetBody(key, key === 'deletion' ? include : ['~DEFAULT_BRANCH'], ref ? from : undefined);
+    return [ref ? { method: 'PUT', path: `${at}/rulesets/${ref}`, body } : { method: 'POST', path: `${at}/rulesets`, body }];
+  }
+  if (kind === 'var') {
+    const body = { name: key, value: 'true' };
+    return [ref ? { method: 'PATCH', path: `${at}/actions/variables/${key}`, body } : { method: 'POST', path: `${at}/actions/variables`, body }];
+  }
+  if (kind === 'label') return [{ method: 'POST', path: `${at}/labels`, body: LABELS.find((l) => l.name === key) }];
+  const perms = `${at}/actions/permissions`;
+  if (key === 'permissions') {
+    return [{ method: 'PUT', path: perms, body: { enabled: true, allowed_actions: 'selected' } },
+      // merge: sent with the saved policy read once selected mode is on, so its patterns and verified setting are kept.
+      { method: 'PUT', path: `${perms}/selected-actions`, merge: true, body: selectedBody(null) }];
+  }
+  if (key === 'selected') return [{ method: 'PUT', path: `${perms}/selected-actions`, body: selectedBody(from) }];
+  // default_workflow_permissions is left out of the body, so the write cannot restore a value changed since the read.
+  return [{ method: 'PUT', path: `${perms}/workflow`, body: { can_approve_pull_request_reviews: true } }];
 }
 
 // What the skill owns in one of its rulesets; other parameters a user changed are left out of the comparison.
@@ -233,20 +263,17 @@ export function plan(state, { agents }, repo) {
   const admin = Boolean(r.permissions?.admin);
   if (!admin) reports.push(`Applying needs admin access to ${repo}; this account does not have it, so only the plan is available.`);
 
-  const targets = [['has_discussions', true], ...(r.private ? [] : [['has_wiki', true]]), ['allow_squash_merge', true],
-    ['allow_merge_commit', false], ['allow_rebase_merge', false], ['delete_branch_on_merge', true], ['allow_update_branch', true]];
-  for (const [field, target] of targets) {
+  for (const [field, target] of Object.entries(REPO_TARGETS).filter(([f]) => !(r.private && f === 'has_wiki'))) {
     if (r[field] === undefined) reports.push(`\`${field}\` is not visible to this account; no step for it.`);
     else if (r[field] !== target) {
-      add({ id: `repo.${field}`, group: 'group 1', current: String(r[field]), proposed: String(target),
-        writes: [{ method: 'PATCH', path: `/repos/${repo}`, body: { [field]: target } }] });
+      add({ id: `repo.${field}`, group: 'group 1', current: String(r[field]), proposed: String(target), writes: writesOf(`repo.${field}`, repo) });
     } else settled.push(`repo.${field}`);
   }
 
   const g2 = state.rulesets;
   if (g2?.blocked) blocked.push({ group: 'group 2', message: g2.blocked });
   else if (g2) {
-    const wanted = [['pull-requests', ['~DEFAULT_BRANCH']], ['deletion', [...new Set(branches.map((b) => refOf(b, r.default_branch)))]]];
+    const wanted = [['pull-requests', ['~DEFAULT_BRANCH']], ['deletion', deletionInclude(branches, r.default_branch)]];
     // An update's id names the ruleset it replaces, so an approval never moves to another ruleset or operation.
     for (const [key, include] of wanted) {
       if (g2.moved[key]) continue;
@@ -257,10 +284,10 @@ export function plan(state, { agents }, repo) {
       if (foreign.length) reports.push(`Ruleset "${existing.name}" (id ${existing.id}) also has rules dev-github does not own (${foreign.join(', ')}); dev-github leaves it as is.`);
       else if (!existing) {
         add({ id: `ruleset.${key}`, group: 'group 2', current: 'missing', proposed: `create "${body.name}": ${describeRuleset(body)}`,
-          writes: [{ method: 'POST', path: `/repos/${repo}/rulesets`, body }] });
+          writes: writesOf(`ruleset.${key}`, repo, { include }) });
       } else if (JSON.stringify(rulesetShape(existing)) !== JSON.stringify(rulesetShape(body))) {
         add({ id: `ruleset.${key}@${existing.id}`, group: 'group 2', current: describeRuleset(existing), proposed: `update ruleset ${existing.id}: ${describeRuleset(body)}`,
-          writes: [{ method: 'PUT', path: `/repos/${repo}/rulesets/${existing.id}`, body }] });
+          writes: writesOf(`ruleset.${key}@${existing.id}`, repo, { include, from: existing }) });
       } else settled.push(`ruleset.${key}`, `ruleset.${key}@${existing.id}`);
     }
     reports.push(...g2.drift);
@@ -326,10 +353,9 @@ export function plan(state, { agents }, repo) {
       else {
         // A value that is not on is never shown: a credential pasted into the variable by mistake stays out of the plan.
         // Its last update stands for it, so a change from one such value to another is still a change.
-        const body = { name: a.variable, value: 'true' };
-        add({ id: `var.${a.variable}${v ? '@update' : ''}`, group: 'group 3', current: v ? `set, not on (value not shown; last updated ${v.updated_at ?? 'at an unknown time'})` : 'unset', proposed: '"true"',
-          writes: [!v ? { method: 'POST', path: `/repos/${repo}/actions/variables`, body }
-            : { method: 'PATCH', path: `/repos/${repo}/actions/variables/${a.variable}`, body }] });
+        const id = `var.${a.variable}${v ? '@update' : ''}`;
+        add({ id, group: 'group 3', current: v ? `set, not on (value not shown; last updated ${v.updated_at ?? 'at an unknown time'})` : 'unset', proposed: '"true"',
+          writes: writesOf(id, repo) });
       }
       if (!Object.keys(a.secrets).some((s) => ask.secrets.includes(s))) {
         // The user runs the command; gh asks for the value at a hidden prompt, so it never passes through dev-github or the agent.
@@ -354,12 +380,7 @@ export function plan(state, { agents }, repo) {
       add({ id: 'actions.permissions', group: 'group 3',
         current: p.enabled ? 'allowed_actions local_only' : `Actions disabled${p.allowed_actions ? `, allowed_actions ${p.allowed_actions}` : ''}`,
         proposed: `enabled, allowed_actions selected: GitHub-owned actions and ${ACTION_PATTERNS.join(', ')}, added to any saved selected-actions policy`,
-        note: 'This widens what may run in this repository.',
-        writes: [
-          { method: 'PUT', path: `/repos/${repo}/actions/permissions`, body: { enabled: true, allowed_actions: 'selected' } },
-          // merge: sent with the saved policy read once selected mode is on, so its patterns and verified setting are kept.
-          { method: 'PUT', path: `/repos/${repo}/actions/permissions/selected-actions`, merge: true, body: selectedBody(null) },
-        ] });
+        note: 'This widens what may run in this repository.', writes: writesOf('actions.permissions', repo) });
     } else if (p.allowed_actions === 'selected') {
       const existing = sel.patterns_allowed ?? [];
       const body = selectedBody(sel);
@@ -367,15 +388,13 @@ export function plan(state, { agents }, repo) {
         add({ id: 'actions.selected', group: 'group 3',
           current: `github_owned_allowed ${Boolean(sel.github_owned_allowed)}, patterns [${existing.join(', ')}]`,
           proposed: `github_owned_allowed true, add [${body.patterns_allowed.slice(existing.length).join(', ')}]`,
-          writes: [{ method: 'PUT', path: `/repos/${repo}/actions/permissions/selected-actions`, body }] });
+          writes: writesOf('actions.selected', repo, { from: sel }) });
       }
     }
     if (steps.length === before && p.allowed_actions === 'selected') settled.push('actions.permissions', 'actions.selected');
     if (w.can_approve_pull_request_reviews !== true) {
-      // default_workflow_permissions is left out of the body, so the write cannot restore a value changed since the read.
       add({ id: 'actions.workflow', group: 'group 3', current: 'can_approve_pull_request_reviews false', proposed: 'can_approve_pull_request_reviews true',
-        note: 'Ask write commands need it to open draft PRs.',
-        writes: [{ method: 'PUT', path: `/repos/${repo}/actions/permissions/workflow`, body: { can_approve_pull_request_reviews: true } }] });
+        note: 'Ask write commands need it to open draft PRs.', writes: writesOf('actions.workflow', repo) });
     } else settled.push('actions.workflow');
     reports.push(`\`default_workflow_permissions\` is \`${w.default_workflow_permissions}\`; dev-github proposes no change to it.`);
   }
@@ -386,7 +405,7 @@ export function plan(state, { agents }, repo) {
     for (const label of LABELS) {
       if (have.has(label.name)) settled.push(`label.${label.name}`);
       else add({ id: `label.${label.name}`, group: 'labels', current: 'missing', proposed: `create #${label.color} "${label.description}"`,
-        writes: [{ method: 'POST', path: `/repos/${repo}/labels`, body: label }] });
+        writes: writesOf(`label.${label.name}`, repo) });
     }
   }
 
@@ -496,7 +515,8 @@ function apply(api, repo, approved, names, out) {
 }
 
 // The approved plan: the --json output of a plan run, which holds the repository, the answers and the steps. It must
-// have that output's shape: its fields and no other, and steps the helper can produce, numbered from 1 in plan order.
+// have that output's shape: its fields and no other, and steps the helper can produce, numbered from 1 in plan order,
+// each with exactly the writes the helper builds for its id, whether or not the step is named for apply.
 const PLAN_KEYS = ['repo', 'visibility', 'default_branch', 'branches', 'agents', 'labels', 'admin', 'steps', 'reports', 'manual', 'blocked', 'settled'];
 const STEP_KEYS = ['n', 'id', 'group', 'current', 'proposed', 'writes'];
 const isRecord = (o) => Boolean(o) && typeof o === 'object' && !Array.isArray(o);
@@ -504,9 +524,22 @@ const fields = (o, keys, optional = []) => isRecord(o)
   && keys.every((k) => Object.hasOwn(o, k)) && Object.keys(o).every((k) => keys.includes(k) || optional.includes(k));
 const texts = (a) => Array.isArray(a) && a.every((x) => typeof x === 'string');
 const isText = (x) => typeof x === 'string';
-// A write as a plan run gives it: one the closed list allows, to the plan's repository.
-const isWrite = (w, repo) => fields(w, ['method', 'path', 'body'], ['merge']) && isText(w.method) && isText(w.path) && isRecord(w.body)
-  && (!Object.hasOwn(w, 'merge') || w.merge === true) && (w.path === `/repos/${repo}` || w.path.startsWith(`/repos/${repo}/`)) && writable(w.method, w.path, w.body);
+// The writes a plan run builds for step `s` of plan `p`, from its id, the plan's repository and answers: none for a step
+// those answers rule out. A ruleset update and actions.selected keep what GitHub returned (the ruleset's other conditions
+// and pull_request parameters, the saved patterns and verified setting), so those are read back from the step's own body.
+function plannedWrites(s, p) {
+  const [kind, key] = s.id.split(/[.@]/);
+  const agent = Object.keys(AGENTS).find((a) => AGENTS[a].variable === key);
+  const possible = { repo: (key !== 'has_wiki' || p.visibility === 'public') && (key !== 'delete_branch_on_merge' || p.branches !== null),
+    ruleset: p.branches !== null, var: p.agents.includes(agent), actions: p.agents.length > 0, label: p.labels }[kind];
+  if (!possible) return null;
+  const body = Array.isArray(s.writes) && isRecord(s.writes[0]) ? s.writes[0].body : undefined;
+  const from = kind === 'ruleset' ? (isRecord(body) && Array.isArray(body.rules) && body.rules.every(isRecord) ? body : undefined)
+    : (isRecord(body) && texts(body.patterns_allowed) ? body : undefined);
+  const writes = writesOf(s.id, p.repo, { include: p.branches && deletionInclude(p.branches, p.default_branch), from });
+  const parameters = kind === 'ruleset' && key === 'pull-requests' ? writes[0].body.rules[0].parameters : PR_DEFAULTS;
+  return Object.keys(PR_DEFAULTS).every((k) => typeof parameters[k] === 'boolean') ? writes : null;
+}
 function readPlan(file) {
   let p;
   try { p = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { return { problem: `--plan ${file} cannot be read as a plan run's --json output: ${e.message}` }; }
@@ -517,7 +550,7 @@ function readPlan(file) {
     && Array.isArray(p.blocked) && p.blocked.every((b) => fields(b, ['group', 'message']) && ['group 2', 'group 3', 'labels'].includes(b.group) && isText(b.message))
     && p.steps.every((s, i) => fields(s, STEP_KEYS, ['note']) && s.n === i + 1 && isText(s.id) && rank(s.id) >= 0
       && (i === 0 || rank(s.id) > rank(p.steps[i - 1].id)) && s.group === groupOf(s.id) && isText(s.current) && isText(s.proposed)
-      && (!Object.hasOwn(s, 'note') || isText(s.note)) && Array.isArray(s.writes) && s.writes.length > 0 && s.writes.every((w) => isWrite(w, p.repo)));
+      && (!Object.hasOwn(s, 'note') || isText(s.note)) && JSON.stringify(s.writes) === JSON.stringify(plannedWrites(s, p)));
   return valid ? { plan: p } : { problem: `--plan ${file} is not the --json output of a dev-github plan run` };
 }
 
@@ -529,22 +562,27 @@ function checkoutUrl() {
 
 export function main(argv, { api = ghApi, out = (l) => process.stdout.write(`${l}\n`), err = (l) => process.stderr.write(`${l}\n`), repoOf = checkoutUrl } = {}) {
   let values;
+  let tokens;
   try {
-    ({ values } = parseArgs({ args: argv, options: {
-      repo: { type: 'string' }, branches: { type: 'string', multiple: true }, agents: { type: 'string', multiple: true }, labels: { type: 'string' },
+    ({ values, tokens } = parseArgs({ args: argv, tokens: true, options: {
+      repo: { type: 'string' }, branches: { type: 'string' }, agents: { type: 'string' }, labels: { type: 'string' },
       plan: { type: 'string' }, apply: { type: 'string' }, json: { type: 'boolean', default: false },
     } }));
   } catch (e) {
     err(`${USAGE}\n${e.message}`);
     return 2;
   }
-  // A list option given twice would drop one of its lists: it is refused, in either mode, before anything else.
-  const repeated = ['branches', 'agents'].filter((k) => values[k]?.length > 1);
-  if (repeated.length) { for (const k of repeated) err(`--${k} is given more than once; give one comma-separated list`); return 2; }
+  // An option given twice would drop one of its values: any repeated option is refused, in either mode, before anything else.
+  const given = tokens.filter((t) => t.kind === 'option').map((t) => t.name);
+  const repeated = [...new Set(given.filter((k, i) => given.indexOf(k) !== i))];
+  if (repeated.length) {
+    for (const k of repeated) err(`--${k} is given more than once; ${['branches', 'agents', 'apply'].includes(k) ? 'give one comma-separated list' : 'give it once'}`);
+    return 2;
+  }
   const names = values.apply === undefined ? null : values.apply.split(',').map((n) => n.trim()).filter(Boolean);
   if (names) return applyMain(values, names, { api, out, err });
   // Every argument is checked as given before the checkout's repository is looked up or any request is sent.
-  const [branchList, agentList] = [values.branches?.[0], values.agents?.[0]];
+  const [branchList, agentList] = [values.branches, values.agents];
   const branches = branchList === undefined ? null : [...new Set(branchList.split(','))];
   const agents = (agentList ?? 'none').split(',').map((a) => a.trim().toLowerCase());
   const problems = [
