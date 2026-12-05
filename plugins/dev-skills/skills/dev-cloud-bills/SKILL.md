@@ -7,6 +7,6 @@ disable-model-invocation: true
 
 # Monthly cloud bills
 
-Run `python3 "${CLAUDE_SKILL_DIR}/scripts/bills.py"` with the caller’s optional destination as a single quoted argument. Omit the argument for console output. A destination authorizes publishing billing amounts to that discussion’s audience.
+Resolve the [billing helper](scripts/bills.py) relative to the directory containing this loaded `SKILL.md`. Set `BILLS` to its absolute path and run it from the caller’s working directory. For console output, run `python3 "$BILLS"`. If the caller supplied a destination, set `DEST` to that argument and run `python3 "$BILLS" "$DEST"`. A destination authorizes publishing billing amounts to that discussion’s audience.
 
-Use the active AWS profile and Azure subscription unless the operator configured different scopes. Google Cloud needs a standard BigQuery billing export or a monthly CSV. For setup, scheduling and source definitions, see `${CLAUDE_SKILL_DIR}/README.md`. Report any missing provider and the covered months. Put the shared billing basis for each cloud above the table. Use `A$` for AUD and `$` for USD. Keep estimates, alternative sources and month-specific tax details with their figures.
+Use the active AWS profile and Azure subscription unless the operator configured different scopes. Google Cloud needs a standard BigQuery billing export or a monthly CSV. For setup, scheduling and source definitions, see the [billing README](README.md). Report any missing provider and the covered months. Put the shared billing basis for each cloud above the table. Use `A$` for AUD and `$` for USD. Keep estimates, alternative sources and month-specific tax details with their figures.
