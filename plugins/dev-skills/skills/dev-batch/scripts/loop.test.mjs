@@ -201,6 +201,46 @@ test('outstanding coordinator assignments retain capacity until the current ques
   assert.deepEqual(w.launches(), []);
 });
 
+test('a re-refinement accepts a new verdict in the same second on the current trusted task', () => {
+  const w = world({ rows: [row(1, 41)], cap: 1 });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, verdict: 'owner' };
+  w.tick(T(10));
+  w.tick(T(11));
+  assert.equal(w.status()[41], 'refining');
+  const prior = issueNode(41, w.issues[41]).comments.nodes[1];
+  w.issues[41].comments = [{ ...prior, databaseId: 3, body: prior.body.replace('state=owner', 'state=ready') }];
+  assert.deepEqual(w.tick(T(12)).launched, ['er-i41a']);
+  assert.deepEqual(w.tick(T(12, 1)).launched, []);
+});
+
+test('takeover releases a stale assignment while its new dependency waits', async () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)], cap: 1 });
+  const display = join(w.dir, 'coordinator-display.json');
+  writeFileSync(display, JSON.stringify({ refineOwner: 'coordinator', selection: 'first' }));
+  w.tick(T(10));
+  await wait(w.dir, { timeoutSeconds: 0 });
+  w.edit(l => { l.rows[0].deps = [42]; });
+  writeFileSync(display, JSON.stringify({ refineOwner: 'coordinator', selection: 'next' }));
+  w.tick(T(11));
+  assert.deepEqual(w.status(), { 41: 'waiting', 42: 'refining' });
+  assert.deepEqual(w.pending().map(e => e.task), [42]);
+  w.tick(T(12));
+  assert.deepEqual(w.pending().map(e => e.task), [42]);
+});
+
+test('a settled request releases its checkpoint when the implementation launch is deferred', () => {
+  const w = world({ rows: [row(1, 41)], cap: 1 });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.tick(T(10));
+  w.issues[41] = { refined: true };
+  w.agent('er-i42a', { issue: 42, stage: 'implement', state: 'working' });
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  assert.equal(w.ledger().rows[0].next, 'ready verdict for revision 1');
+  w.set('er-i42a', 'stopped');
+  assert.deepEqual(w.tick(T(12)).launched, ['er-i41a']);
+});
+
 test('two dependent issues run to merge', () => {
   const w = world({ rows: [row(1, 41), row(2, 42, { deps: [41], batch: 2 })] });
   let r = w.tick(T(10));

@@ -5,11 +5,10 @@ import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stage
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { advance, deferLaunch, dependenciesMet, dispatchOrder, stageReached } from './advance.mjs';
-import { checkpoint, refinementEvent, refinements } from './coordinator-refine.mjs';
+import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refinements, stageReached, verdictKey } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
-import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
+import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
@@ -278,7 +277,9 @@ export function tick(ctx) {
   const covered = coveredRepos(s.authorization, v2 ? base.repos.map((r) => r.repo) : [s.repo], s.repo); // D7
   const authorizedFor = (row) => lineOk && covered.has(repoOf(row));
   const decide = grantsMerge(s.authorization) ? s : { ...s, merge: 'off' }; // I1: merge=auto only under the line's merge clause
-  const assignments = refinements(dir, rows);
+  const display = coordinatorDisplay(dir, s);
+  const judgments = readJudgments(dir);
+  const assignments = refinements(rows, judgments, s.repo, display);
 
   // 3. Facts of every active row, one query (D6: an error anywhere aborts the tick for every repository).
   const records = codex.records(dir);
@@ -413,15 +414,18 @@ export function tick(ctx) {
     if (!f || FINISHED.has(row.status)) return { row, batch: row.batch, priority: row.priority, actions: [], next: row };
     const holder = holders.get(repo);
     const mergeLock = !holder ? 'free' : ownLock(dir, holder, lr) && holder.issue === row.issue ? 'mine' : 'held';
+    const assignment = assignments.find(x => keyOf(x) === k);
+    const requestRefine = ctx.refine === k;
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
-      assignment: assignments.find(x => keyOf(x) === k) });
+      assignment, requestRefine, refineOwner: display.refineOwner });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
-    if ((row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
-      && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing' || a.kind === 'implement-handoff')) {
+    if ((assignment || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
+      && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing' || a.kind === 'refine-owner-unknown' || a.kind === 'implement-handoff')) {
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
     }
     // #58: a merge that waits for a full slot leaves the lock, free or its own, to a later row, unless a merge session of its row may still merge (live, or listed for step 7 to adopt).
     const launch = r.actions.find((a) => a.type === 'launch');
+    if (assignment && launch) row = { ...row, ...deferLaunch(row, f) }; // A deferred dispatch must release the old receipt's slot.
     const slotWait = launch && !records.some((x) => keyOf(x) === k && x.stage === 'merge' && LIVE.has(x.state)) && !listedMerge(repo, r.pr) && fullSlot(s, records, slotsNeeded(s, f.labels, launch.stage));
     if (mergeLock === 'mine' && slotWait) r.actions.push({ type: 'unlock' }); // released below, and on disk in step 6
     if (!holder && !slotWait && r.actions.some((a) => a.type === 'lock')) holders.set(repo, { key, ...(lr && { home: homeOf(dir) }), issue: row.issue });
@@ -430,7 +434,7 @@ export function tick(ctx) {
     const { actions, ...progress } = r;
     const next = { ...previous, ...progress, priority: f.priority };
     if (f.labelHolds.length && !FINISHED.has(next.status)) recordHolds(next, row, f.labelHolds, repo);
-    return { row, batch: row.batch, priority: f.priority, facts: f, actions, next };
+    return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, next };
   };
   // Decided in dispatch order, so the merge lock goes to the first eligible row in that order (Q1); kept in row order.
   const decision = new Map(dispatchOrder(rows.map((row) => ({ row, batch: row.batch, priority: facts.has(keyOf(row)) ? facts.get(keyOf(row)).priority : row.priority })))
@@ -522,8 +526,6 @@ export function tick(ctx) {
     if (d.actions.some((a) => a.type === 'lock') && records.some((x) => keyOf(x) === keyOf(d.row) && x.stage === 'merge' && LIVE.has(x.state))) acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
   }
   // #58: one cost-alert per row and batch, recorded by its judgment file in pending/ or delivered/ (none yet: raised again); it changes no row.
-  const judgments = ['pending', 'delivered'].flatMap((d) => (existsSync(at(d)) ? readdirSync(at(d)) : []).filter((n) => n.endsWith('.json'))
-    .map((n) => readJson(join(at(d), n))));
   const alerted = judgments.filter((e) => e?.type === 'cost-alert').map((e) => keyOf({ issue: e.task, repo: e.repo }));
   // D9: summed by repository and issue in a `v=2` batch, against the median over every row of every repository.
   for (const x of costAlerts(readLines(at('metrics.jsonl')), s.cost_alert, alerted, v2 ? s.repo : null)) {
@@ -535,7 +537,7 @@ export function tick(ctx) {
   // 7. Launch in dispatch order while a slot is free: adopt a live session already listed under the name (Review
   //    Focus 4), else build the prompt, choose the account (§12), take the lock for a merge (R9), and launch.
   let paused = !!s.paused;
-  const assigned = assignments.filter(x => decided.some(d => keyOf(d.row) === keyOf(x) && d.next.next === x.next));
+  const assigned = assignments.filter(x => x.state === 'working' && decided.some(d => keyOf(d.row) === keyOf(x) && d.next.next === x.next));
   let free = s.cap - records.filter((x) => RUNNING.has(x.state)).length - assigned.length;
   const recorded = new Set(records.map((x) => x.name));
   const adoptable = new Map(); // live sessions that no record knows, by name
@@ -558,7 +560,7 @@ export function tick(ctx) {
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
     if (launchReadError || paused || free + limited.length <= 0) { keep(); continue; }
     const { stage, attempt } = a;
-    const coordinatorRefines = stage === 'refine' && coordinatorDisplay(dir, s).refineOwner === 'coordinator';
+    const coordinatorRefines = stage === 'refine' && display.refineOwner === 'coordinator';
     const onCodex = codex.usesCodex(s, stage);
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     const pr = d.next.pr;
@@ -632,7 +634,7 @@ export function tick(ctx) {
       Object.assign(d.next, { pr: d.row.pr, head: d.row.head });
       continue;
     }
-    if (stage === 'refine' && coordinatorRefines !== (coordinatorDisplay(dir, s).refineOwner === 'coordinator')) { keep(); continue; }
+    if (stage === 'refine' && display.selection !== coordinatorDisplay(dir, s).selection) { keep(); continue; }
     if (!onCodex && stage === 'review') st.reviewAtCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
@@ -645,7 +647,9 @@ export function tick(ctx) {
     free += limited.length;
     if (coordinatorRefines) {
       Object.assign(d.next, { status: 'refining', session: null, next: checkpoint(iso(now)) });
-      ev({ ...refinementEvent(d.row, d.facts, slots), judgment: true }, `${ref(d.row)}: requested coordinator refinement`);
+      const command = `${display.identity?.agent === 'codex' ? '$' : '/'}dev-refine-issue ${issue}`;
+      const detail = { command, selection: display.selection, verdict: verdictKey(d.facts), question: d.facts.ownerQuestion?.url ?? null, slots };
+      ev({ type: 'coordinator-refine', ...tag(d.row), stage, detail, judgment: true }, `${ref(d.row)}: requested coordinator refinement`);
       assigned.push({ ...d.row, state: 'working', slots });
       free--;
       continue;

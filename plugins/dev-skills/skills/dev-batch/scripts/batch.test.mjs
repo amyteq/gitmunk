@@ -918,7 +918,13 @@ test('rebuild replaces a published identity and stage summary using only local e
   reviewSnapshot(w.accts[0].dir, 40, 40);
   reviewSnapshot(w.accts[1].dir, 5, 5);
   assert.equal(w.cli('config', '--authorization', AUTH).code, 0);
-  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.account, 'A1');
+  const launch = () => w.cli('launch', '--task', '41', '--stage', 'refine');
+  assert.equal(launch().out.error, 'refine-owner-unknown');
+  w.cli('pause');
+  const native = w.cli('takeover', '--refine-owner', 'native');
+  assert.equal(native.code, 0, native.text);
+  await stopLoopOf(w, w.dir, native);
+  assert.equal(launch().out.account, 'A1');
 });
 
 test('takeover src= on a machine without the state directory rebuilds it from the region and starts the loop', async (t) => {
@@ -1182,12 +1188,141 @@ test('explicit coordinator refinement is idempotent across a tick and honors pau
   const w = world();
   w.init('40', '--coordinator', 'codex', '--session-label', 'lead', '--refine-owner', 'coordinator');
   const launch = () => w.cli('launch', '--task', '41', '--stage', 'refine');
-  assert.equal(launch().out.assignment, 'coordinator-refine');
-  assert.equal(launch().out.assignment, 'coordinator-refine');
+  const first = launch();
+  assert.equal(first.out.assignment, 'coordinator-refine');
+  assert.deepEqual(w.cli('wait', '--timeout', '0').out.events, [first.out.receipt]);
+  assert.deepEqual(launch().out.receipt, first.out.receipt);
   assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'coordinator-refine').length, 1);
   assert.deepEqual(w.calls('claude', '--bg'), []);
+  w.set(v => { v.labelPages = { [REPO + '#41']: [[{ name: 'hold' }]] }; });
+  assert.equal(launch().out.error, 'hold-label');
+  w.set(v => { delete v.labelPages; });
   w.cli('pause');
   assert.equal(launch().out.error, 'batch-paused');
+});
+
+test('explicit refinement recovers an unmatched receipt and reports an already published revision', () => {
+  const w = world();
+  assert.equal(w.init('40', '--refine-owner', 'coordinator').code, 0);
+  const launch = () => w.cli('launch', '--task', '41', '--stage', 'refine');
+  const first = launch().out.receipt;
+  const pending = w.file('pending');
+  const [name] = readdirSync(pending);
+  writeFileSync(join(pending, name), JSON.stringify({ ...first, task: 99 }));
+  const replacement = launch().out.receipt;
+  assert.equal(replacement?.task, 41);
+  assert.notEqual(replacement.at, first.at);
+  assert.deepEqual(launch().out.receipt, replacement);
+  w.set(v => { v.node = { ...refinedNode(REPO, 41), closedByPullRequestsReferences: { nodes: [] } }; });
+  const settled = launch().out;
+  assert.deepEqual([settled.reconciled, settled.status, settled.tick.launched], [41, 'implementing', ['er-i41a']]);
+  assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'coordinator-refine').length, 2);
+});
+
+for (const [delivery, owner, settled] of [
+  ['claimed', 'coordinator', false], ['pending', 'coordinator', false],
+  ['claimed', 'native', false], ['pending', 'native', true], ['claimed', 'unknown', false],
+]) {
+  test(`takeover reconciles a ${delivery} assignment at cap one with owner=${owner}, settled=${settled}`, async () => {
+    const w = world();
+    const init = w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings', '{"cap":"1"}',
+      '--authorization', AUTH, '--coordinator', 'codex', '--refine-owner', 'coordinator');
+    assert.equal(init.code, 0, init.text);
+    const wait = () => w.cli('wait', '--timeout', '0');
+    if (settled) w.set(v => {
+      v.node = { ...refinedNode(REPO, 41), closedByPullRequestsReferences: { nodes: [] } };
+      const verdict = v.node.comments.nodes[1];
+      verdict.body = verdict.body.replace('state=ready', 'state=owner');
+    });
+    assert.equal(w.cli('tick').code, 0);
+    if (delivery === 'claimed') {
+      assert.deepEqual(wait().out.events.map(e => e.detail.command), ['$dev-refine-issue 41']);
+      const restart = w.cli('start');
+      assert.equal(restart.code, 0, restart.text);
+      await stopLoopOf(w, w.dir, { out: { loop: restart.out } });
+      assert.equal(wait().code, 3);
+    }
+    queueJudgment(w.dir, { type: 'cost-alert', task: 41, detail: 'existing judgment' });
+    if (settled) w.set(v => {
+      const [task, verdict] = v.node.comments.nodes;
+      v.node.body = v.node.body.replaceAll('#issuecomment-1', '#issuecomment-3').replaceAll('revision 1', 'revision 2');
+      v.node.comments.nodes.push({ ...task, databaseId: 3, body: task.body.replace('revision=1', 'revision=2') },
+        { ...verdict, databaseId: 4, body: verdict.body.replace('revision=1 state=owner', 'revision=2 state=ready') },
+        { ...verdict, databaseId: 5 }); // a late publication for revision 1
+      v.node.comments.totalCount = v.node.comments.nodes.length;
+    });
+    const flags = owner === 'unknown' ? [] : ['--refine-owner', owner];
+    const take = w.cli('takeover', '--coordinator', 'claude', '--session-label', 'successor', ...flags);
+    assert.equal(take.code, 0, take.text);
+    await stopLoopOf(w, w.dir, take);
+    assert.equal(w.cli('tick').code, 0);
+    const events = wait().out.events;
+    assert.ok(events.some(e => e.detail === 'existing judgment'));
+    const requests = events.filter(e => e.type === 'coordinator-refine');
+    assert.deepEqual(requests.map(e => e.detail.command), owner === 'coordinator' ? ['/dev-refine-issue 41'] : []);
+    const names = w.calls('claude', '--bg').map(c => c.argv[c.argv.indexOf('--name') + 1]);
+    assert.deepEqual(names, settled ? ['er-i41a'] : owner === 'native' ? ['er-i41r'] : []);
+    assert.equal(wait().code, 3);
+    if (owner === 'unknown') {
+      assert.match(activeSummary(w.body()), /^- Refine: owner unknown$/m);
+      assert.ok(events.some(e => e.type === 'refine-owner-unknown'));
+      assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.error, 'refine-owner-unknown');
+      const selected = w.cli('takeover', '--refine-owner', 'coordinator');
+      assert.equal(selected.code, 0, selected.text);
+      await stopLoopOf(w, w.dir, selected);
+      assert.deepEqual(wait().out.events.map(e => e.type), ['coordinator-refine']);
+    }
+  });
+}
+
+test('explicit coordinator refinement requires live authorization, dependencies and a released hold', () => {
+  const w = world();
+  assert.equal(w.init('40', '--refine-owner', 'coordinator').code, 0);
+  const launch = issue => w.cli('launch', '--task', String(issue), '--stage', 'refine');
+  assert.equal(launch(42).out.error, 'row-inactive');
+  w.set(v => { v.node.labels = { totalCount: 1, nodes: [{ name: 'hold' }] }; });
+  assert.equal(launch(41).out.error, 'hold-label');
+  w.set(v => { v.node.labels = PLAIN.labels; v.sources[ISSUE].body = v.sources[ISSUE].body.replace(AUTH, ''); });
+  assert.equal(launch(41).out.error, 'not-authorized');
+  assert.deepEqual(lines(w.file('events.jsonl')).filter(e => e.type === 'coordinator-refine'), []);
+});
+
+test('local takeover retains an original native selection', async () => {
+  const w = world();
+  assert.equal(w.init().code, 0);
+  const take = w.cli('takeover', '--coordinator', 'codex');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  assert.deepEqual(take.out.tick.launched, ['er-i41r']);
+  assert.match(activeSummary(w.body()), /^- Refine: native Claude /m);
+  assert.equal(w.cli('wait', '--timeout', '0').code, 3);
+});
+
+test('a coordinator receives the owner reply before explicit re-refinement in the row checkout', () => {
+  const w = multi();
+  w.set(v => { v.kinds[LIB + '#41'] = 'Issue'; });
+  const init = w.initWith([T41, { repo: LIB, issue: 41, title: 'Parser', deps: [] }],
+    [...w.checkouts([EL7]), '--coordinator', 'codex', '--refine-owner', 'coordinator']);
+  assert.equal(init.code, 0, init.text);
+  assert.equal(w.cli('tick').code, 0);
+  const wait = () => w.cli('wait', '--timeout', '0').out.events;
+  assert.deepEqual(wait().map(e => [e.repo, e.detail.command]), [[REPO, '$dev-refine-issue 41'], [LIB, '$dev-refine-issue 41']]);
+  assert.match(activeSummary(w.body()), /^- Refine: coordinator \(Codex\)$/m);
+  const comment = (id, body) => ({ body, authorAssociation: 'OWNER', author: { login: LOGIN },
+    url: `https://github.com/${LIB}/issues/41#issuecomment-${id}`, createdAt: `2026-11-19T11:0${id}:00Z` });
+  w.set(v => { v.nodes[LIB + '#41'] = { ...PLAIN, comments: { totalCount: 2, nodes: [
+    comment(1, '<!-- dev-batch:owner issue=41 -->\nChoose a format.'), comment(2, 'Use plain text.'),
+  ] } }; });
+  assert.equal(w.cli('tick').code, 0);
+  assert.deepEqual(w.ledger().rows.map(r => [r.status, r.session]), [['refining', null], ['owner', null]]);
+  assert.equal(w.cli('tick').code, 0);
+  assert.deepEqual(wait().map(e => [e.repo, e.type]), [[LIB, 'owner-reply']]);
+  assert.deepEqual(lines(w.file('events.jsonl')).filter(e => e.type.startsWith('owner-')).map(e => e.type), ['owner-question', 'owner-reply']);
+  const launch = () => w.cli('launch', '--task', LIB + '#41', '--stage', 'refine');
+  assert.equal(launch().out.assignment, 'coordinator-refine');
+  assert.equal(launch().out.assignment, 'coordinator-refine');
+  assert.deepEqual(wait().map(e => [e.repo, e.task]), [[LIB, 41]]);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
 });
 
 test('launch refuses a closed issue and launches nothing (NB1 follow-up)', () => {
@@ -2155,21 +2290,24 @@ for (const network of [false, true]) {
   });
 }
 
-function projectConfig(w, contents, link = false) {
+function projectConfig(w, contents, link) {
   const dir = join(w.checkout, '.codex');
-  mkdirSync(dir);
-  writeFileSync(join(dir, link ? 'target' : 'config.toml'), contents);
-  if (link) symlinkSync('target', join(dir, 'config.toml'));
-  fixtureGit(w, w.checkout, ['add', '.codex']);
+  const target = link === 'directory' ? join(w.checkout, 'policy') : dir;
+  mkdirSync(target);
+  writeFileSync(join(target, link === 'file' ? 'target' : 'config.toml'), contents);
+  if (link === 'file') symlinkSync('target', join(dir, 'config.toml'));
+  if (link === 'directory') symlinkSync('policy', dir);
+  fixtureGit(w, w.checkout, ['add', '.codex', ...(link === 'directory' ? ['policy'] : [])]);
   fixtureGit(w, w.checkout, ['-c', 'user.name=Example', '-c', 'user.email=bot@example.invalid', 'commit', '-qm', 'Project config']);
 }
 
-for (const profileNetwork of [true, false]) {
-  processTest(`project policy and worker profile intersect with profile network=${profileNetwork}`, () => {
+for (const [profileNetwork, projectNetwork] of [[true, false], [false, true], [true, true], [false, undefined]]) {
+  processTest(`project policy and worker profile intersect with profile=${profileNetwork}, project=${projectNetwork}`, () => {
     const w = boundedProfileWorld({ namedPolicy: !profileNetwork,
       profileSettings: `sandbox_workspace_write.network_access = ${profileNetwork}` });
-    const config = ['approval_policy = "on-request"', 'approvals_reviewer = "auto_review"', 'sandbox_mode = "workspace-write"',
-      `sandbox_workspace_write.network_access = ${!profileNetwork}`].join('\n');
+    const config = projectNetwork === undefined ? 'sandbox_mode = "workspace-write"'
+      : [`approval_policy = "${profileNetwork && projectNetwork ? 'never' : 'on-request'}"`, 'approvals_reviewer = "auto_review"', 'sandbox_mode = "workspace-write"',
+        `sandbox_workspace_write.network_access = ${projectNetwork}`].join('\n');
     projectConfig(w, config);
     const r = w.cli('launch', '--task', '41', '--stage', 'implement');
     assert.equal(r.code, 0, r.text);
@@ -2180,8 +2318,9 @@ for (const profileNetwork of [true, false]) {
     for (const command of ['sandbox', 'exec']) {
       const [{ argv, cwd }] = w.calls('codex', command);
       assert.ok(argv.includes('approval_policy="never"') && argv.includes('sandbox_mode="workspace-write"'));
-      assert.ok(argv.includes('approvals_reviewer="auto_review"') && argv.includes('sandbox_workspace_write.network_access=false'));
-      assert.ok(!argv.includes('sandbox_workspace_write.network_access=true'));
+      assert.equal(argv.includes('approvals_reviewer="auto_review"'), projectNetwork !== undefined);
+      assert.deepEqual(argv.filter(arg => arg.startsWith('sandbox_workspace_write.network_access=')),
+        [`sandbox_workspace_write.network_access=${profileNetwork && projectNetwork !== false}`]);
       assert.equal(readFileSync(join(cwd, '.codex', 'config.toml'), 'utf8'), config);
     }
   });
@@ -2194,7 +2333,10 @@ for (const [problem, contents, link] of [
   ['invalid network setting', 'sandbox_workspace_write.network_access=1'],
   ['invalid workspace section', 'sandbox_workspace_write=false'],
   ['unknown reviewer', 'approvals_reviewer="other"'],
-  ['linked project policy', '', true],
+  ['unsupported project approval', 'approval_policy="untrusted"'],
+  ['unknown project field', 'example_setting = true'],
+  ['linked project policy', '', 'file'],
+  ['linked project directory', 'sandbox_mode = "workspace-write"', 'directory'],
 ]) {
   processTest(`Codex refuses ${problem} before probing`, () => {
     const w = boundedProfileWorld();

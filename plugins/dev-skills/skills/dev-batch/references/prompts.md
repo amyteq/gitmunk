@@ -51,7 +51,7 @@ The offline fixtures capture the working directory, account, arguments and CLI r
 
 ## Codex implementation
 
-A repository `.codex/config.toml` may select workspace-write mode, on-request or never approval, auto_review, and a boolean workspace network flag. The bounded worker still uses never approval and grants network only when its own policy allows it. A narrower repository setting remains effective. Other project settings and linked policy files stop the launch.
+A repository’s `.codex/config.toml` supports four optional settings. `sandbox_mode` accepts `"workspace-write"`, `approval_policy` accepts `"never"` or `"on-request"`, `approvals_reviewer` accepts `"auto_review"`, and `sandbox_workspace_write.network_access` accepts a TOML boolean. Probe and exec both use `"never"` approval. Network is enabled only when the worker policy permits it and the project flag is true or omitted. Other keys and values, including stricter modes such as `sandbox_mode = "read-only"`, cause refusal before probing. A linked `.codex` directory, a linked `config.toml`, or a non-regular policy file also causes refusal.
 
 `impl=codex` runs one detached `codex exec --json` for each attempt. Both automatic dispatch and `B launch --stage implement` use the issue's trusted, current Goal and task URL. The helper passes the Goal, its selected task comment and the appended scope as literal prompt text. Each repository and issue gets a linked Git worktree starting at its recorded checkout's HEAD. The adapter creates or recovers that path through the installed `${CLAUDE_PLUGIN_ROOT}/scripts/worktree.mjs`. Retries reuse that worktree and preserve local edits. Batch recovery keeps ownership of these issue worktrees.
 

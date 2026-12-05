@@ -43,7 +43,7 @@ const STAGE_OF = Object.fromEntries(Object.entries(STATUS_OF).map(([stage, statu
 const RANK = { refine: 0, implement: 1, 'no-goal': 1, owner: 1, 'not-ready': 1, review: 2, checks: 3, merge: 3, merged: 4 };
 const LIVE = new Set(['working', 'blocked', 'limited', 'unknown']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable once the stage's fact is in; never working or unknown
-const JUDGMENT = new Set(['refine-not-ready', 'owner-reply', 'implement-handoff', 'review-blocked', 'review-budget-exhausted', 'stall', 'stage-failed', 'merge-stopped', 'session-blocked', 'issue-closed']);
+const JUDGMENT = new Set(['refine-not-ready', 'refine-owner-unknown', 'owner-reply', 'implement-handoff', 'review-blocked', 'review-budget-exhausted', 'stall', 'stage-failed', 'merge-stopped', 'session-blocked', 'issue-closed']);
 const ATTEMPTS = 2;
 const STALL_MS = 4 * 60 * 60 * 1000;
 
@@ -69,6 +69,19 @@ function wanted(f) {
 
 export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
 
+export const checkpoint = (at) => `awaiting coordinator refinement requested ${at}`;
+export const selectOwner = 'select --refine-owner coordinator or native at takeover';
+export const verdictKey = ({ task, verdict }) => verdict && [task?.commentId, task?.revision, verdict.revision, verdict.state, verdict.id ?? verdict.at].join('/');
+
+export function refinements(rows, receipts, source, display) {
+  return rows.filter(r => r.status === 'refining' && r.next?.startsWith(checkpoint(''))).map(row => {
+    const matches = receipts.filter(e => e?.type === 'coordinator-refine' && (e.repo ?? source) === (row.repo ?? source) && e.task === row.issue && checkpoint(e.at) === row.next);
+    const event = matches.find(e => e.detail?.selection === display.selection) ?? matches.at(-1);
+    const active = event?.detail?.command && display.refineOwner === 'coordinator' && event.detail.selection === display.selection;
+    return { ...row, stage: 'refine', name: `coordinator #${row.issue}`, state: active ? 'working' : 'stopped', slots: event?.detail?.slots ?? null, event };
+  });
+}
+
 // A suspended launch leaves the row at its current stage, so an ended attempt keeps its retry number.
 export function deferLaunch(row, facts) {
   const step = wanted(facts);
@@ -86,7 +99,7 @@ const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr
  * Launch actions carry the stage and attempt; naming the session and choosing the account are the loop's.
  * An event is raised only when the row's status or Next changes, so repeating a tick raises nothing new.
  */
-export function advance({ row, facts, sessions, settings, authorized, mergeLock, now, assignment }) {
+export function advance({ row, facts, sessions, settings, authorized, mergeLock, now, assignment, refineOwner, requestRefine }) {
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
   const q = facts.ownerQuestion;
@@ -124,7 +137,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     return progress;
   }
 
-  const answered = row.status === 'queued' || row.status === 'waiting';
+  const answered = row.status === 'queued' || (row.status === 'waiting' && row.next !== selectOwner);
   let want = wanted(facts);
   // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
   if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
@@ -172,6 +185,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   let out;
   if (want === 'merged') out = to('merged');
+  else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = launch('refine', 1);
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
     const s = sessions.findLast((x) => x.name === row.session);
     if (s?.state === 'working') out = inStage(s.stage, s);
@@ -183,9 +197,10 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : to('owner', row.next);
   } else if (assignment && !facts.pr) {
     const previous = assignment.event?.detail;
-    if (q && !facts.ownerAnswer && previous && q.url !== previous.question) out = halt('owner', decision, 'owner-question');
-    else if (want !== 'refine' && facts.verdict && facts.verdict.at !== previous?.verdict) out = goTo(want);
-    else out = to('refining', row.next);
+    const unchanged = assignment.state === 'working' && previous.verdict === verdictKey(facts);
+    if (want !== 'refine' && !unchanged) out = goTo(want);
+    else if (previous && q && q.url !== previous.question) out = goTo('owner');
+    else out = assignment.state === 'working' ? to('refining', row.next) : goTo('refine');
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     out = inStage(STAGE_OF[row.status], latest(STAGE_OF[row.status]));
   } else out = goTo(want); // queued, waiting, and the waits above
@@ -202,6 +217,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = actions.filter((a) => a.type !== 'launch' && a.kind !== 'implement-handoff');
   }
   if (!authorized && actions.some((a) => a.type === 'launch' || a.kind === 'implement-handoff')) ({ status, next, actions } = halt('owner', WAITING.authorization, 'authorization-missing'));
+  if (refineOwner === 'unknown' && actions.some(a => a.type === 'launch' && a.stage === 'refine')) ({ status, next, actions } = halt('waiting', selectOwner, 'refine-owner-unknown'));
   // C24: every merge launch, a limited merge session's replacement included, needs merge=auto under the merge clause.
   if (settings.merge !== 'auto' && actions.some((a) => a.type === 'launch' && a.stage === 'merge')) ({ status, next, actions } = to('owner', WAITING.merge));
   if (status === row.status && next === row.next) actions = actions.filter((a) => a.type !== 'event' || (a.kind === 'implement-handoff' && row.labelHolds?.length)); // raised on an earlier tick
