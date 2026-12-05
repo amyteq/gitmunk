@@ -1,6 +1,8 @@
 # Request-pack work models
 
-The shared setting `dev-analyse-rp.mode` selects the output of a reviewed request pack. Its default, `ft-sty`, uses the document conventions below. The materialize step opens a planning PR, and `/dev-refine-story STY_<n>` resolves a Story document to its issue.
+The shared setting `dev-analyse-rp.mode` selects the output of a reviewed request pack. In the default `ft-sty` mode, the skills and their scripts use the fixed paths, keys and label conventions below. The materialize step opens a planning PR, and `/dev-refine-story STY_<n>` resolves a Story document to its issue.
+
+Where present, `docs/feats/README.md`, `docs/stories/README.md` and `.github/labels.yml` are the repository's records of these conventions.
 
 With `{"dev-analyse-rp":{"mode":"free"}}`, the index has zero document rows. Each approved new feature has one tracker and each reviewed new unit has one child. Analysis shows the proposed issues and their parents. After the human approves that preview, publication creates the issues, reuses matching issues on retry and verifies the attachments. Refine a published child with `/dev-refine-issue <number>`. The free route requires no planning folders or commit. Custom planning folders and milestones are deferred. [Publication procedure](../skills/dev-analyse-rp/references/materialize.md#free-mode-preview-and-publication)
 

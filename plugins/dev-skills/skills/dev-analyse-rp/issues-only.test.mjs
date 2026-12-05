@@ -16,6 +16,12 @@ const issueUrl = n => repoView.url + '/issues/' + n;
 function github() {
   const rows = [], writes = [];
   const api = { rows, writes, repoView, limit: Infinity, loseAt: 0, failRead: false };
+  function labelPage(row, after = 0) {
+    const ids = row.labelIds ?? [];
+    const end = Number(after) + 100;
+    return { nodes: ids.slice(Number(after), end).map(name => ({ name })),
+      pageInfo: { hasNextPage: ids.length > end, endCursor: String(end) } };
+  }
   api.gh = (args, input) => {
     if (args[0] === 'repo') {
       assert.deepEqual(args, ['repo', 'view', '--json', 'id,nameWithOwner,url']);
@@ -27,15 +33,25 @@ function github() {
       const label = ['feat', 'story', 'tasks:export'].includes(v.name) ? { id: v.name, name: v.name } : null;
       return { data: { node: { id: v.repo, label } } };
     }
+    function issueNode(row) {
+      assert.match(query, /\btitle\b/);
+      assert.match(query, /labels\(first: 100\)\s*\{\s*nodes\s*\{\s*name\s*\}/);
+      const { id, number, url, title, body, parent } = row;
+      return structuredClone({ id, number, url, title, body, parent, labels: labelPage(row) });
+    }
     if (query.includes('issues(first:')) {
       assert.match(query, /parent\s*\{\s*id\s+url\s*\}/);
       if (api.failRead) throw new Error('listing unavailable');
       assert.equal(v.repo, repoView.id);
       const start = Number(v.after ?? 0);
-      const nodes = structuredClone(rows.slice(start, start + 2));
+      const nodes = rows.slice(start, start + 2).map(issueNode);
       const end = start + nodes.length;
       return { data: { node: { id: v.repo, issues: { nodes, totalCount: rows.length,
         pageInfo: { hasNextPage: end < rows.length, endCursor: String(end) } } } } };
+    }
+    if (query.includes('... on Issue {')) {
+      const row = rows.find(r => r.id === v.id);
+      return { data: { node: { id: row.id, labels: labelPage(row, v.after) } } };
     }
     if (writes.length >= api.limit) throw new Error('interrupted before mutation');
     let result;
@@ -45,7 +61,7 @@ function github() {
       const row = { id: 'I_' + number, number, url: issueUrl(number), parent: null, ...v.input };
       rows.push(row);
       writes.push('create ' + number);
-      result = { createIssue: { issue: structuredClone(row) } };
+      result = { createIssue: { issue: issueNode(row) } };
     } else {
       assert.ok(query.includes('addSubIssue(input:'));
       const { issueId, subIssueId, replaceParent } = v.input;
@@ -54,8 +70,9 @@ function github() {
       assert.ok(parent && child && !child.parent && !replaceParent);
       child.parent = { id: parent.id, url: parent.url };
       writes.push('attach ' + child.number);
-      result = { addSubIssue: { subIssue: structuredClone(child) } };
+      result = { addSubIssue: { subIssue: issueNode(child) } };
     }
+    api.afterWrite?.(result);
     if (writes.length === api.loseAt) {
       api.failRead = api.loseRead;
       throw new Error('lost write response');
@@ -170,11 +187,33 @@ test('previous creates and interrupted attachments are reconciled across serial 
   }
   const writes = [...api.writes];
   assert.equal(writes.length, 8);
+  const tracker = api.rows[1];
+  tracker.body = tracker.body.replaceAll('\n', '\r\n');
+  const manualLabels = Array.from({ length: 100 }, (_, i) => 'manual-' + i);
+  tracker.labelIds.unshift(...manualLabels);
   assert.deepEqual(publish().issues, report.issues);
+  assert.deepEqual(tracker.labelIds, [...manualLabels, 'feat', 'tasks:export']);
   assert.deepEqual(api.writes, writes);
   assert.equal(git('status', '--porcelain'), '?? caller.txt');
   assert.equal(git('rev-list', '--count', '--all'), '1');
   assert.equal(git('worktree', 'list', '--porcelain').match(/^worktree /gm).length, 1);
+});
+
+test('retry stops before attaching a marker-bearing child whose approved scope changed', t => {
+  const { call, api, packet } = fixture(t);
+  const { approval } = call('preview');
+  const publish = () => call('publish', '--approve', approval);
+  api.limit = 3;
+  assert.throws(publish, /interrupted before mutation/);
+  const child = api.rows[2];
+  const edited = child.body.replace(packet.units[0].scope[0], 'Maintainer scope change.');
+  assert.notEqual(edited, child.body);
+  child.body = edited;
+  api.limit = Infinity;
+  assert.throws(publish, e => e.message.includes(child.url) && /body/i.test(e.message));
+  assert.equal(child.body, edited);
+  assert.equal(child.parent, null);
+  assert.deepEqual(api.writes, ['create 1', 'create 2', 'create 3']);
 });
 
 test('a lost create response is reconciled immediately, even before the next invocation', t => {
@@ -187,6 +226,68 @@ test('a lost create response is reconciled immediately, even before the next inv
   publish();
   assert.equal(api.rows.length, 5);
 });
+
+test('a committed attachment with a lost response is reused on retry', t => {
+  const { api, call } = fixture(t);
+  const { approval } = call('preview');
+  const publish = () => call('publish', '--approve', approval);
+  api.loseAt = 4;
+  assert.throws(publish, e => e.message.includes('lost write response') && e.message.includes(issueUrl(3)));
+  assert.equal(api.rows[2].parent.url, issueUrl(1));
+  assert.deepEqual(api.writes, ['create 1', 'create 2', 'create 3', 'attach 3']);
+  assert.equal(publish().issues[2].parent, issueUrl(1));
+  assert.deepEqual(api.writes, ['create 1', 'create 2', 'create 3', 'attach 3', 'create 4', 'attach 4', 'create 5', 'attach 5']);
+});
+
+test('retry checks approved tracker and child fields before continuing a partial publication', t => {
+  const { api, call } = fixture(t);
+  const { approval } = call('preview');
+  const publish = () => call('publish', '--approve', approval);
+  api.limit = 3;
+  assert.throws(publish, /interrupted before mutation/);
+  api.limit = Infinity;
+  for (const [index, field, value, reason] of [
+    [1, 'body', api.rows[1].body + '\nAdditional scope', /body/i],
+    [0, 'title', 'Revised tracker', /title/i],
+    [2, 'title', 'Revised child', /title/i],
+    [0, 'labelIds', ['feat', 'manual'], /tasks:export/],
+    [2, 'labelIds', ['tasks:export', 'manual'], /story/],
+    [1, 'parent', { id: 'external', url: issueUrl(99) }, /issues\/99/],
+  ]) {
+    const row = api.rows[index];
+    const original = row[field];
+    row[field] = value;
+    assert.throws(publish, e => e.message.includes(row.url) && reason.test(e.message));
+    assert.deepEqual(row[field], value);
+    assert.deepEqual(api.writes, ['create 1', 'create 2', 'create 3']);
+    row[field] = original;
+  }
+});
+
+for (const [stage, writeCount, field, diagnostic] of [
+  ['create response', 1, 'title', /title/i],
+  ['attachment response', 4, 'body', /body/i],
+  ['uncertain write readback', 4, 'body', /reconciliation:.*body/i],
+  ['final readback', 8, 'title', /final readback:.*title/i],
+]) {
+  test(`${stage} stops on an edited issue and reports its link`, t => {
+    const { api, call } = fixture(t);
+    const { approval } = call('preview');
+    const number = writeCount === 1 ? 1 : 3;
+    if (stage === 'uncertain write readback') api.loseAt = writeCount;
+    api.afterWrite = result => {
+      if (api.writes.length !== writeCount) return;
+      const row = api.rows[number - 1];
+      row[field] += ' (edited)';
+      if (stage.endsWith('response')) {
+        const response = result.createIssue?.issue ?? result.addSubIssue.subIssue;
+        response[field] = row[field];
+      }
+    };
+    assert.throws(() => call('publish', '--approve', approval), e => diagnostic.test(e.message) && e.message.includes(issueUrl(number)));
+    assert.equal(api.writes.length, writeCount);
+  });
+}
 
 test('a reviewed decision-blocked packet exposes its open question on the tracker', t => {
   const { packet, call, write } = fixture(t);
@@ -222,12 +323,16 @@ test('ambiguous identities and foreign membership stop before any further mutati
   const { api, call } = fixture(t);
   const approval = call('preview').approval;
   const publish = () => call('publish', '--approve', approval);
-  publish();
-  const duplicate = { ...api.rows[2], id: 'other', number: 6, url: issueUrl(6) };
+  api.limit = 3;
+  assert.throws(publish, /interrupted before mutation/);
+  api.limit = Infinity;
+  const duplicate = { ...api.rows[2], id: 'other', number: 4, url: issueUrl(4) };
   api.rows.push(duplicate);
-  assert.throws(publish, e => [issueUrl(3), issueUrl(6)].every(s => e.message.includes(s)));
+  assert.throws(publish, e => [issueUrl(3), issueUrl(4)].every(s => e.message.includes(s)));
+  assert.equal(api.rows[2].parent, null);
+  assert.deepEqual(api.writes, ['create 1', 'create 2', 'create 3']);
   api.rows.pop();
   api.rows[2].parent = { id: 'external', url: issueUrl(99) };
   assert.throws(publish, /issues\/99/);
-  assert.equal(api.writes.length, 8);
+  assert.deepEqual(api.writes, ['create 1', 'create 2', 'create 3']);
 });

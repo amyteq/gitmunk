@@ -95,7 +95,8 @@ function ghJson(args, input) {
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] }));
 }
 
-const fields = 'id number url body parent { id url }';
+const labelFields = 'nodes { name } pageInfo { hasNextPage endCursor }';
+const fields = `id number url title body parent { id url } labels(first: 100) { ${labelFields} }`;
 function github(gh, repo) {
   const query = (text, variables) => {
     const reply = gh(['api', '--hostname', 'github.com', 'graphql', '--input', '-'], JSON.stringify({ query: text, variables }));
@@ -104,8 +105,10 @@ function github(gh, repo) {
   };
   const checked = row => {
     if (!row?.id || !Number.isSafeInteger(row.number) || row.number < 1 ||
-        row.url !== repo.url + '/issues/' + row.number || typeof row.body !== 'string' ||
-        !(row.parent === null || (row.parent?.id && row.parent.url))) stop('Incomplete GitHub issue identity or parent.');
+        row.url !== repo.url + '/issues/' + row.number) stop('Incomplete GitHub issue identity.');
+    if (typeof row.body !== 'string' || !(row.parent === null || (row.parent?.id && row.parent.url))) {
+      stop(`Incomplete body or parent at ${row.url}.`);
+    }
     return row;
   };
   return {
@@ -120,6 +123,24 @@ function github(gh, repo) {
         if (node.label) labels.set(name, node.label.id);
       }
       return labels;
+    },
+    verifyLabels(row, required) {
+      const missing = new Set(required);
+      const cursors = new Set();
+      let page = row.labels;
+      while (missing.size) {
+        if (!Array.isArray(page?.nodes)) stop(`Incomplete label listing at ${row.url}.`);
+        for (const label of page.nodes) missing.delete(label?.name?.toLowerCase());
+        if (!missing.size) return;
+        if (page.pageInfo?.hasNextPage === false) stop(`Missing approved labels at ${row.url}: ${[...missing].join(', ')}.`);
+        const after = page.pageInfo?.endCursor;
+        if (!after || page.pageInfo.hasNextPage !== true || cursors.has(after)) stop(`Incomplete label listing at ${row.url}.`);
+        cursors.add(after);
+        const { node } = query(`query($id: ID!, $after: String!) { node(id: $id) { ... on Issue {
+          id labels(first: 100, after: $after) { ${labelFields} } } } }`, { id: row.id, after });
+        if (node?.id !== row.id) stop(`Cannot confirm labels at ${row.url}.`);
+        page = node.labels;
+      }
     },
     list() {
       const rows = [], cursors = new Set();
@@ -144,15 +165,16 @@ function github(gh, repo) {
     create(issue, labels) {
       const input = { repositoryId: repo.id, title: issue.title, body: issue.body, labelIds: issue.labels.map(l => labels.get(l)) };
       const data = query(`mutation($input: CreateIssueInput!) { createIssue(input: $input) { issue { ${fields} } } }`, { input });
-      const row = checked(data.createIssue?.issue);
-      if (row.body !== issue.body) stop(`Unexpected body at ${row.url}.`);
-      return row;
+      return checked(data.createIssue?.issue);
     },
     attach(child, parent) {
       const data = query(`mutation($input: AddSubIssueInput!) { addSubIssue(input: $input) { subIssue { ${fields} } } }`,
         { input: { issueId: parent.id, subIssueId: child.id, replaceParent: false } });
       const row = checked(data.addSubIssue?.subIssue);
-      if (row.id !== child.id || row.parent?.id !== parent.id) stop(`Unconfirmed attachment of ${child.url} to ${parent.url}.`);
+      if (row.id !== child.id || row.url !== child.url) {
+        stop(`Expected ${child.url} in the attachment response, received ${row.url}.`);
+      }
+      if (!row.parent) stop(`Unconfirmed attachment of ${child.url} to ${parent.url}.`);
       return row;
     },
   };
@@ -161,6 +183,17 @@ function github(gh, repo) {
 function publish(issues, api, labels) {
   const known = new Map();
   const markers = new Map(issues.map(issue => [issue.body.split('\n', 1)[0], issue.key]));
+  function confirm(issue, row, parent) {
+    if (row.title !== issue.title) stop(`Title differs from the approved preview at ${row.url}.`);
+    if (row.body.replaceAll('\r\n', '\n') !== issue.body.replaceAll('\r\n', '\n')) {
+      stop(`Body differs from the approved preview at ${row.url}.`);
+    }
+    if (row.parent && (row.parent.id !== parent?.id || row.parent.url !== parent?.url)) {
+      stop(`${row.url} already belongs to ${row.parent.url}, expected ${parent?.url ?? issue.parent ?? 'no parent'}.`);
+    }
+    api.verifyLabels(row, issue.labels);
+    return row;
+  }
   function reconcile() {
     const found = new Map();
     for (const row of api.list()) {
@@ -169,27 +202,29 @@ function publish(issues, api, labels) {
       if (found.has(key)) stop(`Ambiguous ${key}: ${found.get(key).url} and ${row.url}`);
       found.set(key, row);
     }
-    for (const [key, row] of known) if (found.get(key)?.id !== row.id) stop(`Cannot confirm ${key} at ${row.url}.`);
-    for (const [key, row] of found) known.set(key, row);
+    for (const [key, row] of known) {
+      const match = found.get(key);
+      if (!match) stop(`Cannot confirm ${key} at ${row.url}.`);
+      if (match.id !== row.id || match.url !== row.url) stop(`Identity conflict for ${key}: ${row.url} and ${match.url}.`);
+    }
     for (const issue of issues) {
-      const row = known.get(issue.key);
-      if (issue.parent && row?.parent && row.parent.id !== known.get(issue.parent)?.id) {
-        stop(`${row.url} already belongs to ${row.parent.url}, expected ${issue.parent}.`);
-      }
+      const row = found.get(issue.key);
+      if (row) known.set(issue.key, confirm(issue, row, found.get(issue.parent)));
     }
   }
   let step = 'initial issue listing';
   try {
     reconcile();
     for (const issue of issues) {
+      const parent = known.get(issue.parent);
       if (!known.has(issue.key)) {
         step = 'create ' + issue.key;
-        known.set(issue.key, api.create(issue, labels));
+        known.set(issue.key, confirm(issue, api.create(issue, labels), parent));
       }
       const row = known.get(issue.key);
       if (issue.parent && !row.parent) {
         step = `attach ${issue.key} at ${row.url} to ${issue.parent}`;
-        known.set(issue.key, api.attach(row, known.get(issue.parent)));
+        known.set(issue.key, confirm(issue, api.attach(row, parent), parent));
       }
     }
     step = 'final readback';

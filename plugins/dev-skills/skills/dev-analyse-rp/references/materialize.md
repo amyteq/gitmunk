@@ -141,6 +141,10 @@ Ask the invoking human to approve publication of this preview to the displayed r
 node "${CLAUDE_SKILL_DIR}/issues-only.mjs" publish "$S" --approve "$APPROVED_DIGEST"
 ```
 
-Publication reads all pages of open and closed issues and matches the first-line packet and feature or unit marker. It creates missing issues and attaches each child to its intended tracker. After an interruption, report the failed step and known issue links. Resume with the same packet and approved digest. A child already created without a parent is attached. Conflicting parents, duplicate markers and incomplete reads stop the operation. Preserve the issues and resolve the reported conflict before retrying. Use one publisher at a time.
+Publication reads all pages of open and closed issues. It uses the first-line packet and feature or unit marker to find candidates, then checks the approved title, body, required labels and parent. Additional labels are preserved. It creates missing issues, attaches matching detached children and verifies the result by reading the issues again.
+
+After an interruption, report the failed step and known issue links. Once reads are available, retry with the same packet and approval digest, using one publisher at a time. A committed create or attachment can be reused even when its response was lost.
+
+For a conflict, open the reported issue links and compare them with the approved preview. Ask the maintainer to keep a duplicate marker only on its intended issue. For a parent conflict, ask them to restore the approved membership or detach the child for retry. If a title, body or required label changed, leave the edit in place for the maintainer to review. Retry the same preview once the maintainer restores its approved fields. An intended change to the packet goes through review and preview approval again.
 
 Report the final tracker and child links and verified memberships. The next action is `/dev-refine-issue <child-number>`. Free publication writes only issues and their attachments. It requires no planning commit, branch, worktree, PR, milestone or dispatch.
