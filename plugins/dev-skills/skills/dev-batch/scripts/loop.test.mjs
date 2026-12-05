@@ -200,7 +200,9 @@ test('two dependent issues run to merge', () => {
   assert.equal(w.status()[41], 'merging');
   assert.deepEqual((({ key, issue }) => ({ key, issue }))(JSON.parse(readFileSync(w.lock, 'utf8'))), { key: 'i40', issue: 41 });
   const merge = w.launches().at(-1).args;
-  assert.ok(!merge.includes('--autocompact'));
+  for (const { args } of w.launches()) {
+    assert.equal(args[args.indexOf('--autocompact') + 1], '320k', args[2]);
+  }
   assert.ok(merge.at(-1).startsWith('/dev-merge pr=50 issues=41 cleanup=own -- ') && merge.at(-1).includes(AUTH));
 
   w.issues[41].pr.merged = true;
@@ -804,7 +806,7 @@ test('metrics report the effort and autocompact a session launched with, not lat
   writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...settings, effort: 'high', autocompact: '200k' }));
   w.set('er-i41r', 'stopped');
   w.tick(T(10, 5));
-  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map((m) => [m.name, m.effort, m.autocompact]), [['er-i41r', 'xhigh', '300k']]);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map((m) => [m.name, m.effort, m.autocompact]), [['er-i41r', 'xhigh', '320k']]);
 });
 
 test('owner revokes the authorization line', () => {

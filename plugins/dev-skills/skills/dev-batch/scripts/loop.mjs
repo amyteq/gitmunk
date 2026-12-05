@@ -1,4 +1,4 @@
-import { savedSettings, stageAccounts, reviewEnvironment, stageModels } from './config.mjs';
+import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stageModels } from './config.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
 // advances each row, stops and launches sessions, writes events and metrics, and splices the ledger back. `run`
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
@@ -584,10 +584,11 @@ export function tick(ctx) {
     free += limited.length;
     const name = nextFreeName(first, taken);
     const run = reviewRun(stage, s);
-    const opts = { name, ...stageModels(s, stage), autocompact: onCodex || stage === 'merge' ? null : s.autocompact, mcp: s.mcp ?? 'none', // missing fails closed
+    const compaction = stageCompaction(s, onCodex);
+    const opts = { name, ...stageModels(s, stage), compaction, mcp: s.mcp ?? 'none', // missing fails closed
       scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
-      ...run, effort: opts.effort, autocompact: opts.autocompact, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
+      ...run, effort: opts.effort, autocompact: compaction.window ?? null, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded
@@ -612,10 +613,11 @@ export function tick(ctx) {
     taken.add(name);
     free--;
     rec.id = launched.id;
+    rec.compaction = onCodex ? launched.compaction : compaction;
     d.next.session = name;
     if (stage === 'review') d.startedReview = true; // The new run has yet to report.
     out.launched.push(name);
-    ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: onCodex ? { transport: 'codex', profile: rec.profile } : sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${route}`);
+    ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: onCodex ? { transport: 'codex', profile: rec.profile, compaction: rec.compaction } : sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${route}`);
   }
   writeJson(at('sessions.json'), records);
   // AC1.h: one checkout-missing judgment per repository while its checkout is missing; the Log line names no path.

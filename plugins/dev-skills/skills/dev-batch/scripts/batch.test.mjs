@@ -1094,7 +1094,7 @@ test('handover pauses, records the new coordinator in the region and launches it
   assert.equal(launch.env.CLAUDE_CONFIG_DIR, w.accts[1].dir);
   assert.equal(launch.cwd, w.checkout);
   assert.deepEqual(launch.argv.slice(0, -2), ['--bg', '--name', 'er-i40c2', '--model', 'opus', '--effort', 'xhigh',
-    '--autocompact', '300k', '--permission-mode', 'auto', '--remote-control', 'er-i40c2', '--append-system-prompt']);
+    '--autocompact', '320k', '--permission-mode', 'auto', '--remote-control', 'er-i40c2', '--append-system-prompt']);
   assert.ok(launch.argv.at(-2).includes(AUTH));
   assert.match(launch.argv.at(-2), /Never block on an owner question/);
   assert.equal(launch.argv.at(-1), `/dev-batch takeover src=https://github.com/${REPO}/issues/40`);
@@ -1194,7 +1194,7 @@ test('launch replaces a stuck unknown session record and relaunches the stage', 
   const [launch] = w.calls('claude', '--bg');
   assert.equal(launch.env.CLAUDE_CONFIG_DIR, w.accts[0].dir);
   assert.deepEqual(launch.argv.slice(0, -2), ['--bg', '--name', 'er-i41r2', '--model', 'opus', '--effort', 'xhigh',
-    '--autocompact', '300k', '--permission-mode', 'auto', '--remote-control', 'er-i41r2', '--strict-mcp-config',
+    '--autocompact', '320k', '--permission-mode', 'auto', '--remote-control', 'er-i41r2', '--strict-mcp-config',
     '--mcp-config', '{"mcpServers":{}}', '--append-system-prompt']);
   assert.ok(launch.argv.at(-2).includes(AUTH));
   assert.match(launch.argv.at(-2), /dev-batch:verdict issue=41/);
@@ -1221,6 +1221,8 @@ test('a merge launch claims the merge lock as the loop does: renews its own, ref
   writeFileSync(lock, JSON.stringify(own));
   r = w.cli('launch', '--task', '41', '--stage', 'merge');
   assert.equal(r.code, 0, r.text);
+  const [{ argv }] = w.calls('claude', '--bg');
+  assert.equal(argv[argv.indexOf('--autocompact') + 1], '320k');
   const atLaunch = json(join(w.root, 'world.json.lock'));
   assert.deepEqual([atLaunch.key, atLaunch.issue], ['i40', 41]);
   assert.notEqual(atLaunch.at, own.at); // renewed, so a reclaimer that read it before never removes it
@@ -2016,6 +2018,7 @@ ${GIT}`);
   w.profile = (mode) => writeFileSync(join(config, 'batch.config.toml'), `model = "test-model"\nmodel_provider = "test-provider"\nsandbox_mode = "${mode}"\n`);
   w.profile('workspace-write');
   stubBin(join(w.root, 'bin'), 'codex', `
+if (argv.join(' ') === 'debug models --bundled') { console.log(JSON.stringify({ models: fixture().catalog ?? [] })); process.exit(0); }
 if (argv[0] === 'sandbox') process.exit(fixture().probeFails ? 1 : 0);
 if (argv[0] !== 'exec') process.exit(2);
 const id = 'thread-' + process.pid;
@@ -2074,7 +2077,7 @@ for (const network of [false, true]) {
     w.set((v) => { v.finish = [sessionId]; });
     waitForAttempt(w, attempt.id, 'endedAt');
 
-    const calls = w.calls('codex');
+    const calls = w.calls('codex').filter(c => c.argv[0] !== 'debug');
     assert.deepEqual(calls.map(({ argv }) => argv[0]), ['sandbox', 'exec']);
     const bounds = ['sandbox_mode="workspace-write"', 'approval_policy="never"',
       'sandbox_workspace_write.exclude_slash_tmp=true', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
@@ -2084,7 +2087,7 @@ for (const network of [false, true]) {
       const args = argv.slice(0, argv.indexOf('--'));
       assert.doesNotMatch(args.join(' '), /host-policy|extra-root/);
       const overrides = args.filter((arg, i) => args[i - 1] === '-c');
-      const expected = argv[0] === 'exec' ? [...bounds, 'model="test-model"'] : [...bounds];
+      const expected = argv[0] === 'exec' ? [...bounds, 'model="test-model"', 'model_auto_compact_token_limit=320000'] : [...bounds];
       assert.deepEqual(overrides.sort(), expected.sort());
     }
   });
@@ -2667,4 +2670,91 @@ test('#74 AC-1 CLI refuses incomplete label reads and a recorded-only PR cannot 
   w.set((v) => { v.labelPages = { [REPO + '#41']: [null] }; });
   assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.error, 'github-unavailable');
   assert.deepEqual([w.calls('claude', '--bg'), w.calls('claude', 'stop')], [[], []]);
+});
+
+processTest('automatic and explicit Codex implementation dispatch apply compaction inside the bounded worktree', () => {
+  const provider = '[model_providers.test-provider]\nname = "Example"\nbase_url = "https://example.invalid/api"\nenv_key = "TEST_PROVIDER_KEY"\n';
+  for (const [automatic, shared, profileLimit, stage, want, native] of [
+    [true, undefined, undefined, undefined, 320000, 320000],
+    [false, 320000, 368000, undefined, 368000, 360000],
+    [true, 320000, 368000, 0, 0, null],
+    [false, -1, undefined, undefined, -1, null],
+  ]) {
+    const w = codexWorld();
+    w.env.DEV_SKILLS_CONFIG = join(w.root, 'preset.json');
+    w.env.TEST_PROVIDER_KEY = 'private-fixture-value';
+    writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ model_auto_compact_token_limit: shared,
+      'dev-batch': { model_auto_compact_token_limit: stage } }));
+    writeFileSync(join(w.env.CODEX_HOME, 'config.toml'), 'model = "parent"\nmodel_context_window = 128000\n' + provider);
+    writeFileSync(join(w.env.CODEX_HOME, 'batch.config.toml'), 'model = "large"\nmodel_provider = "test-provider"\n'
+      + 'model_context_window = 400000\n' + (profileLimit === undefined ? '' : `model_auto_compact_token_limit = ${profileLimit}\n`));
+    const init = w.initWith([T41]);
+    assert.equal(init.code, 0, init.text);
+    const run = automatic ? w.cli('tick') : w.cli('launch', '--task', '41', '--stage', 'implement');
+    assert.equal(run.code, 0, run.text);
+    const [rec] = json(w.file('sessions.json'));
+    const { sessionId } = waitForAttempt(w, rec.id, 'sessionId');
+    w.set(v => { v.finish = [sessionId]; });
+    const journal = waitForAttempt(w, rec.id, 'endedAt');
+    const [call] = w.calls('codex', 'exec');
+    assert.equal(call.cwd, w.file(`worktrees/${REPO}/41`));
+    assert.ok(call.argv.includes('sandbox_workspace_write.network_access=false'));
+    assert.equal(call.providerKeyPresent, true);
+    assert.ok(call.argv.some(a => a.includes('"env_key"="TEST_PROVIDER_KEY"')));
+    assert.deepEqual(call.argv.filter(a => /^model_(auto_compact_token_limit|context_window)=/.test(a)).sort(),
+      want > 0 ? [`model_auto_compact_token_limit=${want}`, 'model_context_window=400000'] : []);
+    assert.equal(journal.attempt.compaction.requested, want);
+    assert.equal(journal.attempt.compaction.nativeLimit, native);
+    assert.deepEqual(rec.compaction, journal.attempt.compaction);
+    if (want <= 0) assert.match(rec.compaction.note, /native Codex may still compact/i);
+    for (const text of [JSON.stringify(call.argv), JSON.stringify(journal), w.body(), run.text]) assert.ok(!text.includes(w.env.TEST_PROVIDER_KEY));
+  }
+});
+
+test('batch Claude stage and handover keep compaction local to the selected account', () => {
+  for (const [value, legacy, automatic, window] of [[undefined, undefined, true, '320k'], [0, '368k', false, '368k'],
+    [320000, 'auto', true, 'auto'], [0, undefined, true, null], [-1, undefined, false, null], [64, undefined, false, '100k']]) {
+    const w = world({ accounts: ['A1', 'A2'] });
+    w.env.DEV_SKILLS_CONFIG = join(w.root, 'settings.json');
+    w.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '900000';
+    writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ model_auto_compact_token_limit: value, 'dev-batch': { autocompact: legacy } }));
+    const settings = join(w.accts[1].dir, 'settings.json');
+    writeFileSync(settings, '{"example":true}');
+    assert.equal(w.init().code, 0);
+    const run = automatic ? w.cli('tick') : w.cli('launch', '--task', '41', '--stage', 'refine');
+    assert.equal(run.code, 0, run.text);
+    const handover = w.cli('handover', '--acct', 'A2');
+    assert.equal(handover.code, 0, handover.text);
+    const calls = w.calls('claude', '--bg');
+    assert.ok(calls.some(c => c.argv.at(-1).startsWith('/dev-refine-issue')));
+    assert.equal(calls.at(-1).env.CLAUDE_CONFIG_DIR, w.accts[1].dir);
+    for (const { argv, env } of calls) {
+      assert.equal(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined);
+      assert.equal(env.DISABLE_AUTO_COMPACT, window === null ? '1' : undefined);
+      assert.equal(env.DISABLE_COMPACT, undefined);
+      assert.equal(argv.includes('--autocompact'), window !== null);
+      if (window !== null) assert.equal(argv[argv.indexOf('--autocompact') + 1], window);
+      assert.equal(argv[argv.indexOf('--remote-control') + 1], argv[argv.indexOf('--name') + 1]);
+    }
+    assert.equal(readFileSync(settings, 'utf8'), '{"example":true}');
+    assert.equal(w.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, '900000');
+  }
+});
+
+processTest('subscription implement sizing follows the selected child model after a stage override', () => {
+  const w = codexWorld();
+  w.env.DEV_BATCH_IMPL_MODEL = 'small';
+  writeFileSync(join(w.env.CODEX_HOME, 'batch.config.toml'), 'model = "parent"\nmodel_context_window = 400000\n');
+  w.set(v => { v.catalog = [{ slug: 'small', context_window: 128000, max_context_window: 128000 }]; });
+  const init = w.initWith([T41]);
+  assert.equal(init.code, 0, init.text);
+  const run = w.cli('tick');
+  assert.equal(run.code, 0, run.text);
+  const [attempt] = json(w.file('sessions.json'));
+  const { sessionId } = waitForAttempt(w, attempt.id, 'sessionId');
+  w.set(v => { v.finish = [sessionId]; });
+  waitForAttempt(w, attempt.id, 'endedAt');
+  const [{ argv }] = w.calls('codex', 'exec');
+  for (const arg of ['model="small"', 'model_context_window=128000', 'model_auto_compact_token_limit=320000']) assert.ok(argv.includes(arg));
+  assert.deepEqual(attempt.compaction, { requested: 320000, contextWindow: 128000, nativeLimit: 115200 });
 });

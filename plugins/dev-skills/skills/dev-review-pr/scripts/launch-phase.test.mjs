@@ -33,12 +33,14 @@ const mcp = cli === 'codex' && argv[0] === 'exec' && !argv.includes('--ignore-us
   ? [...readFileSync(env.CODEX_HOME + '/config.toml', 'utf8').matchAll(/^\\[mcp_servers\\.([^\\]]+)\\]/gm)].map((match) => match[1]) : [];
 appendFileSync(env.STUB_LOG, JSON.stringify({ cli, bin: process.argv[1], argv, mcp, home: env.CODEX_HOME ?? null,
   key: env.AZURE_OPENAI_API_KEY ?? null, openai: env.OPENAI_API_KEY ?? null,
+  disabled: env.DISABLE_AUTO_COMPACT ?? null, window: env.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? null,
   prefix: env.CLAUDE_CODE_SHELL_PREFIX ?? null, mode: env.BOUNDED_MODE ?? null, keys: Object.keys(env).sort(),
   worker: Object.fromEntries(Object.entries(env).filter(([n]) => /^(?:BOUNDED_|TMPDIR$|CLAUDE_CODE_SHELL_PREFIX$)/.test(n))),
   session: Object.fromEntries(Object.keys(env).filter((n) => /^(CLAUDE|CODEX_COMPANION_)/.test(n) && n !== 'CLAUDE_CODE_SHELL_PREFIX').sort()
     .map((n) => [n, env[n] === 'sentinel:' + n])) }) + '\\n');
 const after = (flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
 if (env.STUB_HANG && argv.includes(env.STUB_HANG)) { setTimeout(() => {}, 30000); return; }
+if (argv[0] === 'debug' && argv.slice(1).join(' ') === 'models --bundled') { console.log(env.STUB_CATALOG ?? '{"models":[]}'); process.exit(0); }
 if (argv[0] === 'sandbox') {
   if (env.STUB_SANDBOX_EXIT) { if (env.STUB_SANDBOX_ERR) console.error(env.STUB_SANDBOX_ERR); process.exit(Number(env.STUB_SANDBOX_EXIT)); }
   // Like Codex 0.169.0-0.171.0, the sandbox runs its own binary again inside bubblewrap, which sees only the mounts passed.
@@ -52,7 +54,7 @@ if (argv[0] === '--version') { if (env.STUB_VERSION_FAIL) process.exit(1); conso
 if (argv[0] === 'login') { console.log(env.STUB_LOGIN ?? 'Logged in using ChatGPT'); process.exit(0); }
 const prompt = readFileSync(0);
 if (env.STUB_PROMPT) writeFileSync(env.STUB_PROMPT, prompt);
-if (env.STUB_LEAK) { console.log(env.AZURE_OPENAI_API_KEY); console.error('leak ' + env.AZURE_OPENAI_API_KEY); }
+if (env.STUB_LEAK) { const value = env.SYNTHETIC_PROVIDER_KEY ?? env.AZURE_OPENAI_API_KEY; console.log(value); console.error('leak ' + value); }
 if (env.STUB_DIRTY) writeFileSync((after('-C') ?? '.') + '/change.txt', 'writer change');
 if (env.STUB_GITLINK) writeFileSync('.git', 'gitdir: ' + env.STUB_GITLINK + '\\n');
 if (env.STUB_COMMIT) {
@@ -234,7 +236,7 @@ test('Codex reviewer and writer launches omit --settings from every CLI call and
   for (const role of ['reviewer', 'writer']) {
     const run = launch(fixture(), { provider: 'codex', role });
     assert.deepEqual([run.code, run.record.status, run.record.denied], [0, 'completed', []], run.recordText);
-    assert.deepEqual(run.log.map(({ argv }) => argv[0]), ['--version', 'sandbox', 'exec']);
+    assert.deepEqual(run.log.map(({ argv }) => argv[0]), ['--version', 'debug', 'sandbox', 'exec']);
     for (const { argv } of run.log) assert.ok(!argv.includes('--settings'), `${role} ${argv[0]}`);
   }
 });
@@ -851,12 +853,12 @@ const filesystemOf = (argv) => Object.fromEntries([...argv.find((arg) => arg.sta
 test('a Codex phase starts only after codex sandbox runs true under the phase\'s own permission profile', () => {
   const run = launch(fixture());
   assert.equal(run.code, 0, run.recordText);
-  assert.deepEqual(run.log.map((entry) => entry.argv[0]), ['--version', 'sandbox', 'exec']);
+  assert.deepEqual(run.log.map((entry) => entry.argv[0]), ['--version', 'debug', 'sandbox', 'exec']);
   const profile = (argv) => argv.flatMap((arg, index) => (argv[index - 1] === '-c' && /^(?:default_permissions|permissions\.bounded\.)/.test(arg) ? ['-c', arg] : []));
   assert.equal(profile(run.exec.argv).length, 6);
-  assert.deepEqual(run.log[1].argv, ['sandbox', ...profile(run.exec.argv), '--', 'true']);
+  assert.deepEqual(run.log.find(c => c.argv[0] === 'sandbox').argv, ['sandbox', ...profile(run.exec.argv), '--', 'true']);
   // The phase ignores user configuration, so the probe reads none: its CODEX_HOME is an empty directory of its own, removed afterwards.
-  assert.ok(run.log[1].home !== run.exec.home && !existsSync(run.log[1].home), run.log[1].home);
+  assert.ok(run.log.find(c => c.argv[0] === 'sandbox').home !== run.exec.home && !existsSync(run.log.find(c => c.argv[0] === 'sandbox').home), run.log.find(c => c.argv[0] === 'sandbox').home);
   const claude = launch(fixture(), { provider: 'claude' });
   assert.deepEqual(claude.log.map((entry) => entry.argv[0]), ['--version', '-p'], 'a Claude phase keeps its bounded-shell probe only');
   for (const [env, quoted] of [
@@ -896,7 +898,7 @@ test('a fake codex under a fake CODEX_HOME runs with its release mounted, and is
     // Every Codex call starts the resolved binary itself, so an update that switches `current` mid-launch cannot swap it.
     for (const entry of run.log) assert.equal(entry.bin, realpathSync(target), `${layout} ${entry.argv[0]}`);
     if (layout === 'login-bin') {
-      assert.deepEqual([run.code, run.record.status, run.exec, run.log.map((entry) => entry.argv[0])], [1, 'refused', undefined, ['--version', 'sandbox']]);
+      assert.deepEqual([run.code, run.record.status, run.exec, run.log.map((entry) => entry.argv[0])], [1, 'refused', undefined, ['--version', 'debug', 'sandbox']]);
       assert.deepEqual(run.record.blockers, [run.record.blockers[0]]);
       assert.ok(run.record.blockers[0].startsWith('bounded-tools: ')
         && run.record.blockers[0].includes(`(bwrap: execvp ${realpathSync(target)}: No such file or directory)`), run.record.blockers[0]);
@@ -928,7 +930,7 @@ test('a relative or empty PATH component never selects codex, and a phase with n
     const log = existsSync(join(f.root, 'stub.log')) ? readFileSync(join(f.root, 'stub.log'), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
     if (PATH.includes(other)) {
       assert.deepEqual([result.status, record.status], [0, 'completed'], `${PATH}: ${JSON.stringify(record)}`);
-      assert.deepEqual(log.map((entry) => [entry.argv[0], entry.bin]), ['--version', 'sandbox', 'exec'].map((call) => [call, realpathSync(join(other, 'codex'))]), PATH);
+      assert.deepEqual(log.map((entry) => [entry.argv[0], entry.bin]), ['--version', 'debug', 'sandbox', 'exec'].map((call) => [call, realpathSync(join(other, 'codex'))]), PATH);
     } else {
       assert.deepEqual([result.status, record.status, log], [1, 'refused', []], `${PATH}: ${JSON.stringify(record)}`);
       assert.deepEqual(record.blockers, ['codex: no executable codex in an absolute PATH directory; check the installed CLI']);
@@ -1079,7 +1081,7 @@ test('a Claude timeout before the result distinguishes unreported usage from mal
   }
 });
 
-test('AC2.a AC5.b the Codex exec argv is the earlier one plus --json and -o, and the sandbox probe argv is unchanged', () => {
+test('AC2.a AC5.b the Codex exec argv is bounded with the compaction request and a private last-message file', () => {
   for (const flags of [{}, { model: 'chosen-model', effort: 'high' }]) {
     const f = fixture();
     const [, options] = launchSpec(f);
@@ -1090,13 +1092,13 @@ test('AC2.a AC5.b the Codex exec argv is the earlier one plus --json and -o, and
     const table = [[':minimal', 'read'], ...toolchainDirs(options.env.PATH, options.env).map((dir) => [dir, 'read']), [':workspace_roots', 'read'],
       [scratch, 'write'], [join(realpathSync(f.repo), '.git'), 'read']].map(([dir, mode]) => `${JSON.stringify(dir)}=${JSON.stringify(mode)}`).join(', ');
     const profile = ['-c', 'default_permissions="bounded"', '-c', `permissions.bounded.filesystem={${table}}`, '-c', 'permissions.bounded.network.enabled=false'];
-    // The launch at ee0b084, followed by the two options this change adds.
     const earlier = ['exec', '--color', 'never', '-C', f.repo, '--ignore-user-config', '--ignore-rules',
-      ...(flags.model ? ['-m', 'chosen-model', '-c', 'model_reasoning_effort="high"'] : ['-c', 'model="configured-model"']), ...profile,
+      ...(flags.model ? [] : ['-c', 'model="configured-model"']), '-c', 'model_auto_compact_token_limit=320000',
+      ...(flags.model ? ['-m', 'chosen-model', '-c', 'model_reasoning_effort="high"'] : []), ...profile,
       '-c', 'shell_environment_policy.inherit="none"', '-c', `shell_environment_policy.set={"PATH"=${JSON.stringify(options.env.PATH)}, "LANG"="C.UTF-8", `
         + `"HOME"=${JSON.stringify(scratch)}, "TMPDIR"=${JSON.stringify(scratch)}}`, '-c', 'approval_policy="never"', '--ephemeral', '-'];
     assert.deepEqual(argv, [...earlier.slice(0, -2), '--json', '-o', argv[argv.indexOf('-o') + 1], '--ephemeral', '-']);
-    assert.deepEqual(run.log[1].argv, ['sandbox', ...profile, '--', 'true']);
+    assert.deepEqual(run.log.find(c => c.argv[0] === 'sandbox').argv, ['sandbox', ...profile, '--', 'true']);
   }
 });
 
@@ -1109,7 +1111,7 @@ test('AC5.a both Claude roles disable hooks and the Claude Code sandbox and requ
     assert.equal(run.code, 0, run.recordText);
     const settings = run.exec.argv.filter((_, i, argv) => argv[i - 1] === '--settings');
     assert.deepEqual(settings.map((value) => JSON.parse(value)), [{ disableAllHooks: true, sandbox: { enabled: false } }]);
-    assert.deepEqual(run.exec.argv, ['-p', ...(flags.model ? ['--model', 'chosen-model', '--effort', 'high'] : []), '--permission-mode', 'dontAsk',
+    assert.deepEqual(run.exec.argv, ['-p', '--autocompact', '320k', ...(flags.model ? ['--model', 'chosen-model', '--effort', 'high'] : []), '--permission-mode', 'dontAsk',
       '--allowedTools', 'Bash', '--no-session-persistence', '--setting-sources', 'user', '--settings', '{"disableAllHooks":true,"sandbox":{"enabled":false}}',
       '--output-format', 'stream-json', '--verbose', '--tools', 'Bash',
       '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']);
@@ -1311,4 +1313,109 @@ test('invalid settings arguments show the settings command syntax', () => {
   assert.equal(r.stdout, '');
   assert.match(r.stderr, /rounds must be/);
   assert.ok(r.stderr.includes('node launch-phase.mjs settings [pr=<n>] [rounds] [reviewer] [fixer]'));
+});
+
+for (const provider of ['claude', 'codex']) {
+  test(`review and fix processes resolve the ${provider} compaction preset in their own environment`, () => {
+    const f = fixture();
+    const path = join(f.root, 'preset.json');
+    const config = join(f.home, '.codex', 'config.toml');
+    const base = 'model = "small"\nmodel_context_window = 128000\n';
+    writeFileSync(config, base);
+    for (const [value, role, expected, native] of [[undefined, 'reviewer', 320000, 115200], [368000, 'writer', 368000, 115200],
+      [0, 'reviewer', 0, null], [-1, 'writer', -1, null]]) {
+      writeFileSync(path, JSON.stringify({ model_auto_compact_token_limit: value }));
+      const run = launch(f, { provider, role, env: { DEV_SKILLS_CONFIG: path, CLAUDE_CODE_AUTO_COMPACT_WINDOW: '999999', DISABLE_COMPACT: '1' } });
+      assert.equal(run.code, 0, run.stderr + run.recordText);
+      assert.equal(run.record.compaction.requested, expected);
+      if (provider === 'codex') {
+        assert.deepEqual(run.exec.argv.filter(a => /^model_(auto_compact_token_limit|context_window)=/.test(a)).sort(),
+          expected > 0 ? [`model_auto_compact_token_limit=${expected}`, 'model_context_window=128000'] : []);
+        assert.equal(run.record.compaction.nativeLimit, native);
+        if (expected <= 0) assert.match(run.record.compaction.note, /native Codex may still compact/i);
+      } else {
+        assert.equal(run.exec.disabled, expected <= 0 ? '1' : null);
+        assert.equal(run.exec.window, null);
+        assert.equal(run.exec.argv.includes('--autocompact'), expected > 0);
+        if (expected > 0) assert.ok(hasPair(run.exec.argv, '--autocompact', expected === 368000 ? '368k' : '320k'));
+        assert.ok(!run.exec.keys.includes('DISABLE_COMPACT'));
+      }
+    }
+    assert.equal(readFileSync(config, 'utf8'), base);
+  });
+}
+
+test('Codex resolves the child route before selecting its window and ceiling', () => {
+  const f = fixture();
+  const config = join(f.home, '.codex', 'config.toml');
+  const preset = join(f.root, 'preset.json');
+  // The catalog advertises 400k for the same slug. Only the deployment's explicit profile verifies its capacity.
+  writeFileSync(join(f.home, '.codex', 'models_cache.json'), JSON.stringify({ models: [{ slug: 'small', max_context_window: 400000 }] }));
+  const base = 'model = "small"\nmodel_context_window = 128000\nmodel_auto_compact_token_limit = 180000\n';
+  const provider = '[model_providers.deployment]\nname = "Example"\nbase_url = "https://example.invalid/api"\nenv_key = "SYNTHETIC_PROVIDER_KEY"\n';
+  writeFileSync(config, base + provider + '[profiles.custom]\nmodel_provider = "deployment"\n'
+    + '[profiles.large]\nmodel = "large"\nmodel_provider = "deployment"\nmodel_context_window = 400000\nmodel_auto_compact_token_limit = 368000\n');
+  const key = 'fixture-only-deployment-secret';
+  for (const [flags, shared, ceiling, window, native] of [
+    [{}, undefined, 180000, 128000, 115200],
+    [{}, 320000, 320000, 128000, 115200],
+    [{ profile: 'large' }, 320000, 368000, 400000, 360000],
+    [{ profile: 'large', 'model-auto-compact-token-limit': '320000' }, -1, 320000, 400000, 320000],
+    [{ profile: 'custom' }, 320000, 320000, null, null],
+    [{ profile: 'large', model: 'other' }, undefined, 368000, null, null],
+  ]) {
+    writeFileSync(preset, JSON.stringify({ model_auto_compact_token_limit: shared }));
+    const run = launch(f, { flags, env: { DEV_SKILLS_CONFIG: preset, ...(flags.profile && { SYNTHETIC_PROVIDER_KEY: key, STUB_LEAK: '1' }),
+      STUB_CATALOG: JSON.stringify({ models: [{ slug: 'small', max_context_window: 400000 }] }) } });
+    assert.equal(run.code, 0, run.stderr + run.recordText);
+    assert.deepEqual(run.record.compaction, { requested: ceiling, contextWindow: window, nativeLimit: native });
+    assert.ok(hasPair(run.exec.argv, '-c', `model_auto_compact_token_limit=${ceiling}`));
+    assert.deepEqual(run.exec.argv.filter(a => a.startsWith('model_context_window=')), window ? [`model_context_window=${window}`] : []);
+    if (flags.profile) {
+      assert.ok(run.exec.argv.some(arg => arg.includes('"env_key"="SYNTHETIC_PROVIDER_KEY"')));
+      assert.match(run.meta, /leak <redacted>/);
+      for (const text of [run.exec.argv.join(' '), run.output, run.meta, run.report, run.recordText, run.stdout]) assert.ok(!text.includes(key));
+    }
+  }
+});
+
+test('a malformed native window refuses positive sizing and is irrelevant when sizing is off', () => {
+  const f = fixture();
+  for (const literal of ['0', '-1', '120.5', 'true', '"128000"']) {
+    writeFileSync(join(f.home, '.codex', 'config.toml'), `model = "small"\nmodel_context_window = ${literal}\n`);
+    const run = launch(f);
+    assert.notEqual(run.code, 0);
+    assert.match(run.stderr + run.recordText, /model_context_window/);
+  }
+  const off = launch(f, { flags: { 'model-auto-compact-token-limit': '-1' } });
+  assert.equal(off.code, 0, off.stderr + off.recordText);
+  assert.ok(!off.exec.argv.some(a => /^model_(auto_compact_token_limit|context_window)=/.test(a)));
+});
+
+test('the subscription child uses its own supported bundled window and skips the lookup for off', () => {
+  for (const [model, value, window, native] of [['small', undefined, 128000, 115200], ['large', 320000, 400000, 320000],
+    ['unknown', 320000, null, null], ['large', 0, null, null]]) {
+    const f = fixture();
+    // A cached catalog from another route is insufficient to establish the selected model's window.
+    writeFileSync(join(f.home, '.codex', 'models_cache.json'), JSON.stringify({ models: [{ slug: 'small', context_window: 999000 }] }));
+    const bundled = { models: [{ slug: 'small', context_window: 128000, max_context_window: 128000 },
+      { slug: 'large', context_window: 200000, max_context_window: 400000 }] };
+    const flags = { model, ...(value !== undefined && { 'model-auto-compact-token-limit': String(value) }) };
+    const run = launch(f, { flags, env: { STUB_CATALOG: JSON.stringify(bundled) } });
+    assert.equal(run.code, 0, run.stderr + run.recordText);
+    assert.deepEqual(run.log.filter(c => c.argv[0] === 'debug').map(c => c.argv), value === 0 ? [] : [['debug', 'models', '--bundled']]);
+    assert.equal(run.record.compaction.contextWindow, window);
+    assert.equal(run.record.compaction.nativeLimit, native);
+    assert.deepEqual(run.exec.argv.filter(a => a.startsWith('model_context_window=')), window ? [`model_context_window=${window}`] : []);
+  }
+});
+
+test('an unpinned base TOML ceiling follows the provider while its unverified window stays native', () => {
+  const f = fixture();
+  writeFileSync(join(f.home, '.codex', 'config.toml'), 'model_auto_compact_token_limit = 368000\nmodel_context_window = 999000\n');
+  const run = launch(f, { flags: { model: 'new-child' } });
+  assert.equal(run.code, 0, run.stderr + run.recordText);
+  assert.deepEqual(run.record.compaction, { requested: 368000, contextWindow: null, nativeLimit: null });
+  assert.ok(run.exec.argv.includes('model_auto_compact_token_limit=368000'));
+  assert.ok(!run.exec.argv.some(arg => arg.startsWith('model_context_window=')));
 });

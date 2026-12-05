@@ -220,13 +220,13 @@ A ledger whose rows span several repositories is `v=2` (§21).
 | `model` / `effort` | `DEV_BATCH_MODEL` / `DEV_BATCH_EFFORT` | `opus` / `xhigh` | Model and effort of every Claude session the loop launches |
 | `reviewer_model`, `reviewer_effort`, `writer_model`, `writer_effort` | `DEV_BATCH_REVIEWER_MODEL`, … | unset (the CLI's defaults) | Passed to `/dev-review-pr` as the owner's choice for its phases |
 | `reviewer_profile`, `writer_profile` | `DEV_BATCH_REVIEWER_PROFILE`, `DEV_BATCH_WRITER_PROFILE` | unset; `none` clears | A Codex configuration profile for that role's phases, passed to `/dev-review-pr` with the owner's choice and on to its helper as `--profile`. Only while that role is `codex` (#103) |
-| `autocompact` | `DEV_BATCH_AUTOCOMPACT` | `300k` | `--autocompact` for refine, implement and review sessions and the coordinator. Merge sessions get none: none came near it in the pilot |
+| `autocompact` | `DEV_BATCH_AUTOCOMPACT` | `320k` | Claude window for newly launched stages, including merge and handover. See [child compaction](../../plugins/dev-skills/README.md#child-compaction) for numeric settings and Codex routing. |
 | `abbr` | `DEV_BATCH_ABBR` | initials of the repository name (`example-repo` → `er`; one word → its first two letters) | Session name prefix |
 | `mcp` | `DEV_BATCH_MCP` | `none` | MCP servers for worker sessions: `none` launches them with `--strict-mcp-config` and no servers (each unused server held 0.2–0.5 GB in the pilot); a path to an MCP config file gives exactly those servers; `inherit` keeps the account's servers |
 
 Fixed in v1 and documented, not configurable: loop interval 5 min (plus a 15 s check for setting changes), 2 attempts per stage, a stall after 4 h without GitHub progress, automatic `clear` of finished stages, Remote Control on, permission mode `auto`.
 
-**Why `--autocompact 300k`.** The window is the point at which Claude Code compacts, less a reserve: the pilot's `368k` fired at a median of 335k, and models with a 1M window compact at about 967k by default (`auto`). Replaying every pilot session's real context growth at other windows:
+**Pilot measurements for `--autocompact 300k`.** The window is the point at which Claude Code compacts, less a reserve: the pilot's `368k` fired at a median of 335k, and models with a 1M window compact at about 967k by default (`auto`). Replaying every pilot session's real context growth at other windows:
 
 | Window (fires at about) | Cache reads vs 368k | Compactions, 230 sessions | Per implement session |
 |---|---|---|---|
@@ -238,7 +238,7 @@ Fixed in v1 and documented, not configurable: loop interval 5 min (plus a 15 s c
 
 Cache reads are 98% of the tokens and count against the usage windows, and an exhausted window caused the pilot's longest stall (11.6 h). The 120 pilot compactions lost nothing, and compaction did not explain unmet goals: implement sessions that compacted met their goal more often (15 of 28) than those that did not (4 of 12). The number of unmet `/goal` checks follows session length (correlation 0.45) more than compactions (0.25). `300k` saves about a sixth of the cache reads at about 1.5 compactions per implement session, close to what the pilot showed to be safe; `250k` is the next step if the metrics in §16 hold. `auto` is rejected: almost twice the cache reads.
 
-Two Claude Code facts the helper respects: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in the environment overrides the flag, so `init` warns when it is set; and the documentation does not say whether `--autocompact` survives a background session's restart, which is a live check (§18).
+Two Claude Code facts the helper respects: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in the parent environment takes precedence over a flag, so the launcher clears it in the child; and the documentation does not say whether `--autocompact` survives a background session's restart, which is a live check (§18).
 
 ## 9. Task lifecycle
 
@@ -377,7 +377,7 @@ A task branch from `develop` and one PR into `develop` (the beta channel), track
 14. Settings, including the account list, are fixed at `init` and change only through `config`.
 15. One ask round after the sub-command collects missing values; it replaces `init`'s single confirmation question.
 16. `setup` is a sub-command that writes the owner's user settings, after the ask round and with a backup.
-17. `autocompact` defaults to `300k` for workers and the coordinator.
+17. `autocompact` defaults to `320k` for workers and the coordinator.
 18. Metrics are read from transcripts when a session stops, not exported through OpenTelemetry.
 19. Codex reviewer usage needs a separate `dev-review-pr` change; `dev-batch` only copies it when present.
 20. Worker sessions get no MCP servers by default (`mcp=none`); a project that needs some names them in a config file.

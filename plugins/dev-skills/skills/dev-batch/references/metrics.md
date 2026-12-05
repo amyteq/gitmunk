@@ -61,7 +61,7 @@ One record per session that the loop launched, written when the loop stops the s
 | `name`, `stage`, `task`, `pr`, `account`, `sessionId` | The session, its row and its account alias |
 | `repo` | In a `v=2` batch, the row's repository, as in `events.jsonl`. The cost alert sums a row's `costUsd` by repository and issue, and the median spans every row of every repository |
 | `models` | The model ids seen in the transcript |
-| `effort`, `autocompact` | The settings it launched with, from its session record (`autocompact` is null for a merge); null for a session the batch adopted rather than launched |
+| `effort`, `autocompact` | The settings it launched with, from its session record (`autocompact` is the Claude window flag, or null when omitted); null for a session the batch adopted rather than launched |
 | `startedAt`, `endedAt` | The first and last transcript timestamps |
 | `activeSeconds` | The gaps between API requests, each capped at 300 s, summed |
 | `requests` | API requests, deduplicated by message id |

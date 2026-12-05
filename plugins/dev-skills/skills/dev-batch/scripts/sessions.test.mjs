@@ -28,7 +28,7 @@ test('mcp file and inherit', () => {
   assert.ok(!launchArgs({ ...base, mcp: 'inherit' }).includes('--strict-mcp-config'));
 });
 
-test('merge sessions get no --autocompact', () => {
+test('an omitted window adds no --autocompact flag', () => {
   assert.ok(!launchArgs({ ...base, autocompact: null }).includes('--autocompact'));
 });
 

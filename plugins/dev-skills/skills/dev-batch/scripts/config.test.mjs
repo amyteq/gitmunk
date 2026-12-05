@@ -4,7 +4,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { readSettings, roleDefaults } from '../../../scripts/settings.mjs';
-import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings, reviewEnvironment, savedSettings, srcKey, stateDir } from './config.mjs';
+import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings, reviewEnvironment, savedSettings, stageCompaction, srcKey, stateDir } from './config.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const pick = (obj, keys) => Object.fromEntries(keys.split(' ').map((k) => [k, obj[k]]));
@@ -13,7 +13,7 @@ test('defaults match the design', () => {
   const { values, sources } = resolveSettings({}, {});
   assert.deepEqual(pick(values, 'cap usage_cap merge reviewer fixer rounds model effort autocompact mcp'),
     { cap: 4, usage_cap: 80, merge: 'auto', reviewer: 'codex', fixer: 'claude', rounds: 10,
-      model: 'opus', effort: 'xhigh', autocompact: '300k', mcp: 'none' });
+      model: 'opus', effort: 'xhigh', autocompact: '320k', mcp: 'none' });
   assert.equal(sources.cap, 'default');
 });
 
@@ -261,3 +261,34 @@ for (const [key, value, why] of REFUSED) {
     assert.throws(() => resolveSettings({}, { [env]: value }), (e) => e instanceof InputError && e.message.startsWith(`${env}: ${key} `));
   });
 }
+
+test('saved Claude windows migrate only an absent or defaulted value', () => {
+  const stored = (value, source) => savedSettings({ autocompact: value, sources: { autocompact: source } }).autocompact;
+  assert.equal(savedSettings({}).autocompact, '320k');
+  assert.equal(stored('300k', 'default'), '320k');
+  for (const value of ['300k', '368k', 'auto']) {
+    assert.equal(stored(value, 'config'), value);
+    assert.equal(stored(value, undefined), value);
+  }
+});
+
+test('batch Claude and its nested review use the same winning stage setting', () => {
+  for (const [args, env, file, shared, expected] of [
+    [{ model_auto_compact_token_limit: '0' }, {}, { autocompact: '368k' }, {}, 0],
+    [{ autocompact: '300k' }, { DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT: '0' }, {}, {}, 300000],
+    [{}, {}, { autocompact: 'auto' }, { model_auto_compact_token_limit: -1 }, 'auto'],
+  ]) {
+    const { values, sources } = resolveSettings(args, env, file, shared);
+    const s = { ...values, sources };
+    assert.equal(stageCompaction(s, false).requested, expected);
+    const review = reviewEnvironment(s, 'review');
+    assert.equal(review.DEV_REVIEW_PR_CLAUDE_AUTOCOMPACT, String(expected));
+  }
+});
+
+test('the Claude stage accepts signed token counts and keeps auto distinct from off', () => {
+  for (const [setting, expected] of [['0', null], ['-1', null], ['368001', '368001'], ['368k', '368k'], ['auto', 'auto']]) {
+    const { values, sources } = resolveSettings({ autocompact: setting }, {});
+    assert.equal(stageCompaction({ ...values, sources }, false).window, expected);
+  }
+});

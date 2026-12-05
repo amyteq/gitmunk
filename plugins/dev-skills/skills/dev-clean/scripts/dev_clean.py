@@ -642,6 +642,7 @@ def port_list(value):
 
 # The timer installs this script alone. The cross-runtime test compares this inventory with the Node reader's.
 SETTINGS_SCHEMA = {
+  "model_auto_compact_token_limit": {"type":"integer"},
   "accounts": {"type":"accounts"},
   "roles": {
     "names": ["coordinator", "impl", "fixer", "reviewer"],
@@ -654,6 +655,7 @@ SETTINGS_SCHEMA = {
     }
   },
   "dev-batch": {
+    "model_auto_compact_token_limit": {"type":"integer"},
     "cap": {"type":"integer","min":1},
     "usage_cap": {"type":"integer","min":1,"max":100},
     "review_usage_cap": {"type":"integer","min":1,"max":100},
@@ -675,7 +677,7 @@ SETTINGS_SCHEMA = {
     "implement_profile": {"aliasFor":"impl_profile"},
     "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
     "writer_profile": {"aliasFor":"fixer_profile"},
-    "autocompact": {"pattern":"^(auto|0*[1-9][0-9]{2,}k)$"},
+    "autocompact": {"type":"claudeWindow"},
     "abbr": {"pattern":"^[A-Za-z0-9]{1,8}$"},
     "mcp": {"pattern":"^(none|inherit|(?!.*(?:^|/)\\.\\.(?:/|$)).*\\.json)$"},
     "slots": {"type":"string"},
@@ -713,6 +715,7 @@ SETTINGS_SCHEMA = {
   "dev-export": {"out":{"type":"string"}, "labels":{"type":"string"}},
   "dev-eval": {"accounts":{"type":"accounts"}},
   "dev-review-pr": {
+    "model_auto_compact_token_limit": {"type":"integer"},
     "run_dir_helper": {"type":"boolean"},
     "reviewer": {"enum":["codex","claude"]},
     "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
@@ -755,6 +758,19 @@ def valid_setting(rule, value):
     if "pattern" in rule:
         return isinstance(value, str) and re.search(rule["pattern"], value) is not None
     kind = rule["type"]
+    if kind == "claudeWindow":
+        if value == "auto":
+            return True
+        if isinstance(value, str):
+            if not re.fullmatch(r"-?[0-9]+|[0-9]+k", value):
+                return False
+            try:
+                if value.endswith("k"):
+                    return 100000 <= int(value[:-1]) * 1000 <= 2**53 - 1
+                value = int(value)
+            except ValueError:
+                return False
+        return valid_setting({"type": "integer"}, value)
     if kind == "aliases":
         return isinstance(value, list) and bool(value) and all(isinstance(v, str) and v for v in value) and len(set(value)) == len(value)
     if kind == "accounts":
@@ -771,7 +787,7 @@ def valid_setting(rule, value):
         return value > 1
     if kind == "integer" and (value != int(value) or abs(value) > 2**53 - 1):
         return False
-    return value >= rule["min"] and ("max" not in rule or value <= rule["max"])
+    return ("min" not in rule or value >= rule["min"]) and ("max" not in rule or value <= rule["max"])
 
 
 def read_settings(path):
@@ -812,6 +828,10 @@ def read_settings(path):
     for skill, section in settings.items():
         if skill not in SETTINGS_SCHEMA:
             raise ValueError(f"{path}: unknown section {skill}")
+        if skill == "model_auto_compact_token_limit":
+            if not valid_setting(SETTINGS_SCHEMA[skill], section):
+                raise ValueError(f"{path}: {skill}: expected integer")
+            continue
         if skill == "accounts":
             continue
         if skill == "roles":
