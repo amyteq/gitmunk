@@ -12,6 +12,7 @@ import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeL
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
+import { publicAccount, stageSummary } from './summary.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -58,6 +59,13 @@ function writeAtomic(path, text) {
   renameSync(tmp, path);
 }
 const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
+
+// Older batches kept the worker account preference and session= locator in their Coordinator line.
+// Neither field identifies the invoking agent. Keep them locally when upgrading the header.
+export const coordinatorOf = (dir, header) => readJson(join(dir, 'coordinator.json'), {
+  alias: header.alias, coordinator: header.coordinator, metered: header.metered ?? false,
+});
+export const saveCoordinator = (dir, record) => writeJson(join(dir, 'coordinator.json'), record);
 
 // ---- The repository merge lock (R9): one merge at a time across every batch of the repository ----
 // #56: a `v=2` batch takes each row's lock in that row's repository's state directory (`repo`, omitted for the batch's own
@@ -236,6 +244,7 @@ export function tick(ctx) {
   const last = lift(lastRaw);
   const current = lift(parsed.ledger);
   const base = next || last || current;
+  const coordinator = coordinatorOf(dir, base.header);
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
@@ -520,7 +529,7 @@ export function tick(ctx) {
       });
     }
     const accountOptions = onCodex ? null : { accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap,
-      coordinatorAlias: base.header.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
+      coordinatorAlias: coordinator.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
     const choice = onCodex ? { alias: null } : chooseAccount({ ...accountOptions, reviewUsageCap: stage === 'review' ? s.review_usage_cap : null });
     if (!onCodex && !choice.alias) {
       keep();
@@ -670,10 +679,14 @@ export function tick(ctx) {
     const stillActive = Math.max(0, seen.imported - folded);
     log = [...log, ...next.log.slice(stillActive)];
   }
+  const metered = accountStatus(coordinator.alias, false).metered;
+  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
+  const identity = coordinator.identity ?? {};
   const ledger = {
     preserved,
     ...(v2 && { version: 2 }),
-    header: { ...base.header, metered: accountStatus(base.header.alias, false).metered, mergeClause: current.header.mergeClause,
+    summary: stageSummary(s, identity, coordinator.refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
+    header: { ...base.header, alias: coordinator.alias, coordinator: coordinator.coordinator, mergeClause: current.header.mergeClause,
       loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it
     ...(v2 && { repos: base.repos }),
@@ -684,7 +697,9 @@ export function tick(ctx) {
     earlierLog: history.earlierLog, imported: history.imported,
     log: [...log, ...logLines.map((event) => ({ time: iso(now).slice(5, 16).replace('T', ' '), event }))],
   };
-  const changed = !!nextText || renderLedger(ledger) !== lastText || (parsed.problems.length > 0 && body.slice(found.start, found.end).replaceAll('\r\n', '\n') !== lastText); // decisions not yet written are always written
+  const changed = !!nextText || renderLedger(ledger) !== lastText
+    || ledger.summary.join('\n') !== current.summary?.join('\n')
+    || (parsed.problems.length > 0 && body.slice(found.start, found.end).replaceAll('\r\n', '\n') !== lastText);
   if (changed) {
     ledger.header.changed = `${iso(now).slice(0, 16).replace('T', ' ')} UTC`;
     const text = renderLedger(ledger);
@@ -744,9 +759,10 @@ export async function run(ctx) {
   const clock = ctx.clock ?? Date.now;
   const sleep = ctx.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const { header } = parseLedger(read(join(dir, 'ledger.last.md')) ?? '').ledger;
+  const coordinator = coordinatorOf(dir, header);
   let lease;
   for (let tries = 0; ; tries++) {
-    lease = takeLease(dir, { pid: ctx.pid, host: ctx.host, alias: header.alias, coordinator: header.coordinator, now: clock(), force: ctx.force });
+    lease = takeLease(dir, { pid: ctx.pid, host: ctx.host, alias: coordinator.alias, coordinator: coordinator.coordinator, now: clock(), force: ctx.force });
     if (!lease.busy || tries >= 20) break;
     await sleep(250);
   }

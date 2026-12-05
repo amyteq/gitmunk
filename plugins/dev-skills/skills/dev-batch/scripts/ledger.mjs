@@ -1,5 +1,6 @@
 import { parse, positiveNumber } from '../../../scripts/target.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
+import { publicName } from './summary.mjs';
 
 // The batch ledger region kept in an issue or discussion body: find, parse, render, splice, and detect the
 // owner's hand edits (§7 of the design). Pure functions, no I/O.
@@ -181,6 +182,7 @@ export function parseLedger(regionText, { repo, previous } = {}) {
   let fold = null;
   let logOrder = null; // fixed at the first active Log entry
   let h = null; // D12: the task table's first row is its header, whose first cell is `#`
+  let batchLine = false;
   for (const line of lines) {
     if (line.startsWith('<details')) {
       if (line.includes(EARLIER_LOG)) fold = 'earlier';
@@ -188,20 +190,33 @@ export function parseLedger(regionText, { repo, previous } = {}) {
       else if (!v2 && line.includes('<summary>Log</summary>')) fold = 'legacy';
       else fold ??= 'other';
     }
-    if (line.startsWith('Coordinator:')) {
-      const fields = line.slice('Coordinator:'.length).split(' · ');
-      const alias = fields.shift().trim();
-      if (fields[0]?.trim() === 'metered') { ledger.header.metered = true; fields.shift(); }
-      const [coord, loop, cap] = fields.splice(0, 3).map((s) => s.trim());
-      const changed = fields.length > 1 ? fields.pop().trim() : '';
+    if (!fold && !h && (line.startsWith('Active coordinator:') || (ledger.summary && /^- (?:Refine:|Implement:|Review session:|Reviewer:|Fixer:|Merge:|Claude usage cap )/.test(line)))) {
+      (ledger.summary ??= []).push(line);
+    } else if (!h && !fold && (line.startsWith('Coordinator:') || line.startsWith('Batch:'))) {
+      const fields = line.slice(line.indexOf(':') + 1).trimStart().split(' · ');
+      batchLine = line.startsWith('Batch:');
+      if (!batchLine) { // The legacy line carried a scheduling preference and a batch locator.
+        ledger.header.alias = fields.shift().trim();
+        if (fields[0]?.trim() === 'metered') { ledger.header.metered = true; fields.shift(); }
+        ledger.header.coordinator = fields.shift()?.trim().replaceAll('`', '');
+      }
+      const [loop, cap] = fields.splice(0, 2).map((s) => s.trim());
+      const changed = /^changed \d{4}-\d\d-\d\d \d\d:\d\d UTC$/.test(fields.at(-1)?.trim()) ? fields.pop().trim() : '';
       const clause = fields.join(' · ');
       const manual = clause && !['merge auto', 'merge off'].includes(clause.trim());
       Object.assign(ledger.header, {
-        alias, coordinator: coord?.replaceAll('`', ''), loop: /running|paused|stopped/.exec(loop ?? '')?.[0] ?? null,
+        loop: /running|paused|stopped/.exec(loop ?? '')?.[0] ?? null,
         cap: Number(/\d+/.exec(cap ?? '')?.[0]), merge: manual ? null : clause.trim().replace(/^merge /, ''),
         ...(manual && { mergeClause: clause }), changed: changed.replace(/^changed /, ''),
       });
     } else if (line.startsWith('Owner authorization')) ledger.authorization = line;
+    else if (batchLine && !h && !fold && line.startsWith('<!-- dev-batch:routing ')) {
+      const route = /^<!-- dev-batch:routing locator=([\w.-]+) preferred-account=([\w.-]+) -->$/.exec(line);
+      if (route) {
+        ledger.header.coordinator = route[1] === '-' ? null : route[1];
+        ledger.header.alias = route[2] === '-' ? null : route[2];
+      }
+    }
     else if (line.startsWith('Roll call:')) ledger.header.waiting = Number(/❗ (\d+)/.exec(line)?.[1] ?? 0);
     else if (v2 && line.startsWith('Repositories:')) ledger.repos = parseRepos(line) ?? ledger.repos; // the loop writes it again
     else if (line.includes('|')) { // a row, its leading pipe optional; unreadable cells are reported, never dropped
@@ -323,11 +338,15 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const logRow = (e) => `| ${e.time} | ${escapeCell(e.event)} |`;
   const overflow = Math.max(0, ledger.log.length - LOG_KEEP);
   const earlier = [...ledger.log.slice(0, Math.min(overflow, ledger.imported ?? 0)).reverse(), ...(ledger.earlierLog ?? [])];
+  const batch = `${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · ${h.mergeClause ?? `merge ${h.merge}`}${h.changed ? ` · changed ${h.changed}` : ''}`;
+  const routeField = (value) => publicName(value) === 'unknown' ? '-' : value;
   const out = [
     v2 ? OPEN2 : OPEN, '### Batch ledger', '',
-    `Coordinator: ${h.alias}${h.metered ? ' · metered' : ''} · \`${h.coordinator}\` · ${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · ${h.mergeClause ?? `merge ${h.merge}`} · changed ${h.changed}`,
+    ...(ledger.summary ? [ledger.summary[0], '', ...ledger.summary.slice(1), '', `Batch: ${batch}`]
+      : [`Coordinator: ${h.alias}${h.metered ? ' · metered' : ''} · \`${h.coordinator}\` · ${batch}`]),
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
-    `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []), '', LEGEND, '',
+    `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []),
+    ...(ledger.summary ? [`<!-- dev-batch:routing locator=${routeField(h.coordinator)} preferred-account=${routeField(h.alias)} -->`] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
     ...table.map((r) => r.line ?? row(r)),
     ...(ledger.preserved?.length ? ['', ...ledger.preserved.map((r) => `- Inspect row ${r.n}: ${[r.reason, holdNote(r)].filter(Boolean).join('. ')}.`)] : []),

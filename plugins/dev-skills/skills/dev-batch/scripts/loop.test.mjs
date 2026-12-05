@@ -643,7 +643,7 @@ test('switching a live subscription account to metered between ticks prevents a 
   w.auth[dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
   configure(w, { cap: '3' });
   assert.deepEqual(w.tick(T(10, 5)).launched, []);
-  assert.equal(w.ledger().header.metered, true);
+  assert.equal(JSON.parse(readFileSync(join(w.dir, 'coordinator.json'))).metered, true);
 });
 
 test('the configured first-party provider gets subscription windows and every other provider gets one slot', () => {
@@ -1567,7 +1567,7 @@ test('v=2 launch: each stage session starts in its row\'s checkout and is named 
   const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7)]);
   w.tick(T(10));
   assert.deepEqual(cwdOf(w), { 'er-i7r': '/w', 'el-i7r': w.checkouts[LIB] });
-  assert.equal(w.ledger().header.coordinator, 'er-i40c');
+  assert.equal(JSON.parse(readFileSync(join(w.dir, 'coordinator.json'))).coordinator, 'er-i40c');
   const m = v2world([row2(1, LIB, 7, { status: 'implementing', session: 'el-i7a' })]);
   m.issues[lib(7)] = { refined: true, pr: { number: 12 } };
   m.agent('el-i7a', { stage: 'implement', issue: 7, repo: LIB });
@@ -1942,6 +1942,40 @@ function pair(v2, rows) {
   const w = v2 ? v2world(rows.map((r, i) => ({ ...r, repo: i ? REPO : LIB }))) : world({ rows });
   return Object.assign(w, { first: (issue) => (v2 ? lib(issue) : issue), firstRepo: v2 ? { repo: LIB } : {} });
 }
+
+test('a summary refresh keeps active markers, archive bytes, owner cells and the authorization in both ledger versions', () => {
+  let common;
+  for (const v2 of [false, true]) for (const heading of ['', '## Issues ledger\r\n\r\n']) {
+    const w = pair(v2, [row(1, 41, { status: 'hold' })]);
+    extras(w);
+    const archive = '\r\n\r\n<details><summary>Archive</summary>\r\n\r\n```markdown\r\n<!-- dev-batch:ledger v=1 -->\r\n| 1 | old row |  \r\n<!-- /dev-batch:ledger -->\r\n```\r\n\r\n</details>\r\n';
+    const prefix = `Intro.  \r\n\r\n${heading}`;
+    const { start, end } = findRegion(w.body);
+    w.body = prefix + w.body.slice(start, end).replaceAll('\n', '\r\n').replace('| note \\| 41 |', '|  owner edit \\| kept\t|') + archive;
+    const ctx = w.ctx(T(10));
+    ctx.settings.impl = 'codex';
+    ctx.settings.impl_profile = 'build';
+    assert.equal(tick(ctx).wrote, true);
+    const active = findRegion(w.body);
+    assert.deepEqual([w.body.slice(0, active.start), w.body.slice(active.end)], [prefix, archive]);
+    const text = w.body.slice(active.start, active.end);
+    assert.ok(text.startsWith(`<!-- dev-batch:ledger v=${v2 ? 2 : 1} -->`));
+    assert.ok(text.includes('|  owner edit \\| kept\t|'));
+    const { ledger, problems } = parseLedger(text);
+    assert.deepEqual(problems, []);
+    assert.equal(ledger.authorization, ctx.settings.authorization);
+    assert.match(ledger.summary.join('\n'), /Implement: Codex.*profile build/);
+    common ??= ledger.summary;
+    assert.deepEqual(ledger.summary, common);
+    const rendered = renderLedger(ledger, { eol: '\r\n' });
+    assert.equal(rendered, text);
+    assert.deepEqual(findRegion(prefix + rendered + archive), active);
+    assert.deepEqual(parseLedger(rendered).ledger.summary, common);
+    w.body = w.body.replace('profile build', 'profile forged');
+    assert.equal(tick(ctx).wrote, true);
+    assert.equal(w.body, prefix + rendered + archive);
+  }
+});
 
 test('extra columns: a tick that changes a row\'s Status, PR · head and Next keeps its Owner and Notes cells (#56 AC5.b)', () => {
   for (const v2 of [false, true]) {

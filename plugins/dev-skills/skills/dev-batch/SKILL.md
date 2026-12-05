@@ -51,7 +51,7 @@ Every sub-command takes `extra="…"`: free-text rules for this batch. Keep them
 
 Your own calls: `B start` and `B stop [--force]` for the loop, `B wait` for events, `B tick` for one tick now, and `B launch --task <N> --stage refine|implement|review|merge` to relaunch a stage (`--task` as for `rm`). `launch` retires the stage's earlier session records and uses a fresh name. An unverified Codex attempt blocks a relaunch.
 
-**Locating the batch.** Pass `--batch <dir>` (the `dir` that `init` or `status` returns) to every call after `init`, or `src=<…>`, or `session=<coordinator name>`; `ask` takes `--batch <dir>` only before a `config` invocation, and every other `ask` takes the invocation words alone. Without them the helper uses the repository's only active batch; with none or several it exits `1` and lists the `candidates`. A source is `<n>`, `#<n>`, or an issue, discussion, issue-comment or discussion-comment URL of this repository; a pull request is refused.
+**Locating the batch.** Pass `--batch <dir>` (the `dir` that `init` or `status` returns) to every call after `init`, or `src=<…>`, or `session=<batch locator>` (the `coordinator` field from `status`); `ask` takes `--batch <dir>` only before a `config` invocation, and every other `ask` takes the invocation words alone. Without them the helper uses the repository's only active batch; with none or several it exits `1` and lists the `candidates`. A source is `<n>`, `#<n>`, or an issue, discussion, issue-comment or discussion-comment URL of this repository; a pull request is refused.
 
 **Extra Claude sessions.** When the owner authorizes an extra Claude session, a Claude Code or Codex coordinator must choose its name and launch it through `${CLAUDE_PLUGIN_ROOT}/scripts/session.mjs`. Export the batch's stored `settings.accounts` array as `DEV_BATCH_ACCOUNTS` for both commands, including when launching by explicit config directory. Run this example from the row's checkout with its abbreviation, the batch directory in `BATCH_DIR` and the approved prompt file in `PROMPT_FILE`. It uses account `A1`, issue 41 and PR 52.
 
@@ -100,6 +100,12 @@ A batch may hold issues of other repositories than the source's. The ledger then
 - The ledger goes in the source only when its author is `OWNER`, `MEMBER` or `COLLABORATOR`. Otherwise `init` puts it in a new comment by the signed-in account and returns `movedToComment`: say so in the report.
 - Post questions using [Asking the owner](#asking-the-owner) and continue handling the batch's judgments. A timer wake ends after this drain.
 - Decide judgments with the workers' decision policy ([prompts.md](references/prompts.md#appended-scope)). Take the recommended option for a reversible decision inside the issue's scope and record it. Ask the owner about anything that deletes data, spends money, touches security or credentials, deploys or widens the scope.
+
+## Coordinator identity on init and takeover
+
+Pass `--coordinator claude` or `--coordinator codex` to the helper from the active invocation. Add `--session-label <public-label>` only for a verified public name of this session, and `--claude-account <public-alias>` only for a verified Claude account of this invocation. Use a short public identifier made of letters, digits, dots, underscores or hyphens. Omit each field whose evidence is missing. A suggested batch name, a reviewer alias, a shared role preference and inherited environment variables are insufficient. Keep thread IDs, paths and credentials local. For a named Claude handover, use the label in the launch scope when taking over.
+
+When the coordinator is explicitly handling refinement, pass `--refine-owner coordinator` on init or takeover. Use `--refine-owner native` for managed Claude refinement. These flags describe the work. Worker launches, holds and authorization continue to follow the batch settings and ledger gates.
 
 ## Init
 
@@ -191,7 +197,7 @@ During any batch pause, including handover, the loop marks a pending Codex PR ha
 
 **Handover** moves the coordinator to another Claude account; in Codex too the target is a Claude account.
 
-1. `B handover --batch <dir> --acct <alias or config directory>`. An empty, unknown, logged-out or current account exits `1` with a `warning` and changes nothing. Otherwise it pauses launches, stops the loop, logs the handover in the ledger, and launches `<abbr>-<i|d><N>c<k>` in that account with `/dev-batch takeover src=<url>` and Remote Control. Worker sessions keep running in their own accounts.
+1. `B handover --batch <dir> --acct <alias or config directory>`. An empty, unknown, logged-out or current account exits `1` with a `warning` and changes nothing. Otherwise it pauses launches, stops the loop and launches `<abbr>-<i|d><N>c<k>` in that account with `/dev-batch takeover src=<url>` and Remote Control. The confirmed launch records the new active coordinator above the table. Worker sessions keep running in their own accounts.
 2. On `loop-busy`, run `handover` again; the target's `takeover` starts the loop.
 3. Stop your armed `wait` (in Claude Code, stop the background command) and arm none again. Report the new coordinator's name.
 4. On `launch-failed`, the batch is paused and its loop stopped: run `B takeover` here to continue in this session, and report.
@@ -199,7 +205,7 @@ During any batch pause, including handover, the loop marks a pending Codex PR ha
 **Takeover** is also how a fresh session resumes a batch.
 
 1. Before the ask round, run `B status src=<…>` (or `session=`). `no-batch` means this machine has no state for the batch. `B ask` raises the `force` question only for another host's lease that it can see, so in that case add the `force` question to the one ask round yourself.
-2. `B takeover [src=<…> | session=<name>]`, with `--force` only on the owner's `force=yes`, both for another host's lease and for a rebuild: the last loop ran on another host and cannot be checked from here. Without it both refuse with `lease-foreign`, and a rebuild writes nothing. `lease-held` means the loop already runs on this host: just arm `wait`.
+2. `B takeover [src=<…> | session=<name>]`, with `--force` only on the owner's `force=yes`, both for another host's lease and for a rebuild: the last loop ran on another host and cannot be checked from here. Without it both refuse with `lease-foreign`, and a rebuild writes nothing. For `lease-held` with a CLI holder, retry once the command releases the lease. For a running loop on this host, arm `wait`.
 3. Takeover reconciles the ledger with GitHub's facts and the sessions, and redoes only the missing step. A PR with no review gets a review; an approval with no merge gets a merge; a finished session with no fact becomes an event. A session still listed under its name in this batch's checkout is adopted, not relaunched; another checkout's session of the same name is left alone. It lifts a handover's pause, never the owner's, and starts the loop. Report its `warnings`: accounts that are not logged in, in which nothing launches until they are.
 4. On a machine without the batch's state, pass `src=` from a checkout whose `origin` is the batch's repository (else `checkout-missing`). The helper rebuilds the state from the ledger and GitHub.
    Takeover accepts `key=value` settings only on rebuild. For each setting, explicit values take precedence, followed by the ledger header (`cap` and canonical `merge auto` or `merge off` only), the environment, the selected settings file, then the default.
