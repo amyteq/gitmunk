@@ -10,7 +10,9 @@ From the repository root, at the baseline commit:
 node "${CLAUDE_SKILL_DIR}/planning-index.mjs" build --out <scratch>/index.json
 ```
 
-The build reads, through git, the frontmatter of every `docs/feats/FT_<n>_<snake_slug>.md` and `docs/stories/STY_<n>_<snake_slug>.md` committed at `HEAD`; uncommitted edits are never read, and each directory's `README.md` is skipped. Frontmatter is the only machine-readable planning state ([the work model](${CLAUDE_PLUGIN_ROOT}/references/work-model.md)):
+In `free` the build records the baseline commit and an empty index with `mode: "free"`. It ignores planning documents, including when present. Record zero feat and story counts, use an empty candidate list in the crosswalk, and cite the zero-row index in the home search. Each unit needs a `new` home with a null key and a D-a approved `new_feat`. Units in the same feature use its same label, name and scope. A declined feature stays blocked on a needed decision. Document keys and existing-story homes are outside this route.
+
+In the default `ft-sty` mode the build reads, through git, the frontmatter of every `docs/feats/FT_<n>_<snake_slug>.md` and `docs/stories/STY_<n>_<snake_slug>.md` committed at `HEAD`; uncommitted edits are never read, and each directory's `README.md` is skipped. Frontmatter is the only machine-readable planning state ([the work model](${CLAUDE_PLUGIN_ROOT}/references/work-model.md)):
 
 - **feat:** `id`, `title`, `label` (the `<area>:<feature>` feat label), `tracking_issue` (an issue number, or `null` before the tracking issue exists), `status`, `superseded_by`;
 - **story:** `id`, `title`, `feats` (one or more `FT_<n>`), `status`, `superseded_by`.

@@ -95,6 +95,15 @@ check('the CLI reads the docs committed at the baseline, not the working tree or
   assert.match(JSON.parse(missing.stdout).detail, /^planning docs failed/);
 });
 
+check('free mode routes an issue to the summary even with malformed planning docs', () => {
+  const root = repo({ ...DOCS, 'docs/feats/bad.md': 'unreadable' });
+  const config = path.join(root, 'settings.json');
+  fs.writeFileSync(config, JSON.stringify({ 'dev-analyse-rp': { mode: 'free' } }));
+  const r = cli(['classify', '--issue', '12', '--baseline', git(root, 'rev-parse', 'HEAD').trim()], root, { DEV_SKILLS_CONFIG: config });
+  assert.strictEqual(r.status, 0, r.stderr);
+  assert.strictEqual(JSON.parse(r.stdout).target, 'other');
+});
+
 // --- the durable packet --------------------------------------------------------
 
 check('the default root is ignored under the toplevel and cited relatively', () => {

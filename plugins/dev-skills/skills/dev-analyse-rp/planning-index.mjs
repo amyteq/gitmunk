@@ -171,15 +171,26 @@ export function indexFromDocs(commit, docs) {
 const git = (root, args) => execFileSync('git', ['--no-optional-locks', '-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
 /** The committed planning docs at `commit`: uncommitted edits are never read. */
-export function readDocs(root, commit) {
+export function readDocs(root, commit, mode = 'ft-sty') {
+  if (mode === 'free') {
+    git(root, ['cat-file', '-e', `${commit}^{commit}`]);
+    return [];
+  }
   const dirs = Object.values(LEVELS).map((l) => l.dir);
   const paths = git(root, ['ls-tree', '-r', '-z', '--name-only', commit, '--', ...dirs]).split('\0').filter(Boolean);
   return paths.map((path) => ({ path, text: git(root, ['show', `${commit}:${path}`]) }));
 }
 
-export function buildIndex(root) {
-  const commit = git(root, ['rev-parse', 'HEAD']).trim();
-  return indexFromDocs(commit, readDocs(root, commit));
+export function planningMode(env = process.env) {
+  return readSettings(env)['dev-analyse-rp']?.mode ?? 'ft-sty';
+}
+
+// A crosswalk built in an empty document project still belongs to the document route.
+const FREE_DIGEST = 'sha256:' + crypto.createHash('sha256').update('PlanningIndexV1:free').digest('hex');
+
+export function buildIndex(root, mode = planningMode(), commit = git(root, ['rev-parse', 'HEAD']).trim()) {
+  const index = indexFromDocs(commit, readDocs(root, commit, mode));
+  return mode === 'free' ? { ...index, mode, digest: FREE_DIGEST } : index;
 }
 
 // One row per line: the reconciliation pass reads rows, and indentation would
@@ -192,7 +203,8 @@ const isIndex = (index) => isObject(index) && index.schema === SCHEMA_TAG && Arr
 // --- next free numbers -----------------------------------------------------------
 
 /** The next `count` numbers at a level: past every number the index holds, superseded and retired included, never below 101. */
-export function nextKeys(index, level, count = 1) {
+export function nextKeys(index, level, count = 1, mode = index.mode) {
+  if (mode === 'free' || index.mode === 'free') throw new BuildStop('free mode', 'allocates no FT_ or STY_ numbers');
   const used = index.rows.filter((r) => r.level === level).map((r) => keyNumber(r.key));
   const first = Math.max(FIRST_NUMBER - 1, ...used) + 1;
   return Array.from({ length: count }, (_, i) => `${LEVELS[level].prefix}_${first + i}`);
@@ -201,7 +213,7 @@ export function nextKeys(index, level, count = 1) {
 // --- verify-homes ------------------------------------------------------------
 
 // Checks only what needs the index; check-proposal.mjs owns the projection's own shape.
-export function verifyHomes(proposal, index) {
+export function verifyHomes(proposal, index, mode = index?.mode ?? 'ft-sty') {
   const findings = [];
   const add = (code, where, message) => findings.push({ code, where, message });
   if (!isIndex(index)) {
@@ -213,6 +225,18 @@ export function verifyHomes(proposal, index) {
   if (index.commit !== baseline.commit) add('INDEX_MISMATCH', 'baseline.commit', `index commit ${index.commit} is not the baseline commit`);
   if (index.digest !== baseline.planning_index?.digest) {
     add('INDEX_MISMATCH', 'baseline.planning_index.digest', 'the index digest differs from the one the packet recorded');
+  }
+  if (mode !== (index.mode ?? 'ft-sty')) add('INDEX_MISMATCH', 'index.mode', 'rebuild the index in the selected planning mode');
+  if (index.mode === 'free') {
+    if (index.rows.length || index.digest !== FREE_DIGEST || index.counts?.feat !== 0 || index.counts?.story !== 0 ||
+        baseline.planning_index?.counts?.feat !== 0 || baseline.planning_index?.counts?.story !== 0) {
+      add('INDEX_MISMATCH', 'index', 'free mode requires an empty planning index and zero packet counts');
+    }
+    for (const u of arr(p.units).filter(isObject)) {
+      if (u.home?.relation !== 'new' || u.home?.key !== null || !isObject(u.home?.new_feat)) {
+        add('HOME_KEY_UNKNOWN', `units.${u.id}.home`, 'free mode supports only new units under approved new features');
+      }
+    }
   }
   const byKey = new Map(index.rows.filter(isObject).map((r) => [r.key, r]));
   for (const [i, h] of arr(p.homes).filter(isObject).entries()) {
@@ -240,7 +264,7 @@ export function verifyHomes(proposal, index) {
 
 // --- CLI ---------------------------------------------------------------------
 
-const USAGE = 'usage: planning-index.mjs build --out <index.json> | verify-homes <proposal.json> <index.json> [--json] | next <index.json> feat|story [count]';
+const USAGE = 'usage: planning-index.mjs mode | build --out <index.json> | verify-homes <proposal.json> <index.json> [--json] | next <index.json> feat|story [count]';
 
 function next(rest) {
   const [file, level, count = '1'] = rest;
@@ -260,20 +284,24 @@ function next(rest) {
     return 2;
   }
   // An empty category allocates nothing, so a story-only amendment passes 0 feats.
-  if (count !== '0') console.log(nextKeys(index, level, Number(count)).join('\n'));
+  const keys = nextKeys(index, level, Number(count), planningMode());
+  if (keys.length) console.log(keys.join('\n'));
   return 0;
 }
 
 function main(argv) {
   const [command, ...rest] = argv;
   if (command === 'next') return next(rest);
+  if (command === 'mode' && !rest.length) {
+    console.log(planningMode());
+    return 0;
+  }
   if (command === 'build') {
     if (rest.length !== 2 || rest[0] !== '--out') {
       console.error(USAGE);
       return 2;
     }
     try {
-      readSettings();
       const index = buildIndex(process.cwd());
       fs.writeFileSync(rest[1], serializeIndex(index));
       console.log(`${index.commit} ${index.digest} feat ${index.counts.feat} · story ${index.counts.story}`);
@@ -298,10 +326,17 @@ function main(argv) {
   } catch (e) {
     return inputError(`cannot read input: ${e.message}`);
   }
-  const findings = verifyHomes(proposal, index);
+  const findings = verifyHomes(proposal, index, planningMode());
   if (asJson) console.log(JSON.stringify({ schema: SCHEMA_TAG, ok: findings.length === 0, findings }, null, 2));
   else console.log(findings.length ? findings.map((x) => `  ${x.code}  ${x.where}: ${x.message}`).join('\n') : 'no findings — every home matches the index.');
   return findings.length ? 1 : 0;
 }
 
-if (isMainModule(import.meta.url, process.argv[1])) process.exit(main(process.argv.slice(2)));
+if (isMainModule(import.meta.url, process.argv[1])) {
+  try { process.exitCode = main(process.argv.slice(2)); }
+  catch (error) {
+    if (!(error instanceof BuildStop || error instanceof SettingsError)) throw error;
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

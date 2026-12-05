@@ -1,6 +1,8 @@
-# The `ft-sty` work model
+# Request-pack work models
 
-`dev-analyse-rp` and `dev-refine-story` plan into one work model, `ft-sty`: feats and stories kept as small Markdown docs with `FT_<n>` and `STY_<n>` keys, plus one GitHub tracking issue per feat and usually one issue per story. Version 0.1 supports only this model, and the values below are fixed in the skills and their scripts. When a repository documents the same files (`docs/feats/README.md`, `docs/stories/README.md`, `.github/labels.yml`), those files are its record of them; this page is the default they follow.
+The shared setting `dev-analyse-rp.mode` selects the output of a reviewed request pack. Its default, `ft-sty`, uses the document conventions below. The materialize step opens a planning PR, and `/dev-refine-story STY_<n>` resolves a Story document to its issue.
+
+With `{"dev-analyse-rp":{"mode":"free"}}`, the index has zero document rows. Each approved new feature has one tracker and each reviewed new unit has one child. Analysis shows the proposed issues and their parents. After the human approves that preview, publication creates the issues, reuses matching issues on retry and verifies the attachments. Refine a published child with `/dev-refine-issue <number>`. The free route requires no planning folders or commit. Custom planning folders and milestones are deferred. [Publication procedure](../skills/dev-analyse-rp/references/materialize.md#free-mode-preview-and-publication)
 
 ## Keys and docs
 

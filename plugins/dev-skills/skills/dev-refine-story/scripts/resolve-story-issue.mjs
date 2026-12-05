@@ -308,9 +308,19 @@ function decide(input, key, issues) {
 // ── CLI ────────────────────────────────────────────────────────────────────────
 // Resolve symlinks: through a linked skill directory a plain comparison imports this file and exits 0 unchecked.
 const isEntry = (() => { try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; } catch { return false; } })();
+if (isEntry) {
+  try {
+    if (readSettings()['dev-analyse-rp']?.mode === 'free') {
+      console.log(JSON.stringify(STOP('FREE_MODE', 'Use /dev-refine-issue with the published child issue number.')));
+      process.exit(3);
+    }
+  } catch (error) {
+    console.error(error.message);
+    process.exit(2);
+  }
+}
 if (isEntry && process.argv[2] === 'authors') {
   try {
-    readSettings();
     const key = parseStoryKey(process.argv[4]);
     if (!key.ok) throw new Error(`${process.argv[4]} is not a Story key`);
     const authors = markerAuthors(JSON.parse(readFileSync(process.argv[3], 'utf8')), key.key);
@@ -332,7 +342,6 @@ if (isEntry && process.argv[2] === 'authors') {
   };
   let decision;
   try {
-    readSettings();
     decision = resolveStoryIssue(JSON.parse(await read()));
   } catch (e) {
     console.error(`resolve-story-issue: unreadable input (${String(e?.message || e)})`);

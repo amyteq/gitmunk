@@ -1,6 +1,8 @@
 # Materialize an approved proposal
 
-Materializing turns one finished proposal packet into the repository's planning records: one PR that adds the feat and story docs, their `## Index` rows and the new feat labels, then the new feats' labels and tracking issues on GitHub. It is the only step of this skill that allocates `FT_`/`STY_` numbers or writes outside scratch, and it runs only on explicit authorization.
+Read `node "${CLAUDE_SKILL_DIR}/planning-index.mjs" mode` from the bound checkout. For `free`, follow [Free mode preview and publication](#free-mode-preview-and-publication).
+
+In `ft-sty`, materializing turns one finished proposal packet into the repository's planning records: one PR that adds the feat and story docs, their `## Index` rows and the new feat labels, then the new feats' labels and tracking issues on GitHub. It is the only step of this skill that allocates `FT_`/`STY_` numbers or writes outside scratch, and it runs only on explicit authorization.
 
 ## 1. Authorization and preconditions
 
@@ -120,3 +122,25 @@ On an uncertain write, re-run the search in §6 before retrying, so a retry adop
 ## 8. Report
 
 Add to the session report: the PR link; every allocated number with its title and doc path; each label created or reused; each tracking issue created or reused, with its link; the tracking-issue rows owed to existing feats; and the next human action, normally reviewing and merging the PR, then `/dev-refine-story STY_<n>` per story.
+
+## Free mode preview and publication
+
+From the bound repository checkout, keep the reviewed `proposal.md`, `proposal.json`, `index.json` and `crosswalk.jsonl` together in `$S`. Complete the independent planning review and the proposal and home checks first. The helper checks the verdict, review findings, feature approvals and free-mode baseline index again. For a decision-blocked proposal, list the blocking decision IDs in the affected unit's `open_decisions`. Each entry in `blockers` identifies one of those needed decisions by ID or its question. Trackers show the open questions. Return other blocked packets to analysis.
+
+Show the reviewed Markdown packet to the invoking human, with the review verdict and findings. Run the preview and show its repository, digest, labels, issue titles and bodies, and each child's intended parent. Units sharing a feature label share its tracker. The preview includes existing `feat` or `story` labels and the approved feature label when available in the target repository. It reads GitHub through the authenticated `gh` CLI.
+
+```bash
+node "${CLAUDE_SKILL_DIR}/issues-only.mjs" preview "$S"
+```
+
+For the skill's `dry-run` token use `issues-only.mjs dry-run "$S"`. It renders the same preview. End a `dry-run` or `no-publish` invocation after rendering. The analysis summary follows its usual posting rules. Posting a summary, approving a new feature for the packet, or asking for analysis gives no permission to publish issues.
+
+Ask the invoking human to approve publication of this preview to the displayed repository. A missing or declined answer ends the operation. Only after their explicit approval in this session, pass the `approval` digest from the preview they saw. Keep it with the packet for a serial retry. A changed packet or changed output requires a fresh preview and approval.
+
+```bash
+node "${CLAUDE_SKILL_DIR}/issues-only.mjs" publish "$S" --approve "$APPROVED_DIGEST"
+```
+
+Publication reads all pages of open and closed issues and matches the first-line packet and feature or unit marker. It creates missing issues and attaches each child to its intended tracker. After an interruption, report the failed step and known issue links. Resume with the same packet and approved digest. A child already created without a parent is attached. Conflicting parents, duplicate markers and incomplete reads stop the operation. Preserve the issues and resolve the reported conflict before retrying. Use one publisher at a time.
+
+Report the final tracker and child links and verified memberships. The next action is `/dev-refine-issue <child-number>`. Free publication writes only issues and their attachments. It requires no planning commit, branch, worktree, PR, milestone or dispatch.

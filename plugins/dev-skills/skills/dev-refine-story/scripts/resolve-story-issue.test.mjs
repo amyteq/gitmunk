@@ -383,6 +383,24 @@ check('the CLI runs its checks directly and through a symlink', () => {
   }
 });
 
+check('free mode stops the Story-key entry and directs the caller to their child issue', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'refine-story-'));
+  try {
+    const config = join(dir, 'settings.json');
+    writeFileSync(config, JSON.stringify({ 'dev-analyse-rp': { mode: 'free' } }));
+    const r = spawnSync(process.execPath, [fileURLToPath(here('./resolve-story-issue.mjs')), '-'], {
+      input: JSON.stringify(can()), encoding: 'utf8', env: { ...process.env, DEV_SKILLS_CONFIG: config },
+    });
+    assert.strictEqual(r.status, 3, r.stderr);
+    const decision = JSON.parse(r.stdout);
+    assert.strictEqual(decision.reasonCode, 'FREE_MODE');
+    assert.match(decision.reason, /dev-refine-issue.*number/);
+    assert.deepStrictEqual(decision.plannedWrites, NONE);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ── Documents stay generic and match the resolver ───────────────────────────
 check('the resolver and skill documents name no real Story', () => {
   for (const f of ['./resolve-story-issue.mjs', '../SKILL.md', '../references/resolver-contract.md', '../references/scenarios.md']) {

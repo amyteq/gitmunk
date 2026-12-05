@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { isMainModule, pathMatches } from './check-proposal.mjs';
-import { BuildStop, indexFromDocs, readDocs } from './planning-index.mjs';
+import { BuildStop, buildIndex, indexFromDocs, readDocs } from './planning-index.mjs';
 
 const RUN_RE = /^\d{8}T\d{6}Z-[0-9a-f]{8}$/;
 const SHA_RE = /^[0-9a-f]{40}$/;
@@ -134,7 +134,7 @@ function directory(dir) {
 
 /** The one input boundary: argv to a validated command input, or InputError. Nothing downstream re-checks. */
 export function readInput(argv, env = process.env) {
-  const fileRoot = readSettings(env)['dev-analyse-rp']?.root;
+  const { root: fileRoot, mode = 'ft-sty' } = readSettings(env)['dev-analyse-rp'] ?? {};
   const [command, ...args] = argv;
   const flags = Object.hasOwn(FLAGS, command ?? '') ? FLAGS[command] : fail('unknown or missing command');
   if (args.length !== flags.length * 2) fail(`${command} takes exactly ${flags.map((f) => `--${f} VALUE`).join(' ')}`);
@@ -149,12 +149,12 @@ export function readInput(argv, env = process.env) {
   if (given.baseline !== undefined && !SHA_RE.test(given.baseline)) fail('--baseline must be a 40-hex commit');
   if (given.verdict !== undefined && !VERDICTS.includes(given.verdict)) fail(`--verdict must be one of ${VERDICTS.join(', ')}`);
   if (given.root !== undefined) given.root = path.resolve(directory(given.root));
-  if (command === 'classify') return { command, issue: Number(given.issue), baseline: given.baseline };
+  if (command === 'classify') return { command, issue: Number(given.issue), baseline: given.baseline, mode };
   if (command === 'root') return { command, run: given.run, env: env[ENV], fileRoot };
   if (command === 'manifest') return { command, ...given };
   let proposal;
   try { proposal = JSON.parse(fs.readFileSync(path.join(given.root, 'proposal.json'), 'utf8')); } catch (e) { fail(`cannot read proposal.json: ${e.message}`); }
-  return { command, root: given.root, proposal: driftProposal(proposal) };
+  return { command, root: given.root, proposal: driftProposal(proposal), mode };
 }
 
 // Each repository step that fails is a stop naming the step, never an empty answer.
@@ -165,8 +165,8 @@ const git = (args) => execFileSync('git', ['--no-optional-locks', ...args], { en
 const nulList = (out) => out.split('\0').filter(Boolean);
 
 const RUN = {
-  classify({ issue, baseline }) {
-    return classify({ issue, commit: baseline, docs: step('planning docs', () => readDocs(process.cwd(), baseline)) });
+  classify({ issue, baseline, mode }) {
+    return classify({ issue, commit: baseline, docs: step('planning docs', () => readDocs(process.cwd(), baseline, mode)) });
   },
   root({ run, env, fileRoot }) {
     const top = step('toplevel', () => git(['rev-parse', '--show-toplevel']).trim());
@@ -187,7 +187,7 @@ const RUN = {
     step(`write ${MANIFEST}`, () => fs.writeFileSync(path.join(root, MANIFEST), text));
     return { action: 'proceed', digest, files };
   },
-  drift({ proposal }) {
+  drift({ proposal, mode }) {
     const head = step('rev-parse', () => git(['rev-parse', 'HEAD']).trim());
     const base = proposal.baseline.commit;
     if (head === base) return delta({ proposal, head, changed: [], baselineFiles: [], headDigest: proposal.baseline.planning_index.digest });
@@ -195,7 +195,7 @@ const RUN = {
     const baselineFiles = step('ls-tree', () => nulList(git(['ls-tree', '-r', '-z', '--name-only', base])));
     const top = step('toplevel', () => git(['rev-parse', '--show-toplevel']).trim());
     // Committed files only, read through git: uncommitted changes stay out of scope, and the repository is never written.
-    const headDigest = step('index rebuild', () => indexFromDocs(head, readDocs(top, head)).digest);
+    const headDigest = step('index rebuild', () => buildIndex(top, mode, head).digest);
     return delta({ proposal, head, changed, baselineFiles, headDigest });
   },
 };

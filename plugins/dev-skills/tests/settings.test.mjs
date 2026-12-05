@@ -325,6 +325,19 @@ test('every batch alias warns alone and conflicts with its replacement within th
   }
 });
 
+test('both settings readers accept only the two request-pack planning modes', (t) => {
+  const { dir, exec } = workspace(t);
+  const config = join(dir, 'planning.json');
+  for (const [mode, valid] of [['ft-sty', true], ['free', true], ['issues', false], [true, false]]) {
+    writeFileSync(config, JSON.stringify({ 'dev-analyse-rp': { mode } }));
+    for (const [cmd, args] of [[process.execPath, [join(skills, '../scripts/check-settings.mjs')]], ['python3', [...parseClean, cleaner]]]) {
+      const result = exec(cmd, args, { DEV_SKILLS_CONFIG: config });
+      assert.equal(result.status, valid ? 0 : 2, result.stderr);
+      if (!valid) assert.match(result.stderr, /dev-analyse-rp\.mode/);
+    }
+  }
+});
+
 test('the standalone Python inventory matches every shipped setting', (t) => {
   const { run } = workspace(t);
   const schema = JSON.parse(run('python3', ['-I', '-c', 'import json,runpy,sys; print(json.dumps(runpy.run_path(sys.argv[1])["SETTINGS_SCHEMA"]))', cleaner]));
