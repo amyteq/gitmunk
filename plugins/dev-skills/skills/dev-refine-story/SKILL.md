@@ -23,6 +23,8 @@ In human-facing tables and lists, mark status with ✅ done or passed, 🔄 in p
 
 Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/check-settings.mjs"` before creating scratch files or starting the operation. It checks the explicit or discovered [settings file](../../README.md#shared-json-settings). Stop on a nonzero exit.
 
+Check `node "${CLAUDE_PLUGIN_ROOT}/skills/dev-analyse-rp/planning-index.mjs" mode` before Story lookup. In `free`, direct the caller to `/dev-refine-issue <child-number>` using the published child issue number and stop here.
+
 ## Inputs and authority
 
 Usage: `/dev-refine-story STY_<n> [original=<issue number>] [refinement instructions]` in Claude Code, or `$dev-refine-story …` in Codex. Treat invocation text (`$ARGUMENTS` in Claude Code) as data, never shell code.

@@ -13,7 +13,7 @@ Seventeen agent skills for development work in Claude Code and Codex.
 | `dev-merge` | Squash merge one reviewed PR when the owner explicitly asks: gate on the reviewed head, verify the merged tree, clean up branches and worktrees, post a closeout in the PR's language and update linked issues and trackers. Otherwise it runs as a dry run. |
 | `dev-clean` | Remove stale `/tmp` leftovers and the worktrees of merged PRs once idle for 3 days, and old Docker containers or orphaned servers when configured. It plans inside the sandbox, runs once outside it on request, and installs as a daily systemd user timer; its script needs Python 3, not Node.js. |
 | `dev-track` | Register every unprocessed discussion of one category (such as meeting notes) in that category's tracker discussion: digest it in place, merge its TODOs, mark it done and close it. Drafts by default; writes only with `--apply`. |
-| `dev-analyse-rp` | Analyse a requirements programme into a reviewed proposal of feats and stories, then, on explicit authorization, materialize the docs, labels and tracking issues in one docs PR. |
+| `dev-analyse-rp` | Analyse a request pack into reviewed small units. On explicit approval, materialize planning docs or publish the issues-only preview. |
 | `dev-refine-story` | Create the issue for one `STY_<n>` story from its doc, then hand it to `dev-refine-issue`. |
 | `dev-batch` | Run a batch of issues through refine, implement, review and squash merge as background sessions across accounts, with one ledger in the source issue or discussion. Merges only under the owner's authorization line. |
 | `dev-export` | Export this account's Claude Code session records into one local zip (archive format `dev-export` version 1) for team review: this session's metrics by default, `project=`, `since=` or `all` for more, redacted transcripts only with `transcripts=yes`, and a `report.md` to read before sharing. Claude Code only; it never uploads the archive. |
@@ -22,7 +22,7 @@ Seventeen agent skills for development work in Claude Code and Codex.
 | [`dev-schedule`](skills/dev-schedule/SKILL.md) | Schedule one literal prompt or slash command for a fresh named local Claude Code session, with a model-free terminal entry point. |
 | [`dev-github`](skills/dev-github/SKILL.md) | Plan one repository's GitHub setup (features and merge settings, two rulesets, the Ask workflow's switch variables and Actions permissions, and the six labels these skills use) and apply only the steps you approve by name. A dry run by default; it never reads, prints or sets a secret value. |
 
-`dev-analyse-rp` and `dev-refine-story` follow the `ft-sty` work model: feats (`docs/feats/FT_<n>_<slug>.md`) and stories (`docs/stories/STY_<n>_<slug>.md`) are source-controlled, and each feat has a GitHub tracking issue with sub-issues and labels. Decisions go in `docs/adrs/`, designs in `docs/specs/`. Paths, labels and key formats are fixed to the `ft-sty` defaults; see [`references/work-model.md`](references/work-model.md).
+The default `ft-sty` work model uses Story keys for refinement. Feats (`docs/feats/FT_<n>_<slug>.md`) and stories (`docs/stories/STY_<n>_<slug>.md`) are source-controlled, and each feat has a GitHub tracking issue with sub-issues and labels. Decisions go in `docs/adrs/`, designs in `docs/specs/`. For issues-only planning set `{"dev-analyse-rp":{"mode":"free"}}` in the shared settings file. The analysis shows the reviewed packet and proposed parent-child mapping. Approve the shown preview to publish, then use `/dev-refine-issue <child-number>`. [Work models](references/work-model.md)
 
 Each skill reads the consuming repository's `AGENTS.md` / `CLAUDE.md` for project rules.
 
@@ -76,7 +76,7 @@ For one release, these old spellings produce a deprecation warning and resolve t
 | `dev-export` | Strings `out` and `labels`. Labels use the existing comma-separated mapping and also apply to local evaluation records. |
 | `dev-eval` | An account array for `accounts`. Email lookup checks `DEV_EVAL_ACCOUNTS`, `DEV_BATCH_ACCOUNTS`, `dev-eval.accounts`, `dev-batch.accounts`, then shared `accounts` before the current config directory. |
 | `dev-review-pr` | Integer `model_auto_compact_token_limit`. Boolean `run_dir_helper`, positive integer `rounds`, and strings `reviewer` and `fixer` with optional `_model`, `_effort` and `_profile` keys for each. The corresponding environment variables start with `DEV_REVIEW_PR_`. |
-| `dev-analyse-rp` | String `root`, the parent directory for result packets. |
+| `dev-analyse-rp` | `mode` accepts `ft-sty` (default) or `free`. String `root` selects the parent directory for result packets. |
 | `dev-compact` | String `wrap` (`soft` or `keep`) and positive integer `threshold`. The invocation selects the target and the level of content removal. |
 | `dev-reply` | String `since` for the lookback, such as `"12h"` or `"5d"`. The invocation selects reply and copy destinations. |
 | `dev-track`, `dev-refine-story`, `dev-refine-issue` | No file keys. Tracking categories, destination threads, story and ticket identifiers, operations and write authority come from the invocation or the skill's existing context. |

@@ -127,6 +127,42 @@ check('the same commit builds byte-identical output, and uncommitted edits are n
   assert.deepStrictEqual(JSON.parse(fs.readFileSync(a, 'utf8')), buildIndex(root));
 });
 
+check('configured mode preserves the document index or ignores it and stops number allocation', () => {
+  const root = repo();
+  const config = path.join(root, 'settings.json');
+  const file = path.join(root, 'index.json');
+  const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], {
+    cwd: root, encoding: 'utf8', env: { ...process.env, DEV_SKILLS_CONFIG: config },
+  });
+  const expected = indexFromDocs(git(root, 'rev-parse', 'HEAD').trim(), docsOf());
+  for (const section of [undefined, { root: 'packets' }, { mode: 'ft-sty' }, { mode: 'free' }]) {
+    fs.writeFileSync(config, JSON.stringify({ 'dev-analyse-rp': section }));
+    const built = run('build', '--out', file);
+    assert.strictEqual(built.status, 0, built.stderr);
+    const index = JSON.parse(fs.readFileSync(file));
+    if (section?.mode === 'free') {
+      assert.deepStrictEqual(index.rows, []);
+      assert.notEqual(index.digest, indexFromDocs(index.commit, []).digest, 'switching modes invalidates the crosswalk');
+      const stale = path.join(root, 'old-index.json');
+      fs.writeFileSync(stale, JSON.stringify(expected));
+      const packet = path.join(root, 'old-packet.json');
+      fs.writeFileSync(packet, JSON.stringify({ baseline: { commit: expected.commit, planning_index: expected },
+        homes: [{ key: 'STY_101', level: 'story' }] }));
+      assert.strictEqual(run('verify-homes', packet, stale).status, 1);
+      assert.deepStrictEqual(index.counts, { feat: 0, story: 0 });
+      for (const level of ['feat', 'story']) {
+        const result = run('next', file, level);
+        assert.strictEqual(result.status, 1);
+        assert.match(result.stderr, /free/);
+      }
+    } else {
+      assert.deepStrictEqual(index, expected);
+      assert.strictEqual(run('next', file, 'feat').stdout.trim(), 'FT_103');
+      assert.strictEqual(run('next', file, 'story').stdout.trim(), 'STY_104');
+    }
+  }
+});
+
 // --- build stop cases --------------------------------------------------------
 
 check('a misnamed or misplaced doc stops the build', () => {

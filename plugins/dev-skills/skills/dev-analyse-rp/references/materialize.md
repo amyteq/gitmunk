@@ -1,6 +1,8 @@
 # Materialize an approved proposal
 
-Materializing turns one finished proposal packet into the repository's planning records: one PR that adds the feat and story docs, their `## Index` rows and the new feat labels, then the new feats' labels and tracking issues on GitHub. It is the only step of this skill that allocates `FT_`/`STY_` numbers or writes outside scratch, and it runs only on explicit authorization.
+Read `node "${CLAUDE_SKILL_DIR}/planning-index.mjs" mode` from the bound checkout. For `free`, follow [Free mode preview and publication](#free-mode-preview-and-publication).
+
+In `ft-sty`, materializing turns one finished proposal packet into the repository's planning records: one PR that adds the feat and story docs, their `## Index` rows and the new feat labels, then the new feats' labels and tracking issues on GitHub. It is the only step of this skill that allocates `FT_`/`STY_` numbers or writes outside scratch, and it runs only on explicit authorization.
 
 ## 1. Authorization and preconditions
 
@@ -120,3 +122,29 @@ On an uncertain write, re-run the search in §6 before retrying, so a retry adop
 ## 8. Report
 
 Add to the session report: the PR link; every allocated number with its title and doc path; each label created or reused; each tracking issue created or reused, with its link; the tracking-issue rows owed to existing feats; and the next human action, normally reviewing and merging the PR, then `/dev-refine-story STY_<n>` per story.
+
+## Free mode preview and publication
+
+From the bound repository checkout, keep the reviewed `proposal.md`, `proposal.json`, `index.json` and `crosswalk.jsonl` together in `$S`. Complete the independent planning review and the proposal and home checks first. The helper checks the verdict, review findings, feature approvals and free-mode baseline index again. For a decision-blocked proposal, list the blocking decision IDs in the affected unit's `open_decisions`. Each entry in `blockers` identifies one of those needed decisions by ID or its question. Trackers show the open questions. Return other blocked packets to analysis.
+
+Show the reviewed Markdown packet to the invoking human, with the review verdict and findings. Run the preview and show its repository, digest, labels, issue titles and bodies, and each child's intended parent. Units sharing a feature label share its tracker. The preview includes existing `feat` or `story` labels and the approved feature label when available in the target repository. It reads GitHub through the authenticated `gh` CLI.
+
+```bash
+node "${CLAUDE_SKILL_DIR}/issues-only.mjs" preview "$S"
+```
+
+For the skill's `dry-run` token use `issues-only.mjs dry-run "$S"`. It renders the same preview. End a `dry-run` or `no-publish` invocation after rendering. The analysis summary follows its usual posting rules. Posting a summary, approving a new feature for the packet, or asking for analysis gives no permission to publish issues.
+
+Ask the invoking human to approve publication of this preview to the displayed repository. A missing or declined answer ends the operation. Only after their explicit approval in this session, pass the `approval` digest from the preview they saw. Keep it with the packet for a serial retry. A changed packet or changed output requires a fresh preview and approval.
+
+```bash
+node "${CLAUDE_SKILL_DIR}/issues-only.mjs" publish "$S" --approve "$APPROVED_DIGEST"
+```
+
+Publication reads all pages of open and closed issues. It uses the first-line packet and feature or unit marker to find candidates, then checks the approved title, body, required labels and parent. Additional labels are preserved. It creates missing issues, attaches matching detached children and verifies the result by reading the issues again.
+
+After an interruption, report the failed step and known issue links. Once reads are available, retry with the same packet and approval digest, using one publisher at a time. A committed create or attachment can be reused even when its response was lost.
+
+For a conflict, open the reported issue links and compare them with the approved preview. Ask the maintainer to keep a duplicate marker only on its intended issue. For a parent conflict, ask them to restore the approved membership or detach the child for retry. If a title, body or required label changed, leave the edit in place for the maintainer to review. Retry the same preview once the maintainer restores its approved fields. An intended change to the packet goes through review and preview approval again.
+
+Report the final tracker and child links and verified memberships. The next action is `/dev-refine-issue <child-number>`. Free publication writes only issues and their attachments. It requires no planning commit, branch, worktree, PR, milestone or dispatch.
