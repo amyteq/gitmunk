@@ -84,7 +84,7 @@
     "fixer_effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
     "rounds": {"type":"integer","min":1}
   },
-  "dev-analyse-rp": {"root":{"pattern":"\\S"}},
+  "dev-analyse-rp": {"mode":{"enum":["ft-sty","free"]}, "root":{"pattern":"\\S"}},
   "dev-compact": {"wrap":{"pattern":"^(?:[Ss][Oo][Ff][Tt]|[Kk][Ee][Ee][Pp])$"}, "threshold":{"type":"integer","min":1}},
   "dev-reply": {"since":{"pattern":"^[1-9][0-9]{0,3}[dh]$"}},
   "dev-track": {},
