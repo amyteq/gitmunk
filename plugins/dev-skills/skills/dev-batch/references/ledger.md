@@ -197,8 +197,9 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `codex/<attempt-id>.json` | Local process identity, row, worktree, native thread ID when emitted, last activity and terminal status of one Codex implement attempt. The helper records each exit in its own journal |
 | `worktrees/<owner>/<repo>/<issue>/` | The Codex worktree shared by attempts of that issue in this batch |
 | `settings.json` | The resolved settings plus `repo`, `src`, `login`, `abbr`, `authorization`, `extra`, `paused`, each setting's source and `cwd`, the checkout (`git rev-parse --show-toplevel`) that the loop and every `claude` call run in. A `v=2` batch adds `repos`, `{ "<owner/repo>": { "cwd": "<absolute dir>", "abbr": "el" } }` for each repository other than the source's. Its presence makes the directory a batch |
-| `coordinator.json` | Invocation or handover evidence and the refinement owner. A verified Claude account’s local directory binds it to its current public alias. The worker account preference and batch locator are separate fields used for scheduling and `session=` lookup |
-| `wake-binding.json` | Optional local Codex coordinator thread ID, checkout, host and owning Unix socket. Handover, takeover and opt-out invalidate it |
+| `coordinator.json` | The batch locator for `session=` lookup, the preferred worker account and its metered status |
+| `coordinator-display.json` | Invocation or handover evidence and the refinement owner. A verified Claude account’s local directory binds it to its current public alias. A running loop reads this record when preparing the summary |
+| `wake-binding.json` | Optional local Codex coordinator thread ID, checkout, host and owning Unix socket. Handover, takeover that starts a new loop, and opt-out invalidate it |
 | `wake.lock`, `wake-attempt.json` | Kernel lock across timer calls and registration changes, and the last attempt's start time, submission state and receipt. An uncertain attempt survives a restart or change of coordinator |
 | `loop-generation.json` | Most recent loop's lease nonce. The timer uses it to identify a missing-loop judgment already pending or delivered for that outage |
 | `ledger.last.md` | The region as last written to GitHub |

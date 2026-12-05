@@ -79,9 +79,10 @@ export function pidAlive(pid) {
 }
 
 // Serialised by a short mutex (mkdir lease.lock is exclusive). Returns { ok, nonce }, { held: lease }, or
-// { busy: true } when another taker is inside its critical section (retry shortly). insideLock is a test hook.
+// { busy: true } when another taker is inside its critical section (retry shortly). A verified join returns
+// { joined } after joinHeld records it under the same mutex. insideLock is a test hook.
 // `holder: 'cli'` marks a short-lived batch.mjs command, which is never signalled to stop like the loop.
-export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Date.now(), force = false, insideLock }) {
+export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Date.now(), force = false, insideLock, joinHeld }) {
   mkdirSync(dir, { recursive: true });
   const lock = join(dir, 'lease.lock');
   for (let tries = 0; ; tries++) {
@@ -98,7 +99,10 @@ export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Da
   try {
     let held = null;
     try { held = JSON.parse(readFileSync(leasePath(dir), 'utf8')); } catch { /* absent or unreadable: free */ }
-    if (held && (held.host === host ? pidAlive(held.pid) : !force)) return { held };
+    if (held && (held.host === host ? pidAlive(held.pid) : !force)) {
+      const joined = joinHeld?.(held);
+      return joined ? { joined } : { held };
+    }
     insideLock?.();
     const nonce = randomUUID();
     const tmp = `${leasePath(dir)}.${nonce}.tmp`;

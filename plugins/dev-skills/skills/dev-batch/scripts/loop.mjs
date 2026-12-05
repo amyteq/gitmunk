@@ -66,6 +66,8 @@ export const coordinatorOf = (dir, header) => readJson(join(dir, 'coordinator.js
   alias: header.alias, coordinator: header.coordinator, metered: header.metered ?? false,
 });
 export const saveCoordinator = (dir, record) => writeJson(join(dir, 'coordinator.json'), record);
+// Only coordinator commands write display evidence. A metered refresh may span a local join.
+export const coordinatorDisplay = (dir) => readJson(join(dir, 'coordinator-display.json')) ?? readJson(join(dir, 'coordinator.json'), {});
 
 // ---- The repository merge lock (R9): one merge at a time across every batch of the repository ----
 // #56: a `v=2` batch takes each row's lock in that row's repository's state directory (`repo`, omitted for the batch's own
@@ -681,11 +683,12 @@ export function tick(ctx) {
   }
   const metered = accountStatus(coordinator.alias, false).metered;
   if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
-  const identity = coordinator.identity ?? {};
+  const display = coordinatorDisplay(dir);
+  const identity = display.identity ?? {};
   const ledger = {
     preserved,
     ...(v2 && { version: 2 }),
-    summary: stageSummary(s, identity, coordinator.refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
+    summary: stageSummary(s, identity, display.refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
     header: { ...base.header, alias: coordinator.alias, coordinator: coordinator.coordinator, mergeClause: current.header.mergeClause,
       loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it

@@ -170,6 +170,60 @@ test('public summary follows an explicit coordinator across direct takeover, res
   assert.match(activeSummary(w.body()), /Active coordinator: Claude · session er-i40c2 · Claude account unknown/);
 });
 
+test('takeover joins the running local loop during its metered refresh and the next tick retains the coordinator', async (t) => {
+  const w = world();
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first-lead', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  // The previous layout stored display evidence alongside the loop's metered snapshot.
+  const route = w.file('coordinator.json');
+  writeFileSync(route, JSON.stringify({ ...json(route), identity: { agent: 'claude', label: 'first-lead', accountDir: w.accts[0].dir }, refineOwner: 'native' }));
+  rmSync(w.file('coordinator-display.json'), { force: true });
+  assert.equal(w.cli('pause').code, 0);
+  if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
+  const binding = process.platform === 'linux' && json(w.file('wake-binding.json'));
+  const settings = json(w.file('settings.json'));
+  w.set((v) => {
+    v.providers = { [w.accts[0].dir]: 'metered' };
+    v.sources[ISSUE].body = v.sources[ISSUE].body.replace('| 🆕 |', '| ⏸️ |');
+  });
+  // The real loop has read the old coordinator. Join it before its provider probe returns.
+  stubBin(join(w.root, 'bin'), 'claude', `
+if (argv[0] === 'auth' && !fs.existsSync(env.STUB_FIXTURE + '.release')) {
+  fs.writeFileSync(env.STUB_FIXTURE + '.probing', '');
+  const end = Date.now() + 15000;
+  while (!fs.existsSync(env.STUB_FIXTURE + '.release') && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+}
+${CLAUDE}`);
+  const start = w.cli('start');
+  assert.equal(start.code, 0, start.text);
+  t.after(() => { try { process.kill(start.out.pid); } catch { /* already stopped */ } });
+  const probing = w.env.STUB_FIXTURE + '.probing';
+  for (let i = 0; i < 200 && !existsSync(probing); i++) await sleep(50);
+  assert.ok(existsSync(probing));
+  const lease = json(w.file('lease.json'));
+  const takeover = w.cli('takeover', '--batch', w.dir, '--coordinator', 'codex', '--session-label', 'joined-lead', '--refine-owner', 'coordinator');
+  writeFileSync(w.env.STUB_FIXTURE + '.release', '');
+  for (let i = 0; i < 200 && !existsSync(w.file('loop.json')); i++) await sleep(50);
+  assert.ok(existsSync(w.file('loop.json')));
+  assert.match(activeSummary(w.body()), /^Active coordinator: Codex · session joined-lead$/m);
+  assert.equal(takeover.code, 0, takeover.text);
+  assert.deepEqual(takeover.out.loop, { started: false, pid: start.out.pid });
+  assert.deepEqual(json(w.file('settings.json')), settings);
+  if (binding) assert.deepEqual(json(w.file('wake-binding.json')), binding);
+  // A settings change wakes the same loop for a subsequent tick.
+  assert.equal(w.cli('config', 'cap=3').code, 0);
+  for (let i = 0; i < 300 && !readFileSync(w.file('ledger.last.md'), 'utf8').includes('cap 3 workers'); i++) await sleep(100);
+  const summary = activeSummary(w.body());
+  assert.match(summary, /Batch: 🟡 paused · cap 3 workers/);
+  assert.match(summary, /session joined-lead\n\n- Refine: coordinator \(Codex\)/);
+  assert.deepEqual(json(w.file('lease.json')), lease);
+  assert.deepEqual([w.ledger().header.coordinator, w.cli('status').out.account], ['er-i40c', 'A1 metered']);
+  assert.equal(w.ledger().rows[0].status, 'hold');
+  assert.equal(w.ledger().authorization, AUTH);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  assert.equal(w.cli('stop').out.exited, true);
+});
+
 test('stage summary uses effective roles and pools and ignores inherited coordinator and private data', () => {
   const w = world({ accounts: ['A1', 'A2', 'A3'] });
   delete w.env.DEV_BATCH_ACCOUNTS;
@@ -545,7 +599,7 @@ test('a command that starts the loop or a session refuses checkout-missing once 
   const w = world();
   w.init();
   rmSync(w.checkout, { recursive: true });
-  for (const args of [['start'], ['tick'], ['launch', '--task', '41', '--stage', 'refine'], ['add', '--tasks', w.tasks([{ issue: 43, title: 'X', deps: [] }])]]) {
+  for (const args of [['start'], ['tick'], ['takeover', '--coordinator', 'codex'], ['launch', '--task', '41', '--stage', 'refine'], ['add', '--tasks', w.tasks([{ issue: 43, title: 'X', deps: [] }])]]) {
     const r = w.cli(...args);
     assert.deepEqual([r.code, r.out?.error], [1, 'checkout-missing'], `${args[0]}: ${r.text}`);
   }
@@ -630,17 +684,22 @@ async function registerCoordinator(w, threadId) {
   assert.deepEqual(json(w.file('settings.json')), settings);
 }
 
-test("takeover refuses while the loop lives here, needs --force for another host's lease, then reconciles and starts", async (t) => {
+test("takeover refuses unverified local holders, needs --force for another host's lease, then reconciles and starts", async (t) => {
   const w = world({ accounts: ['A1', 'A2'] });
   w.init();
   assert.deepEqual(w.cli('wake').out, { batches: [] });
   if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
   w.cli('pause');
-  writeFileSync(w.file('lease.json'), JSON.stringify({ pid: process.pid, host: hostname(), nonce: 'n1' }));
-  assert.deepEqual([w.cli('takeover').code, w.cli('takeover').out.error], [1, 'lease-held']);
-  writeFileSync(w.file('lease.json'), JSON.stringify({ pid: 1, host: 'other-host', nonce: 'n2' }));
-  assert.deepEqual([w.cli('takeover').code, w.cli('takeover').out.error], [1, 'lease-foreign']);
-  assert.equal(json(w.file('lease.json')).nonce, 'n2');
+  const before = json(w.file('coordinator-display.json'));
+  writeFileSync(w.file('loop-generation.json'), JSON.stringify('n1')); // the recorded PID now belongs to this test process
+  for (const [host, holder] of [[hostname()], [hostname(), 'cli'], [hostname(), 'unknown'], ['other-host']]) {
+    const lease = { pid: process.pid, host, nonce: 'n1', ...(holder && { holder }) };
+    writeFileSync(w.file('lease.json'), JSON.stringify(lease));
+    const r = w.cli('takeover', '--coordinator', 'codex', '--session-label', 'refused-lead', '--refine-owner', 'coordinator');
+    assert.deepEqual([r.code, r.out.error], [1, host === hostname() ? 'lease-held' : 'lease-foreign']);
+    assert.deepEqual(json(w.file('coordinator-display.json')), before);
+    assert.deepEqual(json(w.file('lease.json')), lease);
+  }
 
   w.set((v) => { v.loggedOut = [w.accts[1].dir]; });
   const r = w.cli('takeover', '--force');
