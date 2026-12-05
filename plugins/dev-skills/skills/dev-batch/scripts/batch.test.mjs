@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,7 @@ import { savedSettings } from './config.mjs';
 import { queueJudgment } from './events.mjs';
 import { configureWake, scan } from './wake.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
+import { tick as batchTick } from './loop.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const BATCH = fileURLToPath(new URL('./batch.mjs', import.meta.url));
@@ -21,10 +22,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
 const lines = (path) => (existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
+// The detached worker and app server can read the world or a thread during any write.
+function saveJson(path, value) {
+  const tmp = path + '.' + process.pid + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(value));
+  fs.renameSync(tmp, path);
+}
+
 // gh answers from the world file (STUB_FIXTURE) and writes source edits and new comments back into it.
 const GH = `
+${saveJson}
 const w = fixture();
-const save = () => fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(w));
+const save = () => saveJson(env.STUB_FIXTURE, w);
 const out = (v) => process.stdout.write(JSON.stringify(v));
 const q = argv.find((a) => a.startsWith('query=')) ?? '';
 const field = (k) => argv.find((a) => a.startsWith(k + '='))?.slice(k.length + 1);
@@ -126,7 +135,7 @@ function world({ association = 'OWNER', body = 'Intro text.\n', accounts = ['A1'
       return { code: r.status, out, text: r.stdout + r.stderr };
     },
     get: () => json(file),
-    set: (fn) => { const v = json(file); fn(v); writeFileSync(file, JSON.stringify(v)); },
+    set: (fn) => { const v = json(file); fn(v); saveJson(file, v); },
     calls: (name, first) => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [])
       .filter((c) => c.name === name && (first === undefined || c.argv[0] === first)),
     tasks: (list) => { const p = join(root, `tasks-${Math.random()}.json`); writeFileSync(p, JSON.stringify(list)); return p; },
@@ -1935,6 +1944,19 @@ function waitForAttempt(w, id, field) {
   }
 }
 
+// Run a scheduled tick with a controlled clock and the same isolated providers as the CLI.
+function scheduledTick(w, now) {
+  const previous = process.env;
+  try {
+    process.env = w.env;
+    const call = (exe, args, options = {}) => {
+      const r = spawnSync(exe, args, { env: { ...w.env, ...options.env }, cwd: w.root, encoding: 'utf8' });
+      return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+    };
+    return batchTick({ dir: w.dir, settings: json(w.file('settings.json')), gh: args => call('gh', args), claude: call, now });
+  } finally { process.env = previous; }
+}
+
 function fixtureGit(w, checkout, args) {
   const r = spawnSync('git', args, { cwd: checkout, env: { HOME: w.root, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
@@ -2018,6 +2040,7 @@ ${GIT}`);
   w.profile = (mode) => writeFileSync(join(config, 'batch.config.toml'), `model = "test-model"\nmodel_provider = "test-provider"\nsandbox_mode = "${mode}"\n`);
   w.profile('workspace-write');
   stubBin(join(w.root, 'bin'), 'codex', `
+${saveJson}
 if (argv.join(' ') === 'debug models --bundled') { console.log(JSON.stringify({ models: fixture().catalog ?? [] })); process.exit(0); }
 if (argv[0] === 'sandbox') process.exit(fixture().probeFails ? 1 : 0);
 if (argv[0] === 'app-server') {
@@ -2038,7 +2061,7 @@ if (argv[0] === 'app-server') {
     else if (method === 'thread/name/set' || method === 'thread/archive') {
       if (method === 'thread/archive' && t.archived) throw new Error('already archived');
       if (method === 'thread/name/set') t.name = p.name; else t.archived = true;
-      fs.writeFileSync(env.CODEX_HOME + '/' + t.id + '.thread', JSON.stringify(t));
+      saveJson(env.CODEX_HOME + '/' + t.id + '.thread', t);
     } else throw new Error('unexpected RPC ' + method);
     console.log(JSON.stringify(error ? { id, error } : { id, result }));
   });
@@ -2047,7 +2070,7 @@ if (argv[0] === 'app-server') {
 if (argv[0] !== 'exec') process.exit(2);
 const id = require('node:crypto').randomUUID();
 const thread = { id, name: null, cwd: process.cwd(), source: 'exec', archived: false, turns: [{ text: argv.at(-1) }] };
-fs.writeFileSync(env.CODEX_HOME + '/' + id + '.thread', JSON.stringify(thread));
+saveJson(env.CODEX_HOME + '/' + id + '.thread', thread);
 fs.writeFileSync(env.STUB_FIXTURE + '.' + id + '.task', fs.readFileSync(0));
 fs.writeFileSync(env.STUB_FIXTURE + '.' + id, require('node:child_process').execFileSync('ps', ['-o', 'sid=', '-p', String(process.pid)], { stdio: ['ignore', 'pipe', 'pipe'] }));
 if (!fixture().missingIdentity) console.log(JSON.stringify({ type: 'thread.started', thread_id: id }));
@@ -2270,11 +2293,10 @@ processTest('Codex retries once through a linked batch state directory, then que
   assert.equal(saved, join(w.dir, 'worktrees', REPO, '41'));
   writeFileSync(join(saved, 'draft'), 'retain on retry');
   const finish = (exitCode) => {
-    tick();
     const record = json(w.file('sessions.json')).at(-1);
     const running = waitForAttempt(w, record.id, 'sessionId');
     w.set((v) => { v.finish = [running.sessionId]; v.exitCode = exitCode; });
-    waitForAttempt(w, record.id, 'endedAt');
+    assert.equal(waitForAttempt(w, record.id, 'endedAt').exitCode, exitCode);
     return tick();
   };
   w.set(v => { v.agents[w.accts[0].dir] = [{ name: 'er-i41a2', id: 'cafefeed', state: 'working', cwd: w.checkout }]; });
@@ -2287,6 +2309,37 @@ processTest('Codex retries once through a linked batch state directory, then que
   assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.attempt, x.exitCode]), [[1, 0], [2, 7]]);
   assert.equal(lines(w.file('events.jsonl')).filter((e) => e.type === 'stage-failed').length, 1);
   assert.equal(w.calls('claude', '--bg').length, 0);
+  w.set(v => { v.node = mergedTask(); });
+  assert.equal(tick().complete, true);
+  for (const rec of json(w.file('sessions.json'))) {
+    assert.equal(json(join(w.env.CODEX_HOME, rec.sessionId + '.thread')).archived, false);
+  }
+});
+
+function mergedTask(repo = REPO) {
+  const node = refinedNode(repo, 41);
+  Object.assign(node, { state: 'CLOSED', stateReason: 'COMPLETED' });
+  Object.assign(node.closedByPullRequestsReferences.nodes[0], { state: 'MERGED', merged: true, mergedAt: new Date().toISOString() });
+  return node;
+}
+
+processTest('automatic and explicit launches respect a live managed name in another batch', () => {
+  const w = codexWorld();
+  assert.equal(w.initWith([T41]).code, 0);
+  const tick = () => w.cli('tick', '--batch', w.dir).out;
+  assert.deepEqual(tick().launched, ['er-i41a']);
+  const [first] = json(w.file('sessions.json'));
+  const own = waitForAttempt(w, first.id, 'named');
+  const second = w.cli('init', '--src', '50', '--tasks', w.tasks([T41]), '--settings', '{}', '--authorization', AUTH2);
+  assert.equal(second.code, 0, second.text);
+  const dir = second.out.dir;
+  assert.deepEqual(w.cli('tick', '--batch', dir).out.launched, ['er-i41a2']);
+  const [rec] = json(join(dir, 'sessions.json'));
+  assert.equal(w.cli('stop', '--attempt', rec.id, '--batch', dir).code, 0);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement', '--batch', dir).out.launched, 'er-i41a3');
+  assert.equal(json(join(w.env.CODEX_HOME, own.sessionId + '.thread')).name, 'er-i41a');
+  assert.equal(w.cli('stop', '--attempt', first.id, '--batch', w.dir).code, 0);
+  assert.equal(w.cli('stop', '--attempt', json(join(dir, 'sessions.json')).at(-1).id, '--batch', dir).code, 0);
 });
 
 processTest('a Codex exit hands a matching open PR to review once', () => {
@@ -2325,7 +2378,7 @@ processTest('bounded edits reach the coordinator for a task-branch commit, push 
   const threadPath = join(account, running.sessionId + '.thread');
   const otherId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
   const other = { ...json(threadPath), id: otherId, name: 'user session' };
-  writeFileSync(join(account, otherId + '.thread'), JSON.stringify(other));
+  saveJson(join(account, otherId + '.thread'), other);
   waitForAttempt(w, rec.id, 'named');
   assert.equal(json(threadPath).name, rec.name);
   assert.equal(w.ledger().rows[0].session, rec.name);
@@ -2369,18 +2422,20 @@ processTest('bounded edits reach the coordinator for a task-branch commit, push 
   assert.equal(fixtureGit(w, w.checkout, ['rev-parse', base]), rec.startHead);
   w.set((v) => { v.expectedPR = refinedNode(REPO, 41); });
   stubBin(join(w.root, 'bin'), 'git', `
+${saveJson}
 if (argv[0] === 'push') {
   require('node:assert/strict').deepEqual(argv, ['push', 'origin', '${head}:refs/heads/${branch}']);
-  const v = fixture(); v.remoteHead = '${head}'; fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(v));
+  const v = fixture(); v.remoteHead = '${head}'; saveJson(env.STUB_FIXTURE, v);
 } else { ${GIT} }`);
   stubBin(join(w.root, 'bin'), 'gh', `
 if (argv[0] === 'pr') {
+  ${saveJson}
   const v = fixture();
   require('node:assert/strict').deepEqual(argv, ['pr', 'create', '--repo', '${REPO}', '--base', '${base}', '--head', '${branch}', '--title', 'Fixture', '--body-file', env.STUB_PR_BODY]);
   require('node:assert/strict').equal(fs.readFileSync(env.STUB_PR_BODY, 'utf8'), 'Closes #41');
   require('node:assert/strict').equal(v.remoteHead, '${head}');
   v.node = v.expectedPR; v.node.closedByPullRequestsReferences.nodes[0].headRefOid = v.remoteHead;
-  fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(v));
+  saveJson(env.STUB_FIXTURE, v);
 } else { ${GH} }`);
   w.env.STUB_PR_BODY = join(w.root, 'pr.md');
   writeFileSync(w.env.STUB_PR_BODY, 'Closes #41');
@@ -2425,13 +2480,18 @@ processTest('a tick retries a failed native rename in its launch account while t
   const file = join(w.env.CODEX_HOME, running.sessionId + '.thread');
   const other = { ...json(file), id: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa', name: 'user session' };
   const otherPath = join(w.env.CODEX_HOME, other.id + '.thread');
-  writeFileSync(otherPath, JSON.stringify(other));
+  saveJson(otherPath, other);
   w.env.CODEX_HOME = w.root;
   assert.equal(json(file).name, null);
   w.cli('tick');
   assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'codex-thread-error' && /name/.test(e.detail)).length, 1);
+  const now = Date.now();
+  scheduledTick(w, now);
+  const calls = w.calls('codex', 'app-server').length;
+  scheduledTick(w, now + 300_000);
+  assert.equal(w.calls('codex', 'app-server').length, calls);
   w.set(v => { delete v.failMethod; });
-  w.cli('tick');
+  scheduledTick(w, now + 3600_000);
   assert.equal(json(file).name, 'er-i41a');
   assert.deepEqual(json(otherPath), other);
   assert.equal(w.calls('codex', 'exec').length, 1);
@@ -2444,7 +2504,9 @@ for (const problem of ['missing', 'ambiguous']) {
     const w = codexWorld();
     const otherId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
     w.set(v => { if (problem === 'missing') v.missingIdentity = true; else v.otherId = otherId; });
-    assert.equal(w.initWith([T41]).code, 0);
+    const mixed = problem === 'ambiguous';
+    assert.equal(w.initWith(mixed ? [T41, { ...T41, repo: LIB }] : [T41]).code, 0);
+    assert.equal(w.cli('config', 'cap=1').code, 0);
     assert.equal(w.cli('tick').out.launched.length, 1);
     const [rec] = json(w.file('sessions.json'));
     const account = w.env.CODEX_HOME;
@@ -2456,14 +2518,95 @@ for (const problem of ['missing', 'ambiguous']) {
     }
     const own = json(join(account, file));
     const other = { ...own, id: otherId, name: 'user session' };
-    writeFileSync(join(account, otherId + '.thread'), JSON.stringify(other));
-    w.set(v => { v.finish = [own.id]; v.node = refinedNode(REPO, 41); });
+    saveJson(join(account, otherId + '.thread'), other);
+    w.set(v => { v.finish = [own.id]; v.node = mergedTask(); });
     waitForAttempt(w, rec.id, 'endedAt');
-    assert.ok(w.cli('tick').out.events.some(e => e.type === 'codex-thread-error' && e.detail.includes(problem)));
+    w.set(v => { delete v.otherId; });
+    const tick = () => w.cli('tick', '--batch', w.dir).out;
+    const closed = tick();
+    assert.ok(closed.events.some(e => e.type === 'codex-thread-error' && e.detail.includes(problem)));
+    if (mixed) {
+      assert.deepEqual(closed.launched, ['el-i41a']);
+      const next = json(w.file('sessions.json')).at(-1);
+      const { sessionId } = waitForAttempt(w, next.id, 'named');
+      w.set(v => { v.finish = [sessionId]; v.nodes[LIB + '#41'] = mergedTask(LIB); });
+      waitForAttempt(w, next.id, 'endedAt');
+      assert.equal(tick().complete, true);
+      assert.equal(json(join(account, sessionId + '.thread')).archived, true);
+    }
+    assert.equal(tick().complete, true);
+    assert.ok(existsSync(w.file('summary.json')));
+    const [ended] = json(w.file('sessions.json'));
+    assert.ok(!ended.archivePending && ended.archiveBlocked.includes(problem));
+    assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'codex-thread-error').length, 1);
     assert.equal(json(join(account, file)).archived, false);
     assert.deepEqual(json(join(account, otherId + '.thread')), other);
   });
 }
+
+for (const outcome of ['recovered', 'unavailable', 'removed']) {
+  processTest('a pending archive on a terminal row is ' + outcome, () => {
+    const w = codexWorld();
+    assert.equal(w.initWith([T41]).code, 0);
+    const tick = () => w.cli('tick', '--batch', w.dir).out;
+    assert.equal(tick().launched.length, 1);
+    const [rec] = json(w.file('sessions.json'));
+    const { sessionId } = waitForAttempt(w, rec.id, 'named');
+    w.set(v => {
+      v.finish = [sessionId];
+      v.node = outcome === 'removed' ? refinedNode(REPO, 41) : mergedTask();
+      v.failMethod = 'thread/archive';
+    });
+    waitForAttempt(w, rec.id, 'endedAt');
+    assert.equal(tick().complete, false);
+    assert.equal(json(w.file('sessions.json'))[0].archivePending, true);
+    if (outcome === 'removed') {
+      assert.equal(w.cli('rm', '--task', '41').code, 0);
+    } else {
+      if (outcome === 'unavailable') assert.equal(tick().complete, true);
+      w.set(v => { delete v.failMethod; });
+    }
+    assert.equal(tick().complete, true);
+    assert.ok(existsSync(w.file('summary.json')));
+    assert.ok(!json(w.file('sessions.json'))[0].archivePending);
+    assert.equal(json(join(w.env.CODEX_HOME, sessionId + '.thread')).archived, outcome !== 'removed');
+    assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'codex-thread-error').length, 1);
+  });
+}
+
+processTest('a merge while the worker runs waits for its exit and the issue hold to clear', () => {
+  const w = codexWorld();
+  assert.equal(w.initWith([T41]).code, 0);
+  const tick = () => w.cli('tick', '--batch', w.dir).out;
+  assert.deepEqual(tick().launched, ['er-i41a']);
+  const [rec] = json(w.file('sessions.json'));
+  const { sessionId } = waitForAttempt(w, rec.id, 'named');
+  const thread = () => json(join(w.env.CODEX_HOME, sessionId + '.thread'));
+  w.set(v => { v.node = mergedTask(); v.node.labels = { totalCount: 1, nodes: [{ name: 'hold' }] }; });
+  assert.equal(tick().complete, false);
+  assert.equal(w.ledger().rows[0].status, 'merged');
+  assert.equal(thread().archived, false);
+  w.set(v => { v.finish = [sessionId]; });
+  waitForAttempt(w, rec.id, 'endedAt');
+  assert.equal(tick().complete, false);
+  assert.equal(thread().archived, false);
+  w.set(v => { v.node.labels = { totalCount: 0, nodes: [] }; });
+  assert.equal(tick().complete, true);
+  assert.equal(thread().archived, true);
+});
+
+processTest('failed Codex startup without a native thread gets the ordinary stage retry and failure', () => {
+  const w = codexWorld();
+  stubBin(join(w.root, 'bin'), 'codex', "if (argv[0] === 'exec') process.exit(7);");
+  assert.equal(w.initWith([T41]).code, 0);
+  for (const name of ['er-i41a', 'er-i41a2']) {
+    assert.deepEqual(w.cli('tick').out.launched, [name]);
+    const rec = json(w.file('sessions.json')).at(-1);
+    assert.equal(waitForAttempt(w, rec.id, 'endedAt').exitCode, 7);
+  }
+  assert.ok(w.cli('tick').out.events.some(e => e.type === 'stage-failed'));
+  assert.ok(!lines(w.file('events.jsonl')).some(e => e.type === 'codex-thread-error'));
+});
 
 processTest('a failed Codex executable launch records the existing launch failure', () => {
   const w = codexWorld();
@@ -2475,22 +2618,15 @@ processTest('a failed Codex executable launch records the existing launch failur
   assert.equal(w.calls('codex', 'exec').length, 0);
 });
 
-processTest('a running Codex attempt with four hours of unchanged GitHub facts raises one stall', async () => {
+processTest('a running Codex attempt with four hours of unchanged GitHub facts raises one stall', () => {
   const w = codexWorld();
   assert.equal(w.initWith([T41]).code, 0);
   assert.equal(w.cli('tick').out.launched.length, 1);
   const records = json(w.file('sessions.json'));
   const start = Date.parse(records[0].startedAt);
-  // Tick at an explicit instant through the normal loop API, using the same fixture gh and Claude adapters.
-  const { tick } = await import('./loop.mjs');
-  const call = (exe, args, options = {}) => {
-    const r = spawnSync(exe, args, { env: { ...w.env, ...options.env, PATH: w.env.PATH }, cwd: w.root, encoding: 'utf8' });
-    return { code: r.status, stdout: r.stdout, stderr: r.stderr };
-  };
-  const ctx = { dir: w.dir, settings: json(w.file('settings.json')), gh: (args) => call('gh', args), claude: call };
-  assert.ok(!tick({ ...ctx, now: start + 4 * 3600_000 - 1 }).events.some((e) => e.type === 'stall'));
-  assert.ok(tick({ ...ctx, now: start + 4 * 3600_000 }).events.some((e) => e.type === 'stall'));
-  assert.ok(!tick({ ...ctx, now: start + 5 * 3600_000 }).events.some((e) => e.type === 'stall'));
+  assert.ok(!scheduledTick(w, start + 4 * 3600_000 - 1).events.some((e) => e.type === 'stall'));
+  assert.ok(scheduledTick(w, start + 4 * 3600_000).events.some((e) => e.type === 'stall'));
+  assert.ok(!scheduledTick(w, start + 5 * 3600_000).events.some((e) => e.type === 'stall'));
   assert.deepEqual(w.cli('rm', '--task', '41', '--stop').out.stopped, [records[0].name]);
 });
 

@@ -2,6 +2,7 @@
 import { aliasesFor, normalizeAliases, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
 import { DEFAULT_LIMIT, LIMIT, claudeCompaction, integerLimit } from '../../../scripts/compaction.mjs';
 import { homedir } from 'node:os';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
 
@@ -280,6 +281,14 @@ export const srcKey = ({ kind, number, id }) =>
 export const batchStateRoot = (env) => join(env.XDG_STATE_HOME || join(home(env), '.local', 'state'), 'dev-batch');
 export const repoStateDir = ({ owner, repo }, env) => join(batchStateRoot(env), owner, repo);
 export const stateDir = ({ owner, repo, src }, env) => join(repoStateDir({ owner, repo }, env), srcKey(src));
+
+export function batchDirectories(root) {
+  function children(dir) {
+    try { return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => join(dir, e.name)); }
+    catch (err) { if (err.code === 'ENOENT') return []; throw err; }
+  }
+  return children(root).flatMap(children).flatMap(children);
+}
 
 const opt = (value, label = value) => ({ value, label });
 const modelEffort = ({ values }) => [opt(`${values.model} ${values.effort}`, `${values.model} · ${values.effort}`),

@@ -6,6 +6,8 @@ import { existsSync, readFileSync, readdirSync, readlinkSync, realpathSync, writ
 import { delimiter, isAbsolute, join, sep } from 'node:path';
 import { addIssueWorktree, issueWorktree } from '../../../scripts/worktree.mjs';
 import { fileURLToPath } from 'node:url';
+import { batchDirectories, batchStateRoot } from './config.mjs';
+import { isUuid } from './wake-server.mjs';
 
 const worker = fileURLToPath(new URL('./codex-worker.py', import.meta.url));
 const threadHelper = fileURLToPath(new URL('./codex-thread.py', import.meta.url));
@@ -32,6 +34,12 @@ export function records(dir) {
 export function attempt(dir, repo, issue, profile) {
   return { transport: 'codex', managedThread: true, repo, profile: profile ?? null, id: randomUUID(), account: null,
     worktree: issueWorktree(dir, repo, issue) };
+}
+
+export function otherManagedNames(dir, repo, issue) {
+  return batchDirectories(batchStateRoot(process.env)).filter((peer) => peer !== dir && !existsSync(join(peer, 'summary.json'))
+    && existsSync(issueWorktree(peer, repo, issue))).flatMap((peer) => records(peer)
+    .filter((r) => r.managedThread && r.repo === repo && r.issue === issue && !r.archived).map((r) => r.name));
 }
 
 function hostEnvironment(dir, checkout) {
@@ -74,7 +82,7 @@ export function observe(dir, rec) {
     const { pid, lastActivity, sessionId, exitCode, signal, endedAt } = data;
     const { commentId, revision, startHead, gitDir } = data.attempt;
     const fields = { pid, lastActivity, ...(data.attempt.compaction && { compaction: data.attempt.compaction }), commentId, revision, startHead, gitDir, ...(sessionId && { sessionId: rec.sessionId || sessionId }),
-      ...(data.named && { named: true }),
+      ...(data.named && { named: true }), ...(data.renameError && { renameError: data.renameError }),
       ...(data.stopRequested && { stopRequested: true }), ...(data.identityError && { identityError: data.identityError }),
       ...(sessionId && rec.sessionId && sessionId !== rec.sessionId && { identityError: 'ambiguous native thread IDs' }) };
     if (endedAt) return { ...fields, exitCode, signal, endedAt, handoff: data.handoff === true, state: exitCode === 0 || signal ? 'stopped' : 'failed' };
@@ -85,12 +93,14 @@ export function observe(dir, rec) {
   } catch { return { state: 'unknown' }; }
 }
 
-// Only the supervisor and leased loop manage these threads. An archived receipt can be recovered
-// from the provider if the loop died between the RPC and writing sessions.json.
-export function manageThread(dir, checkout, rec, operation) {
+export function threadIdentityError(rec) {
   if (rec.identityError) return rec.identityError;
-  if (!rec.sessionId) return 'missing native thread ID';
-  if (!/^[0-9a-f-]{36}$/.test(rec.id)) return 'invalid Codex attempt ID';
+  if (!isUuid(rec.sessionId)) return 'missing or invalid native thread ID';
+  return isUuid(rec.id) ? null : 'invalid Codex attempt ID';
+}
+
+// Checking provider state recovers an archive whose acknowledgement was lost.
+export function manageThread(dir, checkout, rec, operation) {
   const result = spawnSync('python3', ['-I', threadHelper, operation, journal(dir, rec.id), rec.id, rec.name, rec.sessionId],
     { env: hostEnvironment(dir, checkout), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000 });
   if (result.status !== 0) return result.error?.message || result.stdout?.trim() || 'thread helper failed';

@@ -279,7 +279,13 @@ export function tick(ctx) {
   const decide = grantsMerge(s.authorization) ? s : { ...s, merge: 'off' }; // I1: merge=auto only under the line's merge clause
 
   // 3. Facts of every active row, one query (D6: an error anywhere aborts the tick for every repository).
-  const active = rows.filter((r) => !FINISHED.has(r.status));
+  const records = codex.records(dir);
+  const active = rows.filter((r) => {
+    if (r.status !== 'merged') return !FINISHED.has(r.status);
+    const impl = records.findLast((x) => keyOf(x) === keyOf(r) && x.stage === 'implement');
+    return (impl?.managedThread && !impl.archived && !impl.archiveBlocked && !impl.stopRequested && (!impl.endedAt || impl.exitCode === 0))
+      || records.some((x) => keyOf(x) === keyOf(r) && x.archivePending);
+  });
   const groups = [...new Set(active.map(repoOf))].map((repo) => {
     const local = active.filter((r) => repoOf(r) === repo);
     return { repo, issues: local.map((r) => r.issue), prs: local.flatMap((r) => r.pr == null ? [] : [r.pr]) };
@@ -303,7 +309,6 @@ export function tick(ctx) {
   });
 
   // 4. Sessions of every account. Review Focus 3: an unreadable account's sessions are unknown, never relaunched.
-  const records = codex.records(dir);
   const account = new Map(s.accounts.map((a) => [a.alias, a]));
   const cli = (alias) => ({ configDir: account.get(alias).dir, run: ctx.claude });
   const agents = Object.fromEntries(s.accounts.map((a) => { const l = sessions.listAgents(cli(a.alias)); return [a.alias, Array.isArray(l) ? l : null]; }));
@@ -403,7 +408,7 @@ export function tick(ctx) {
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
-    if (!f) return { row, batch: row.batch, priority: row.priority, actions: [], next: row };
+    if (!f || FINISHED.has(row.status)) return { row, batch: row.batch, priority: row.priority, actions: [], next: row };
     const holder = holders.get(repo);
     const mergeLock = !holder ? 'free' : ownLock(dir, holder, lr) && holder.issue === row.issue ? 'mine' : 'held';
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now) });
@@ -458,31 +463,45 @@ export function tick(ctx) {
     const checkpoint = row.labelHolds?.length && f && stageReached(rec.stage, f);
     writeMetrics(dir, rec, account.get(rec.account), checkpoint ? 'fact reached' : outcomeOf(rec, row.status), row);
   }
-  // A row's PR (or terminal owner question) completes only its current implementation.
-  // Keep the closeout due across later ticks, even if review or merge has since advanced.
+  // An earlier implementation can retry only a handoff already confirmed for that attempt.
+  let waitForArchive = false;
   for (const d of decided) {
     const attempts = records.filter((r) => keyOf(r) === keyOf(d.row) && r.stage === 'implement');
-    const held = s.paused || isHeld(d.next) || d.facts?.labelHolds?.length;
+    const f = facts.get(keyOf(d.row));
+    const held = s.paused || isHeld(d.row) || isHeld(d.next) || f?.labelHolds?.length;
     for (const rec of attempts) {
-      if (!rec.managedThread || rec.archived) continue;
-      const f = d.facts;
-      if (rec === attempts.at(-1) && rec.endedAt && rec.exitCode === 0 && !rec.stopRequested) {
-        const currentTask = f?.task?.action === 'use-current' && f.task.commentId === rec.commentId && f.task.revision === rec.revision;
-        const answeredGoal = !rec.handoff && d.next.status === 'owner' && !f?.ownerAnswer
-          && Date.parse(f?.ownerQuestion?.at) > Date.parse(rec.startedAt);
-        if (d.next.status === 'merged' || (!held && currentTask && (f.pr || answeredGoal))) rec.archivePending = true;
-      }
+      if (!rec.managedThread || rec.archived || rec.archiveBlocked) continue;
+      const successful = rec.endedAt && rec.exitCode === 0 && !rec.stopRequested;
+      if (!successful || d.next.status === 'removed') delete rec.archivePending;
+      const identity = codex.threadIdentityError(rec);
+      const currentTask = f?.task?.action === 'use-current' && f.task.commentId === rec.commentId && f.task.revision === rec.revision;
+      const questionAt = Date.parse(f?.ownerQuestion?.at);
+      const answeredGoal = !rec.handoff && d.next.status === 'owner' && !f?.ownerAnswer
+        && questionAt > Date.parse(rec.startedAt) && questionAt <= Date.parse(rec.endedAt);
+      const confirmed = successful && rec === attempts.at(-1) && currentTask && (f.pr || answeredGoal);
+      if (confirmed && !held) rec.archivePending = true;
+      if (held && (confirmed || rec.archivePending) && !identity) waitForArchive = true;
       const archive = rec.archivePending && !held;
-      if (!archive && !rec.identityError && (rec.named || (!rec.sessionId && !rec.endedAt))) continue;
+      const needsName = !rec.named && (rec.renameError || (rec.endedAt && (rec.sessionId || successful)));
+      if (!archive && !rec.identityError && !needsName) continue;
       const operation = archive ? 'archive' : 'name';
-      const error = codex.manageThread(dir, home(repoOf(rec)), rec, operation);
+      const prefix = `${rec.name}: ${operation}: `;
+      const retry = rec.threadError?.startsWith(prefix);
+      if (retry && rec.threadRetryAt > now && !ctx.retryThreads) continue;
+      const error = identity || codex.manageThread(dir, home(repoOf(rec)), rec, operation);
       if (error) {
-        const detail = `${rec.name}: ${operation}: ${error}`;
+        const detail = prefix + error;
         if (rec.threadError !== detail) ev({ type: 'codex-thread-error', ...tag(rec), stage: rec.stage, session: rec.name, detail, judgment: true });
         rec.threadError = detail;
+        rec.threadRetryAt = retry && !identity ? now + HOUR : 0;
+        if (archive && identity) {
+          rec.archiveBlocked = identity;
+          delete rec.archivePending;
+        } else if (archive && !retry) waitForArchive = true;
       } else {
         rec.named = true;
         delete rec.threadError;
+        delete rec.threadRetryAt;
         if (archive) {
           rec.archived = true;
           delete rec.archivePending;
@@ -617,6 +636,7 @@ export function tick(ctx) {
     for (const old of limited) stopSession(old, 'retried', d.next);
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
+    if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
     const name = nextFreeName(baseName, taken, attempt);
     const run = reviewRun(stage, s);
     const compaction = stageCompaction(s, onCodex);
@@ -701,8 +721,8 @@ export function tick(ctx) {
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
   // accounts list (takeover, no account here) has no metrics this machine can collect, so it does not.
-  const complete = !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
-    && records.every((x) => !x.archivePending && (ENDED.has(x.state) || (!x.account && x.transport !== 'codex')));
+  const complete = !waitForArchive && !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
+    && records.every((x) => ENDED.has(x.state) || (!x.account && x.transport !== 'codex'));
   let summary = null;
   let headline = null;
   if (complete) {

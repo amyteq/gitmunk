@@ -1,11 +1,12 @@
 // Host-local Codex coordinator registration and model-free discovery.
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { loopMissing, missingLoopEvent, pendingCount, pidAlive, queueJudgment, wait } from './events.mjs';
 import { isUuid, readCoordinator, withServer } from './wake-server.mjs';
+import { batchDirectories } from './config.mjs';
 
 const COOLDOWN = 5 * 60_000;
 const bindingFile = 'wake-binding.json';
@@ -112,11 +113,6 @@ function prompt(dir) {
   return `Run B wait --batch ${quoted} --timeout 0 --wake once with the installed dev-batch helper. Exit 3 or stale-wake ends this turn immediately. Handle the returned events under the batch skill's judgment and authorization rules. Begin any owner question on the task issue with <!-- dev-batch:owner issue=<N> --> and leave its row at 👤. End this turn without re-arming wait.`;
 }
 
-function children(dir) {
-  try { return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => join(dir, e.name)); }
-  catch (err) { if (err.code === 'ENOENT') return []; throw err; }
-}
-
 function ensureOutageEvent(dir, clock) {
   if (!pendingCount(dir) && loopMissing(dir, hostname())) {
     const generation = read(dir, 'loop-generation.json') ?? 'legacy';
@@ -174,7 +170,7 @@ async function wakeBatch(dir, clock, server) {
 }
 
 export async function scan(root, { clock = Date.now, server = withServer } = {}) {
-  const dirs = children(root).flatMap(children).flatMap(children).filter((dir) => existsSync(join(dir, bindingFile)));
+  const dirs = batchDirectories(root).filter((dir) => existsSync(join(dir, bindingFile)));
   const batches = await Promise.all(dirs.map(async (dir) => {
     try { return { dir, ...await wakeBatch(dir, clock, server) }; }
     catch (err) { return { dir, status: 'deferred', reason: err.message }; }
