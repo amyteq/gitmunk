@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { savedSettings } from './config.mjs';
-import { configureWake } from './wake.mjs';
+import { queueJudgment } from './events.mjs';
+import { configureWake, scan } from './wake.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 
@@ -180,7 +181,6 @@ test('takeover joins the running local loop during its metered refresh and the n
   rmSync(w.file('coordinator-display.json'), { force: true });
   assert.equal(w.cli('pause').code, 0);
   if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
-  const binding = process.platform === 'linux' && json(w.file('wake-binding.json'));
   const settings = json(w.file('settings.json'));
   w.set((v) => {
     v.providers = { [w.accts[0].dir]: 'metered' };
@@ -209,7 +209,7 @@ ${CLAUDE}`);
   assert.equal(takeover.code, 0, takeover.text);
   assert.deepEqual(takeover.out.loop, { started: false, pid: start.out.pid });
   assert.deepEqual(json(w.file('settings.json')), settings);
-  if (binding) assert.deepEqual(json(w.file('wake-binding.json')), binding);
+  assert.equal(existsSync(w.file('wake-binding.json')), false);
   // A settings change wakes the same loop for a subsequent tick.
   assert.equal(w.cli('config', 'cap=3').code, 0);
   for (let i = 0; i < 300 && !readFileSync(w.file('ledger.last.md'), 'utf8').includes('cap 3 workers'); i++) await sleep(100);
@@ -667,21 +667,74 @@ for (const setup of ['empty', 'explicitly paused']) {
 }
 
 // The coordinator registers while it is active. No turn or worker launch belongs to registration.
-async function registerCoordinator(w, threadId) {
+async function registerCoordinator(w, threadId, { loseReceipt = false } = {}) {
   const socket = join(w.root, 'server.sock');
   const body = w.body();
   const settings = json(w.file('settings.json'));
   const methods = [];
+  const queued = [];
+  const thread = { id: threadId, cwd: w.checkout, status: { type: 'active' } };
   const server = (binding, act) => act((method, params) => {
     methods.push(method);
     assert.equal(params.threadId, threadId);
-    return method === 'thread/read' ? { thread: { id: threadId, cwd: w.checkout, status: { type: 'active' } } } : { data: [] };
+    if (method === 'thread/read') return { thread };
+    if (method === 'thread/queue/list') return { data: [] };
+    assert.equal(method, 'thread/queue/add');
+    queued.push(params);
+    if (loseReceipt) throw new Error('connection closed after queueing');
+    return { queuedSubmission: { id: 'queued-wake', clientUserMessageId: params.clientUserMessageId } };
   }, { socket, socketId: '1:2' });
   assert.deepEqual(await configureWake(w.dir, { socket }, { threadId, server }), { registered: true });
   assert.deepEqual(json(w.file('wake-binding.json')), { threadId, cwd: w.checkout, socket, socketId: '1:2', host: hostname() });
   assert.deepEqual(methods, ['thread/read', 'thread/queue/list']);
   assert.equal(w.body(), body);
   assert.deepEqual(json(w.file('settings.json')), settings);
+  thread.status.type = 'idle';
+  return { queued, scanAt: (now) => scan(join(w.env.XDG_STATE_HOME, 'dev-batch'), { clock: () => now, server }) };
+}
+
+for (const [successor, status] of [['claude', 'submitted'], ['codex', 'uncertain']]) {
+  test(`same-host takeover by ${successor} retires the queued wake and preserves its ${status} attempt`, { skip: process.platform !== 'linux' }, async (t) => {
+    const w = world();
+    const init = w.init('40', '--coordinator', 'codex', '--session-label', 'first-lead');
+    assert.equal(init.code, 0, init.text);
+    assert.equal(w.cli('pause').code, 0);
+    const start = w.cli('start');
+    assert.equal(start.code, 0, start.text);
+    t.after(() => { try { process.kill(start.out.pid); } catch { /* already stopped */ } });
+    for (let i = 0; i < 100 && !existsSync(w.file('loop.json')); i++) await sleep(100);
+    assert.ok(existsSync(w.file('loop.json')));
+
+    const oldThread = '00000000-0000-4000-8000-000000000001';
+    const prior = await registerCoordinator(w, oldThread, { loseReceipt: status === 'uncertain' });
+    queueJudgment(w.dir, { type: 'stall', task: 41 }, 1000, 'prior-judgment.json');
+    const pending = json(w.file('pending/prior-judgment.json'));
+    assert.equal((await prior.scanAt(1000)).batches[0].status, status);
+    const attempt = json(w.file('wake-attempt.json'));
+    if (status === 'submitted') assert.equal(attempt.receipt, 'queued-wake');
+    assert.deepEqual(prior.queued.map((q) => q.clientUserMessageId), [attempt.messageId]);
+
+    const take = w.cli('takeover', '--batch', w.dir, '--coordinator', successor, '--session-label', 'next-lead');
+    assert.equal(take.code, 0, take.text);
+    assert.deepEqual(take.out.loop, { started: false, pid: start.out.pid });
+    const wait = ['wait', '--batch', w.dir, '--timeout', '0'];
+    w.env.CODEX_THREAD_ID = prior.queued[0].threadId;
+    const stale = w.cli(...wait, '--wake');
+    assert.deepEqual([stale.code, stale.out?.error], [1, 'stale-wake']);
+    assert.deepEqual(await prior.scanAt(301000), { batches: [] });
+    assert.equal(prior.queued.length, 1);
+    delete w.env.CODEX_THREAD_ID;
+    if (successor === 'codex') {
+      w.env.CODEX_THREAD_ID = '00000000-0000-4000-8000-000000000002';
+      const replacement = await registerCoordinator(w, w.env.CODEX_THREAD_ID);
+      assert.equal((await replacement.scanAt(301000)).batches[0].status, 'uncertain');
+      assert.equal(replacement.queued.length, 0);
+      wait.push('--wake');
+    }
+    assert.deepEqual(json(w.file('wake-attempt.json')), attempt);
+    assert.deepEqual(w.cli(...wait).out.events, [pending]);
+    assert.equal(w.cli('stop').out.exited, true);
+  });
 }
 
 test("takeover refuses unverified local holders, needs --force for another host's lease, then reconciles and starts", async (t) => {
@@ -691,6 +744,7 @@ test("takeover refuses unverified local holders, needs --force for another host'
   if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
   w.cli('pause');
   const before = json(w.file('coordinator-display.json'));
+  const binding = process.platform === 'linux' && json(w.file('wake-binding.json'));
   writeFileSync(w.file('loop-generation.json'), JSON.stringify('n1')); // the recorded PID now belongs to this test process
   for (const [host, holder] of [[hostname()], [hostname(), 'cli'], [hostname(), 'unknown'], ['other-host']]) {
     const lease = { pid: process.pid, host, nonce: 'n1', ...(holder && { holder }) };
@@ -698,6 +752,7 @@ test("takeover refuses unverified local holders, needs --force for another host'
     const r = w.cli('takeover', '--coordinator', 'codex', '--session-label', 'refused-lead', '--refine-owner', 'coordinator');
     assert.deepEqual([r.code, r.out.error], [1, host === hostname() ? 'lease-held' : 'lease-foreign']);
     assert.deepEqual(json(w.file('coordinator-display.json')), before);
+    if (binding) assert.deepEqual(json(w.file('wake-binding.json')), binding);
     assert.deepEqual(json(w.file('lease.json')), lease);
   }
 

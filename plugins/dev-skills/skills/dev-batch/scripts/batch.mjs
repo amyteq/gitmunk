@@ -795,7 +795,7 @@ async function takeover(flags, words) {
   }
   if (!rebuilt.rebuilt && Object.keys(settingWords).length) bad('key=value settings apply only when takeover rebuilds a batch: change them with config');
   enter(dir, 'takeover');
-  const recordDisplay = () => {
+  const recordTakeover = () => {
     const s = settingsOf(dir);
     const route = ledgerOf(dir).header;
     const old = loop.coordinatorDisplay(dir);
@@ -805,18 +805,18 @@ async function takeover(flags, words) {
       identity.accountDir = old.identity.accountDir;
     }
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
+    invalidateWake(dir); // Retire the old thread's drain authority before publishing the new identity.
     saveDisplay(dir, { identity, refineOwner });
     return { s, route };
   };
   const joinHeld = (lease) => {
     if (lease.holder != null || localCommand(lease) !== `${process.execPath} ${SELF} run --batch ${dir}`
       || !lease.nonce || readJson(join(dir, 'loop-generation.json')) !== lease.nonce) return;
-    recordDisplay();
+    recordTakeover();
     return { loop: { started: false, pid: lease.pid } };
   };
   const out = await underLease(dir, () => {
-    invalidateWake(dir);
-    const { s, route } = recordDisplay();
+    const { s, route } = recordTakeover();
     loop.saveCoordinator(dir, { alias: route.alias, coordinator: route.coordinator ?? coordinatorName({ abbr: s.abbr, src: s.src }), metered: route.metered });
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
     const r = loop.reconcile(loopCtx(dir));
