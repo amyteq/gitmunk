@@ -12,7 +12,7 @@ import { appendEvent, pendingCount, pidAlive, queueJudgment, releaseLease, takeL
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
-import { publicAccount, stageSummary } from './summary.mjs';
+import { generatedLocator, publicAccount, publicLocator, stageSummary } from './summary.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -62,12 +62,19 @@ const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, nu
 
 // Older batches kept the worker account preference and session= locator in their Coordinator line.
 // Neither field identifies the invoking agent. Keep them locally when upgrading the header.
-export const coordinatorOf = (dir, header) => readJson(join(dir, 'coordinator.json'), {
-  alias: header.alias, coordinator: header.coordinator, metered: header.metered ?? false,
-});
+export const coordinatorOf = (dir, { alias, coordinator, metered = false }) =>
+  readJson(join(dir, 'coordinator.json'), { alias, coordinator, metered, fromLedger: true });
 export const saveCoordinator = (dir, record) => writeJson(join(dir, 'coordinator.json'), record);
 // Only coordinator commands write display evidence. A metered refresh may span a local join.
-export const coordinatorDisplay = (dir) => readJson(join(dir, 'coordinator-display.json')) ?? readJson(join(dir, 'coordinator.json'), {});
+export function coordinatorDisplay(dir, s) {
+  const route = readJson(join(dir, 'coordinator.json'), {});
+  const display = readJson(join(dir, 'coordinator-display.json')) ?? route;
+  const maskedHandover = display.handedOver && display.identity?.label === 'unknown';
+  if (maskedHandover && !route.fromLedger && route.alias && publicAccount(display.identity, s.accounts) === route.alias) {
+    display.identity.locator = generatedLocator(route.coordinator, s.src);
+  }
+  return display;
+}
 
 // ---- The repository merge lock (R9): one merge at a time across every batch of the repository ----
 // #56: a `v=2` batch takes each row's lock in that row's repository's state directory (`repo`, omitted for the batch's own
@@ -683,13 +690,12 @@ export function tick(ctx) {
   }
   const metered = accountStatus(coordinator.alias, false).metered;
   if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
-  const display = coordinatorDisplay(dir);
-  const identity = display.identity ?? {};
+  const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
     preserved,
     ...(v2 && { version: 2 }),
-    summary: stageSummary(s, identity, display.refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
-    header: { ...base.header, alias: coordinator.alias, coordinator: coordinator.coordinator, mergeClause: current.header.mergeClause,
+    summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
+    header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
       loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it
     ...(v2 && { repos: base.repos }),

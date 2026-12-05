@@ -1,6 +1,6 @@
 import { parse, positiveNumber } from '../../../scripts/target.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
-import { publicName } from './summary.mjs';
+import { publicLocator, publicName } from './summary.mjs';
 
 // The batch ledger region kept in an issue or discussion body: find, parse, render, splice, and detect the
 // owner's hand edits (§7 of the design). Pure functions, no I/O.
@@ -171,7 +171,7 @@ function readNote(text) {
 const holdNote = (r) => r.labelHolds?.length ? `Hold label on ${r.labelHolds.join(', ')}` : '';
 
 /** Read one region. A refused header or ambiguous legacy Log prevents a rewrite. */
-export function parseLedger(regionText, { repo, previous } = {}) {
+export function parseLedger(regionText, { repo, previous, src } = {}) {
   const lines = regionText.split(/\r?\n/);
   const v2 = lines[0]?.trim() === OPEN2;
   // A v=2 conversion carries legacy inspection rows. A newly listed repository must not activate one by coincidence.
@@ -213,8 +213,8 @@ export function parseLedger(regionText, { repo, previous } = {}) {
     else if (batchLine && !h && !fold && line.startsWith('<!-- dev-batch:routing ')) {
       const route = /^<!-- dev-batch:routing locator=([\w.-]+) preferred-account=([\w.-]+) -->$/.exec(line);
       if (route) {
-        ledger.header.coordinator = route[1] === '-' ? null : route[1];
-        ledger.header.alias = route[2] === '-' ? null : route[2];
+        ledger.header.coordinator = publicLocator(route[1], src);
+        ledger.header.alias = publicName(route[2]);
       }
     }
     else if (line.startsWith('Roll call:')) ledger.header.waiting = Number(/❗ (\d+)/.exec(line)?.[1] ?? 0);
@@ -339,14 +339,13 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const overflow = Math.max(0, ledger.log.length - LOG_KEEP);
   const earlier = [...ledger.log.slice(0, Math.min(overflow, ledger.imported ?? 0)).reverse(), ...(ledger.earlierLog ?? [])];
   const batch = `${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · ${h.mergeClause ?? `merge ${h.merge}`}${h.changed ? ` · changed ${h.changed}` : ''}`;
-  const routeField = (value) => publicName(value) === 'unknown' ? '-' : value;
   const out = [
     v2 ? OPEN2 : OPEN, '### Batch ledger', '',
     ...(ledger.summary ? [ledger.summary[0], '', ...ledger.summary.slice(1), '', `Batch: ${batch}`]
       : [`Coordinator: ${h.alias}${h.metered ? ' · metered' : ''} · \`${h.coordinator}\` · ${batch}`]),
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []),
-    ...(ledger.summary ? [`<!-- dev-batch:routing locator=${routeField(h.coordinator)} preferred-account=${routeField(h.alias)} -->`] : []), '', LEGEND, '',
+    ...(ledger.summary ? [`<!-- dev-batch:routing locator=${publicLocator(h.coordinator) ?? '-'} preferred-account=${publicName(h.alias) ?? '-'} -->`] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
     ...table.map((r) => r.line ?? row(r)),
     ...(ledger.preserved?.length ? ['', ...ledger.preserved.map((r) => `- Inspect row ${r.n}: ${[r.reason, holdNote(r)].filter(Boolean).join('. ')}.`)] : []),

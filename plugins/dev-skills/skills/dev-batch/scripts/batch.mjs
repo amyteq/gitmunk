@@ -20,7 +20,7 @@ import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
 import { isHeld, findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
-import { invocationIdentity, publicAccount, stageSummary } from './summary.mjs';
+import { invocationIdentity, publicAccount, publicName, stageSummary } from './summary.mjs';
 import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -65,7 +65,7 @@ function settingsOf(dir) {
 const saveSettings = (dir, settings) => writeJson(join(dir, 'settings.json'), settingsForDisk(settings)); // the loop applies it within 15 s
 // The rows the loop decides from: decisions not yet written (ledger.next.md), else the region it last wrote.
 function ledgerOf(dir) {
-  const ledger = parseLedger(read(join(dir, 'ledger.next.md')) ?? read(join(dir, 'ledger.last.md')) ?? '', { repo: settingsOf(dir).repo }).ledger;
+  const ledger = parseLedger(read(join(dir, 'ledger.next.md')) ?? read(join(dir, 'ledger.last.md')) ?? '', settingsOf(dir)).ledger;
   const { alias, coordinator, metered } = loop.coordinatorOf(dir, ledger.header);
   Object.assign(ledger.header, { alias, coordinator, metered });
   return ledger;
@@ -232,7 +232,7 @@ async function underLease(dir, work, { restart = true, force = false, joinHeld }
   if (lease.joined) return lease.joined;
   if (!lease.ok) {
     if (lease.held && lease.held.host !== HOST) foreign(lease.held);
-    refuse('lease-held', { detail: 'another command holds the lease; run it again', lease: lease.held ?? null });
+    refuse('lease-held', { detail: 'retry after release. If a local holder persists, ask the owner to identify it before stopping anything', lease: lease.held ?? null });
   }
   let restarted = null;
   let out;
@@ -460,21 +460,18 @@ function init(flags) {
   const login = ghJson(['api', 'user']).login;
   warnings.push(...joined.warnings);
   const coordinator = values.accounts.find((a) => resolve(a.dir) === currentDir());
-  const identity = invocationIdentity(flags, values.accounts);
-  const activeAlias = publicAccount(identity, values.accounts);
-  let metered = false;
-  let activeMetered = false;
+  const locator = coordinatorName({ abbr, src });
+  const identity = invocationIdentity(flags, values.accounts, locator);
+  const metered = new Set();
   for (const a of values.accounts) {
     const auth = sessions.authStatus(cli(a));
     if (!auth.loggedIn) warnings.push(`account ${a.alias} (${a.dir}) is not logged in`);
-    if (a === coordinator) metered = isMetered(auth, values.first_party_provider);
-    if (a.alias === activeAlias) activeMetered = isMetered(auth, values.first_party_provider);
+    if (isMetered(auth, values.first_party_provider)) metered.add(a.alias);
   }
   const refineOwner = flags['refine-owner'] ?? 'native';
-  const locator = coordinatorName({ abbr, src });
   const ledger = {
     ...(joined.v2 && { version: 2 }),
-    summary: stageSummary(values, identity, refineOwner, activeMetered),
+    summary: stageSummary(values, identity, refineOwner, metered.has(publicAccount(identity, values.accounts))),
     header: { alias: coordinator?.alias, coordinator: locator, loop: 'running', cap: values.cap, merge: values.merge, changed: `${utc()} UTC`, waiting: 0 },
     authorization, ...(joined.v2 && { repos: joined.repos }), rows: tasks.map((t, i) => ({ ...newRow(t, batches.get(rowKey(t))), n: i + 1 })), log: [],
   };
@@ -498,7 +495,7 @@ function init(flags) {
   }
   const dir = stateDir({ owner, repo: name, src }, env);
   mkdirSync(dir, { recursive: true });
-  loop.saveCoordinator(dir, { alias: coordinator?.alias ?? null, coordinator: locator, metered });
+  loop.saveCoordinator(dir, { alias: coordinator?.alias ?? null, coordinator: locator, metered: metered.has(coordinator?.alias) });
   saveDisplay(dir, { identity, refineOwner });
   saveSettings(dir, { ...values, abbr, repo, src, login, authorization, extra, paused: false, sources, cwd, ...(Object.keys(joined.added).length && { repos: joined.added }) });
   writeAtomic(join(dir, 'ledger.last.md'), renderLedger(ledger));
@@ -725,14 +722,14 @@ async function handover(dir, flags) {
     const cur = settingsOf(dir);
     invalidateWake(dir);
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
-    const old = loop.coordinatorDisplay(dir);
+    const old = loop.coordinatorDisplay(dir, s);
     const pausedTick = tickNow(dir);
     const launched = sessions.launch(cli(target), { name, model: s.model, effort: s.effort, autocompact: s.autocompact, mcp: 'inherit',
       scope: appendedScope({ settings: s, authorization: s.authorization, extra: s.extra, coordinator: true })
         + `\n\nFor this named handover, pass --coordinator claude --session-label ${name} to the takeover helper.`,
       prompt: `/dev-batch takeover src=${sourceUrl(s.repo, s.src)}` });
     if (launched.error) refuse('launch-failed', { detail: `${launched.error}; the batch is paused and its loop stopped`, tick: pausedTick });
-    const identity = invocationIdentity({ coordinator: 'claude', 'session-label': name, 'claude-account': target.alias }, s.accounts);
+    const identity = { agent: 'claude', locator: name, accountDir: resolve(target.dir) };
     loop.saveCoordinator(dir, { alias: target.alias, coordinator: name, metered: isMetered(auth, s.first_party_provider) });
     saveDisplay(dir, { identity, handedOver: true, refineOwner: old.refineOwner === 'coordinator' ? 'unknown' : old.refineOwner });
     changeLedger(dir, (l) => {
@@ -798,9 +795,10 @@ async function takeover(flags, words) {
   const recordTakeover = () => {
     const s = settingsOf(dir);
     const route = ledgerOf(dir).header;
-    const old = loop.coordinatorDisplay(dir);
-    const identity = invocationIdentity(flags, s.accounts);
-    if (old.handedOver && identity.agent === 'claude' && identity.label === route.coordinator
+    const old = loop.coordinatorDisplay(dir, s);
+    const locator = old.identity?.locator ?? (old.handedOver ? publicName(old.identity?.label) : coordinatorName(s));
+    const identity = invocationIdentity(flags, s.accounts, locator);
+    if (old.handedOver && identity.agent === 'claude' && identity.locator && identity.locator === route.coordinator
       && currentDir() === old.identity?.accountDir && !flags['claude-account']) {
       identity.accountDir = old.identity.accountDir;
     }
@@ -817,7 +815,7 @@ async function takeover(flags, words) {
   };
   const out = await underLease(dir, () => {
     const { s, route } = recordTakeover();
-    loop.saveCoordinator(dir, { alias: route.alias, coordinator: route.coordinator ?? coordinatorName({ abbr: s.abbr, src: s.src }), metered: route.metered });
+    loop.saveCoordinator(dir, { alias: route.alias, coordinator: route.coordinator ?? coordinatorName(s), metered: route.metered });
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
     const r = loop.reconcile(loopCtx(dir));
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };

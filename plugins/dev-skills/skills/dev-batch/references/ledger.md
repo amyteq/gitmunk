@@ -42,10 +42,10 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 <!-- /dev-batch:ledger -->
 ```
 
-- **Active coordinator.** The invoking coordinator supplies its verified agent, public session label and applicable Claude account alias at init or takeover. A confirmed handover supplies the named Claude session and target alias. An inherited environment, a worker role and the shared coordinator preference leave identity unknown. A loop restart uses the locally recorded identity. A rebuild needs fresh invocation evidence.
+- **Active coordinator.** Pass `--coordinator claude` or `--coordinator codex` from the active invocation. Supply `--session-label <public-label>` and `--claude-account <public-alias>` only when verified for this session. Use short public identifiers made of letters, digits, dots, underscores or hyphens. A confirmed handover supplies the session name and target alias. A suggested name, inherited environment, worker role or shared coordinator preference leaves the field unknown. A loop restart uses the locally recorded identity.
 - **Stage arguments.** Each line describes the next launch using the batch’s saved settings. A native refinement worker runs Claude. Explicit coordinator-run refinement is identified separately. The review session runs Claude and launches independent reviewer and fixer phases. A Codex role shows the configured profile. `CLI default` means the batch supplies no override. The Claude pool lists configured candidates after role restrictions. Selection occurs at launch, subject to account availability and usage. Review subscriptions must meet both usage caps.
 - **Batch line.** The loop state, maximum concurrent workers, merge setting or owner’s full hand-written merge clause, and last write time. The cap counts refine, implement, review and merge workers. The coordinator and the review session’s inner phases occupy no additional slots. Older `Coordinator:` and `cap N` headers remain readable. A hand-written merge clause stays visible alongside the configured merge policy.
-- A routing marker after the roll call retains the public batch locator and worker-account preference for a trusted rebuild. The active coordinator and stage lines are display data. A rebuild resolves its own stage arguments and requires the owner to restore authorization.
+- A routing marker after the roll call retains the public batch locator and worker-account preference for a trusted rebuild. A verified invocation can display a key-shaped session label when it matches the locally generated locator. Key-shaped account aliases and profiles stay unknown. A rebuild needs fresh evidence for active identity, resolves its own stage arguments and requires the owner to restore authorization.
 - **Owner authorization line**: present only when the owner recorded it; the full template is in [prompts.md](prompts.md#authorization-line).
 - **Roll call**: the count per status, and the judgment events waiting for the coordinator (❗).
 - **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head with any observed review progress, the latest session, and Next (a wait reason or a decision link).
@@ -62,15 +62,10 @@ A batch may take issues from other repositories than its source's. The region st
 <!-- dev-batch:ledger v=2 -->
 ### Batch ledger
 
-Active coordinator: Codex · session batch-lead
-
 …
-
-Batch: 🟢 running · cap 4 workers · merge auto · changed 2026-11-18 10:12 UTC
 Owner authorization (…): for every task in this ledger in example-org/example-repo and example-org/example-lib, …
 Roll call: 3 tasks · 🔄 1 · 🔍 1 · ⏳ 1 · ❗ 0 events waiting
 Repositories: er example-org/example-repo (source) · el example-org/example-lib
-<!-- dev-batch:routing locator=er-i40c preferred-account=A1 -->
 
 …
 
