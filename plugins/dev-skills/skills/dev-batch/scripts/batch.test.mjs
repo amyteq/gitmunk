@@ -2295,14 +2295,18 @@ for (const network of [false, true]) {
   });
 }
 
-function projectConfig(w, contents, link) {
+function projectConfig(w, contents, shape) {
   const dir = join(w.checkout, '.codex');
-  const target = link === 'directory' ? join(w.checkout, 'policy') : dir;
+  const target = shape === 'directory-link' ? join(w.checkout, 'policy') : dir;
   mkdirSync(target);
-  writeFileSync(join(target, link === 'file' ? 'target' : 'config.toml'), contents);
-  if (link === 'file') symlinkSync('target', join(dir, 'config.toml'));
-  if (link === 'directory') symlinkSync('policy', dir);
-  fixtureGit(w, w.checkout, ['add', '.codex', ...(link === 'directory' ? ['policy'] : [])]);
+  const path = join(target, shape === 'file-link' ? 'target' : 'config.toml');
+  if (shape === 'directory') {
+    mkdirSync(path);
+    writeFileSync(join(path, '.keep'), ''); // Track the directory in the worker checkout.
+  } else writeFileSync(path, contents);
+  if (shape === 'file-link') symlinkSync('target', join(dir, 'config.toml'));
+  if (shape === 'directory-link') symlinkSync('policy', dir);
+  fixtureGit(w, w.checkout, ['add', '.codex', ...(shape === 'directory-link' ? ['policy'] : [])]);
   fixtureGit(w, w.checkout, ['-c', 'user.name=Example', '-c', 'user.email=bot@example.invalid', 'commit', '-qm', 'Project config']);
 }
 
@@ -2331,7 +2335,7 @@ for (const [profileNetwork, projectNetwork] of [[true, false], [false, true], [t
   });
 }
 
-for (const [problem, contents, link] of [
+for (const [problem, contents, shape, reason = /project config/] of [
   ['read-only project', 'sandbox_mode = "read-only"'],
   ['full project access', 'sandbox_mode = "danger-full-access"'],
   ['project roots', 'sandbox_workspace_write.writable_roots=["/extra"]'],
@@ -2340,16 +2344,18 @@ for (const [problem, contents, link] of [
   ['unknown reviewer', 'approvals_reviewer="other"'],
   ['unsupported project approval', 'approval_policy="untrusted"'],
   ['unknown project field', 'example_setting = true'],
-  ['linked project policy', '', 'file'],
-  ['linked project directory', 'sandbox_mode = "workspace-write"', 'directory'],
+  ['linked project policy', '', 'file-link'],
+  ['linked project directory', 'sandbox_mode = "workspace-write"', 'directory-link'],
+  ['a directory at .codex/config.toml', '', 'directory', /non-regular project config/],
+  ['malformed project TOML', 'sandbox_mode =', undefined, /invalid value/i],
 ]) {
   processTest(`Codex refuses ${problem} before probing`, () => {
     const w = boundedProfileWorld();
-    projectConfig(w, contents, link);
+    projectConfig(w, contents, shape);
     const r = w.cli('launch', '--task', '41', '--stage', 'implement');
     assert.equal(r.code, 1, r.text);
     assert.equal(r.out.error, 'launch-failed');
-    assert.match(r.out.detail, /project config/);
+    assert.match(r.out.detail, reason);
     assert.deepEqual(w.calls('codex'), []);
   });
 }

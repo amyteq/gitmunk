@@ -146,6 +146,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (want === 'refine' || baseline.verdict === verdictKey(facts)) want = q && q.url !== baseline.question ? 'owner' : 'refine';
   } else if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
   const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);
+  const nativeRefiner = sessions.findLast(s => s.stage === 'refine' && s.name === row.session);
+  const liveRefiner = sessions.findLast(s => s.stage === 'refine' && LIVE.has(s.state));
   const launch = (stage, attempt) => to(STATUS_OF[stage], '', { type: 'launch', stage, attempt });
 
   // Move to what GitHub asks for, adopting a live session of that stage instead of starting a second one.
@@ -154,8 +156,11 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (step === 'owner') return halt('owner', decision, 'owner-question');
     if (step === 'not-ready') return halt('blocked', 'refine: not ready', 'refine-not-ready');
     if (step === 'no-goal') return halt('blocked', 'ready verdict without a /goal line', 'stage-failed');
-    const s = latest(step);
-    if (s && (LIVE.has(s.state) || s.handoff || (row.status === 'waiting' && s.name === row.session))) return inStage(step, s);
+    const s = step === 'refine' ? liveRefiner ?? (baseline ? null : nativeRefiner) : latest(step);
+    if (s && (LIVE.has(s.state) || s.handoff || (row.status === 'waiting' && s.name === row.session))) {
+      const adopted = inStage(step, s);
+      return step === 'refine' && adopted ? { ...adopted, session: s.name } : adopted;
+    }
     if (step !== 'merge') return launch(step, 1);
     if (settings.merge !== 'auto') return to('owner', WAITING.merge);
     return mergeLock === 'held' ? to('reviewing', WAITING.lock) : launch('merge', 1);
@@ -197,14 +202,16 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     else out = to(row.status, row.next);
   } else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next);
   else if (want === 'closed') out = halt('blocked', `issue closed (${facts.closedAs}) without a merged PR of this batch`, 'issue-closed');
-  else if (assignment && !facts.pr) {
+  else if (assignment) {
     out = want === 'refine' && assignment.state === 'working' ? inStage('refine', assignment) : goTo(want);
+  } else if (row.status === 'refining') {
+    out = nativeRefiner && (!liveRefiner || LIVE.has(nativeRefiner.state)) ? inStage('refine', nativeRefiner) : goTo(want);
   } else if (!refineWait && row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
     out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : to('owner', row.next);
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     out = inStage(STAGE_OF[row.status], latest(STAGE_OF[row.status]));
   } else out = goTo(want); // queued, waiting, and the waits above
-  if (!out) return keep(row);
+  if (!out) return { ...keep(row), refineWait };
 
   let { status, next, actions } = out;
   const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
@@ -231,5 +238,5 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   // §11, I4: a worker that asked the owner ends; stopping it once idle closes its window, so a later comment is the answer.
   const asked = status === 'owner' && next === decision;
   const stops = sessions.filter((s) => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked)).map((s) => ({ type: 'stop', session: s.name }));
-  return { status, pr: facts.pr?.number ?? row.pr, head: facts.pr?.head?.slice(0, 7) ?? row.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
+  return { ...out, status, pr: facts.pr?.number ?? row.pr, head: facts.pr?.head?.slice(0, 7) ?? row.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
 }
