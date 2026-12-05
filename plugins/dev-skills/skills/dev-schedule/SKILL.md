@@ -61,9 +61,12 @@ target as unsupported and stop. Ask for missing dispatch details.
 Use the prompt file as provided. If the user supplied the prompt in chat,
 write it literally to a private temporary file with a file-writing
 tool. Check that the requested one-shot dispatch is authorized.
-Invoke the same helper using
-`node "${CLAUDE_SKILL_DIR}/scripts/schedule.mjs" schedule …`, with each
-user value passed as data. Use a persistent local terminal or
+Resolve the [scheduler helper](scripts/schedule.mjs) relative to the
+directory containing this loaded `SKILL.md` and set `SCHEDULER` to its
+absolute path. From the caller’s working directory, run
+`node "$SCHEDULER" schedule` with the five options in the terminal
+example, passing each requested value as a separate quoted argument.
+Use a persistent local terminal or
 `nohup` with a private output file, then return the captured details
 and the job directory from the first JSON line. Never create the same
 record again after a launch with an unknown outcome.

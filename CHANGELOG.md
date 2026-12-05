@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.14 resolves the billing and scheduler helpers relative to their installed skills so both run from the caller’s working directory (#5).
+
 - `dev-skills` 0.10.13 defaults managed Codex and Claude children to a 320000-token compaction request. Explicit stage and profile settings take precedence. A nonpositive request disables Claude automatic compaction for the child. It starts Codex with native compaction and skips gitmunk window sizing (#162).
 
 - `dev-skills` 0.10.12 shows the active coordinator, refinement owner, worker limits and effective stage arguments above the `dev-batch` ledger. Unverified identity fields read `unknown`. Claude account pools show where selection is pending (#160).
