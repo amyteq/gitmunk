@@ -126,12 +126,14 @@ function directory(path) {
   return dir;
 }
 
-function candidate({ abbr, stage, issue, pr, taken }) {
+function candidate({ abbr, stage, issue, discussion, pr, taken }) {
   if (!/^[A-Za-z0-9]{1,8}$/.test(abbr ?? '')) throw new Error('--abbr must be 1-8 letters or digits');
   const number = /^[1-9]\d*$/;
-  if (!number.test(issue)) throw new Error('--issue must be a positive issue number');
+  if (discussion !== undefined) {
+    if (stage !== 'coordinator' || issue !== undefined || !number.test(discussion)) throw new Error('Use --discussion with a positive discussion number for a coordinator.');
+  } else if (!number.test(issue)) throw new Error('--issue must be a positive issue number');
   if ((pr !== undefined || stage === 'review' || stage === 'merge') && !number.test(pr)) throw new Error('--pr must be a positive PR number');
-  const base = stage === 'coordinator' ? coordinatorName({ abbr, src: { kind: 'issue', number: issue } })
+  const base = stage === 'coordinator' ? coordinatorName({ abbr, src: discussion === undefined ? { kind: 'issue', number: issue } : { kind: 'discussion', number: discussion } })
     : sessionName({ abbr, stage, issue, pr });
   const occupied = new Set(taken);
   for (const { alias, dir } of configuredAccounts()) {
@@ -165,7 +167,7 @@ function manualLaunch({ name, account, cwd, model, effort, 'prompt-file': file }
 if (import.meta.main ?? (process.argv[1] && existsSync(process.argv[1]) && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href)) {
   try {
     const [command, ...args] = process.argv.slice(2);
-    const names = command === 'name' ? ['abbr', 'stage', 'issue', 'pr', 'taken']
+    const names = command === 'name' ? ['abbr', 'stage', 'issue', 'discussion', 'pr', 'taken']
       : command === 'launch' ? ['name', 'account', 'cwd', 'model', 'effort', 'prompt-file'] : null;
     if (!names) throw new Error('Use session.mjs name or session.mjs launch.');
     const options = Object.fromEntries(names.map((key) => [key, { type: 'string', multiple: key === 'taken' }]));

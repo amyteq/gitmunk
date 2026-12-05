@@ -664,6 +664,7 @@ function launchStage(dir, flags) {
       detail: stage === 'review' ? 'no eligible account for review' : 'every account is at its cap, cooling or logged out', ...choice });
     const taken = new Set([...records.map((r) => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
       ...[...lists.values()].flatMap((l) => (Array.isArray(l) ? l.map((x) => x.name) : []))]);
+    if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
     // The row's repository's one-merge lock (§9), claimed as the loop claims it: refused while another row or batch holds it.
     const lockRepo = repo === s.repo ? undefined : repo;
@@ -1039,7 +1040,7 @@ const HANDLERS = {
   },
   pause: (dir) => setPaused(dir, true),
   resume: (dir) => setPaused(dir, false),
-  tick: (dir) => underLease(dir, () => loop.tick(loopCtx(dir))),
+  tick: (dir) => underLease(dir, () => loop.tick({ ...loopCtx(dir), retryThreads: true })),
 };
 
 async function main([sub, ...argv]) {

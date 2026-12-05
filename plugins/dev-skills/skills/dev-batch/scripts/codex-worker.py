@@ -151,6 +151,17 @@ def supervise(child, path, record):
     oversized = False
     last_write = 0
     stop_at = None
+    rename = None
+
+    def finish_rename():
+        error = rename.stdout.read().strip()
+        rename.stdout.close()
+        if rename.wait():
+            record["renameError"] = error or "name request failed"
+        else:
+            record["named"] = True
+        publish(path, record)
+
     while True:
         if poll.select(0.2):
             chunk = os.read(stream.fileno(), 65536)
@@ -158,11 +169,17 @@ def supervise(child, path, record):
                 record["lastActivity"] = now()
                 for index, part in enumerate(chunk.split(b"\n")):
                     if index:
-                        if not oversized and not record.get("sessionId"):
+                        if not oversized and not record.get("identityError"):
                             try:
                                 event = json.loads(pending)
-                                if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
-                                    record["sessionId"] = event["thread_id"]
+                                if event.get("type") == "thread.started":
+                                    thread = event.get("thread_id")
+                                    if record.get("sessionId") and thread != record["sessionId"]:
+                                        record["identityError"] = "ambiguous native thread IDs"
+                                    elif isinstance(thread, str) and thread:
+                                        record["sessionId"] = thread
+                                    else:
+                                        record["identityError"] = "missing native thread ID"
                                     last_write = 0
                             except (ValueError, AttributeError):
                                 pass
@@ -175,6 +192,18 @@ def supervise(child, path, record):
                     last_write = time.monotonic()
             else:
                 poll.unregister(stream)
+        if record.get("sessionId") and not (record.get("identityError") or record.get("renameError")) and rename is None:
+            # Persist the binding before the RPC. The worker can continue and receive stops during naming.
+            publish(path, record)
+            try:
+                rename = subprocess.Popen([sys.executable, "-I", str(Path(__file__).with_name("codex-thread.py")),
+                                           "name", str(path), record["id"], record["attempt"]["name"], record["sessionId"]],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+            except OSError as error:
+                record["renameError"] = str(error)
+                publish(path, record)
+        if rename is not None and rename.poll() is not None and not rename.stdout.closed:
+            finish_rename()
         # Only the parent signals this group, before reaping its leader. A recycled PID cannot receive the signal.
         if stop_at is None and stop.exists():
             os.killpg(child.pid, signal.SIGTERM)
@@ -187,6 +216,8 @@ def supervise(child, path, record):
                 continue
             code = child.wait()
             record.update(exitCode=code if code >= 0 else None, signal=-code if code < 0 else None, endedAt=now())
+            if stop_at is not None:
+                record["stopRequested"] = True
             if code == 0 and stop_at is None:
                 try:
                     with path.with_suffix(".message").open("rb") as message:
@@ -194,6 +225,8 @@ def supervise(child, path, record):
                 except OSError:
                     pass
             publish(path, record)
+            if rename is not None and not rename.stdout.closed:
+                finish_rename()
             return
 
 
@@ -222,10 +255,14 @@ def launch(request):
     with tempfile.TemporaryFile() as task, path.with_suffix(".stderr").open("xb") as log:
         task.write(request["taskBody"].encode("utf-8"))
         task.seek(0)
-        child = subprocess.Popen([exe, *args], cwd=cwd, stdin=task, stdout=subprocess.PIPE,
+        home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).resolve()
+        store = dict(home=str(home), sqlite=str(Path(os.environ.get("CODEX_SQLITE_HOME", home)).resolve()),
+                     executable=exe, host=os.uname().nodename)
+        env = {**os.environ, "CODEX_HOME": store["home"], "CODEX_SQLITE_HOME": store["sqlite"]}
+        child = subprocess.Popen([exe, *args], cwd=cwd, env=env, stdin=task, stdout=subprocess.PIPE,
                                  stderr=log, start_new_session=True)
     try:
-        record = dict(id=attempt["id"], attempt=attempt, pid=child.pid, birth=birth(child.pid), boot=boot, namespace=namespace,
+        record = dict(store=store, id=attempt["id"], attempt=attempt, pid=child.pid, birth=birth(child.pid), boot=boot, namespace=namespace,
                       supervisor=os.getpid(), supervisorBirth=birth(os.getpid()), lastActivity=now())
         publish(path, record)
         try:

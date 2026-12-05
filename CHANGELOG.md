@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.16 gives managed Codex implementation threads their ledger names and archives completed jobs with their history after handoff. The Claude session launcher also accepts discussion sources for coordinator names (#166).
+
 - `dev-skills` 0.10.15 adds an issues-only preview to `dev-analyse-rp`. In `free` mode, explicit approval publishes the reviewed packet as feature trackers and child issues. A retry reuses existing issues and completes missing attachments (#7).
 
 - `dev-skills` 0.10.14 resolves the billing and scheduler helpers relative to their installed skills so both run from the caller’s working directory (#5).
