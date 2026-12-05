@@ -1190,6 +1190,11 @@ test('explicit coordinator refinement is idempotent across a tick and honors pau
   const launch = () => w.cli('launch', '--task', '41', '--stage', 'refine');
   const first = launch();
   assert.equal(first.out.assignment, 'coordinator-refine');
+  const guide = readFileSync(new URL('../SKILL.md', import.meta.url), 'utf8').split('\n').find(line => line.includes('`coordinator-refine`') && line.includes('B config')) ?? '';
+  assert.equal(w.cli('config', 'extra=Keep the example in plain text.').code, 0);
+  const { settings } = w.cli('config', '--batch', w.dir).out;
+  assert.deepEqual(Array.from(guide.matchAll(/`settings\.(\w+)`/g), ([, key]) => settings[key]), [AUTH, 'Keep the example in plain text.']);
+  assert.ok(guide.includes('references/prompts.md#appended-scope') && guide.includes('B config --batch <dir>'));
   assert.deepEqual(w.cli('wait', '--timeout', '0').out.events, [first.out.receipt]);
   assert.deepEqual(launch().out.receipt, first.out.receipt);
   assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'coordinator-refine').length, 1);
@@ -1229,7 +1234,7 @@ for (const [delivery, owner, settled] of [
       '--authorization', AUTH, '--coordinator', 'codex', '--refine-owner', 'coordinator');
     assert.equal(init.code, 0, init.text);
     const wait = () => w.cli('wait', '--timeout', '0');
-    if (settled) w.set(v => {
+    w.set(v => {
       v.node = { ...refinedNode(REPO, 41), closedByPullRequestsReferences: { nodes: [] } };
       const verdict = v.node.comments.nodes[1];
       verdict.body = verdict.body.replace('state=ready', 'state=owner');

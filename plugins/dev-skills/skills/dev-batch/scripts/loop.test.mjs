@@ -183,8 +183,9 @@ test('coordinator refinement delivers one numbered judgment and follows its publ
   assert.deepEqual(w.pending().map(e => [e.type, e.task]), [['coordinator-refine', 41]]);
   assert.equal(w.status()[41], 'refining');
   w.issues[41] = { refined: true };
-  w.tick(T(12));
+  w.tick(T(14)); // The current verdict takes precedence even after four quiet hours.
   assert.equal(w.status()[41], 'implementing');
+  assert.equal(w.pending().length, 1);
 });
 
 test('outstanding coordinator assignments retain capacity until the current question or verdict', () => {
@@ -214,10 +215,54 @@ test('a re-refinement accepts a new verdict in the same second on the current tr
   assert.deepEqual(w.tick(T(12, 1)).launched, []);
 });
 
+for (const newVerdict of [false, true]) {
+  test(`owner selection preserves an answered verdict baseline, newer verdict=${newVerdict}`, () => {
+    const w = world({ rows: [row(1, 41)], cap: 1 });
+    const display = join(w.dir, 'coordinator-display.json');
+    w.issues[41] = { refined: true, verdict: 'not-ready' };
+    writeFileSync(display, JSON.stringify({ refineOwner: 'unknown' }));
+    w.tick(T(10));
+    assert.equal(w.status()[41], 'waiting');
+    w.tick(T(11));
+    assert.deepEqual(w.pending().map(e => e.type), ['refine-owner-unknown']);
+    if (newVerdict) {
+      const prior = issueNode(41, w.issues[41]).comments.nodes[1];
+      w.issues[41].comments = [{ ...prior, databaseId: 3 }];
+    }
+    writeFileSync(display, JSON.stringify({ refineOwner: 'coordinator', selection: 'next' }));
+    w.tick(T(12));
+    w.tick(T(12, 1));
+    assert.deepEqual(w.pending().map(e => e.type), ['refine-owner-unknown', newVerdict ? 'refine-not-ready' : 'coordinator-refine']);
+    assert.equal(w.status()[41], newVerdict ? 'blocked' : 'refining');
+  });
+}
+
+test('a claimed coordinator refinement stalls once, frees capacity and accepts an explicit retry', async () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)], cap: 1 });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, verdict: 'owner' };
+  w.tick(T(10));
+  assert.equal((await wait(w.dir, { timeoutSeconds: 0 })).events[0].task, 41);
+  assert.equal(w.tick(T(13, 59)).events.some(e => e.type === 'stall'), false);
+  w.issues[41].comments = [{ body: 'Still refining.', createdAt: new Date(T(13)).toISOString() }];
+  w.tick(T(16, 59));
+  assert.deepEqual(w.status(), { 41: 'refining', 42: 'queued' });
+  w.tick(T(17));
+  assert.deepEqual(w.status(), { 41: 'blocked', 42: 'refining' });
+  w.tick(T(17, 1));
+  assert.deepEqual(w.pending().filter(e => e.type === 'stall').map(e => e.task), [41]);
+  w.issues[42] = { refined: true, verdict: 'not-ready' };
+  tick({ ...w.ctx(T(18)), refine: 41 });
+  tick({ ...w.ctx(T(18, 1)), refine: 41 });
+  assert.deepEqual(w.events().filter(e => e.type === 'coordinator-refine').map(e => e.task), [41, 42, 41]);
+  assert.deepEqual(w.status(), { 41: 'refining', 42: 'blocked' });
+});
+
 test('takeover releases a stale assignment while its new dependency waits', async () => {
   const w = world({ rows: [row(1, 41), row(2, 42)], cap: 1 });
   const display = join(w.dir, 'coordinator-display.json');
   writeFileSync(display, JSON.stringify({ refineOwner: 'coordinator', selection: 'first' }));
+  w.issues[41] = { refined: true, verdict: 'owner' };
   w.tick(T(10));
   await wait(w.dir, { timeoutSeconds: 0 });
   w.edit(l => { l.rows[0].deps = [42]; });
@@ -226,6 +271,11 @@ test('takeover releases a stale assignment while its new dependency waits', asyn
   assert.deepEqual(w.status(), { 41: 'waiting', 42: 'refining' });
   assert.deepEqual(w.pending().map(e => e.task), [42]);
   w.tick(T(12));
+  assert.deepEqual(w.pending().map(e => e.task), [42]);
+  const prior = issueNode(41, w.issues[41]).comments.nodes[1];
+  w.issues[41].comments = [{ ...prior, databaseId: 3 }];
+  w.tick(T(13));
+  assert.equal(w.status()[41], 'owner');
   assert.deepEqual(w.pending().map(e => e.task), [42]);
 });
 

@@ -79,7 +79,7 @@ test('refinement reconciles the receipt against the current task, verdict and se
   assert.deepEqual(progress(taskReady, undefined, 'coordinator', legacy).actions, [launch('implement')]);
   assert.deepEqual(progress({}, undefined, 'coordinator', legacy).actions, []);
   assert.equal(progress({ ...earlier, task: taskReady.task }, 'first').status, 'owner'); // same time, state and revision, new current task
-  assert.equal(progress(earlier, 'successor').status, 'owner');
+  assert.deepEqual(progress(earlier, 'successor').actions, [launch('refine')]);
   assert.deepEqual(progress({}, 'successor', 'native').actions, [launch('refine')]);
   assert.deepEqual(progress({}, 'first', 'coordinator', []).actions, [launch('refine')]);
   const unresolved = progress({}, 'successor', 'unknown');

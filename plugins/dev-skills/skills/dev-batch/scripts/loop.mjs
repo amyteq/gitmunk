@@ -5,7 +5,7 @@ import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stage
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refinements, stageReached, verdictKey } from './advance.mjs';
+import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
@@ -263,7 +263,8 @@ export function tick(ctx) {
   // repository is the source's (D9). A `v=1` batch keys them by issue number and writes the base's fields only.
   const v2 = base.version === 2;
   const repoOf = (x) => x.repo ?? s.repo;
-  const keyOf = (x) => (v2 ? `${repoOf(x)}#${x.issue}` : x.issue);
+  const qualified = (x) => `${repoOf(x)}#${x.issue}`;
+  const keyOf = (x) => (v2 ? qualified(x) : x.issue);
   const tag = (x) => ({ task: x.issue, ...(v2 && { repo: repoOf(x) }) }); // a row's fields in an event
   const ref = (x) => (v2 ? `${repoOf(x)}#${x.issue}` : `#${x.issue}`); // a row in a detail or Log line
   const home = (repo) => checkoutOf(s, repo);
@@ -415,11 +416,12 @@ export function tick(ctx) {
     const holder = holders.get(repo);
     const mergeLock = !holder ? 'free' : ownLock(dir, holder, lr) && holder.issue === row.issue ? 'mine' : 'held';
     const assignment = assignments.find(x => keyOf(x) === k);
+    const prior = st.refineWaits?.[qualified(row)];
     const requestRefine = ctx.refine === k;
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
-      assignment, requestRefine, refineOwner: display.refineOwner });
+      assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
-    if ((assignment || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
+    if ((assignment || prior || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
       && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing' || a.kind === 'refine-owner-unknown' || a.kind === 'implement-handoff')) {
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
     }
@@ -431,10 +433,10 @@ export function tick(ctx) {
     if (!holder && !slotWait && r.actions.some((a) => a.type === 'lock')) holders.set(repo, { key, ...(lr && { home: homeOf(dir) }), issue: row.issue });
     if (mergeLock === 'mine' && r.actions.some((a) => a.type === 'unlock')) holders.set(repo, null);
     const { held, labelHolds, ...previous } = row;
-    const { actions, ...progress } = r;
+    const { actions, refineWait, ...progress } = r;
     const next = { ...previous, ...progress, priority: f.priority };
     if (f.labelHolds.length && !FINISHED.has(next.status)) recordHolds(next, row, f.labelHolds, repo);
-    return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, next };
+    return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, next, refineWait };
   };
   // Decided in dispatch order, so the merge lock goes to the first eligible row in that order (Q1); kept in row order.
   const decision = new Map(dispatchOrder(rows.map((row) => ({ row, batch: row.batch, priority: facts.has(keyOf(row)) ? facts.get(keyOf(row)).priority : row.priority })))
@@ -648,7 +650,7 @@ export function tick(ctx) {
     if (coordinatorRefines) {
       Object.assign(d.next, { status: 'refining', session: null, next: checkpoint(iso(now)) });
       const command = `${display.identity?.agent === 'codex' ? '$' : '/'}dev-refine-issue ${issue}`;
-      const detail = { command, selection: display.selection, verdict: verdictKey(d.facts), question: d.facts.ownerQuestion?.url ?? null, slots };
+      const detail = { command, selection: display.selection, ...refineBaseline(d.facts), slots };
       ev({ type: 'coordinator-refine', ...tag(d.row), stage, detail, judgment: true }, `${ref(d.row)}: requested coordinator refinement`);
       assigned.push({ ...d.row, state: 'working', slots });
       free--;
@@ -733,6 +735,11 @@ export function tick(ctx) {
       const detail = gap ? `${ref(d.row)}: the authorization line does not name ${repoOf(d.row)}` : a.detail;
       ev({ type: a.kind, ...tag(d.row), detail, judgment: a.judgment || gap }, detail);
     }
+  }
+  const waits = Object.fromEntries(decided.filter(d => d.refineWait).map(d => [qualified(d.row), d.refineWait]));
+  if (JSON.stringify(waits) !== JSON.stringify(st.refineWaits ?? {})) {
+    st.refineWaits = waits;
+    writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }
   flush();
   const newRows = decided.map((d) => d.next);
