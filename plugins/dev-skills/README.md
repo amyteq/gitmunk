@@ -68,20 +68,42 @@ For one release, these old spellings produce a deprecation warning and resolve t
 
 | Section | JSON keys and types |
 | --- | --- |
-| `dev-batch` | Positive integers `cap` and `rounds`. Integer percentages `usage_cap` and `review_usage_cap` (1–100). An omitted review cap inherits `usage_cap`. Positive safe integers `review_long_round` (default 5) and `review_long_reopens` (default 2). An account array for `accounts`. A nonblank string for `first_party_provider`. A number greater than 1 or the string `"off"` for `cost_alert`. Strings for `merge`, `impl`, `impl_profile`, `impl_model`, `impl_effort`, `reviewer`, `fixer`, `model`, `effort`, `reviewer_model`, `reviewer_effort`, `fixer_model`, `fixer_effort`, `reviewer_profile`, `fixer_profile`, `autocompact`, `abbr`, `mcp` and `slots`. Each role profile requires that role to resolve to `codex`. |
+| `dev-batch` | Integer `model_auto_compact_token_limit`. Positive integers `cap` and `rounds`. Integer percentages `usage_cap` and `review_usage_cap` (1–100). An omitted review cap inherits `usage_cap`. Positive safe integers `review_long_round` (default 5) and `review_long_reopens` (default 2). An account array for `accounts`. A nonblank string for `first_party_provider`. A number greater than 1 or the string `"off"` for `cost_alert`. An integer or string for `autocompact`. Strings for `merge`, `impl`, `impl_profile`, `impl_model`, `impl_effort`, `reviewer`, `fixer`, `model`, `effort`, `reviewer_model`, `reviewer_effort`, `fixer_model`, `fixer_effort`, `reviewer_profile`, `fixer_profile`, `abbr`, `mcp` and `slots`. Each role profile requires that role to resolve to `codex`. |
 | `dev-clean` | Nonnegative numbers for `min_age_hours`, `container_age_days` and `server_age_hours`. Boolean `docker`. Strings for `tmp_names`, `docker_protect` and `server_ports`, using the flag's list syntax. |
 | `dev-explain` | Strings `type` and `lang`. Boolean `branch_helper` also controls the branch lookup used by `dev-interview`. |
 | `dev-interview` | Language-tag strings `ask_lang` and `note_lang`. |
 | `dev-merge` | Strings `rebuildable` and `scratch` hold comma-separated cleanup patterns. Review cleanup uses the same lists and protected paths. |
 | `dev-export` | Strings `out` and `labels`. Labels use the existing comma-separated mapping and also apply to local evaluation records. |
 | `dev-eval` | An account array for `accounts`. Email lookup checks `DEV_EVAL_ACCOUNTS`, `DEV_BATCH_ACCOUNTS`, `dev-eval.accounts`, `dev-batch.accounts`, then shared `accounts` before the current config directory. |
-| `dev-review-pr` | Boolean `run_dir_helper`, positive integer `rounds`, and strings `reviewer` and `fixer` with optional `_model`, `_effort` and `_profile` keys for each. The corresponding environment variables start with `DEV_REVIEW_PR_`. |
+| `dev-review-pr` | Integer `model_auto_compact_token_limit`. Boolean `run_dir_helper`, positive integer `rounds`, and strings `reviewer` and `fixer` with optional `_model`, `_effort` and `_profile` keys for each. The corresponding environment variables start with `DEV_REVIEW_PR_`. |
 | `dev-analyse-rp` | String `root`, the parent directory for result packets. |
 | `dev-compact` | String `wrap` (`soft` or `keep`) and positive integer `threshold`. The invocation selects the target and the level of content removal. |
 | `dev-reply` | String `since` for the lookback, such as `"12h"` or `"5d"`. The invocation selects reply and copy destinations. |
 | `dev-track`, `dev-refine-story`, `dev-refine-issue` | No file keys. Tracking categories, destination threads, story and ticket identifiers, operations and write authority come from the invocation or the skill's existing context. |
 
 An account array contains directory strings or objects with a string `dir` and optional string `alias`. Store only preferences in this file. Keep credentials in their existing credential stores. The owner's invocation still supplies all authorization, including the batch merge clause. A batch records its resolved settings and sources at initialization. Use its authorized `config` command to change them.
+
+### Child compaction
+
+Batch refinement, implementation, review, merge and coordinator handover use the resolved setting for each new child. The independent PR reviewer and fixer resolve it for their own agent. Changes take effect on launch.
+
+| Root preset in `dev-skills.json` | Claude child | Bounded Codex child |
+| --- | --- | --- |
+| `{}` or `{"model_auto_compact_token_limit":320000}` | `--autocompact 320k` | Requests a 320000-token ceiling |
+| `{"model_auto_compact_token_limit":368000}` | `--autocompact 368k` | Requests a 368000-token ceiling |
+| `{"model_auto_compact_token_limit":0}` or `{"model_auto_compact_token_limit":-1}` | Sets `DISABLE_AUTO_COMPACT=1` in the child and omits the window flag. Manual `/compact` remains available. | Starts ordinary `codex exec` with both sizing overrides omitted. Native Codex may still compact. |
+
+These examples assume no higher-priority choice. Use JSON integers for the numeric key. Every negative integer selects off. Claude Code 2.1.337 has a 100000-token minimum for a positive window. A request of 64000 therefore launches with `100k`. Claude reserves part of the window before compacting. Its batch setting accepts signed token counts, windows such as `autocompact=300k` and `368k`, or native `auto`. A saved `300k` with explicit or unknown provenance keeps that value. A saved `300k` marked as the former default moves to `320k`. The launcher applies the selected window or disable control to the child environment only. [Claude environment reference](https://code.claude.com/docs/en/env-vars)
+
+For example, a Codex batch with `impl_profile=build` resolves a request in the following order.
+
+1. A batch stage override such as `model_auto_compact_token_limit=250000` wins. The batch also accepts `DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT` and the numeric key in its JSON section. A PR phase accepts `--model-auto-compact-token-limit 250000`, `DEV_REVIEW_PR_MODEL_AUTO_COMPACT_TOKEN_LIMIT` or the numeric key in `dev-review-pr`. Invocation precedes environment and then the skill section. At the same batch layer the Claude-specific `autocompact` wins for Claude.
+2. Without the stage override, `model_auto_compact_token_limit = 368000` in the selected Codex profile wins over a root JSON preset of 320000. Batch implementation supports its existing profile file or TOML profile table. PR phases use their existing `[profiles.NAME]` table.
+3. Without a profile ceiling, the explicit root preset wins over a matching base `config.toml` ceiling of 180000. With an empty root preset, that base ceiling applies. With all four settings absent the child requests 320000.
+
+For positive requests, a native `model_context_window` must be a positive integer for the selected model and provider. A model or provider change drops a window specific to the previous route. For the built-in OpenAI route, the launcher can read the installed binary’s offline catalog with `codex debug models --bundled`. It uses the matching model’s supported larger window when its standard window would constrain the request. For a custom deployment, set the verified window on its model/provider profile. A catalog maximum alone leaves the deployment’s native window choice in place and its effective threshold unknown.
+
+The session or phase record distinguishes the requested ceiling from the calculated native limit. For a resolved window, Codex 0.174.0 uses the smaller of the request and 90% of the window, rounded down. Offline child-process fixtures request 320000 on the subscription model `small` at 128000 (limit 115200) and on the custom `large` deployment at 400000 (limit 320000). An unknown window produces a null limit. The figures describe the expected native model limit. The fixtures capture argv, the child environment, worktree permissions and provider key references without a provider call. [Native model limit](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/protocol/src/openai_models.rs#L565-L586) · [Independent full-window trigger](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/core/src/session/context_window.rs#L85-L118)
 
 ## Role worktrees
 

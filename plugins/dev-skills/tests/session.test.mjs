@@ -101,7 +101,7 @@ test('launch uses a configured alias or an explicit directory with one literal p
   for (const c of f.calls()) {
     assert.equal(c.cwd, f.checkout);
     assert.equal(c.env.CLAUDE_CONFIG_DIR, f.account);
-    assert.deepEqual(c.argv, ['--bg', '--name', 'er-pr52', '--model', 'opus', '--effort', 'high', '--remote-control', 'er-pr52', '--', prompt]);
+    assert.deepEqual(c.argv, ['--bg', '--name', 'er-pr52', '--model', 'opus', '--effort', 'high', '--autocompact', '320k', '--remote-control', 'er-pr52', '--', prompt]);
   }
   assert.equal(existsSync(join(f.checkout, 'SENTINEL')), false);
 });
@@ -113,7 +113,7 @@ test('the environment account mapping overrides the file and model and effort ma
   assert.equal(r.status, 0, r.stderr);
   const [c] = f.calls();
   assert.equal(c.env.CLAUDE_CONFIG_DIR, f.root);
-  assert.deepEqual(c.argv, ['--bg', '--name', 'er-d8c10', '--remote-control', 'er-d8c10', '--', prompt]);
+  assert.deepEqual(c.argv, ['--bg', '--name', 'er-d8c10', '--autocompact', '320k', '--remote-control', 'er-d8c10', '--', prompt]);
 });
 
 test('invalid stage, PR, alias and manual name fail before invoking Claude', (t) => {

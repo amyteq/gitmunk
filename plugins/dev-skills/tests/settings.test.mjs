@@ -353,3 +353,17 @@ test('legacy interview JSON keys warn, agree with their replacements and reject 
     }
   }
 });
+
+test('both shipped readers validate the root child compaction preset', (t) => {
+  const { dir, exec } = workspace(t);
+  const path = join(dir, 'preset.json');
+  for (const [value, valid] of [[undefined, true], [320000, true], [368000, true], [0, true], [-1, true],
+    [1.5, false], [true, false], ['320000', false]]) {
+    writeFileSync(path, JSON.stringify({ model_auto_compact_token_limit: value }));
+    for (const [bin, args] of [[process.execPath, [join(skills, '../scripts/check-settings.mjs')]], ['python3', [...parseClean, cleaner]]]) {
+      const result = exec(bin, args, { DEV_SKILLS_CONFIG: path });
+      assert.equal(result.status === 0, valid, result.stderr);
+      if (!valid) assert.match(result.stderr + result.stdout, /model_auto_compact_token_limit/);
+    }
+  }
+});

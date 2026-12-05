@@ -36,7 +36,7 @@ def overlay(base, profile):
     return merged
 
 
-def arguments(request, attempt):
+def arguments(request, attempt, executable):
     if request["mcp"] != "none":
         raise ValueError("Codex implementation requires mcp=none")
     project = Path(attempt["worktree"]) / ".codex" / "config.toml"
@@ -67,7 +67,8 @@ def arguments(request, attempt):
         raise ValueError("unsupported unattended approval policy")
     # Pass only route settings. Loading the original config would also start its MCP servers and hooks.
     route = {"model", "model_provider", "model_reasoning_effort", "model_verbosity", "cli_auth_credentials_store"}
-    supported = route | {"model_providers", "sandbox_mode", "sandbox_workspace_write", "approval_policy", "shell_environment_policy"}
+    sizing = {"model_auto_compact_token_limit", "model_context_window"}
+    supported = route | sizing | {"model_providers", "sandbox_mode", "sandbox_workspace_write", "approval_policy", "shell_environment_policy"}
     if set(profile) - supported:
         raise ValueError("the selected Codex profile has unsupported tool or permission settings")
     settings = {k: cfg[k] for k in route if k in cfg}
@@ -97,6 +98,25 @@ def arguments(request, attempt):
         if cfg["shell_environment_policy"].get("set"):
             raise ValueError("cannot pass literal shell environment values on the Codex command line")
         bounds["shell_environment_policy"] = cfg["shell_environment_policy"]
+
+    # This resolver sees route identity and sizing fields only. Provider definitions stay in this loader.
+    fields = sizing | {"model", "model_provider"}
+
+    def metadata(layer):
+        # TOML also permits dates and non-finite floats. An invalid active override is rejected by the resolver.
+        return {k: (v if k not in sizing or type(v) is int else None) for k, v in layer.items() if k in fields}
+
+    selected = dict(base=metadata(base), profile=metadata(profile), model=settings.get("model"), provider=provider,
+                    executable=executable, customProvider=provider in providers or bool(os.environ.get("OPENAI_BASE_URL")),
+                    baseProviderChanged=base.get("model_providers", {}).get(provider) != providers.get(provider),
+                    **request["compaction"])
+    helper = Path(__file__).resolve().parents[3] / "scripts" / "compaction.mjs"
+    result = subprocess.run([request["node"], str(helper)], input=json.dumps(selected), capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "could not resolve Codex compaction")
+    compaction = json.loads(result.stdout)
+    settings.update(compaction["settings"])
+    attempt["compaction"] = compaction["evidence"]
 
     def flags(pairs):
         return [part for key, value in pairs.items() for part in ("-c", f"{key}={toml(value)}")]
@@ -185,7 +205,7 @@ def launch(request):
     if not exe:
         raise ValueError("codex executable unavailable")
     attempt = request["attempt"]
-    bounds, args = arguments(request, attempt)
+    bounds, args = arguments(request, attempt, exe)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     namespace = os.readlink("/proc/self/ns/pid")
     cwd = attempt["worktree"]
@@ -209,7 +229,7 @@ def launch(request):
                       supervisor=os.getpid(), supervisorBirth=birth(os.getpid()), lastActivity=now())
         publish(path, record)
         try:
-            print(json.dumps({"id": record["id"]}), flush=True)
+            print(json.dumps({"id": record["id"], "compaction": attempt["compaction"]}), flush=True)
         except BrokenPipeError:
             pass  # The launch is durable even if the loop died before receiving its acknowledgement.
         with open(os.devnull, "rb+") as null:

@@ -51,7 +51,7 @@ export function launch(dir, checkout, rec, opts, facts) {
     rec.commentId = facts.task.commentId;
     rec.revision = facts.task.revision;
     const r = spawnSync('python3', ['-I', worker], { cwd: checkout, env, encoding: 'utf8',
-      input: JSON.stringify({ ...opts, taskBody: facts.taskBody, attempt: rec, journal: journal(dir, rec.id) }) });
+      input: JSON.stringify({ ...opts, node: process.execPath, taskBody: facts.taskBody, attempt: rec, journal: journal(dir, rec.id) }) });
     if (r.error) return { error: r.error.message };
     if (r.status !== 0) return { error: 'Codex launcher requires Linux and Python 3.11 or newer' };
     // A lost acknowledgement cannot establish that nothing started. Reconcile the recorded attempt on the next tick.
@@ -68,7 +68,7 @@ export function observe(dir, rec) {
     if (data.id !== rec.id) return { state: 'unknown' };
     const { pid, lastActivity, sessionId, exitCode, signal, endedAt } = data;
     const { commentId, revision, startHead, gitDir } = data.attempt;
-    const fields = { pid, lastActivity, commentId, revision, startHead, gitDir, ...(sessionId && { sessionId }) };
+    const fields = { pid, lastActivity, ...(data.attempt.compaction && { compaction: data.attempt.compaction }), commentId, revision, startHead, gitDir, ...(sessionId && { sessionId }) };
     if (endedAt) return { ...fields, exitCode, signal, endedAt, handoff: data.handoff === true, state: exitCode === 0 || signal ? 'stopped' : 'failed' };
     const verified = data.boot === readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
       && data.namespace === readlinkSync('/proc/self/ns/pid') && birth(pid) === data.birth

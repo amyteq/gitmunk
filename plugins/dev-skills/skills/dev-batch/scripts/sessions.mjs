@@ -15,7 +15,7 @@ export function inCheckout(checkout, agent) {
 }
 
 function batchOptions(options) {
-  return { ...options, permissionMode: 'auto', remoteControl: true, slashCommand: true };
+  return { ...options, autocompact: options.compaction ? options.compaction.window : options.autocompact, permissionMode: 'auto', remoteControl: true, slashCommand: true };
 }
 
 export const launchArgs = (options) => backgroundArgs(batchOptions(options));

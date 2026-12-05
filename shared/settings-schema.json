@@ -1,4 +1,5 @@
 {
+  "model_auto_compact_token_limit": {"type":"integer"},
   "accounts": {"type":"accounts"},
   "roles": {
     "names": ["coordinator", "impl", "fixer", "reviewer"],
@@ -11,6 +12,7 @@
     }
   },
   "dev-batch": {
+    "model_auto_compact_token_limit": {"type":"integer"},
     "cap": {"type":"integer","min":1},
     "usage_cap": {"type":"integer","min":1,"max":100},
     "review_usage_cap": {"type":"integer","min":1,"max":100},
@@ -32,7 +34,7 @@
     "implement_profile": {"aliasFor":"impl_profile"},
     "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
     "writer_profile": {"aliasFor":"fixer_profile"},
-    "autocompact": {"pattern":"^(auto|0*[1-9][0-9]{2,}k)$"},
+    "autocompact": {"type":"claudeWindow"},
     "abbr": {"pattern":"^[A-Za-z0-9]{1,8}$"},
     "mcp": {"pattern":"^(none|inherit|(?!.*(?:^|/)\\.\\.(?:/|$)).*\\.json)$"},
     "slots": {"type":"string"},
@@ -70,6 +72,7 @@
   "dev-export": {"out":{"type":"string"}, "labels":{"type":"string"}},
   "dev-eval": {"accounts":{"type":"accounts"}},
   "dev-review-pr": {
+    "model_auto_compact_token_limit": {"type":"integer"},
     "run_dir_helper": {"type":"boolean"},
     "reviewer": {"enum":["codex","claude"]},
     "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},

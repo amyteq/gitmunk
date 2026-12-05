@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
+import { LIMIT, claudeCompaction, claudeEnvironment } from './compaction.mjs';
 import { readSettings } from './settings.mjs';
 
 const SUFFIX = { refine: (n) => `i${n}r`, implement: (n) => `i${n}a`, review: (_, m) => `pr${m}`, merge: (_, m) => `pr${m}m` };
@@ -99,7 +100,12 @@ export function backgroundArgs({ name, model, effort, autocompact, permissionMod
   return [...args, prompt];
 }
 
-export const launchClaude = (ctx, options) => callClaude(ctx, backgroundArgs(options));
+export function launchClaude(ctx, options) {
+  const compaction = options.compaction;
+  if (!compaction) return callClaude(ctx, backgroundArgs(options));
+  return callClaude({ ...ctx, env: claudeEnvironment(ctx.env ?? process.env, compaction) },
+    backgroundArgs({ ...options, autocompact: compaction.window }));
+}
 
 // Batch and manual callers take the short ID from a background receipt, including the plain forms used by batch.
 export function launchReceipt(result) {
@@ -146,7 +152,11 @@ function manualLaunch({ name, account, cwd, model, effort, 'prompt-file': file }
   const dir = explicit ? account : configuredAccounts().find((a) => a.alias === account)?.dir;
   if (!dir) throw new Error(`Unknown account alias: ${account}`);
   const ctx = { configDir: directory(dir), cwd: directory(cwd) };
-  const result = launchReceipt(launchClaude(ctx, { name, model, effort, remoteControl: true, prompt: readPrompt(file) }));
+  const settings = readSettings();
+  const stage = settings['dev-batch'];
+  const compaction = claudeCompaction((process.env.DEV_BATCH_AUTOCOMPACT || process.env.DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT)
+    || (stage?.autocompact ?? stage?.[LIMIT] ?? settings[LIMIT]));
+  const result = launchReceipt(launchClaude(ctx, { name, model, effort, compaction, remoteControl: true, prompt: readPrompt(file) }));
   if (result.error) throw new Error(result.error);
   return JSON.stringify({ name, session: result.id });
 }

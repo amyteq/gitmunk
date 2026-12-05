@@ -37,7 +37,7 @@ claude --bg --name <name> --model <model> --effort <effort> [--autocompact <wind
   --append-system-prompt <appended scope> <launch prompt>
 ```
 
-- `--autocompact` is the `autocompact` setting for refine, implement and review sessions, and for a coordinator. Merge sessions get none.
+- `--autocompact` carries the resolved Claude window for every stage, including merge and coordinator handover. A nonpositive request omits the flag and sets `DISABLE_AUTO_COMPACT=1` in the launched process. See [child compaction](../../../README.md#child-compaction).
 - MCP flags: `mcp=none` gives `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`; a path to a `.json` file gives `--strict-mcp-config --mcp-config <path>`; `inherit` adds nothing.
 - GitHub text reaches the command line only inside the launch prompt or the appended scope, each one argv element.
 - The `launch` event records the full argument list in its `detail`.

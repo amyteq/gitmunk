@@ -2,6 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { claudeCompaction } from './compaction.mjs';
 
 const schema = JSON.parse(readFileSync(new URL('./settings-schema.json', import.meta.url), 'utf8'));
 
@@ -62,12 +63,15 @@ function accounts(value) {
 function valid(rule, value) {
   if (rule.enum) return rule.enum.includes(value);
   if (rule.pattern) return typeof value === 'string' && new RegExp(rule.pattern).test(value);
+  if (rule.type === 'claudeWindow') {
+    try { claudeCompaction(value); return true; } catch { return false; }
+  }
   if (rule.type === 'aliases') return Array.isArray(value) && value.length > 0 && value.every(nonempty) && new Set(value).size === value.length;
   if (rule.type === 'accounts') return accounts(value);
   if (rule.type === 'cost') return value === 'off' || (Number.isFinite(value) && value > 1);
   if (rule.type === 'integer' || rule.type === 'number') {
     return Number.isFinite(value) && (rule.type !== 'integer' || Number.isSafeInteger(value))
-      && value >= rule.min && (rule.max === undefined || value <= rule.max);
+      && (rule.min === undefined || value >= rule.min) && (rule.max === undefined || value <= rule.max);
   }
   return typeof value === rule.type;
 }
@@ -100,6 +104,10 @@ export function readSettings(env = process.env) {
   const declared = new Set((settings.accounts ?? []).map((a, i) => a.alias ?? `A${i + 1}`));
   for (const [skill, section] of Object.entries(settings)) {
     if (!Object.hasOwn(schema, skill)) fail(`unknown section ${skill}`);
+    if (skill === 'model_auto_compact_token_limit') {
+      if (!valid(schema[skill], section)) fail(`${skill}: expected integer`);
+      continue;
+    }
     if (skill === 'accounts') continue;
     if (!object(section)) fail(`${skill} must be an object`);
     if (skill === 'roles') {

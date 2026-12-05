@@ -1,5 +1,6 @@
 // Settings, invocation parsing, state paths and the ask round of /dev-batch (spec §6, §8).
 import { aliasesFor, normalizeAliases, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
+import { DEFAULT_LIMIT, LIMIT, claudeCompaction, integerLimit } from '../../../scripts/compaction.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
@@ -61,8 +62,9 @@ export const SETTINGS = [
   ...['impl_profile', 'reviewer_profile', 'fixer_profile'] // A Codex profile for the role. `none` clears it.
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
       parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
-  { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: '300k',
-    parse: (v) => v === 'auto' || (/^\d+k$/.test(v) && parseInt(v, 10) >= 100) ? v : fail(`autocompact must be auto or at least 100k, like 300k: ${v}`) },
+  { key: LIMIT, env: 'DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT', default: DEFAULT_LIMIT, parse: integerLimit },
+  { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: claudeCompaction().window,
+    parse: (v) => { claudeCompaction(v); return v; } },
   { key: 'abbr', env: 'DEV_BATCH_ABBR', default: null, parse: (v) => /^[a-z0-9]{1,8}$/i.test(v) ? v : fail(`abbr must be 1-8 letters or digits: ${v}`) },
   { key: 'mcp', env: 'DEV_BATCH_MCP', default: 'none',
     parse: (v) => v === 'none' || v === 'inherit' || /\.json$/.test(v) && !v.split('/').includes('..') ? v : fail(`mcp must be none, inherit or a path to a .json file: ${v}`) },
@@ -86,6 +88,14 @@ export function savedSettings(stored) {
     return result;
   }
   const values = { impl: 'claude', ...migrate(stored), sources: migrate(stored.sources ?? {}) };
+  if (values[LIMIT] == null) {
+    values[LIMIT] = DEFAULT_LIMIT;
+    values.sources[LIMIT] = 'default';
+  }
+  if (values.autocompact == null || (values.autocompact === '300k' && values.sources.autocompact === 'default')) {
+    values.autocompact = claudeCompaction().window;
+    values.sources.autocompact = 'default';
+  }
   for (const { key, default: dflt, parse } of reviewSettings) {
     if (Object.hasOwn(stored, key)) values[key] = parse(stored[key]);
     else {
@@ -116,10 +126,28 @@ export function stageModels(s, stage) {
   };
 }
 
+export function stageCompaction(s, onCodex) {
+  const source = s.sources?.[LIMIT];
+  if (onCodex) {
+    if (source === 'default') return {};
+    return source === 'shared' ? { preset: s[LIMIT] } : { stage: s[LIMIT] };
+  }
+  // At the same precedence the existing Claude-specific spelling wins.
+  const ranks = { default: 0, shared: 1, file: 2, environment: 3, argument: 4, config: 5 };
+  const legacy = s.sources?.autocompact;
+  const useLegacy = s.autocompact != null && legacy !== 'default' && (ranks[legacy] ?? 2) >= (ranks[source] ?? 2);
+  return claudeCompaction(useLegacy ? s.autocompact : s[LIMIT]);
+}
+
 // The review session inherits the batch snapshot, including its choice to use a CLI default.
 export function reviewEnvironment(s, stage) {
   if (stage !== 'review') return {};
-  const env = {};
+  const codex = stageCompaction(s, true);
+  const env = { DEV_REVIEW_PR_BATCH_PRESET: String(codex.preset ?? '') };
+  if (codex.stage != null) env.DEV_REVIEW_PR_MODEL_AUTO_COMPACT_TOKEN_LIMIT = String(codex.stage);
+  if (codex.stage != null || (s.autocompact != null && s.sources?.autocompact !== 'default')) {
+    env.DEV_REVIEW_PR_CLAUDE_AUTOCOMPACT = String(stageCompaction(s, false).requested);
+  }
   for (const role of ['fixer', 'reviewer']) {
     for (const field of ['model', 'effort', 'profile']) {
       const key = `${role}_${field}`;
@@ -201,7 +229,7 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
       const location = key ? `${settingsPath(env)}: ${path}: ` : '';
       fail(`${location}${role}_profile needs ${role}=codex: ${role} is ${values[role]}`);
     }
-  if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} is set and overrides --autocompact`);
+  if (env.CLAUDE_CODE_AUTO_COMPACT_WINDOW) warnings.push('Managed children use their resolved window. CLAUDE_CODE_AUTO_COMPACT_WINDOW applies to the parent.');
   values.roleAccounts = Object.fromEntries(['impl', 'reviewer', 'fixer'].filter((role) => shared[`${role}_accounts`])
     .map((role) => [role, shared[`${role}_accounts`]]));
   return { values, sources, warnings };

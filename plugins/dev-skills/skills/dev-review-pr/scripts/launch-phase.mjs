@@ -1,3 +1,4 @@
+import { LIMIT, claudeCompaction, claudeEnvironment, codexCompaction, integerLimit } from '../../../scripts/compaction.mjs';
 import { readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
 import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
@@ -228,6 +229,9 @@ function codexSettings(home, request) {
   if (extra.length) return { blocker: `codex-profile: ${name} also sets ${extra.join(', ')}; a role session honours only model settings` };
   const settings = { ...Object.fromEntries(Object.entries(config).filter(([key]) => MODEL_SETTING.test(key) || key === 'cli_auth_credentials_store')),
     ...profile };
+  // These two keys must be selected after the model and provider, even for a normal profile-less launch.
+  delete settings[LIMIT];
+  delete settings.model_context_window;
   if (request.model) delete settings.model;
   if (request.effort) delete settings.model_reasoning_effort;
   const named = (value) => typeof value === 'string' && value !== '';
@@ -247,7 +251,10 @@ function codexSettings(home, request) {
   const effort = request.effort ?? settings.model_reasoning_effort;
   if (!named(model)) return { blocker: `codex-model: no model is pinned; pass --model, or set model in ${path} or the selected profile` };
   if (effort !== undefined && !named(effort)) return { blocker: `codex-config: model_reasoning_effort in ${path} is not an effort name` };
-  return { settings, identity: { provider: provider === undefined ? 'openai (default)' : `${provider} (requested)`, model: `${model} (requested)`,
+  const sizing = { base: config, profile, model, provider, stage: request.limit, preset: request.preset,
+    customProvider: definition !== undefined || !!process.env.OPENAI_BASE_URL || !!settings.model_catalog_json };
+  const credentialNames = [definition?.env_key, ...Object.values(definition?.env_http_headers ?? {})];
+  return { settings, sizing, credentialNames, identity: { provider: provider === undefined ? 'openai (default)' : `${provider} (requested)`, model: `${model} (requested)`,
     effort: effort === undefined ? 'N/A (not emitted)' : `${effort} (requested)` } };
 }
 
@@ -300,7 +307,7 @@ function launchCommand(request, bounds, settings = {}) {
     return { env: { CLAUDE_CODE_SHELL_PREFIX: BOUNDED_SHELL, BOUNDED_WORKTREE: request.worktree,
       BOUNDED_MODE: write ? 'write' : 'read', BOUNDED_SCRATCH: bounds.scratch, BOUNDED_READ: bounds.read.join('\n'),
       BOUNDED_GIT: bounds.git.join('\n'), BOUNDED_PATH: bounds.path, TMPDIR: bounds.scratch },
-    args: ['-p', ...(request.model ? ['--model', request.model] : []), ...(request.effort ? ['--effort', request.effort] : []),
+    args: ['-p', ...(request.compaction.window ? ['--autocompact', request.compaction.window] : []), ...(request.model ? ['--model', request.model] : []), ...(request.effort ? ['--effort', request.effort] : []),
       '--permission-mode', 'dontAsk', '--allowedTools', 'Bash', '--no-session-persistence',
       // The worktree's `.claude/settings*.json` is PR content: its hooks, permissions and environment never load.
       '--setting-sources', 'user', '--settings', JSON.stringify(CLAUDE_CHILD_SETTINGS),
@@ -519,6 +526,7 @@ async function runPhase(request) {
   if (process.platform !== 'linux') record.blockers.push(`bounded-tools: role tools run only in the Linux bounded worker, not on ${process.platform}`);
   const codex = route.cli === 'codex' ? codexSettings(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), request) : {};
   if (codex.blocker) record.blockers.push(codex.blocker);
+  for (const name of codex.credentialNames ?? []) if (typeof env[name] === 'string' && env[name]) secrets.push(env[name]);
   if (route.cli === 'claude') {
     const blocker = managedSandboxBlocker(env.DEV_REVIEW_PR_MANAGED_SETTINGS_DIR || '/etc/claude-code');
     if (blocker) record.blockers.push(blocker);
@@ -547,8 +555,18 @@ async function runPhase(request) {
     const inside = [request.worktree, scratch, ...bounds.read, ...bounds.git].map(real).find((mount) => mount && covers(mount, real(lastDir)));
     if (inside) { record.blockers.push(`bounded-tools: the last-message directory lies inside the worker mount ${inside}; set TMPDIR outside it`); return finish('refused'); }
   }
+  if (route.cli === 'codex') {
+    try {
+      const { settings, evidence } = codexCompaction({ ...codex.sizing, executable: cli }, env, Math.min(3000, probeSeconds * 1000));
+      Object.assign(codex.settings, settings);
+      request.compaction = evidence;
+    } catch (error) {
+      record.blockers.push(`codex-config: ${error.message}`);
+      return finish('refused');
+    }
+  }
   const { args, env: workerEnv, profile } = launchCommand(request, bounds, codex.settings);
-  const phaseEnv = { ...env, ...workerEnv };
+  const phaseEnv = { ...(route.cli === 'claude' ? claudeEnvironment(env, request.compaction) : env), ...workerEnv };
   if (route.cli === 'claude') {
     const probe = await runBounded(BOUNDED_SHELL, ['true'], { cwd: request.worktree, env: phaseEnv, timeoutSeconds: probeSeconds, label: 'bounded-shell probe' });
     if (timeouts.length) return finish('timeout');
@@ -577,6 +595,7 @@ async function runPhase(request) {
   record.started_at = new Date().toISOString();
   const isCodex = route.cli === 'codex';
   const events = isCodex ? codexEvents() : claudeEvents();
+  record.compaction = request.compaction;
   const phase = await runBounded(cli, args, { cwd: request.worktree, env: phaseEnv, promptPath: request.prompt,
     timeoutSeconds: request.timeout, label: `the ${request.role} phase`, onLine: events.line });
   record.ended_at = new Date().toISOString();
@@ -724,7 +743,7 @@ function readInput(argv) {
   const given = {};
   for (let index = 0; index < args.length; index += 2) {
     const flag = String(args[index]).replace(/^--/, '');
-    const allowed = [...FLAGS[command], ...(command === 'run' ? ['model', 'effort', 'profile', 'push'] : [])];
+    const allowed = [...FLAGS[command], ...(command === 'run' ? ['model', 'effort', 'profile', 'push', 'model-auto-compact-token-limit'] : [])];
     if (!args[index].startsWith('--') || !allowed.includes(flag) || Object.hasOwn(given, flag) || index + 1 >= args.length) {
       fail(`${command} does not accept ${args[index]} here`);
     }
@@ -750,7 +769,7 @@ function readInput(argv) {
     worktree: given.worktree, expectedHead: given['expected-head'], prompt: given.prompt, push: given.push,
     output: destination(given.output, 'output'), meta: destination(given.meta, 'meta'), record: destination(given.record, 'record'),
     report: destination(given.report, 'report'),
-    model: given.model, effort: given.effort, profile: given.profile };
+    model: given.model, effort: given.effort, profile: given.profile, limit: given['model-auto-compact-token-limit'] };
 }
 
 const redact = (text, secrets) => secrets.reduce((value, secret) => value.split(secret).join('<redacted>'), text);
@@ -775,6 +794,15 @@ async function main(argv) {
       for (const line of lines) (ok ? console.log : console.error)(line);
       return ok ? 0 : 1;
     }
+    const env = process.env;
+    const flag = request.limit;
+    const stage = flag ?? (env.DEV_REVIEW_PR_MODEL_AUTO_COMPACT_TOKEN_LIMIT || undefined) ?? file?.[LIMIT];
+    request.limit = stage == null ? undefined : integerLimit(stage);
+    const snapshot = env.DEV_REVIEW_PR_BATCH_PRESET;
+    request.preset = snapshot === undefined ? settings[LIMIT] : snapshot === '' ? undefined : integerLimit(snapshot);
+    if (request.provider === 'claude') {
+      request.compaction = claudeCompaction(flag ?? (env.DEV_REVIEW_PR_CLAUDE_AUTOCOMPACT || undefined) ?? request.limit ?? request.preset);
+    }
     const { status, record, secrets, output } = await runPhase(request);
     if (output) {
       writeFileSync(request.output, redact(output.output, secrets));
@@ -788,7 +816,7 @@ async function main(argv) {
     // A usage, read or write failure is a phase that did not run, never a pass.
     console.error(`launch-phase: ${error.message}`);
     if (error instanceof InputError) {
-      console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--push REMOTE]`);
+      console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE]`);
       console.error('       node launch-phase.mjs attribute --record PATH --operation commit|push --sha SHA');
       console.error('       node launch-phase.mjs settings [pr=<n>] [rounds] [reviewer] [fixer]');
     }

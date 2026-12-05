@@ -4,6 +4,7 @@
 // 2 bad flags or input, 3 a `wait` timeout. The decisions live in the modules; this file wires them to gh, claude
 // and the batch's state directory.
 import { parseParts, positiveNumber } from '../../../scripts/target.mjs';
+import { LIMIT } from '../../../scripts/compaction.mjs';
 import { readSettings, roleDefaults, normalizeAliases, SettingsError } from '../../../scripts/settings.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { layers } from './advance.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
-  reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageModels, stateDir, validateStageAccounts } from './config.mjs';
+  reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import * as events from './events.mjs';
 import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
@@ -679,14 +680,14 @@ function launchStage(dir, flags) {
       }
       Object.assign(r, { state: 'stopped', limited: true }); // no endedAt yet: the next tick records its end and metrics
     }
-    const autocompact = onCodex || stage === 'merge' ? null : s.autocompact;
+    const compaction = stageCompaction(s, onCodex);
     const { model, effort } = stageModels(s, stage);
-    const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact };
+    const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact: compaction.window ?? null };
     Object.assign(rec, reviewRun(stage, s));
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
-    const opts = { name, model, effort, autocompact,
+    const opts = { name, model, effort, compaction,
       mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: rec.runId }), prompt };
     const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
     if (launched.error) {
@@ -695,11 +696,11 @@ function launchStage(dir, flags) {
       refuse('launch-failed', { detail: launched.error });
     }
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
-      { ...rec, id: launched.id }]);
+      { ...rec, id: launched.id, compaction: onCodex ? launched.compaction : compaction }]);
     changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '',
       ...(stage === 'review' && { reviewProgress: null }) }));
     events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias, detail: 'relaunched by the coordinator' }, now);
-    return { launched: name, account: choice.alias, tick: tickNow(dir) };
+    return { launched: name, account: choice.alias, compaction: onCodex ? launched.compaction : compaction, tick: tickNow(dir) };
   });
 }
 
@@ -724,7 +725,8 @@ async function handover(dir, flags) {
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     const old = loop.coordinatorDisplay(dir, s);
     const pausedTick = tickNow(dir);
-    const launched = sessions.launch(cli(target), { name, model: s.model, effort: s.effort, autocompact: s.autocompact, mcp: 'inherit',
+    const compaction = stageCompaction(s, false);
+    const launched = sessions.launch(cli(target), { name, model: s.model, effort: s.effort, compaction, mcp: 'inherit',
       scope: appendedScope({ settings: s, authorization: s.authorization, extra: s.extra, coordinator: true })
         + `\n\nFor this named handover, pass --coordinator claude --session-label ${name} to the takeover helper.`,
       prompt: `/dev-batch takeover src=${sourceUrl(s.repo, s.src)}` });
@@ -735,7 +737,7 @@ async function handover(dir, flags) {
     changeLedger(dir, (l) => {
       l.log.push({ time: utc().slice(5), event: `handover: ${publicAccount(old.identity, s.accounts) ?? 'unknown'} → ${publicAccount(identity, s.accounts) ?? 'unknown'}, coordinator ${name}` });
     });
-    return { handedOver: target.alias, session: name, id: launched.id, tick: tickNow(dir) };
+    return { handedOver: target.alias, session: name, id: launched.id, compaction, tick: tickNow(dir) };
   }, { restart: false });
 }
 
@@ -1048,6 +1050,7 @@ async function main([sub, ...argv]) {
   const settings = readSettings(env);
   batchFile = settings['dev-batch'];
   sharedDefaults = roleDefaults(settings, ['impl', 'reviewer', 'fixer']);
+  if (Object.hasOwn(settings, LIMIT)) sharedDefaults[LIMIT] = settings[LIMIT];
   if (settings.accounts) sharedDefaults.accounts = settings.accounts;
   if (!Object.hasOwn(FLAGS, sub ?? '')) bad(`expected a sub-command: ${Object.keys(FLAGS).join(', ')}`);
   if (sub === 'ask') return argv[0] === '--batch' ? ask(argv.slice(2), { batch: argv[1] || bad('ask --batch needs a directory') }) : ask(argv);
