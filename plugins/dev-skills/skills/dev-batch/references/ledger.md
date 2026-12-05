@@ -8,9 +8,20 @@ The ledger is one marker-delimited region in the batch's source: an issue or dis
 <!-- dev-batch:ledger v=1 -->
 ### Batch ledger
 
-Coordinator: A1 · `er-i40c` · 🟢 running · cap 4 workers · merge auto · changed 2026-11-18 10:12 UTC
+Active coordinator: Claude · session er-i40c · Claude account A1
+
+- Refine: native Claude · model opus · effort xhigh · Claude pool A1, A2 (selection pending)
+- Implement: Codex · model CLI default · effort CLI default · profile build
+- Review session: Claude · model opus · effort xhigh · Claude pool A2 (selection pending) · 10 rounds
+- Reviewer: independent Claude · model sonnet · effort high
+- Fixer: Codex · model CLI default · effort CLI default · profile fix
+- Merge: Claude · model opus · effort xhigh · Claude pool A1, A2 (selection pending) · configured auto
+- Claude usage cap 80% · review usage cap 70%
+
+Batch: 🟢 running · cap 4 workers · merge auto · changed 2026-11-18 10:12 UTC
 Owner authorization (2026-11-18 09:58 UTC, coordinator session `er-i40c`, owner's invocation `/dev-batch init src=40 merge=auto`): for every task in this ledger, …
 Roll call: 3 tasks · ✅ 1 · 🔄 1 · 👤 1 · ❗ 0 events waiting
+<!-- dev-batch:routing locator=er-i40c preferred-account=A1 -->
 
 Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ implementing · 🔄 in review · 🔀 merging · ✅ merged · 👤 needs the owner · ⛔ blocked · ⏸️ on hold · ⏭️ removed
 
@@ -31,12 +42,15 @@ Status: 🆕 queued · ⏳ waiting on dependencies · 🔍 refining · 🛠️ i
 <!-- /dev-batch:ledger -->
 ```
 
-- **Coordinator line**: the coordinator's account alias, a separate `metered` field when applicable, its session name, the loop's state (🟢 running, 🟡 paused, 🔴 stopped), `cap N workers`, `merge`, and the time of the last write. `cap` is the most worker sessions (refine, implement, review, merge) running at once; the coordinator and `/dev-review-pr`'s own reviewer and writer phases do not count. A ledger written with the earlier `cap N` form reads the same, and the loop writes the new form at its next ledger write.
+- **Active coordinator.** Pass `--coordinator claude` or `--coordinator codex` from the active invocation. Supply `--session-label <public-label>` and `--claude-account <public-alias>` only when verified for this session. Use short public identifiers made of letters, digits, dots, underscores or hyphens. A confirmed handover supplies the session name and target alias. A suggested name, inherited environment, worker role or shared coordinator preference leaves the field unknown. A loop restart uses the locally recorded identity.
+- **Stage arguments.** Each line describes the next launch using the batch’s saved settings. A native refinement worker runs Claude. Explicit coordinator-run refinement is identified separately. The review session runs Claude and launches independent reviewer and fixer phases. A Codex role shows the configured profile. `CLI default` means the batch supplies no override. The Claude pool lists configured candidates after role restrictions. Selection occurs at launch, subject to account availability and usage. Review subscriptions must meet both usage caps.
+- **Batch line.** The loop state, maximum concurrent workers, merge setting or owner’s full hand-written merge clause, and last write time. The cap counts refine, implement, review and merge workers. The coordinator and the review session’s inner phases occupy no additional slots. Older `Coordinator:` and `cap N` headers remain readable. A hand-written merge clause stays visible alongside the configured merge policy.
+- A routing marker after the roll call retains the public batch locator and worker-account preference for a trusted rebuild. A verified invocation can display a key-shaped session label when it matches the locally generated locator. Key-shaped account aliases and profiles stay unknown. A rebuild needs fresh evidence for active identity, resolves its own stage arguments and requires the owner to restore authorization.
 - **Owner authorization line**: present only when the owner recorded it; the full template is in [prompts.md](prompts.md#authorization-line).
 - **Roll call**: the count per status, and the judgment events waiting for the coordinator (❗).
 - **Columns**: row order, the task issue and title, its dependencies, its Batch layer (with the issue's priority label, if any), Status, the PR and its short head with any observed review progress, the latest session, and Next (a wait reason or a decision link).
 - **Log.** The active Log shows the newest 30 events, newest first. In a `v=1` ledger, the helper reads an unmarked `Log` in timestamp order. On the first rewrite it folds imported entries that fall outside the active window into **Earlier log**, including entries displaced by events from the takeover itself. Later writes roll the active window. If the timestamps give conflicting directions, the helper keeps the source intact and asks the owner to put the entries in timestamp order before retrying the import. A `Log, newest first` marker takes precedence over timestamps.
-- Only aliases (A1, A2), session names and GitHub links reach GitHub. Account paths, session ids and the event log stay local.
+- Public summaries use display labels and stage arguments. Paths, native session IDs, credentials and appended instructions stay out of the summary. Editing the summary grants no authority and selects no worker. The loop regenerates it from local evidence.
 
 A trusted report on the PR supplies the round. Its heading or the recorded launch for that run supplies the budget. A missing budget displays as `?`. The maximum includes settled and open findings in the reviewer ledger. An explicitly empty ledger gives 0. A run with no count evidence displays `unknown`. Writer dispositions carry the last reviewer counts forward. Continuing comments and signed formal reviews use the same measurements.
 
@@ -48,7 +62,7 @@ A batch may take issues from other repositories than its source's. The region st
 <!-- dev-batch:ledger v=2 -->
 ### Batch ledger
 
-Coordinator: A1 · `er-i40c` · 🟢 running · cap 4 workers · merge auto · changed 2026-11-18 10:12 UTC
+…
 Owner authorization (…): for every task in this ledger in example-org/example-repo and example-org/example-lib, …
 Roll call: 3 tasks · 🔄 1 · 🔍 1 · ⏳ 1 · ❗ 0 events waiting
 Repositories: er example-org/example-repo (source) · el example-org/example-lib
@@ -66,7 +80,7 @@ Repositories: er example-org/example-repo (source) · el example-org/example-lib
 - **PR · head** shows a PR in the row's own repository. A source row uses `#N`. A row from another repository uses `[owner/repo#N](https://github.com/owner/repo/issues/N)` because GitHub resolves a bare `#N` in the source repository. Both forms append `` · `<head>` `` when the head is known. The parser reads a leading `#N` as the row's own PR, so the next write converts older numeric cells on other repositories' rows to links. It also reads a leading link when its label and destination both name the row's repository (ignoring case) and the same number, with an `/issues/N` or `/pull/N` destination. Any other cell reads as no PR. The loop writes its value for the row at the next ledger write.
 - **Repositories line**: after the roll call, each repository's abbreviation and `owner/repo`, the source marked. Checkout paths never reach GitHub.
 - **Names**: a stage session takes its row's repository's abbreviation (`el-i7r`, `el-pr12m`); the coordinator keeps the source's (`er-i40c`).
-- **Coordinator line and roll call** are those of `v=1`: `cap N workers` counts the worker sessions of every repository together, and the roll call counts every row in one line.
+- **Active coordinator, stage arguments, batch line and roll call** are those of `v=1`: `cap N workers` counts the worker sessions of every repository together, and the roll call counts every row in one line.
 - **Checkouts**: each repository other than the source's has its own checkout, recorded locally (`settings.json` `repos`). A row's sessions run in its repository's checkout, and a listed session binds to a row only when it runs there. A row whose repository has no recorded checkout, or whose checkout is gone, waits and raises one `checkout-missing` judgment; the other repositories' rows go on.
 - **Dependencies** may name a row of any repository of the batch. One that is not a row counts as met, as in `v=1`.
 - **Facts and trust** for active rows are read in each row's own repository, in one grouped query, with further reads for overflowing pages and the final label check before each launch. A failed dispatch fact read makes the tick GitHub-unavailable.
@@ -178,6 +192,8 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `codex/<attempt-id>.json` | Local process identity, row, worktree, native thread ID when emitted, last activity and terminal status of one Codex implement attempt. The helper records each exit in its own journal |
 | `worktrees/<owner>/<repo>/<issue>/` | The Codex worktree shared by attempts of that issue in this batch |
 | `settings.json` | The resolved settings plus `repo`, `src`, `login`, `abbr`, `authorization`, `extra`, `paused`, each setting's source and `cwd`, the checkout (`git rev-parse --show-toplevel`) that the loop and every `claude` call run in. A `v=2` batch adds `repos`, `{ "<owner/repo>": { "cwd": "<absolute dir>", "abbr": "el" } }` for each repository other than the source's. Its presence makes the directory a batch |
+| `coordinator.json` | The batch locator for `session=` lookup, the preferred worker account and its metered status |
+| `coordinator-display.json` | Invocation or handover evidence and the refinement owner. A verified Claude account’s local directory binds it to its current public alias. A running loop reads this record when preparing the summary |
 | `wake-binding.json` | Optional local Codex coordinator thread ID, checkout, host and owning Unix socket. Handover, takeover and opt-out invalidate it |
 | `wake.lock`, `wake-attempt.json` | Kernel lock across timer calls and registration changes, and the last attempt's start time, submission state and receipt. An uncertain attempt survives a restart or change of coordinator |
 | `loop-generation.json` | Most recent loop's lease nonce. The timer uses it to identify a missing-loop judgment already pending or delivered for that outage |

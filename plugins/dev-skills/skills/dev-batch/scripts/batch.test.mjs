@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { savedSettings } from './config.mjs';
-import { configureWake } from './wake.mjs';
+import { queueJudgment } from './events.mjs';
+import { configureWake, scan } from './wake.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 
@@ -89,6 +90,7 @@ if (argv[0] === 'auth') process.stdout.write(JSON.stringify({ loggedIn: !w.logge
 else if (argv[0] === 'agents') process.stdout.write(JSON.stringify(w.agents[cfg] ?? []));
 else if (argv[0] === 'stop' && w.stopFails) process.exit(1);
 else if (argv[0] === '--bg') {
+  if (w.launchFails) process.exit(1);
   // what the batch had recorded when the launch ran
   try { fs.copyFileSync(env.XDG_STATE_HOME + '/dev-batch/example-org/example-repo/i40/sessions.json', env.STUB_FIXTURE + '.launch'); } catch {}
   try { fs.copyFileSync(env.XDG_STATE_HOME + '/dev-batch/example-org/example-repo/merge.lock', env.STUB_FIXTURE + '.lock'); } catch {}
@@ -131,11 +133,232 @@ function world({ association = 'OWNER', body = 'Intro text.\n', accounts = ['A1'
     body: () => json(file).sources[ISSUE].body,
     ledger: () => { const b = w.body(); const r = findRegion(b); return parseLedger(b.slice(r.start, r.end)).ledger; },
     file: (name) => join(w.dir, name),
-    init: (src = '40') => w.cli('init', '--src', src, '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }, { issue: 42, title: 'Import', deps: [41] }]),
-      '--settings', '{"cap":"2"}', '--authorization', AUTH),
+    init: (src = '40', ...identity) => w.cli('init', '--src', src, '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }, { issue: 42, title: 'Import', deps: [41] }]),
+      '--settings', '{"cap":"2"}', '--authorization', AUTH, ...identity),
   };
   return w;
 }
+
+const activeSummary = (body) => region(body).split(/^Owner authorization|^Roll call:/m)[0];
+
+for (const abbr of ['sk', 'rk']) {
+  test(`generated ${abbr} coordinator survives named handover, successor and routing-marker rebuild`, async () => {
+    const w = world({ accounts: ['A1', 'A2'] });
+    w.env.DEV_BATCH_ABBR = abbr;
+    const first = `${abbr}-i40c`;
+    const init = w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings', '{}',
+      '--coordinator', 'claude', '--session-label', first, '--claude-account', 'A1');
+    assert.equal(init.code, 0, init.text);
+    const initial = w.ledger();
+    if (abbr === 'rk') w.set((v) => { v.agents[w.accts[1].dir] = Array.from({ length: 8 }, (_, i) => ({ name: first + (i + 2) })); });
+    const hand = w.cli('handover', '--acct', 'A2');
+    assert.equal(hand.code, 0, hand.text);
+    const name = hand.out.session;
+    assert.equal(name, first + (abbr === 'sk' ? '2' : '10'));
+    const handed = w.ledger();
+    if (abbr === 'rk') { // An older confirmed handover saved its target directory, but masked the label.
+      const path = w.file('coordinator-display.json');
+      const receipt = json(path);
+      receipt.identity = { agent: 'claude', label: 'unknown', accountDir: w.accts[1].dir };
+      writeFileSync(path, JSON.stringify(receipt));
+      assert.equal(w.cli('tick', '--batch', w.dir).code, 0);
+      assert.equal(w.ledger().summary[0], handed.summary[0]);
+    }
+    w.env.CLAUDE_CONFIG_DIR = w.accts[1].dir;
+    const take = w.cli('takeover', '--coordinator', 'claude', '--session-label', name);
+    assert.equal(take.code, 0, take.text);
+    await stopLoopOf(w, w.dir, take);
+    const successor = w.ledger();
+    rmSync(join(w.root, 'state'), { recursive: true });
+    delete w.env.DEV_BATCH_ABBR; // a v=1 rebuild need not know the original custom abbreviation
+    const rebuild = w.cli('takeover', 'src=40', '--force');
+    assert.equal(rebuild.code, 0, rebuild.text);
+    await stopLoopOf(w, w.dir, rebuild);
+    assert.deepEqual([initial.header.coordinator, handed.header.coordinator, successor.header.coordinator, w.ledger().header.coordinator],
+      [first, name, name, name]);
+    assert.equal(initial.summary[0], `Active coordinator: Claude · session ${first} · Claude account A1`);
+    assert.equal(handed.summary[0], `Active coordinator: Claude · session ${name} · Claude account A2`);
+    assert.equal(successor.summary[0], handed.summary[0]);
+    assert.equal(parseLedger(renderLedger(handed)).ledger.header.coordinator, name);
+    assert.equal(w.cli('status', `session=${name}`).out.coordinator, name);
+    assert.equal(w.ledger().summary[0], 'Active coordinator: unknown · session unknown · Claude account unknown');
+    assert.equal(rebuild.out.authorization, 'needs-owner');
+  });
+}
+
+test('key-shaped labels, profiles, aliases and malformed imported locators stay private', () => {
+  const w = world();
+  const lookalike = 'sk-i40c2';
+  w.env.DEV_BATCH_ACCOUNTS = JSON.stringify([{ alias: lookalike, dir: w.accts[0].dir }]);
+  const init = w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings',
+    JSON.stringify({ impl: 'codex', impl_profile: 'rk-d9c10', fixer_model: 'sk-x' }),
+    '--coordinator', 'claude', '--session-label', lookalike, '--claude-account', lookalike);
+  assert.equal(init.code, 0, init.text);
+  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account unknown');
+  assert.doesNotMatch(w.body(), /sk-i40c2|rk-d9c10|sk-x/);
+  for (const secret of ['sk-x', 'rk-test-synthetic-key', 'sk-i40c1', 'rk-i40c02', 'sk-i0c', 'sk-i40c2extra',
+    'sk_i40c2', 'sk-i40a2', 'sk-I40C2', 'rk-i40c9007199254740992', 'sk-i94c2', 'rk-d40c2', 'ghp_fixture', 'thread-id-test']) {
+    const imported = region(w.body()).replace('locator=er-i40c preferred-account=-', `locator=${secret} preferred-account=${secret}`);
+    assert.ok(imported.includes(secret));
+    const { ledger } = parseLedger(imported, { src: { kind: 'issue', number: 40 } });
+    const marker = renderLedger(ledger).split('\n').find((line) => line.startsWith('<!-- dev-batch:routing'));
+    assert.equal(marker, '<!-- dev-batch:routing locator=- preferred-account=- -->', secret);
+  }
+});
+
+test('an imported route cannot fill the missing name in an old handover receipt', async () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  w.env.DEV_BATCH_ABBR = 'rk';
+  assert.equal(w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings', '{}').code, 0);
+  assert.equal(w.cli('handover', '--acct', 'A2').code, 0);
+  const display = json(w.file('coordinator-display.json'));
+  display.identity = { agent: 'claude', label: 'unknown', accountDir: w.accts[1].dir };
+  writeFileSync(w.file('coordinator-display.json'), JSON.stringify(display));
+  rmSync(w.file('coordinator.json'));
+  const edited = w.body().replace('locator=rk-i40c2', 'locator=rk-i40c7');
+  w.set((v) => { v.sources[ISSUE].body = edited; });
+  writeFileSync(w.file('ledger.last.md'), region(edited));
+  assert.equal(w.cli('tick').code, 0);
+  assert.equal(w.ledger().header.coordinator, 'rk-i40c7');
+  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account A2');
+  w.env.CLAUDE_CONFIG_DIR = w.accts[1].dir;
+  const take = w.cli('takeover', '--coordinator', 'claude', '--session-label', 'rk-i40c7');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account unknown');
+});
+
+test('public summary follows an explicit coordinator across direct takeover, restart and named handover', async (t) => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const init = w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings', '{}', '--authorization', AUTH,
+    '--coordinator', 'claude', '--session-label', 'er-i40c', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  assert.match(activeSummary(w.body()), /^Active coordinator: Claude · session er-i40c · Claude account A1$/m);
+  // The coordinator has already supplied the current ready verdict. Only implementation needs a worker.
+  w.set((v) => { v.node = refinedNode(REPO, 41); v.node.closedByPullRequestsReferences.nodes = []; });
+  const take = w.cli('takeover', '--coordinator', 'codex', '--session-label', 'batch-lead', '--refine-owner', 'coordinator');
+  assert.equal(take.code, 0, take.text);
+  t.after(() => { try { process.kill(take.out.loop.pid); } catch { /* already stopped */ } });
+  assert.deepEqual(take.out.tick.launched, ['er-i41a']);
+  await stopLoopOf(w, w.dir, take);
+  assert.equal(w.cli('tick').code, 0);
+  const summary = activeSummary(w.body());
+  assert.match(summary, /^Active coordinator: Codex · session batch-lead$/m);
+  assert.match(summary, /Refine: coordinator \(Codex\)/);
+  assert.doesNotMatch(summary, /er-i40c|Claude account A1$/m);
+  const hand = w.cli('handover', '--acct', 'A2');
+  assert.equal(hand.code, 0, hand.text);
+  assert.match(activeSummary(w.body()), /^Active coordinator: Claude · session er-i40c2 · Claude account A2$/m);
+  assert.match(activeSummary(w.body()), /Refine: owner unknown/);
+  // A different account can have a session with the same public name.
+  const other = w.cli('takeover', '--coordinator', 'claude', '--session-label', hand.out.session);
+  assert.equal(other.code, 0, other.text);
+  t.after(() => { try { process.kill(other.out.loop.pid); } catch { /* already stopped */ } });
+  await stopLoopOf(w, w.dir, other);
+  assert.match(activeSummary(w.body()), /Active coordinator: Claude · session er-i40c2 · Claude account unknown/);
+});
+
+test('takeover joins the running local loop during its metered refresh and the next tick retains the coordinator', async (t) => {
+  const w = world();
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first-lead', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  // The previous layout stored display evidence alongside the loop's metered snapshot.
+  const route = w.file('coordinator.json');
+  writeFileSync(route, JSON.stringify({ ...json(route), identity: { agent: 'claude', label: 'first-lead', accountDir: w.accts[0].dir }, refineOwner: 'native' }));
+  rmSync(w.file('coordinator-display.json'), { force: true });
+  assert.equal(w.cli('pause').code, 0);
+  if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
+  const settings = json(w.file('settings.json'));
+  w.set((v) => {
+    v.providers = { [w.accts[0].dir]: 'metered' };
+    v.sources[ISSUE].body = v.sources[ISSUE].body.replace('| 🆕 |', '| ⏸️ |');
+  });
+  // The real loop has read the old coordinator. Join it before its provider probe returns.
+  stubBin(join(w.root, 'bin'), 'claude', `
+if (argv[0] === 'auth' && !fs.existsSync(env.STUB_FIXTURE + '.release')) {
+  fs.writeFileSync(env.STUB_FIXTURE + '.probing', '');
+  const end = Date.now() + 15000;
+  while (!fs.existsSync(env.STUB_FIXTURE + '.release') && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+}
+${CLAUDE}`);
+  const start = w.cli('start');
+  assert.equal(start.code, 0, start.text);
+  t.after(() => { try { process.kill(start.out.pid); } catch { /* already stopped */ } });
+  const probing = w.env.STUB_FIXTURE + '.probing';
+  for (let i = 0; i < 200 && !existsSync(probing); i++) await sleep(50);
+  assert.ok(existsSync(probing));
+  const lease = json(w.file('lease.json'));
+  const takeover = w.cli('takeover', '--batch', w.dir, '--coordinator', 'codex', '--session-label', 'joined-lead', '--refine-owner', 'coordinator');
+  writeFileSync(w.env.STUB_FIXTURE + '.release', '');
+  for (let i = 0; i < 200 && !existsSync(w.file('loop.json')); i++) await sleep(50);
+  assert.ok(existsSync(w.file('loop.json')));
+  assert.match(activeSummary(w.body()), /^Active coordinator: Codex · session joined-lead$/m);
+  assert.equal(takeover.code, 0, takeover.text);
+  assert.deepEqual(takeover.out.loop, { started: false, pid: start.out.pid });
+  assert.deepEqual(json(w.file('settings.json')), settings);
+  assert.equal(existsSync(w.file('wake-binding.json')), false);
+  // A settings change wakes the same loop for a subsequent tick.
+  assert.equal(w.cli('config', 'cap=3').code, 0);
+  for (let i = 0; i < 300 && !readFileSync(w.file('ledger.last.md'), 'utf8').includes('cap 3 workers'); i++) await sleep(100);
+  const summary = activeSummary(w.body());
+  assert.match(summary, /Batch: 🟡 paused · cap 3 workers/);
+  assert.match(summary, /session joined-lead\n\n- Refine: coordinator \(Codex\)/);
+  assert.deepEqual(json(w.file('lease.json')), lease);
+  assert.deepEqual([w.ledger().header.coordinator, w.cli('status').out.account], ['er-i40c', 'A1 metered']);
+  assert.equal(w.ledger().rows[0].status, 'hold');
+  assert.equal(w.ledger().authorization, AUTH);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  assert.equal(w.cli('stop').out.exited, true);
+});
+
+test('stage summary uses effective roles and pools and ignores inherited coordinator and private data', () => {
+  const w = world({ accounts: ['A1', 'A2', 'A3'] });
+  delete w.env.DEV_BATCH_ACCOUNTS;
+  w.env.CODEX_THREAD_ID = '12345678-abcd-4abc-9abc-123456789abc';
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'roles.json');
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ accounts: w.accts, roles: {
+    coordinator: { agent: 'claude', accounts: ['A3'] },
+    impl: { agent: 'codex', profile: 'build', model: 'gpt-5', effort: 'low' },
+    fixer: { agent: 'codex', profile: 'fix', effort: 'medium' },
+    reviewer: { agent: 'claude', accounts: ['A2', 'A3'], model: 'sonnet', effort: 'high' },
+  } }));
+  const init = w.cli('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Example' }]), '--settings',
+    JSON.stringify({ cap: 3, rounds: 7, usage_cap: 80, review_usage_cap: 65, model: 'opus[1m]',
+      mcp: '/private/path-sentinel.json', extra: 'instruction sentinel', fixer_model: 'sk-test-synthetic-key' }));
+  assert.equal(init.code, 0, init.text);
+  const summary = activeSummary(w.body());
+  assert.match(summary, /Active coordinator: unknown · session unknown · Claude account unknown/);
+  assert.match(summary, /cap 3 workers · merge auto/);
+  assert.match(summary, /Refine: native Claude.*model opus\[1m\].*effort xhigh.*pool A1, A2, A3/);
+  assert.match(summary, /Implement: Codex.*model gpt-5.*effort low.*profile build/);
+  assert.match(summary, /Review session: Claude.*pool A2, A3.*selection pending.*7 rounds/);
+  assert.match(summary, /Reviewer: independent Claude.*model sonnet.*effort high/);
+  assert.match(summary, /Fixer: Codex.*model unknown.*effort medium.*profile fix/);
+  assert.match(summary, /Merge: Claude/);
+  assert.match(summary, /usage cap 80%.*review usage cap 65%/);
+  assert.doesNotMatch(summary, /path-sentinel|12345678|sk-test|instruction sentinel/);
+  assert.equal(w.cli('config', 'reviewer=codex', 'reviewer_profile=second',
+    'impl_model=/private/path-sentinel', 'fixer_effort=instruction sentinel').code, 0);
+  assert.equal(w.cli('tick').code, 0);
+  assert.match(activeSummary(w.body()), /Reviewer: independent Codex.*profile second/);
+  assert.match(activeSummary(w.body()), /Review session: Claude.*pool A1, A2, A3/);
+  assert.doesNotMatch(activeSummary(w.body()), /path-sentinel|instruction sentinel/);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.error, 'not-authorized');
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+});
+
+test('a private native ID and a reassigned Claude account alias cannot identify the coordinator', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const id = '12345678-abcd-4abc-9abc-123456789abc';
+  const r = w.cli('init', '--src', '40', '--tasks', w.tasks([]), '--settings', '{}',
+    '--coordinator', 'claude', '--session-label', id, '--claude-account', 'A1');
+  assert.equal(r.code, 0, r.text);
+  assert.match(activeSummary(w.body()), /Active coordinator: Claude · session unknown · Claude account A1/);
+  assert.equal(w.cli('config', `accounts=${JSON.stringify([{ alias: 'A1', dir: w.accts[1].dir }])}`).code, 0);
+  assert.equal(w.cli('tick').code, 0);
+  assert.match(activeSummary(w.body()), /Active coordinator: Claude · session unknown · Claude account unknown/);
+  assert.doesNotMatch(activeSummary(w.body()), /12345678/);
+});
 
 test('ask init without src', () => {
   const w = world();
@@ -159,7 +382,8 @@ test('init writes the region and settings', () => {
   const l = w.ledger();
   assert.equal(l.authorization, AUTH);
   assert.deepEqual(l.rows.map((x) => [x.n, x.issue, x.title, x.deps, x.batch, x.status]), [[1, 41, 'Export', [], 1, 'queued'], [2, 42, 'Import', [41], 2, 'queued']]);
-  assert.deepEqual([l.header.alias, l.header.coordinator, l.header.cap, l.header.merge], ['A1', 'er-i40c', 2, 'auto']);
+  assert.deepEqual([l.header.cap, l.header.merge], [2, 'auto']);
+  assert.match(activeSummary(body), /Active coordinator: unknown · session unknown · Claude account unknown/);
   const s = json(w.file('settings.json'));
   assert.deepEqual([s.cap, s.repo, s.login, s.abbr, s.authorization, s.paused, s.extra], [2, REPO, LOGIN, 'er', AUTH, false, null]);
   assert.deepEqual([s.sources.cap, s.sources.merge, s.sources.accounts], ['argument', 'default', 'environment']);
@@ -265,13 +489,16 @@ test('source refusals check the repository and fragment before numeric IDs, and 
 
 test('init uses the discussion comment as its source and keeps the parent number', () => {
   const w = world();
+  w.env.DEV_BATCH_ABBR = 'rk';
   w.set((v) => { v.discussionComment = { id: 'DC_456', databaseId: 456, body: 'Comment.', authorAssociation: 'OWNER', author: { login: LOGIN } }; });
-  const r = w.init(`HTTPS://GITHUB.COM/${REPO.toUpperCase()}/discussions/009#discussioncomment-0456`);
+  const r = w.init(`HTTPS://GITHUB.COM/${REPO.toUpperCase()}/discussions/009#discussioncomment-0456`, '--coordinator', 'claude', '--session-label', 'rk-d9c');
   assert.equal(r.code, 0, r.text);
   assert.equal(r.out.src, `https://github.com/${REPO}/discussions/9#discussioncomment-456`);
   assert.deepEqual(json(join(r.out.dir, 'settings.json')).src,
     { kind: 'comment', id: 456, nodeId: 'DC_456', parent: { kind: 'discussion', number: 9 } });
   assert.match(w.get().discussionComment.body, /dev-batch:ledger/);
+  assert.match(w.get().discussionComment.body, /Active coordinator: Claude · session rk-d9c · Claude account unknown/);
+  assert.match(w.get().discussionComment.body, /locator=rk-d9c preferred-account=A1/);
 });
 
 test('the batch is found by src=, session= or as the only active one', () => {
@@ -462,7 +689,7 @@ test('a command that starts the loop or a session refuses checkout-missing once 
   const w = world();
   w.init();
   rmSync(w.checkout, { recursive: true });
-  for (const args of [['start'], ['tick'], ['launch', '--task', '41', '--stage', 'refine'], ['add', '--tasks', w.tasks([{ issue: 43, title: 'X', deps: [] }])]]) {
+  for (const args of [['start'], ['tick'], ['takeover', '--coordinator', 'codex'], ['launch', '--task', '41', '--stage', 'refine'], ['add', '--tasks', w.tasks([{ issue: 43, title: 'X', deps: [] }])]]) {
     const r = w.cli(...args);
     assert.deepEqual([r.code, r.out?.error], [1, 'checkout-missing'], `${args[0]}: ${r.text}`);
   }
@@ -530,34 +757,95 @@ for (const setup of ['empty', 'explicitly paused']) {
 }
 
 // The coordinator registers while it is active. No turn or worker launch belongs to registration.
-async function registerCoordinator(w, threadId) {
+async function registerCoordinator(w, threadId, { loseReceipt = false } = {}) {
   const socket = join(w.root, 'server.sock');
   const body = w.body();
   const settings = json(w.file('settings.json'));
   const methods = [];
+  const queued = [];
+  const thread = { id: threadId, cwd: w.checkout, status: { type: 'active' } };
   const server = (binding, act) => act((method, params) => {
     methods.push(method);
     assert.equal(params.threadId, threadId);
-    return method === 'thread/read' ? { thread: { id: threadId, cwd: w.checkout, status: { type: 'active' } } } : { data: [] };
+    if (method === 'thread/read') return { thread };
+    if (method === 'thread/queue/list') return { data: [] };
+    assert.equal(method, 'thread/queue/add');
+    queued.push(params);
+    if (loseReceipt) throw new Error('connection closed after queueing');
+    return { queuedSubmission: { id: 'queued-wake', clientUserMessageId: params.clientUserMessageId } };
   }, { socket, socketId: '1:2' });
   assert.deepEqual(await configureWake(w.dir, { socket }, { threadId, server }), { registered: true });
   assert.deepEqual(json(w.file('wake-binding.json')), { threadId, cwd: w.checkout, socket, socketId: '1:2', host: hostname() });
   assert.deepEqual(methods, ['thread/read', 'thread/queue/list']);
   assert.equal(w.body(), body);
   assert.deepEqual(json(w.file('settings.json')), settings);
+  thread.status.type = 'idle';
+  return { queued, scanAt: (now) => scan(join(w.env.XDG_STATE_HOME, 'dev-batch'), { clock: () => now, server }) };
 }
 
-test("takeover refuses while the loop lives here, needs --force for another host's lease, then reconciles and starts", async (t) => {
+for (const [successor, status] of [['claude', 'submitted'], ['codex', 'uncertain']]) {
+  test(`same-host takeover by ${successor} retires the queued wake and preserves its ${status} attempt`, { skip: process.platform !== 'linux' }, async (t) => {
+    const w = world();
+    const init = w.init('40', '--coordinator', 'codex', '--session-label', 'first-lead');
+    assert.equal(init.code, 0, init.text);
+    assert.equal(w.cli('pause').code, 0);
+    const start = w.cli('start');
+    assert.equal(start.code, 0, start.text);
+    t.after(() => { try { process.kill(start.out.pid); } catch { /* already stopped */ } });
+    for (let i = 0; i < 100 && !existsSync(w.file('loop.json')); i++) await sleep(100);
+    assert.ok(existsSync(w.file('loop.json')));
+
+    const oldThread = '00000000-0000-4000-8000-000000000001';
+    const prior = await registerCoordinator(w, oldThread, { loseReceipt: status === 'uncertain' });
+    queueJudgment(w.dir, { type: 'stall', task: 41 }, 1000, 'prior-judgment.json');
+    const pending = json(w.file('pending/prior-judgment.json'));
+    assert.equal((await prior.scanAt(1000)).batches[0].status, status);
+    const attempt = json(w.file('wake-attempt.json'));
+    if (status === 'submitted') assert.equal(attempt.receipt, 'queued-wake');
+    assert.deepEqual(prior.queued.map((q) => q.clientUserMessageId), [attempt.messageId]);
+
+    const take = w.cli('takeover', '--batch', w.dir, '--coordinator', successor, '--session-label', 'next-lead');
+    assert.equal(take.code, 0, take.text);
+    assert.deepEqual(take.out.loop, { started: false, pid: start.out.pid });
+    const wait = ['wait', '--batch', w.dir, '--timeout', '0'];
+    w.env.CODEX_THREAD_ID = prior.queued[0].threadId;
+    const stale = w.cli(...wait, '--wake');
+    assert.deepEqual([stale.code, stale.out?.error], [1, 'stale-wake']);
+    assert.deepEqual(await prior.scanAt(301000), { batches: [] });
+    assert.equal(prior.queued.length, 1);
+    delete w.env.CODEX_THREAD_ID;
+    if (successor === 'codex') {
+      w.env.CODEX_THREAD_ID = '00000000-0000-4000-8000-000000000002';
+      const replacement = await registerCoordinator(w, w.env.CODEX_THREAD_ID);
+      assert.equal((await replacement.scanAt(301000)).batches[0].status, 'uncertain');
+      assert.equal(replacement.queued.length, 0);
+      wait.push('--wake');
+    }
+    assert.deepEqual(json(w.file('wake-attempt.json')), attempt);
+    assert.deepEqual(w.cli(...wait).out.events, [pending]);
+    assert.equal(w.cli('stop').out.exited, true);
+  });
+}
+
+test("takeover refuses unverified local holders, needs --force for another host's lease, then reconciles and starts", async (t) => {
   const w = world({ accounts: ['A1', 'A2'] });
   w.init();
   assert.deepEqual(w.cli('wake').out, { batches: [] });
   if (process.platform === 'linux') await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
   w.cli('pause');
-  writeFileSync(w.file('lease.json'), JSON.stringify({ pid: process.pid, host: hostname(), nonce: 'n1' }));
-  assert.deepEqual([w.cli('takeover').code, w.cli('takeover').out.error], [1, 'lease-held']);
-  writeFileSync(w.file('lease.json'), JSON.stringify({ pid: 1, host: 'other-host', nonce: 'n2' }));
-  assert.deepEqual([w.cli('takeover').code, w.cli('takeover').out.error], [1, 'lease-foreign']);
-  assert.equal(json(w.file('lease.json')).nonce, 'n2');
+  const before = json(w.file('coordinator-display.json'));
+  const binding = process.platform === 'linux' && json(w.file('wake-binding.json'));
+  writeFileSync(w.file('loop-generation.json'), JSON.stringify('n1')); // the recorded PID now belongs to this test process
+  for (const [host, holder] of [[hostname()], [hostname(), 'cli'], [hostname(), 'unknown'], ['other-host']]) {
+    const lease = { pid: process.pid, host, nonce: 'n1', ...(holder && { holder }) };
+    writeFileSync(w.file('lease.json'), JSON.stringify(lease));
+    const r = w.cli('takeover', '--coordinator', 'codex', '--session-label', 'refused-lead', '--refine-owner', 'coordinator');
+    assert.deepEqual([r.code, r.out.error], [1, host === hostname() ? 'lease-held' : 'lease-foreign']);
+    if (host === hostname()) assert.match(r.out.detail, holder === 'cli' ? /another command/ : /ask the owner to identify it/);
+    assert.deepEqual(json(w.file('coordinator-display.json')), before);
+    if (binding) assert.deepEqual(json(w.file('wake-binding.json')), binding);
+    assert.deepEqual(json(w.file('lease.json')), lease);
+  }
 
   w.set((v) => { v.loggedOut = [w.accts[1].dir]; });
   const r = w.cli('takeover', '--force');
@@ -599,6 +887,31 @@ test('takeover src= without --force refuses lease-foreign before it rebuilds any
   assert.equal(reads(), before); // the source was not even read
 });
 
+test('rebuild replaces a published identity and stage summary using only local evidence', async (t) => {
+  const w = elsewhere({ accounts: ['A1', 'A2'] });
+  w.set((v) => {
+    v.factsDown = false;
+    v.sources[ISSUE].body = v.sources[ISSUE].body
+      .replace(/^Active coordinator:.*$/m, 'Active coordinator: Claude · session prior-session · Claude account A2')
+      .replace(/^- Implement:.*$/m, '- Implement: Codex · profile prior-profile');
+  });
+  const r = w.cli('takeover', 'src=40', '--force');
+  assert.equal(r.code, 0, r.text);
+  t.after(() => { try { process.kill(r.out.loop.pid); } catch { /* already stopped */ } });
+  await stopLoopOf(w, w.dir, r);
+  const summary = activeSummary(w.body());
+  assert.match(summary, /Active coordinator: unknown · session unknown · Claude account unknown/);
+  assert.match(summary, /Refine: owner unknown/);
+  assert.match(summary, /Implement: Claude/);
+  assert.doesNotMatch(summary, /prior-session|prior-profile/);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.error, 'not-authorized');
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  reviewSnapshot(w.accts[0].dir, 40, 40);
+  reviewSnapshot(w.accts[1].dir, 5, 5);
+  assert.equal(w.cli('config', '--authorization', AUTH).code, 0);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.account, 'A1');
+});
+
 test('takeover src= on a machine without the state directory rebuilds it from the region and starts the loop', async (t) => {
   const w = elsewhere({ body: 'Intro text.\r\n' });
   const region = w.body().slice(findRegion(w.body()).start, findRegion(w.body()).end);
@@ -621,14 +934,16 @@ test('takeover src= on a machine without the state directory rebuilds it from th
 
 test('takeover with no local state preserves legacy rows, merge text and every imported event', async (t) => {
   const w = elsewhere();
-  const clause = 'merge on: /dev-merge once approval-eligible (manual note)';
+  const clause = 'merge on: /dev-merge once approval-eligible · only after owner sign-off';
   const tasks = ['PR #7 Title', `[#7](https://github.com/${REPO}/pull/7) Title`, '[#7](https://github.com/example-org/example-lib/issues/7) Title'];
   const unreadable = tasks.map((task, i) => `| ${i + 2} | ${task} |  note ${i}  | — | B1 | 🔄 | #7 | er-pr7 | inspect |`);
   const entries = Array.from({ length: 35 }, (_, i) => `| 11-18 10:${String(35 - i).padStart(2, '0')} | E${35 - i} |`);
   const original = w.body();
   const { start, end } = findRegion(original);
   const legacy = original.slice(start, end)
-    .replace('merge auto · changed', `${clause} · changed`)
+    .replace(/^Active coordinator:[\s\S]*?^Batch: (.*?) · merge auto · changed .*$/m,
+      `Coordinator: A2 · \`er-i40c2\` · $1 · ${clause}`)
+    .replace(/^<!-- dev-batch:routing .* -->\n/m, '')
     .replace('| Task | Deps |', '| Task | Notes | Deps |').replace('|---|', '|---|---|')
     .replace('| #41 Export |', '| #41 Export | first |')
     .replace('| 2 | #42 Import |', `${unreadable.join('\n')}\n| 5 | https://github.com/${REPO}/issues/42 Import | last |`)
@@ -655,6 +970,9 @@ test('takeover with no local state preserves legacy rows, merge text and every i
   for (const body of [writes[0], writes.at(-1)]) {
     assert.ok(body.startsWith('Before.\n\n') && body.endsWith('\n\nAfter.  \n'));
     assert.ok(body.includes(` · ${clause} · changed`));
+    assert.match(activeSummary(body), /Active coordinator: unknown · session unknown · Claude account unknown/);
+    assert.match(activeSummary(body), /Refine: owner unknown/);
+    assert.match(activeSummary(body), /Merge: Claude.*configured off/);
     const rows = body.split('\n').filter((line) => /^\| \d+ \|/.test(line));
     assert.equal(rows.length, 5);
     assert.match(rows[0], /^\| 1 \| #41 Export \| first \|/);
@@ -672,6 +990,7 @@ test('takeover with no local state preserves legacy rows, merge text and every i
   const queried = new Set(queries.flatMap((q) => [...q.matchAll(/issue_(\d+): issue/g)].map((m) => m[1])));
   assert.deepEqual(queried, new Set(['41', '42']));
   assert.deepEqual(w.calls('claude', '--bg'), []);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.error, 'not-authorized');
   assert.equal(w.cli('launch', '--task', '7', '--stage', 'review').out.error, 'no-such-task');
   assert.equal(w.cli('add', '--tasks', w.tasks([{ issue: 8, title: 'Inserted' }]), '--pos', '3').code, 0);
   const inserted = w.cli('status').out.rows;
@@ -748,6 +1067,15 @@ test('handover to the current or a logged-out account warns and changes nothing'
   assert.deepEqual(w.calls('claude', '--bg'), []);
 });
 
+test('a failed handover keeps the verified coordinator and the batch paused', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  assert.equal(w.init('40', '--coordinator', 'codex', '--session-label', 'batch-lead').code, 0);
+  w.set((v) => { v.launchFails = true; });
+  assert.equal(w.cli('handover', '--acct', 'A2').out.error, 'launch-failed');
+  assert.equal(w.ledger().header.loop, 'paused');
+  assert.match(activeSummary(w.body()), /Active coordinator: Codex · session batch-lead/);
+});
+
 test('handover pauses, records the new coordinator in the region and launches it in the target account', async () => {
   const w = world({ accounts: ['A1', 'A2'] });
   w.init();
@@ -759,8 +1087,9 @@ test('handover pauses, records the new coordinator in the region and launches it
   assert.equal(existsSync(w.file('wake-binding.json')), false);
   assert.equal(json(w.file('settings.json')).paused, 'handover');
   const l = w.ledger();
-  assert.deepEqual([l.header.alias, l.header.coordinator, l.header.loop], ['A2', 'er-i40c2', 'paused']);
-  assert.match(l.log.at(-1).event, /handover: A1 → A2/);
+  assert.match(activeSummary(w.body()), /Active coordinator: Claude · session er-i40c2 · Claude account A2/);
+  assert.equal(l.header.loop, 'paused');
+  assert.match(l.log.at(-1).event, /handover: unknown → A2/);
   const [launch] = w.calls('claude', '--bg');
   assert.equal(launch.env.CLAUDE_CONFIG_DIR, w.accts[1].dir);
   assert.equal(launch.cwd, w.checkout);
@@ -776,11 +1105,11 @@ test('handover then the target account\'s takeover lifts the handover pause and 
   w.init();
   assert.equal(w.cli('handover', '--acct', 'A2').code, 0);
   w.env = { ...w.env, CLAUDE_CONFIG_DIR: w.accts[1].dir }; // the new coordinator runs in A2
-  const r = w.cli('takeover');
+  const r = w.cli('takeover', '--coordinator', 'claude', '--session-label', 'er-i40c2');
   assert.equal(r.code, 0, r.text);
   t.after(() => { try { process.kill(r.out.loop.pid); } catch { /* already gone */ } });
   assert.equal(json(w.file('settings.json')).paused, false);
-  assert.deepEqual([w.ledger().header.alias, w.ledger().header.coordinator], ['A2', 'er-i40c2']);
+  assert.match(activeSummary(w.body()), /Active coordinator: Claude · session er-i40c2 · Claude account A2/);
   await stopLoopOf(w, w.dir, r);
 
   assert.equal(w.cli('pause').code, 0); // the owner's pause survives the next handover and takeover
@@ -1012,12 +1341,11 @@ test('status and ledger identify a metered coordinator and preserve its scheduli
   for (const [provider, label] of [['custom-route', 'A1 metered'], ['firstParty', 'A1']]) {
     const w = world();
     w.set((x) => { x.providers = { [w.accts[0].dir]: provider }; });
-    assert.equal(w.init().code, 0);
+    assert.equal(w.init('40', '--coordinator', 'claude', '--claude-account', 'A1').code, 0);
     assert.equal(w.cli('status').out.account, label);
-    const line = w.body().split('\n').find((l) => l.startsWith('Coordinator:'));
-    assert.match(line, provider === 'firstParty' ? /A1 ·/ : /A1.*metered/);
+    const line = w.body().split('\n').find((l) => l.startsWith('Active coordinator:'));
+    assert.match(line, provider === 'firstParty' ? /Claude account A1$/ : /A1.*metered/);
     assert.ok(!line.includes('%'));
-    assert.equal(w.ledger().header.alias, 'A1');
     w.cli('pause');
     assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.account, 'A1');
     assert.equal(w.cli('status').out.sessions.at(-1).account, label);
@@ -1449,11 +1777,9 @@ test('launch --task of an el row refuses not-authorized while the owner\'s line 
   }
 });
 
-// #56 AC2.b: the regions a batch whose rows are all in the source writes, as the base (b621b95) wrote them. The golden file was
-// captured by running this test against the base's batch.mjs with DEV_BATCH_GOLDEN=write; times and dates are masked.
-// #100 AC5.f: its Log lines were then edited by hand to `<details><summary>Log, newest first</summary>`; every other byte is the base's.
+// Full v1 CLI output across rewrites, with timestamps masked.
 const GOLDEN = fileURLToPath(new URL('./fixtures/golden-v1.json', import.meta.url));
-test('a batch whose rows are all in the source writes the base\'s region bytes at init, add, rm, config and tick (#56 AC2.b)', () => {
+test('a batch whose rows are all in the source writes the v1 region at init, add, rm, config and tick', () => {
   const w = world({ body: 'Intro text.\n\n- [ ] #41 Export\n- [x] #42 Import\n\nOutro.\n' });
   const mask = () => region(w.body()).replace(/\d{4}-\d\d-\d\d/g, 'YYYY-MM-DD').replace(/\b\d\d-\d\d (?=\d\d:\d\d)/g, 'MM-DD ').replace(/\b\d\d:\d\d\b/g, 'HH:MM');
   const got = {};
@@ -1553,7 +1879,7 @@ test('after handover the first Log row of the region its tick writes is the hand
   assert.equal(w.cli('tick').code, 0); // logs "#41 refine: er-i41r on A1"
   assert.equal(w.cli('handover', '--acct', 'A2').code, 0);
   const rows = w.body().split('\n').filter((x) => /^\| \d\d-\d\d \d\d:\d\d \| /.test(x));
-  assert.deepEqual(rows.map((x) => /\| ([^|]*) \|$/.exec(x)[1]), ['handover: A1 → A2, coordinator er-i40c2', '#41 refine: er-i41r on A1']);
+  assert.deepEqual(rows.map((x) => /\| ([^|]*) \|$/.exec(x)[1]), ['handover: unknown → A2, coordinator er-i40c2', '#41 refine: er-i41r on A1']);
 });
 
 test('implement settings use arguments, environment and stored values through the public commands', () => {
@@ -2068,6 +2394,7 @@ test('Claude remains the default implement worker and handles refine when Codex 
     const [call] = w.calls('claude', '--bg');
     assert.equal(call.cwd, w.checkout);
     assert.match(call.argv.at(-1), transport === 'codex' ? /^\/dev-refine-issue 41/ : /^\/goal Execute from /);
+    assert.match(activeSummary(w.body()), /Refine: native Claude/);
   }
 });
 
@@ -2201,7 +2528,7 @@ test('shared Claude routes use eligible role accounts and leave coordinator sele
     const stored = json(w.file('settings.json'));
     assert.deepEqual([stored.impl, stored.fixer, stored.roleAccounts.impl, stored.sources.accounts],
       ['claude', 'codex', ['A2', 'A3'], 'shared']);
-    assert.equal(w.ledger().header.alias, 'A1');
+    assert.match(activeSummary(w.body()), /Active coordinator: unknown · session unknown · Claude account unknown/);
     assert.equal(w.cli('handover').code, 1);
     writeFileSync(w.env.DEV_SKILLS_CONFIG, '{}');
     assert.equal(w.cli('tick').code, 0);
