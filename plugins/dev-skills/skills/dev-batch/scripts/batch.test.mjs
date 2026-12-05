@@ -2020,11 +2020,38 @@ ${GIT}`);
   stubBin(join(w.root, 'bin'), 'codex', `
 if (argv.join(' ') === 'debug models --bundled') { console.log(JSON.stringify({ models: fixture().catalog ?? [] })); process.exit(0); }
 if (argv[0] === 'sandbox') process.exit(fixture().probeFails ? 1 : 0);
+if (argv[0] === 'app-server') {
+  const threads = () => fs.readdirSync(env.CODEX_HOME).filter(f => f.endsWith('.thread'))
+    .map(f => JSON.parse(fs.readFileSync(env.CODEX_HOME + '/' + f)));
+  const rl = require('node:readline').createInterface({ input: process.stdin });
+  rl.on('line', line => {
+    const { id, method, params: p } = JSON.parse(line);
+    if (method === 'initialized') return;
+    let result = {}, error;
+    const t = threads().find(t => t.id === p.threadId);
+    if (method === 'initialize') result.userAgent = 'fixture';
+    else if (method === 'thread/list') result = { data: threads().filter(t => t.archived === p.archived
+      && p.includedThreadIds.includes(t.id) && p.sourceKinds.includes('exec')), nextCursor: null };
+    else if (!t || fixture().failMethod === method) error = { code: -1, message: 'fixture refusal' };
+    else if (method === 'thread/read') result.thread = t;
+    else if (method === 'thread/turns/list') result.data = t.turns.slice(0, p.limit);
+    else if (method === 'thread/name/set' || method === 'thread/archive') {
+      if (method === 'thread/archive' && t.archived) throw new Error('already archived');
+      if (method === 'thread/name/set') t.name = p.name; else t.archived = true;
+      fs.writeFileSync(env.CODEX_HOME + '/' + t.id + '.thread', JSON.stringify(t));
+    } else throw new Error('unexpected RPC ' + method);
+    console.log(JSON.stringify(error ? { id, error } : { id, result }));
+  });
+  return;
+}
 if (argv[0] !== 'exec') process.exit(2);
-const id = 'thread-' + process.pid;
+const id = require('node:crypto').randomUUID();
+const thread = { id, name: null, cwd: process.cwd(), source: 'exec', archived: false, turns: [{ text: argv.at(-1) }] };
+fs.writeFileSync(env.CODEX_HOME + '/' + id + '.thread', JSON.stringify(thread));
 fs.writeFileSync(env.STUB_FIXTURE + '.' + id + '.task', fs.readFileSync(0));
 fs.writeFileSync(env.STUB_FIXTURE + '.' + id, require('node:child_process').execFileSync('ps', ['-o', 'sid=', '-p', String(process.pid)], { stdio: ['ignore', 'pipe', 'pipe'] }));
-console.log(JSON.stringify({ type: 'thread.started', thread_id: id }));
+if (!fixture().missingIdentity) console.log(JSON.stringify({ type: 'thread.started', thread_id: id }));
+if (fixture().otherId) console.log(JSON.stringify({ type: 'thread.started', thread_id: fixture().otherId }));
 const end = Date.now() + 30000;
 const timer = setInterval(() => {
   const world = fixture();
@@ -2077,7 +2104,7 @@ for (const network of [false, true]) {
     w.set((v) => { v.finish = [sessionId]; });
     waitForAttempt(w, attempt.id, 'endedAt');
 
-    const calls = w.calls('codex').filter(c => c.argv[0] !== 'debug');
+    const calls = w.calls('codex').filter(c => !['debug', 'app-server'].includes(c.argv[0]));
     assert.deepEqual(calls.map(({ argv }) => argv[0]), ['sandbox', 'exec']);
     const bounds = ['sandbox_mode="workspace-write"', 'approval_policy="never"',
       'sandbox_workspace_write.exclude_slash_tmp=true', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
@@ -2148,7 +2175,7 @@ processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and
     assert.ok(call.argv.includes('--ignore-user-config') && call.argv.includes('--ignore-rules'));
     assert.ok(call.argv.at(-1).startsWith(`/goal Execute from https://github.com/${rec.repo}/issues/41#issuecomment-1.`));
     assert.ok(call.argv.at(-1).includes(AUTH2));
-    assert.match(rec.sessionId, /^thread-\d+$/);
+    assert.match(rec.sessionId, /^[0-9a-f-]{36}$/);
     assert.ok(Date.parse(rec.lastActivity));
   };
   assert.equal(first.repo, REPO);
@@ -2162,6 +2189,9 @@ processTest('Codex dispatch survives ticks, holds cap, and explicit relaunch and
   tick();
   const second = records().at(-1);
   assert.equal(second.repo, LIB);
+  assert.equal(second.name, 'el-i41a');
+  const named = waitForAttempt(w, second.id, 'named');
+  assert.equal(json(join(w.env.CODEX_HOME, named.sessionId + '.thread')).name, 'el-i41a');
   assert.notEqual(second.worktree, first.worktree);
   assert.equal(w.calls('codex', 'exec')[1].cwd, second.worktree);
   const running = waitForAttempt(w, second.id, 'sessionId');
@@ -2216,7 +2246,7 @@ processTest('an ambiguous Codex worker cannot be signalled or replaced', () => {
   const [record] = json(w.file('sessions.json'));
   const file = w.file(`codex/${record.id}.json`);
   // After the native thread event, the fixture is silent until explicitly finished.
-  const identity = waitForAttempt(w, record.id, 'sessionId');
+  const identity = waitForAttempt(w, record.id, 'named');
   writeFileSync(file, JSON.stringify({ ...identity, birth: 'different-process' }));
   assert.deepEqual(w.cli('tick').out.launched, []);
   assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').out.error, 'session-unknown');
@@ -2247,8 +2277,9 @@ processTest('Codex retries once through a linked batch state directory, then que
     waitForAttempt(w, record.id, 'endedAt');
     return tick();
   };
+  w.set(v => { v.agents[w.accts[0].dir] = [{ name: 'er-i41a2', id: 'cafefeed', state: 'working', cwd: w.checkout }]; });
   const retry = finish(0).launched[0];
-  assert.ok(first && retry && first !== retry);
+  assert.deepEqual([first, retry], ['er-i41a', 'er-i41a3']);
   assert.equal(json(w.file('sessions.json')).at(-1).worktree, saved);
   assert.equal(readFileSync(join(saved, 'draft'), 'utf8'), 'retain on retry');
   assert.ok(finish(7).events.some((e) => e.type === 'stage-failed'));
@@ -2290,6 +2321,15 @@ processTest('bounded edits reach the coordinator for a task-branch commit, push 
   const running = waitForAttempt(w, rec.id, 'sessionId');
   assert.equal(w.cli('status').out.sessions[0].state, 'working');
   const [{ argv }] = w.calls('codex', 'exec');
+  const account = w.env.CODEX_HOME;
+  const threadPath = join(account, running.sessionId + '.thread');
+  const otherId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
+  const other = { ...json(threadPath), id: otherId, name: 'user session' };
+  writeFileSync(join(account, otherId + '.thread'), JSON.stringify(other));
+  waitForAttempt(w, rec.id, 'named');
+  assert.equal(json(threadPath).name, rec.name);
+  assert.equal(w.ledger().rows[0].session, rec.name);
+  assert.equal(json(threadPath).turns[0].text.split('\n')[0], w.get().node.body.split('\n').find(l => l.startsWith('/goal ')));
   const policy = Object.fromEntries(argv.filter((value, i) => argv[i - 1] === '-c').map((value) => {
     const eq = value.indexOf('=');
     return [value.slice(0, eq), value.slice(eq + 1)];
@@ -2313,6 +2353,7 @@ processTest('bounded edits reach the coordinator for a task-branch commit, push 
   assert.equal(lines(w.file('events.jsonl')).filter((e) => e.type === 'implement-handoff').length, 1);
   assert.equal(w.calls('codex', 'exec').length, 1);
 
+  assert.equal(json(threadPath).archived, false);
   // Perform the documented coordinator handoff. Only the two hosting commands are faked.
   const git = (...args) => fixtureGit(w, rec.worktree, args);
   assert.equal(readFileSync(join(rec.worktree, '.git'), 'utf8').trimEnd(), 'gitdir: ' + rec.gitDir);
@@ -2349,10 +2390,80 @@ if (argv[0] === 'pr') {
   };
   hosting('git', ['push', 'origin', head + ':refs/heads/' + branch]);
   hosting('gh', ['pr', 'create', '--repo', REPO, '--base', base, '--head', branch, '--title', 'Fixture', '--body-file', w.env.STUB_PR_BODY]);
+  assert.equal(w.cli('pause').code, 0);
   w.cli('tick');
+  assert.equal(json(threadPath).archived, false);
+  w.set(v => { v.node.labels = { totalCount: 1, nodes: [{ name: 'hold' }] }; });
+  assert.equal(w.cli('resume').code, 0);
   w.cli('tick');
+  assert.equal(json(threadPath).archived, false);
+  w.set(v => { v.node.labels = { totalCount: 0, nodes: [] }; });
+  w.env.CODEX_HOME = w.root; // A restarted loop must still use the launch account.
+  w.set(v => { v.failMethod = 'thread/archive'; });
+  assert.ok(w.cli('tick').out.events.some(e => e.type === 'codex-thread-error' && /archive/.test(e.detail)));
+  assert.equal(json(threadPath).archived, false);
+  w.set(v => { delete v.failMethod; });
+  const index = w.file('sessions.json');
+  const beforeAck = json(index);
+  w.cli('tick');
+  assert.equal(json(threadPath).archived, true);
+  assert.deepEqual(json(threadPath).turns, other.turns);
+  writeFileSync(index, JSON.stringify(beforeAck)); // Lost the successful closeout acknowledgement.
+  w.cli('tick');
+  assert.equal(json(index).find(r => r.id === rec.id).archived, true);
+  assert.deepEqual(json(join(account, otherId + '.thread')), other);
   assert.deepEqual(w.calls('claude', '--bg').map((c) => c.argv.at(-1)), ['/dev-review-pr pr=50 10 codex claude']);
 });
+
+processTest('a tick retries a failed native rename in its launch account while the same attempt runs', () => {
+  const w = codexWorld();
+  w.set(v => { v.failMethod = 'thread/name/set'; });
+  assert.equal(w.initWith([T41]).code, 0);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'implement').code, 0);
+  const [rec] = json(w.file('sessions.json'));
+  const running = waitForAttempt(w, rec.id, 'renameError');
+  const file = join(w.env.CODEX_HOME, running.sessionId + '.thread');
+  const other = { ...json(file), id: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa', name: 'user session' };
+  const otherPath = join(w.env.CODEX_HOME, other.id + '.thread');
+  writeFileSync(otherPath, JSON.stringify(other));
+  w.env.CODEX_HOME = w.root;
+  assert.equal(json(file).name, null);
+  w.cli('tick');
+  assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'codex-thread-error' && /name/.test(e.detail)).length, 1);
+  w.set(v => { delete v.failMethod; });
+  w.cli('tick');
+  assert.equal(json(file).name, 'er-i41a');
+  assert.deepEqual(json(otherPath), other);
+  assert.equal(w.calls('codex', 'exec').length, 1);
+  assert.equal(w.cli('stop', '--attempt', rec.id).code, 0);
+  assert.equal(json(file).archived, false);
+});
+
+for (const problem of ['missing', 'ambiguous']) {
+  processTest('a completed job with ' + problem + ' native identity reports the blocker', () => {
+    const w = codexWorld();
+    const otherId = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
+    w.set(v => { if (problem === 'missing') v.missingIdentity = true; else v.otherId = otherId; });
+    assert.equal(w.initWith([T41]).code, 0);
+    assert.equal(w.cli('tick').out.launched.length, 1);
+    const [rec] = json(w.file('sessions.json'));
+    const account = w.env.CODEX_HOME;
+    const until = Date.now() + 5000;
+    let file;
+    while (!(file = readdirSync(account).find(f => f.endsWith('.thread')))) {
+      assert.ok(Date.now() < until);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+    const own = json(join(account, file));
+    const other = { ...own, id: otherId, name: 'user session' };
+    writeFileSync(join(account, otherId + '.thread'), JSON.stringify(other));
+    w.set(v => { v.finish = [own.id]; v.node = refinedNode(REPO, 41); });
+    waitForAttempt(w, rec.id, 'endedAt');
+    assert.ok(w.cli('tick').out.events.some(e => e.type === 'codex-thread-error' && e.detail.includes(problem)));
+    assert.equal(json(join(account, file)).archived, false);
+    assert.deepEqual(json(join(account, otherId + '.thread')), other);
+  });
+}
 
 processTest('a failed Codex executable launch records the existing launch failure', () => {
   const w = codexWorld();
@@ -2412,7 +2523,7 @@ processTest('takeover keeps the live Codex attempt and a late stop targets only 
   await stopLoopOf(w, w.dir, takeover);
   const [active] = w.cli('status').out.sessions;
   assert.equal(active.transport, 'codex');
-  assert.match(active.sessionId, /^thread-/);
+  assert.match(active.sessionId, /^[0-9a-f-]{36}$/);
   assert.equal(w.calls('codex', 'exec').length, 1);
   const [beforeExit] = json(w.file('sessions.json'));
   const retired = w.cli('stop', '--attempt', active.id);

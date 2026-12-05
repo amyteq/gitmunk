@@ -458,6 +458,38 @@ export function tick(ctx) {
     const checkpoint = row.labelHolds?.length && f && stageReached(rec.stage, f);
     writeMetrics(dir, rec, account.get(rec.account), checkpoint ? 'fact reached' : outcomeOf(rec, row.status), row);
   }
+  // A row's PR (or terminal owner question) completes only its current implementation.
+  // Keep the closeout due across later ticks, even if review or merge has since advanced.
+  for (const d of decided) {
+    const attempts = records.filter((r) => keyOf(r) === keyOf(d.row) && r.stage === 'implement');
+    const held = s.paused || isHeld(d.next) || d.facts?.labelHolds?.length;
+    for (const rec of attempts) {
+      if (!rec.managedThread || rec.archived) continue;
+      const f = d.facts;
+      if (rec === attempts.at(-1) && rec.endedAt && rec.exitCode === 0 && !rec.stopRequested) {
+        const currentTask = f?.task?.action === 'use-current' && f.task.commentId === rec.commentId && f.task.revision === rec.revision;
+        const answeredGoal = !rec.handoff && d.next.status === 'owner' && !f?.ownerAnswer
+          && Date.parse(f?.ownerQuestion?.at) > Date.parse(rec.startedAt);
+        if (d.next.status === 'merged' || (!held && currentTask && (f.pr || answeredGoal))) rec.archivePending = true;
+      }
+      const archive = rec.archivePending && !held;
+      if (!archive && !rec.identityError && (rec.named || (!rec.sessionId && !rec.endedAt))) continue;
+      const operation = archive ? 'archive' : 'name';
+      const error = codex.manageThread(dir, home(repoOf(rec)), rec, operation);
+      if (error) {
+        const detail = `${rec.name}: ${operation}: ${error}`;
+        if (rec.threadError !== detail) ev({ type: 'codex-thread-error', ...tag(rec), stage: rec.stage, session: rec.name, detail, judgment: true });
+        rec.threadError = detail;
+      } else {
+        rec.named = true;
+        delete rec.threadError;
+        if (archive) {
+          rec.archived = true;
+          delete rec.archivePending;
+        }
+      }
+    }
+  }
   // The lock follows the rows: released on unlock, taken for a live merge session that lacks it.
   for (const d of decided) {
     const lr = lockRepo(repoOf(d.row));
@@ -506,9 +538,12 @@ export function tick(ctx) {
     const onCodex = codex.usesCodex(s, stage);
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     const pr = d.next.pr;
-    const first = sessionName({ abbr: abbrOf(s, repo), stage, issue, pr, attempt });
+    const baseName = sessionName({ abbr: abbrOf(s, repo), stage, issue, pr });
     let orphan = null;
-    for (let n = 1, name = first; !orphan && taken.has(name); name = attemptName(first, ++n)) orphan = inRepo(repo, adoptable.get(name)?.agent) ? adoptable.get(name) : null;
+    for (let n = attempt; !onCodex && !orphan && taken.has(attemptName(baseName, n)); n++) {
+      const listed = adoptable.get(attemptName(baseName, n));
+      if (inRepo(repo, listed?.agent)) orphan = listed;
+    }
     if (orphan) {
       const { alias, agent } = orphan;
       adoptable.delete(agent.name);
@@ -582,7 +617,7 @@ export function tick(ctx) {
     for (const old of limited) stopSession(old, 'retried', d.next);
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
-    const name = nextFreeName(first, taken);
+    const name = nextFreeName(baseName, taken, attempt);
     const run = reviewRun(stage, s);
     const compaction = stageCompaction(s, onCodex);
     const opts = { name, ...stageModels(s, stage), compaction, mcp: s.mcp ?? 'none', // missing fails closed
@@ -667,7 +702,7 @@ export function tick(ctx) {
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
   // accounts list (takeover, no account here) has no metrics this machine can collect, so it does not.
   const complete = !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
-    && records.every((x) => ENDED.has(x.state) || (!x.account && x.transport !== 'codex'));
+    && records.every((x) => !x.archivePending && (ENDED.has(x.state) || (!x.account && x.transport !== 'codex')));
   let summary = null;
   let headline = null;
   if (complete) {

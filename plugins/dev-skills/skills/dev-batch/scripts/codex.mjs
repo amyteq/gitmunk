@@ -8,6 +8,7 @@ import { addIssueWorktree, issueWorktree } from '../../../scripts/worktree.mjs';
 import { fileURLToPath } from 'node:url';
 
 const worker = fileURLToPath(new URL('./codex-worker.py', import.meta.url));
+const threadHelper = fileURLToPath(new URL('./codex-thread.py', import.meta.url));
 const journal = (dir, id) => join(dir, 'codex', `${id}.json`);
 export const usesCodex = (s, stage) => stage === 'implement' && s.impl === 'codex';
 
@@ -29,16 +30,20 @@ export function records(dir) {
 }
 
 export function attempt(dir, repo, issue, profile) {
-  return { transport: 'codex', repo, profile: profile ?? null, id: randomUUID(), account: null,
+  return { transport: 'codex', managedThread: true, repo, profile: profile ?? null, id: randomUUID(), account: null,
     worktree: issueWorktree(dir, repo, issue) };
 }
 
-export function launch(dir, checkout, rec, opts, facts) {
+function hostEnvironment(dir, checkout) {
   // A repository-local executable must never run as the host launcher.
   const path = (process.env.PATH ?? '').split(delimiter).filter((entry) => isAbsolute(entry) && ![checkout, dir].some((root) => {
     try { const real = realpathSync(entry); return real === root || real.startsWith(root + sep); } catch { return true; }
   })).join(delimiter);
-  const env = { ...process.env, PATH: path };
+  return { ...process.env, PATH: path };
+}
+
+export function launch(dir, checkout, rec, opts, facts) {
+  const env = hostEnvironment(dir, checkout);
   const git = (args) => {
     const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd: checkout, env, encoding: 'utf8' });
     if (r.status !== 0) throw new Error(`Codex worktree: ${r.error?.message ?? r.stderr.trim()}`);
@@ -68,13 +73,28 @@ export function observe(dir, rec) {
     if (data.id !== rec.id) return { state: 'unknown' };
     const { pid, lastActivity, sessionId, exitCode, signal, endedAt } = data;
     const { commentId, revision, startHead, gitDir } = data.attempt;
-    const fields = { pid, lastActivity, ...(data.attempt.compaction && { compaction: data.attempt.compaction }), commentId, revision, startHead, gitDir, ...(sessionId && { sessionId }) };
+    const fields = { pid, lastActivity, ...(data.attempt.compaction && { compaction: data.attempt.compaction }), commentId, revision, startHead, gitDir, ...(sessionId && { sessionId: rec.sessionId || sessionId }),
+      ...(data.named && { named: true }),
+      ...(data.stopRequested && { stopRequested: true }), ...(data.identityError && { identityError: data.identityError }),
+      ...(sessionId && rec.sessionId && sessionId !== rec.sessionId && { identityError: 'ambiguous native thread IDs' }) };
     if (endedAt) return { ...fields, exitCode, signal, endedAt, handoff: data.handoff === true, state: exitCode === 0 || signal ? 'stopped' : 'failed' };
     const verified = data.boot === readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
       && data.namespace === readlinkSync('/proc/self/ns/pid') && birth(pid) === data.birth
       && birth(data.supervisor) === data.supervisorBirth;
     return { ...fields, state: verified ? 'working' : 'unknown' };
   } catch { return { state: 'unknown' }; }
+}
+
+// Only the supervisor and leased loop manage these threads. An archived receipt can be recovered
+// from the provider if the loop died between the RPC and writing sessions.json.
+export function manageThread(dir, checkout, rec, operation) {
+  if (rec.identityError) return rec.identityError;
+  if (!rec.sessionId) return 'missing native thread ID';
+  if (!/^[0-9a-f-]{36}$/.test(rec.id)) return 'invalid Codex attempt ID';
+  const result = spawnSync('python3', ['-I', threadHelper, operation, journal(dir, rec.id), rec.id, rec.name, rec.sessionId],
+    { env: hostEnvironment(dir, checkout), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000 });
+  if (result.status !== 0) return result.error?.message || result.stdout?.trim() || 'thread helper failed';
+  return null;
 }
 
 export function observedRecords(dir) {

@@ -85,9 +85,21 @@ test('name and launch use the discovered shared pool until the batch overrides i
 
 test('name uses the source issue for a coordinator', (t) => {
   const f = fixture(t);
-  const r = f.run('name', '--abbr', 'er', '--stage', 'coordinator', '--issue', '40');
+  const r = f.run('name', '--abbr', 'er', '--stage', 'coordinator', '--issue', '41');
   assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout, 'er-i40c\n');
+  assert.equal(r.stdout, 'er-i41c\n');
+});
+
+test('a discussion coordinator receives the next free source name on both Claude launch flags', (t) => {
+  const f = fixture(t);
+  const args = ['name', '--abbr', 'er', '--stage', 'coordinator', '--discussion', '34'];
+  assert.equal(f.run(...args).stdout, 'er-d34c\n');
+  const r = f.run(...args, '--taken', 'er-d34c');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), 'er-d34c2');
+  assert.equal(f.launch('review', r.stdout.trim()).status, 0);
+  const { argv } = f.calls().at(-1);
+  for (const flag of ['--name', '--remote-control']) assert.equal(argv[argv.indexOf(flag) + 1], 'er-d34c2');
 });
 
 test('launch uses a configured alias or an explicit directory with one literal prompt argument', (t) => {
