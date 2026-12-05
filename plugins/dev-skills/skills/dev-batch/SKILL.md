@@ -145,6 +145,7 @@ Each event names its `type`, `task` and `detail`. Most ⛔ rows wait for you. Th
 
 | `type` | Meaning | Do |
 |---|---|---|
+| `coordinator-refine` | An eligible issue is assigned to this coordinator for refinement | In the row’s checkout, verify its authorization, dependencies and holds, run the numbered `/dev-refine-issue` with the stored decision policy and extra scope, then post the current revision’s verdict. Reconcile the pending assignment and current GitHub facts before retrying after takeover |
 | `refine-not-ready` | The refine verdict is `not-ready` (⛔) | Read the verdict and the task comment. If the decision policy covers the gap, `launch --stage refine`; otherwise ask the owner |
 | `owner-reply` | On a row without a hold, the owner set 👤 or ⛔ back to 🆕, or commented after a 👤 row's question | After 🆕, the loop already redoes the missing step. After a comment, read it and `launch` the stage whose session asked (the row's Session names it). A comment may only answer the question asked or narrow the batch (`rm`, `add --hold`); a change of settings or of the authorization line needs the owner's own `/dev-batch config` |
 | `review-blocked` | `/dev-review-pr` stopped `blocked` | Ask the owner, quoting the report's question. After their 🆕, the loop reviews again |

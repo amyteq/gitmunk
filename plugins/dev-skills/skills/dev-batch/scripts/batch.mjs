@@ -13,7 +13,8 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
-import { layers } from './advance.mjs';
+import { dependenciesMet, layers } from './advance.mjs';
+import { checkpoint, refinementEvent, refinements } from './coordinator-refine.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import * as events from './events.mjs';
@@ -606,7 +607,9 @@ function launchStage(dir, flags) {
     if (old.some((r) => r.state === 'working')) refuse('session-working', { detail: `${old.findLast((r) => r.state === 'working').name} is still working` });
     // §8, §12: the loop's limits. The records this launch retires, and the row's limited sessions it stops, free their slot.
     const limited = records.filter((r) => same(r) && r.state === 'limited');
-    const running = records.filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r));
+    const assignments = refinements(dir, base.rows);
+    const assigned = assignments.find(same);
+    const running = [...records, ...assignments].filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r) && !(r === assigned && stage === 'refine'));
     if (running.length >= s.cap) refuse('at-cap', { detail: `cap ${s.cap}: ${running.map((r) => r.name).join(', ')} hold every slot` });
     const { ledger: onGithub } = regionOf(readSource({ repo: s.repo, src: s.src, gh }).body, s.repo);
     if (!s.authorization || onGithub.authorization?.trim() !== s.authorization.trim()) {
@@ -626,8 +629,20 @@ function launchStage(dir, flags) {
     if (facts.directPr) refuse('not-an-issue', { detail: `inspect PR ${ref}` });
     if (facts.closedAs) refuse('issue-closed', { detail: `${ref} is closed (${facts.closedAs}): nothing to launch` });
     const slots = loop.slotsNeeded(s, facts.labels, stage);
-    slotCheck(s, records, same, stage, facts.labels);
+    slotCheck(s, [...records, ...assignments], same, stage, facts.labels);
     const pr = facts.pr?.number ?? null;
+    if (stage === 'refine' && loop.coordinatorDisplay(dir, s).refineOwner === 'coordinator') {
+      if (s.paused) refuse('batch-paused', { detail: 'resume before requesting coordinator refinement' });
+      if (pr || !dependenciesMet(live, new Map(onGithub.rows.map(r => [rowKey(r), r])), new Set())) refuse('row-inactive', { detail: 'refinement requires met dependencies and no current PR' });
+      if (old.some(r => loop.RUNNING.has(r.state))) refuse('session-working', { detail: 'reconcile the existing refine worker first' });
+      const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
+      if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
+      if (!assigned) {
+        const event = events.queueJudgment(dir, refinementEvent(row, facts, slots));
+        changeLedger(dir, l => Object.assign(l.rows.find(same), { status: 'refining', next: checkpoint(event.at), session: null }));
+      }
+      return { assignment: 'coordinator-refine', task: issue, tick: tickNow(dir) };
+    }
     if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });
     const onCodex = codex.usesCodex(s, stage);
     let prompt;

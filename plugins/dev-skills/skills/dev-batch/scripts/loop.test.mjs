@@ -174,6 +174,33 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
   return w;
 }
 
+test('coordinator refinement delivers one numbered judgment and follows its published verdict', () => {
+  const w = world({ rows: [row(1, 41)] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ identity: { agent: 'codex', label: 'lead' }, refineOwner: 'coordinator' }));
+  w.tick(T(9));
+  w.tick(T(9, 1));
+  assert.deepEqual(w.launches(), []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.task]), [['coordinator-refine', 41]]);
+  assert.equal(w.status()[41], 'refining');
+  w.issues[41] = { refined: true };
+  w.tick(T(12));
+  assert.equal(w.status()[41], 'implementing');
+});
+
+test('outstanding coordinator assignments retain capacity until the current question or verdict', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)], cap: 1 });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ identity: { agent: 'codex', label: 'lead' }, refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, verdict: 'owner' };
+  w.tick(T(10));
+  w.tick(T(11));
+  assert.deepEqual(w.pending().map(e => e.task), [41]);
+  assert.deepEqual(w.status(), { 41: 'refining', 42: 'queued' });
+  w.issues[41].comments = [{ body: '<!-- dev-batch:owner issue=41 -->\nPlease select a policy.', authorAssociation: 'OWNER', author: { login: LOGIN }, createdAt: '2026-11-19T11:05:00Z', url: 'https://github.com/example-org/example-repo/issues/41#issuecomment-90' }];
+  w.tick(T(12));
+  assert.deepEqual(w.status(), { 41: 'owner', 42: 'refining' });
+  assert.deepEqual(w.launches(), []);
+});
+
 test('two dependent issues run to merge', () => {
   const w = world({ rows: [row(1, 41), row(2, 42, { deps: [41], batch: 2 })] });
   let r = w.tick(T(10));

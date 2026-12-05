@@ -86,7 +86,7 @@ const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr
  * Launch actions carry the stage and attempt; naming the session and choosing the account are the loop's.
  * An event is raised only when the row's status or Next changes, so repeating a tick raises nothing new.
  */
-export function advance({ row, facts, sessions, settings, authorized, mergeLock, now }) {
+export function advance({ row, facts, sessions, settings, authorized, mergeLock, now, assignment }) {
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
   const q = facts.ownerQuestion;
@@ -181,6 +181,11 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   else if (want === 'closed') out = halt('blocked', `issue closed (${facts.closedAs}) without a merged PR of this batch`, 'issue-closed');
   else if (row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
     out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : to('owner', row.next);
+  } else if (assignment && !facts.pr) {
+    const previous = assignment.event?.detail;
+    if (q && !facts.ownerAnswer && previous && q.url !== previous.question) out = halt('owner', decision, 'owner-question');
+    else if (want !== 'refine' && facts.verdict && facts.verdict.at !== previous?.verdict) out = goTo(want);
+    else out = to('refining', row.next);
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     out = inStage(STAGE_OF[row.status], latest(STAGE_OF[row.status]));
   } else out = goTo(want); // queued, waiting, and the waits above

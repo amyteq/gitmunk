@@ -1178,6 +1178,18 @@ test('add refuses an issue that is already closed and writes nothing (NB1)', () 
   assert.deepEqual([w.body(), readFileSync(w.file('ledger.last.md'), 'utf8')], [body, ledger]);
 });
 
+test('explicit coordinator refinement is idempotent across a tick and honors pause', () => {
+  const w = world();
+  w.init('40', '--coordinator', 'codex', '--session-label', 'lead', '--refine-owner', 'coordinator');
+  const launch = () => w.cli('launch', '--task', '41', '--stage', 'refine');
+  assert.equal(launch().out.assignment, 'coordinator-refine');
+  assert.equal(launch().out.assignment, 'coordinator-refine');
+  assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'coordinator-refine').length, 1);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  w.cli('pause');
+  assert.equal(launch().out.error, 'batch-paused');
+});
+
 test('launch refuses a closed issue and launches nothing (NB1 follow-up)', () => {
   const w = world();
   w.init();
@@ -2140,6 +2152,58 @@ for (const network of [false, true]) {
       const expected = argv[0] === 'exec' ? [...bounds, 'model="test-model"', 'model_auto_compact_token_limit=320000'] : [...bounds];
       assert.deepEqual(overrides.sort(), expected.sort());
     }
+  });
+}
+
+function projectConfig(w, contents, link = false) {
+  const dir = join(w.checkout, '.codex');
+  mkdirSync(dir);
+  writeFileSync(join(dir, link ? 'target' : 'config.toml'), contents);
+  if (link) symlinkSync('target', join(dir, 'config.toml'));
+  fixtureGit(w, w.checkout, ['add', '.codex']);
+  fixtureGit(w, w.checkout, ['-c', 'user.name=Example', '-c', 'user.email=bot@example.invalid', 'commit', '-qm', 'Project config']);
+}
+
+for (const profileNetwork of [true, false]) {
+  processTest(`project policy and worker profile intersect with profile network=${profileNetwork}`, () => {
+    const w = boundedProfileWorld({ namedPolicy: !profileNetwork,
+      profileSettings: `sandbox_workspace_write.network_access = ${profileNetwork}` });
+    const config = ['approval_policy = "on-request"', 'approvals_reviewer = "auto_review"', 'sandbox_mode = "workspace-write"',
+      `sandbox_workspace_write.network_access = ${!profileNetwork}`].join('\n');
+    projectConfig(w, config);
+    const r = w.cli('launch', '--task', '41', '--stage', 'implement');
+    assert.equal(r.code, 0, r.text);
+    const [attempt] = json(w.file('sessions.json'));
+    const { sessionId } = waitForAttempt(w, attempt.id, 'sessionId');
+    w.set((v) => { v.finish = [sessionId]; });
+    waitForAttempt(w, attempt.id, 'endedAt');
+    for (const command of ['sandbox', 'exec']) {
+      const [{ argv, cwd }] = w.calls('codex', command);
+      assert.ok(argv.includes('approval_policy="never"') && argv.includes('sandbox_mode="workspace-write"'));
+      assert.ok(argv.includes('approvals_reviewer="auto_review"') && argv.includes('sandbox_workspace_write.network_access=false'));
+      assert.ok(!argv.includes('sandbox_workspace_write.network_access=true'));
+      assert.equal(readFileSync(join(cwd, '.codex', 'config.toml'), 'utf8'), config);
+    }
+  });
+}
+
+for (const [problem, contents, link] of [
+  ['read-only project', 'sandbox_mode = "read-only"'],
+  ['full project access', 'sandbox_mode = "danger-full-access"'],
+  ['project roots', 'sandbox_workspace_write.writable_roots=["/extra"]'],
+  ['invalid network setting', 'sandbox_workspace_write.network_access=1'],
+  ['invalid workspace section', 'sandbox_workspace_write=false'],
+  ['unknown reviewer', 'approvals_reviewer="other"'],
+  ['linked project policy', '', true],
+]) {
+  processTest(`Codex refuses ${problem} before probing`, () => {
+    const w = boundedProfileWorld();
+    projectConfig(w, contents, link);
+    const r = w.cli('launch', '--task', '41', '--stage', 'implement');
+    assert.equal(r.code, 1, r.text);
+    assert.equal(r.out.error, 'launch-failed');
+    assert.match(r.out.detail, /project config/);
+    assert.deepEqual(w.calls('codex'), []);
   });
 }
 

@@ -55,12 +55,11 @@ export function stageSummary(s, identity = {}, refineOwner, metered = false) {
   };
   const native = (stage) => ['Claude', ...options(stageModels(s, stage)), pool(stage)].join(' · ');
   const implement = s.impl === 'claude' ? native('implement') : role('impl', stageModels(s, 'implement')).join(' · ');
-  let refinement = 'native ';
-  if (refineOwner === 'coordinator') refinement = `coordinator (${provider}) · native worker `;
-  if (refineOwner === 'unknown') refinement = 'owner unknown · native worker ';
+  const refinement = refineOwner === 'coordinator' ? `coordinator (${provider})`
+    : `${refineOwner === 'unknown' ? 'owner unknown · native worker' : 'native'} ${native('refine')}`;
   return [
     `Active coordinator: ${active.join(' · ')}`,
-    `- Refine: ${refinement}${native('refine')}`,
+    `- Refine: ${refinement}`,
     `- Implement: ${implement}`,
     `- Review session: ${native('review')} · ${s.rounds} rounds`,
     `- Reviewer: independent ${role('reviewer').join(' · ')}`,
