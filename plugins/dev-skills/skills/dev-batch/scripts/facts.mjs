@@ -311,9 +311,10 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
 
   const mine = comments.filter((c) => isTrusted(c, login)).sort(byTime);
   const vRe = new RegExp(`^<!-- dev-batch:verdict issue=${issue} revision=(\\d+) state=(ready|owner|not-ready) -->$`);
-  const v = mine.filter((c) => vRe.test(firstLine(c.body))).at(-1);
+  const verdicts = mine.filter(c => vRe.test(firstLine(c.body)));
+  const v = verdicts.findLast(c => Number(firstLine(c.body).match(vRe)[1]) === task.revision) ?? verdicts.at(-1);
   const vm = v && firstLine(v.body).match(vRe);
-  const verdict = vm ? { revision: Number(vm[1]), state: vm[2], at: v.createdAt } : null;
+  const verdict = vm ? { revision: Number(vm[1]), state: vm[2], at: v.createdAt, id: v.id } : null;
 
   const q = mine.filter((c) => firstLine(c.body) === `<!-- dev-batch:owner issue=${issue} -->`).at(-1);
   const ownerQuestion = q ? { url: q.url, at: q.createdAt } : null;

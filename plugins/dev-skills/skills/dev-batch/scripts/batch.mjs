@@ -7,13 +7,14 @@ import { parseParts, positiveNumber } from '../../../scripts/target.mjs';
 import { LIMIT } from '../../../scripts/compaction.mjs';
 import { readSettings, roleDefaults, normalizeAliases, SettingsError } from '../../../scripts/settings.mjs';
 import { spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
-import { layers } from './advance.mjs';
+import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import * as events from './events.mjs';
@@ -57,7 +58,7 @@ function writeAtomic(path, text) {
   renameSync(tmp, path);
 }
 const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
-const saveDisplay = (dir, display) => writeJson(join(dir, 'coordinator-display.json'), display);
+const saveDisplay = (dir, display) => writeJson(join(dir, 'coordinator-display.json'), { ...display, selection: randomUUID() });
 function settingsOf(dir) {
   const path = join(dir, 'settings.json');
   const stored = readJson(path) ?? refuse('bad-settings', { detail: `${path} is unreadable` });
@@ -606,7 +607,10 @@ function launchStage(dir, flags) {
     if (old.some((r) => r.state === 'working')) refuse('session-working', { detail: `${old.findLast((r) => r.state === 'working').name} is still working` });
     // §8, §12: the loop's limits. The records this launch retires, and the row's limited sessions it stops, free their slot.
     const limited = records.filter((r) => same(r) && r.state === 'limited');
-    const running = records.filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r));
+    const display = loop.coordinatorDisplay(dir, s);
+    const assignments = refinements(base.rows, events.judgments(dir), s.repo, display);
+    const assigned = assignments.find(same);
+    const running = [...records, ...assignments].filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r) && !(r === assigned && stage === 'refine'));
     if (running.length >= s.cap) refuse('at-cap', { detail: `cap ${s.cap}: ${running.map((r) => r.name).join(', ')} hold every slot` });
     const { ledger: onGithub } = regionOf(readSource({ repo: s.repo, src: s.src, gh }).body, s.repo);
     if (!s.authorization || onGithub.authorization?.trim() !== s.authorization.trim()) {
@@ -626,8 +630,23 @@ function launchStage(dir, flags) {
     if (facts.directPr) refuse('not-an-issue', { detail: `inspect PR ${ref}` });
     if (facts.closedAs) refuse('issue-closed', { detail: `${ref} is closed (${facts.closedAs}): nothing to launch` });
     const slots = loop.slotsNeeded(s, facts.labels, stage);
-    slotCheck(s, records, same, stage, facts.labels);
+    slotCheck(s, [...records, ...assignments], same, stage, facts.labels);
     const pr = facts.pr?.number ?? null;
+    if (stage === 'refine' && (display.refineOwner === 'coordinator' || display.refineOwner === 'unknown' || assigned)) {
+      if (display.refineOwner === 'unknown') refuse('refine-owner-unknown', { detail: selectOwner });
+      if (s.paused) refuse('batch-paused', { detail: 'resume before requesting coordinator refinement' });
+      if (pr || !dependenciesMet(live, new Map(onGithub.rows.map(r => [rowKey(r), r])), new Set())) refuse('row-inactive', { detail: 'refinement requires met dependencies and no current PR' });
+      if (old.some(r => loop.RUNNING.has(r.state))) refuse('session-working', { detail: 'reconcile the existing refine worker first' });
+      const tick = brief(loop.tick({ ...loopCtx(dir), refine: rowKey(row) }));
+      if (tick.githubDown) refuse('github-unavailable', { tick });
+      const current = ledgerOf(dir).rows.find(same);
+      const [request] = refinements([current], events.judgments(dir), s.repo, display);
+      const holds = current.labelHolds ?? (assigned && request ? launchHolds({ gh, repo, issue, prs: [row.pr, pr] }) : []);
+      if (holds.length) refuse('hold-label', { detail: holds.join(', '), tick });
+      if (request?.state === 'working') return { assignment: request.event.type, task: issue, receipt: request.event, tick };
+      if (current.status === row.status && current.next === row.next) refuse('launch-refused', { detail: `${ref} has no current refinement request`, tick });
+      return { reconciled: rowKey(current), status: current.status, next: current.next, tick };
+    }
     if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });
     const onCodex = codex.usesCodex(s, stage);
     let prompt;

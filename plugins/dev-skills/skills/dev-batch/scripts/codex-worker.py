@@ -36,12 +36,25 @@ def overlay(base, profile):
     return merged
 
 
-def arguments(request, attempt, executable):
+def project_policy(worktree):
+    path = Path(worktree) / ".codex" / "config.toml"
+    if path.parent.is_symlink() or path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("unsupported linked or non-regular project config")
+    project = config(path) if path.exists() else {}
+    workspace = project.get("sandbox_workspace_write", {})
+    if (set(project) - {"approval_policy", "approvals_reviewer", "sandbox_mode", "sandbox_workspace_write"}
+            or project.get("approval_policy", "never") not in ("never", "on-request")
+            or project.get("approvals_reviewer", "auto_review") != "auto_review"
+            or project.get("sandbox_mode", "workspace-write") != "workspace-write"
+            or not isinstance(workspace, dict) or set(workspace) - {"network_access"}
+            or type(workspace.get("network_access", False)) is not bool):
+        raise ValueError("the project config has unsupported tool or permission settings")
+    return project
+
+
+def arguments(request, attempt, executable, project):
     if request["mcp"] != "none":
         raise ValueError("Codex implementation requires mcp=none")
-    project = Path(attempt["worktree"]) / ".codex" / "config.toml"
-    if project.exists() and config(project):
-        raise ValueError("cannot isolate project config from the Codex worker's tool policy")
     home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
     base = config(home / "config.toml") if (home / "config.toml").exists() else {}
     name = attempt["profile"] or base.get("profile")
@@ -89,11 +102,15 @@ def arguments(request, attempt, executable):
     if workspace.get("writable_roots") or set(workspace) - {"writable_roots", "network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp"}:
         raise ValueError("Codex implementation cannot grant filesystem access outside the worktree")
     network_access = workspace.get("network_access", False)
+    if type(network_access) is not bool:
+        raise ValueError("invalid worker network_access setting")
     if network_access and host_policy:
         raise ValueError("Codex profile network access conflicts with the host's named permissions policy")
     bounds = {"sandbox_mode": mode, "approval_policy": "never", "sandbox_workspace_write.exclude_slash_tmp": True,
               "sandbox_workspace_write.exclude_tmpdir_env_var": True,
-              "sandbox_workspace_write.network_access": network_access}
+              "sandbox_workspace_write.network_access": network_access and project.get("sandbox_workspace_write", {}).get("network_access", True)}
+    if "approvals_reviewer" in project:
+        bounds["approvals_reviewer"] = project["approvals_reviewer"]
     if "shell_environment_policy" in cfg:
         if cfg["shell_environment_policy"].get("set"):
             raise ValueError("cannot pass literal shell environment values on the Codex command line")
@@ -238,10 +255,11 @@ def launch(request):
     if not exe:
         raise ValueError("codex executable unavailable")
     attempt = request["attempt"]
-    bounds, args = arguments(request, attempt, exe)
+    cwd = attempt["worktree"]
+    project = project_policy(cwd)
+    bounds, args = arguments(request, attempt, exe, project)
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     namespace = os.readlink("/proc/self/ns/pid")
-    cwd = attempt["worktree"]
     with tempfile.TemporaryDirectory() as scratch:
         probe = subprocess.run([exe, "sandbox", *bounds, "--", sys.executable, "-I", "-c",
                                 "import tempfile; tempfile.NamedTemporaryFile(dir='.').close()"], cwd=cwd, timeout=15,
@@ -249,6 +267,8 @@ def launch(request):
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if probe.returncode:
             raise ValueError("Codex could not run the bounded sandbox probe")
+    if project_policy(cwd) != project:
+        raise ValueError("project config changed during the bounded sandbox probe")
     if os.fork():
         return
     os.setsid()

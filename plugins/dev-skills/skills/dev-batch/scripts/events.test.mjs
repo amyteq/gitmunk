@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFile
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { appendEvent, pendingCount, queueJudgment, releaseLease, takeLease, wait } from './events.mjs';
+import { appendEvent, judgments, pendingCount, queueJudgment, releaseLease, takeLease, wait } from './events.mjs';
 import { tempDir } from './test-helpers.mjs';
 
 test('appendEvent writes one JSON line with an ISO time', () => {
@@ -32,6 +32,19 @@ test('two concurrent waits never deliver the same event', async () => {
   const tasks = [...(a.events ?? []), ...(b.events ?? [])].map((e) => e.task);
   assert.equal(tasks.length, 20);
   assert.equal(new Set(tasks).size, 20);
+});
+
+test('wait preserves earlier receipts and delivers only the new coordinator request and unrelated judgments', async () => {
+  const dir = tempDir();
+  const request = selection => ({ type: 'coordinator-refine', task: 41, detail: { selection } });
+  queueJudgment(dir, request('previous'));
+  queueJudgment(dir, { type: 'review-long', task: 42 });
+  writeFileSync(join(dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator', selection: 'current' }));
+  queueJudgment(dir, request('current'));
+  const [retired, other, current] = judgments(dir);
+  assert.deepEqual((await wait(dir, { timeoutSeconds: 0 })).events, [other, current]);
+  assert.deepEqual(judgments(dir), [retired, other, current]);
+  assert.equal((await wait(dir, { timeoutSeconds: 0 })).code, 3);
 });
 
 test('wait times out with 3', async () => {

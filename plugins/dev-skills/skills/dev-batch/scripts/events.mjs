@@ -23,7 +23,8 @@ export function queueJudgment(dir, event, now = Date.now(), filename) {
   return full;
 }
 
-const pendingNames = (dir) => (existsSync(join(dir, 'pending')) ? readdirSync(join(dir, 'pending')).filter((n) => n.endsWith('.json')).sort() : []);
+const pendingNames = (dir, folder = 'pending') => (existsSync(join(dir, folder)) ? readdirSync(join(dir, folder)).filter((n) => n.endsWith('.json')).sort() : []);
+export const judgments = dir => ['pending', 'delivered'].flatMap(folder => pendingNames(dir, folder).map(name => readJson(join(dir, folder, name))));
 export const pendingCount = (dir) => pendingNames(dir).length;
 export const missingLoopEvent = { type: 'loop-not-running', detail: 'no live loop holds the lease of this active batch: run start, then report it to the owner' };
 
@@ -35,7 +36,8 @@ function claim(dir) {
     const to = join(dir, 'delivered', name);
     try {
       renameSync(join(dir, 'pending', name), to);
-      events.push(JSON.parse(readFileSync(to, 'utf8')));
+      const event = JSON.parse(readFileSync(to, 'utf8'));
+      if (event.type !== 'coordinator-refine' || event.detail?.selection === readJson(join(dir, 'coordinator-display.json'))?.selection) events.push(event);
     } catch { /* claimed by another wait, or unreadable: skip, keep what is claimed */ }
   }
   return events;

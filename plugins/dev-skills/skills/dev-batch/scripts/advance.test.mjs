@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advance, dispatchable, dispatchOrder, layers } from './advance.mjs';
+import { advance, checkpoint, dispatchOrder, dispatchable, layers, refinements, selectOwner, verdictKey } from './advance.mjs';
 
 const row = (n, issue, over = {}) => ({ n, issue, title: `Task ${issue}`, deps: [], batch: 1, status: 'queued', pr: null, head: null, session: null, next: '', ...over });
 const tasks = (map) => Object.entries(map).map(([issue, deps]) => ({ issue: Number(issue), deps }));
@@ -63,6 +63,33 @@ const LOCK = { type: 'lock' };
 const UNLOCK = { type: 'unlock' };
 const at = (status, next = '') => ({ status, next });
 const taskReady = { ...READY, task: { ...READY.task, commentId: 9 } };
+
+test('refinement reconciles the receipt against the current task, verdict and selection', () => {
+  const source = 'example-org/example-repo';
+  const earlier = { ...verdict('owner'), task: { ...taskReady.task, commentId: 8 } };
+  const receipt = { type: 'coordinator-refine', task: 41, at: T(10), detail: { command: '/dev-refine-issue 41', verdict: verdictKey(earlier), selection: 'first' } };
+  const assigned = row(1, 41, { repo: source, ...at('refining', checkpoint(receipt.at)) });
+  const progress = (facts, selection, refineOwner = 'coordinator', receipts = [receipt]) => {
+    const [assignment] = refinements([assigned], receipts, source, { selection, refineOwner });
+    return advance({ row: assigned, facts, assignment, refineOwner, authorized: true, settings: {}, sessions: [], now: T(12) });
+  };
+  assert.deepEqual(progress(earlier, 'first').actions, []);
+  assert.deepEqual(progress(taskReady, 'first').actions, [launch('implement')]);
+  const legacy = [{ ...receipt, detail: { command: receipt.detail.command, verdict: earlier.verdict.at } }];
+  assert.deepEqual(progress(taskReady, undefined, 'coordinator', legacy).actions, [launch('implement')]);
+  assert.deepEqual(progress({}, undefined, 'coordinator', legacy).actions, []);
+  assert.equal(progress({ ...earlier, task: taskReady.task }, 'first').status, 'owner'); // same time, state and revision, new current task
+  assert.deepEqual(progress(earlier, 'successor').actions, [launch('refine')]);
+  assert.deepEqual(progress({}, 'successor', 'native').actions, [launch('refine')]);
+  assert.deepEqual(progress({}, 'first', 'coordinator', []).actions, [launch('refine')]);
+  const unresolved = progress({}, 'successor', 'unknown');
+  assert.deepEqual([unresolved.status, unresolved.next, unresolved.actions[0].kind], ['waiting', selectOwner, 'refine-owner-unknown']);
+  const answered = progress({ ...QUESTION, ownerAnswer: { at: T(11) } }, 'first');
+  assert.equal(answered.actions[0].kind, 'owner-question');
+  const reply = advance({ row: { ...assigned, ...answered }, facts: { ...QUESTION, ownerAnswer: { at: T(11) } },
+    settings: {}, sessions: [], authorized: true, now: T(12) });
+  assert.equal(reply.actions[0].kind, 'owner-reply');
+});
 const readyAttempt = ses('er-i41a', 'implement', 'stopped', { handoff: true, commentId: 9, revision: 2 });
 const NEEDS = (name) => ({ ...at('blocked', `${name} needs input`), session: name });
 const reviewBlock = at('blocked', 'er-pr55 needs input');

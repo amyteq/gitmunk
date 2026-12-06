@@ -43,7 +43,7 @@ const STAGE_OF = Object.fromEntries(Object.entries(STATUS_OF).map(([stage, statu
 const RANK = { refine: 0, implement: 1, 'no-goal': 1, owner: 1, 'not-ready': 1, review: 2, checks: 3, merge: 3, merged: 4 };
 const LIVE = new Set(['working', 'blocked', 'limited', 'unknown']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable once the stage's fact is in; never working or unknown
-const JUDGMENT = new Set(['refine-not-ready', 'owner-reply', 'implement-handoff', 'review-blocked', 'review-budget-exhausted', 'stall', 'stage-failed', 'merge-stopped', 'session-blocked', 'issue-closed']);
+const JUDGMENT = new Set(['refine-not-ready', 'refine-owner-unknown', 'owner-reply', 'implement-handoff', 'review-blocked', 'review-budget-exhausted', 'stall', 'stage-failed', 'merge-stopped', 'session-blocked', 'issue-closed']);
 const ATTEMPTS = 2;
 const STALL_MS = 4 * 60 * 60 * 1000;
 
@@ -69,6 +69,20 @@ function wanted(f) {
 
 export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
 
+export const checkpoint = (at) => `awaiting coordinator refinement requested ${at}`;
+export const selectOwner = 'select --refine-owner coordinator or native at takeover';
+export const verdictKey = ({ task, verdict }) => verdict && [task?.commentId, task?.revision, verdict.revision, verdict.state, verdict.id ?? verdict.at].join('/');
+export const refineBaseline = facts => ({ verdict: verdictKey(facts), question: facts.ownerQuestion?.url ?? null });
+
+export function refinements(rows, receipts, source, display) {
+  return rows.filter(r => r.status === 'refining' && r.next?.startsWith(checkpoint(''))).map(row => {
+    const matches = receipts.filter(e => e?.type === 'coordinator-refine' && (e.repo ?? source) === (row.repo ?? source) && e.task === row.issue && checkpoint(e.at) === row.next);
+    const event = matches.find(e => e.detail?.selection === display.selection) ?? matches.at(-1);
+    const active = event?.detail?.command && display.refineOwner === 'coordinator' && event.detail.selection === display.selection;
+    return { ...row, stage: 'refine', name: `coordinator #${row.issue}`, startedAt: event?.at, state: active ? 'working' : 'stopped', slots: event?.detail?.slots ?? null, event };
+  });
+}
+
 // A suspended launch leaves the row at its current stage, so an ended attempt keeps its retry number.
 export function deferLaunch(row, facts) {
   const step = wanted(facts);
@@ -86,7 +100,7 @@ const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr
  * Launch actions carry the stage and attempt; naming the session and choosing the account are the loop's.
  * An event is raised only when the row's status or Next changes, so repeating a tick raises nothing new.
  */
-export function advance({ row, facts, sessions, settings, authorized, mergeLock, now }) {
+export function advance({ row, facts, sessions, settings, authorized, mergeLock, now, assignment, refineOwner, requestRefine, refineWait }) {
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
   const q = facts.ownerQuestion;
@@ -121,14 +135,19 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       if (IDLE.has(s.state) && stageReached(s.stage, facts)) progress.actions.push({ type: 'stop', session: s.name });
     }
     if (mergeLock === 'mine' && !sessions.some((s) => s.stage === 'merge' && LIVE.has(s.state))) progress.actions.push({ type: 'unlock' });
-    return progress;
+    return { ...progress, refineWait };
   }
 
-  const answered = row.status === 'queued' || row.status === 'waiting';
+  const answered = row.status === 'queued' || (row.status === 'waiting' && row.next !== selectOwner);
+  const baseline = assignment ? assignment.event?.detail : refineWait;
   let want = wanted(facts);
   // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
-  if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
+  if (baseline && !facts.pr && !facts.closedAs) {
+    if (want === 'refine' || baseline.verdict === verdictKey(facts)) want = q && q.url !== baseline.question ? 'owner' : 'refine';
+  } else if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
   const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);
+  const nativeRefiner = sessions.findLast(s => s.stage === 'refine' && s.name === row.session);
+  const liveRefiner = sessions.findLast(s => s.stage === 'refine' && LIVE.has(s.state));
   const launch = (stage, attempt) => to(STATUS_OF[stage], '', { type: 'launch', stage, attempt });
 
   // Move to what GitHub asks for, adopting a live session of that stage instead of starting a second one.
@@ -137,8 +156,11 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (step === 'owner') return halt('owner', decision, 'owner-question');
     if (step === 'not-ready') return halt('blocked', 'refine: not ready', 'refine-not-ready');
     if (step === 'no-goal') return halt('blocked', 'ready verdict without a /goal line', 'stage-failed');
-    const s = latest(step);
-    if (s && (LIVE.has(s.state) || s.handoff || (row.status === 'waiting' && s.name === row.session))) return inStage(step, s);
+    const s = step === 'refine' ? liveRefiner ?? (baseline ? null : nativeRefiner) : latest(step);
+    if (s && (LIVE.has(s.state) || s.handoff || (row.status === 'waiting' && s.name === row.session))) {
+      const adopted = inStage(step, s);
+      return step === 'refine' && adopted ? { ...adopted, session: s.name } : adopted;
+    }
     if (step !== 'merge') return launch(step, 1);
     if (settings.merge !== 'auto') return to('owner', WAITING.merge);
     return mergeLock === 'held' ? to('reviewing', WAITING.lock) : launch('merge', 1);
@@ -151,7 +173,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       // The stall clock starts at the newest GitHub activity, but never before the session itself started.
       const since = Math.max(Date.parse(facts.lastActivity) || 0, Date.parse(s.startedAt) || 0);
       if (since && +new Date(now) - since >= STALL_MS) return halt('blocked', `stalled: no GitHub progress for 4 h (${s.name})`, 'stall');
-      return to(STATUS_OF[stage]);
+      return to(STATUS_OF[stage], s === assignment ? row.next : '');
     }
     // §11: a worker that needs the owner posts its question and ends.
     if (s && !answered && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
@@ -172,6 +194,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   let out;
   if (want === 'merged') out = to('merged');
+  else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = refineWait ? goTo(want) : launch('refine', 1);
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
     const s = sessions.findLast((x) => x.name === row.session);
     if (s?.state === 'working') out = inStage(s.stage, s);
@@ -179,14 +202,22 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     else out = to(row.status, row.next);
   } else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next);
   else if (want === 'closed') out = halt('blocked', `issue closed (${facts.closedAs}) without a merged PR of this batch`, 'issue-closed');
-  else if (row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
+  else if (assignment) {
+    out = want === 'refine' && assignment.state === 'working' ? inStage('refine', assignment) : goTo(want);
+  } else if (row.status === 'refining') {
+    out = nativeRefiner && (!liveRefiner || LIVE.has(nativeRefiner.state)) ? inStage('refine', nativeRefiner) : goTo(want);
+  } else if (!refineWait && row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
     out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : to('owner', row.next);
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     out = inStage(STAGE_OF[row.status], latest(STAGE_OF[row.status]));
   } else out = goTo(want); // queued, waiting, and the waits above
-  if (!out) return keep(row);
+  if (!out) return { ...keep(row), refineWait };
 
   let { status, next, actions } = out;
+  const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
+  const pending = refineLaunch && (assignment || refineWait || refineOwner === 'unknown' || refineOwner === 'coordinator');
+  const waiting = pending || (baseline && status === 'blocked' && next.startsWith('stalled:'));
+  const { verdict, question } = baseline ?? refineBaseline(facts);
   // §11: without the owner's authorization line nothing new launches, merges included; running sessions go on.
   if (!facts.labelHolds?.length && settings.paused && actions.some((a) => a.kind === 'implement-handoff')) {
     next = `${next} (batch paused)`;
@@ -197,6 +228,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = actions.filter((a) => a.type !== 'launch' && a.kind !== 'implement-handoff');
   }
   if (!authorized && actions.some((a) => a.type === 'launch' || a.kind === 'implement-handoff')) ({ status, next, actions } = halt('owner', WAITING.authorization, 'authorization-missing'));
+  if (refineOwner === 'unknown' && actions.some(a => a.type === 'launch' && a.stage === 'refine')) ({ status, next, actions } = halt('waiting', selectOwner, 'refine-owner-unknown'));
   // C24: every merge launch, a limited merge session's replacement included, needs merge=auto under the merge clause.
   if (settings.merge !== 'auto' && actions.some((a) => a.type === 'launch' && a.stage === 'merge')) ({ status, next, actions } = to('owner', WAITING.merge));
   if (status === row.status && next === row.next) actions = actions.filter((a) => a.type !== 'event' || (a.kind === 'implement-handoff' && row.labelHolds?.length)); // raised on an earlier tick
@@ -206,5 +238,5 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   // §11, I4: a worker that asked the owner ends; stopping it once idle closes its window, so a later comment is the answer.
   const asked = status === 'owner' && next === decision;
   const stops = sessions.filter((s) => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked)).map((s) => ({ type: 'stop', session: s.name }));
-  return { status, pr: facts.pr?.number ?? row.pr, head: facts.pr?.head?.slice(0, 7) ?? row.head, next, actions: [...stops, ...lock, ...actions] };
+  return { ...out, status, pr: facts.pr?.number ?? row.pr, head: facts.pr?.head?.slice(0, 7) ?? row.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
 }
