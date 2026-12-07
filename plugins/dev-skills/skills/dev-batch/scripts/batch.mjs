@@ -1063,7 +1063,7 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
   const row = base.rows.find(same) ?? refuse('no-such-task');
   const defer = error => {
     writeAtomic(join(dir, recheckName(url)), url);
-    refuse(error);
+    refuse(error, { recheckScheduled: true });
   };
   const fresh = () => {
     const { ledger, receipts, save } = decisionLedger(s);

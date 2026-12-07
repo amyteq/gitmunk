@@ -1367,7 +1367,9 @@ for (const gate of ['manual hold', 'label hold', 'pause', 'worker']) {
     if (gate === 'pause') w.cli('pause');
     if (gate === 'worker') saveJson(w.file('sessions.json'), [{ issue: 41, state: 'working' }]);
     const error = gate === 'pause' ? 'batch-paused' : gate === 'worker' ? 'session-working' : 'decision-deferred';
-    assert.equal(w.decision('check').error, error);
+    const result = w.decision('check');
+    assert.equal(result.error, error);
+    assert.equal(result.recheckScheduled, gate === 'worker' ? undefined : true);
     const retry = w.file(recheckName(question(10).url.toUpperCase()));
     assert.equal(existsSync(retry), gate !== 'worker');
     if (gate !== 'worker') {
@@ -1511,7 +1513,8 @@ test('a configured Codex wake drains the question once and leaves presentation t
   // Step 8 can wake a coordinator before step 9 publishes the new row.
   const published = w.body();
   w.set(v => { v.sources[ISSUE].body = w.beforeQuestion; });
-  assert.equal(w.decision('check').error, 'decision-deferred');
+  assert.deepEqual(w.decision('check'), { error: 'decision-deferred' });
+  assert.equal(existsSync(w.file(recheckName(question(10).url))), false);
   w.set(v => { v.sources[ISSUE].body = published; v.factsDown = true; });
   assert.equal(w.decision('check').error, 'github-unavailable');
   w.set(v => { v.factsDown = false; v.node.labels = { totalCount: 1, nodes: [{ name: 'hold' }] }; });

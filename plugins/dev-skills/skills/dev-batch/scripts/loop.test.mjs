@@ -1240,6 +1240,24 @@ for (const refineOwner of ['native', 'coordinator']) {
   });
 }
 
+test('the published refinement checkpoint alone retires an old question before a markerless owner verdict', () => {
+  const w = world({ rows: [row(1, 41)] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, verdict: 'owner', comments: [question41()] };
+  w.tick(T(11));
+  const [checkpoint] = w.ledger().rows;
+  assert.equal(checkpoint.next, 'awaiting coordinator refinement requested 2026-11-19T11:00:00.000Z');
+  const rebuilt = world({ rows: [checkpoint] });
+  rebuilt.issues[41] = w.issues[41];
+  rebuilt.issues[41].comments.push(ask('<!-- dev-batch:verdict issue=41 revision=1 state=owner -->', new Date(T(11, 2)).toISOString()));
+  reconcile(rebuilt.ctx(T(11, 3)));
+  const [generic] = rebuilt.ledger().rows;
+  assert.deepEqual([generic.status, generic.next], ['owner', 'decision needed on #41']);
+  rebuilt.tick(T(11, 4));
+  assert.equal(rebuilt.ledger().rows[0].next, generic.next);
+  assert.deepEqual(rebuilt.pending(), []);
+});
+
 test('a new coordinator question preceding its owner verdict survives the next tick', () => {
   const w = world({ rows: [row(1, 41)] });
   writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));

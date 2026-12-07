@@ -103,8 +103,8 @@ const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr
 export function advance({ row, facts, sessions, settings, authorized, mergeLock, now, assignment, refineOwner, requestRefine, refineWait }) {
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
-  const baseline = assignment ? assignment.event?.detail : refineWait;
-  const start = assignment ? row.next.slice(checkpoint('').length) : sessions.at(-1)?.startedAt;
+  const baseline = assignment ? assignment.event?.detail : refineWait; // Retire the exact question known at dispatch.
+  const start = assignment ? row.next.slice(checkpoint('').length) : sessions.at(-1)?.startedAt; // Without a baseline, prefer the start over verdict order.
   let q = baseline && !isHeld(row) && baseline.question === facts.ownerQuestion?.url ? null : facts.ownerQuestion;
   if (q && !baseline && row.status === 'refining' && (start ? Date.parse(q.at) <= Date.parse(start) : q.beforeVerdict)) q = null;
   if (q?.beforeVerdict && row.status === 'owner' && row.next.startsWith('decision needed on ') && !isHeld(row)) q = null;
