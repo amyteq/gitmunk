@@ -5,11 +5,11 @@
 // and the batch's state directory.
 import { parseParts, positiveNumber } from '../../../scripts/target.mjs';
 import { LIMIT } from '../../../scripts/compaction.mjs';
-import { readSettings, roleDefaults, normalizeAliases, SettingsError } from '../../../scripts/settings.mjs';
+import { expandHome, readSettings, roleDefaults, normalizeAliases, SettingsError } from '../../../scripts/settings.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -24,7 +24,7 @@ import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fe
 import { isHeld, findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
 import { invocationIdentity, publicAccount, publicName, stageSummary } from './summary.mjs';
-import { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
+import { coordinatorName, currentAccountDir, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
@@ -112,7 +112,7 @@ function checkoutRoot() {
   const r = git(['rev-parse', '--show-toplevel']);
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : refuse('checkout-missing', { detail: "run this command inside a checkout of the batch's repository" });
 }
-const currentDir = () => resolve(env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude'));
+const currentDir = () => currentAccountDir(env);
 const cli = (account) => ({ configDir: account.dir });
 const usageText = (dir) => { const s = readSnapshot(dir, Date.now()); return s ? `5h ${s.five ?? '?'}% · 7d ${s.seven ?? '?'}%` : 'usage unknown'; };
 const loopCtx = (dir) => ({ dir, settings: settingsOf(dir), gh, now: Date.now(), host: HOST, pid: process.pid });
@@ -728,7 +728,7 @@ function launchStage(dir, flags) {
 // §13: pause, stop the loop, record the new coordinator in the region, then launch it in the target account.
 async function handover(dir, flags) {
   const s = settingsOf(dir);
-  const target = flags.acct ? s.accounts.find((a) => a.alias === flags.acct || resolve(a.dir) === resolve(flags.acct)) : null;
+  const target = flags.acct ? s.accounts.find((a) => a.alias === flags.acct || resolve(a.dir) === resolve(expandHome(flags.acct))) : null;
   if (!flags.acct) warn('handover needs a target account; nothing changed');
   if (!target) warn(`${flags.acct} is not a configured account (${s.accounts.map((a) => a.alias).join(', ')}); nothing changed`);
   if (resolve(target.dir) === currentDir()) warn(`${target.alias} is the current account; nothing changed`);
@@ -960,7 +960,7 @@ function setup(flags, words) {
   const { values } = resolveSettings(args, env, batchFile, sharedDefaults);
   const chosen = Object.fromEntries(Object.entries(args).map(([k, v]) => [SETTINGS.find((x) => x.key === k).env, v]));
   const picks = flags.acct ?? ['all'];
-  const accounts = values.accounts.filter((a) => picks.some((p) => p === 'all' || p === a.alias || resolve(a.dir) === (p === 'this' ? currentDir() : resolve(p))));
+  const accounts = values.accounts.filter((a) => picks.some((p) => p === 'all' || p === a.alias || resolve(a.dir) === (p === 'this' ? currentDir() : resolve(expandHome(p)))));
   if (!accounts.length) refuse('no-account', { detail: `no configured account matches ${picks.join(', ')}` });
   const results = accounts.map(({ alias, dir }) => {
     const path = join(dir, 'settings.json');
