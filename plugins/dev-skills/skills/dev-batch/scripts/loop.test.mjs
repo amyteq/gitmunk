@@ -2771,7 +2771,60 @@ test('review headroom queues one judgment across an implement launch and rearms 
   w.set('er-i42a', 'done');
   usageUntil(T(11));
   assert.deepEqual(w.tick(T(10, 15)).launched, []);
+  const native = w.ledger().rows.find((r) => r.issue === 42);
+  assert.deepEqual([native.status, native.pr, native.head, native.session, native.next],
+    ['reviewing', 51, HEAD.slice(0, 7), null, 'waiting for independent review capacity']);
   assert.equal(w.pending().filter((e) => e.type === 'accounts-at-cap').length, 2);
+});
+
+function redeliverAfterClosure(number) {
+  const w = world({ rows: [row(1, 41)] });
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  assert.deepEqual(w.tick(T(10)).launched, ['er-pr50']);
+  w.set('er-pr50', 'stopped');
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['er-pr502']);
+  w.set('er-pr502', 'stopped');
+  w.issues[41].pr.closed = true;
+  assert.deepEqual(w.tick(T(10, 10)).launched, ['er-i41a']);
+
+  w.set('er-i41a', 'done');
+  if (number === 50) w.issues[41].pr.closed = false;
+  else w.issues[41] = { refined: true, mention: w.issues[41].pr, pr: { number } };
+  configure(w, { review_usage_cap: '10' });
+  assert.deepEqual(w.tick(T(10, 15)).launched, []);
+  const [waiting] = w.ledger().rows;
+  assert.deepEqual([waiting.status, waiting.pr, waiting.session, waiting.next],
+    ['reviewing', number, null, 'waiting for independent review capacity']);
+  assert.deepEqual(w.tick(T(10, 20)).events, []);
+  assert.deepEqual(w.ledger().rows[0], waiting);
+
+  configure(w, { review_usage_cap: '70' });
+  return w;
+}
+
+test('a replacement PR waiting for capacity starts review at attempt one after the old PR closed', () => {
+  const w = redeliverAfterClosure(51);
+  assert.deepEqual(w.tick(T(10, 25)).launched, ['er-pr51']);
+  assert.deepEqual(w.sessions().filter((s) => s.stage === 'review').map((s) => [s.pr, s.attempt]), [[50, 1], [50, 2], [51, 1]]);
+});
+
+test('a reopened PR starts review at attempt one after fresh delivery and a capacity wait', () => {
+  const w = redeliverAfterClosure(50);
+  assert.deepEqual(w.tick(T(10, 25)).launched, ['er-pr503']);
+  assert.equal(w.sessions().at(-1).attempt, 1);
+  w.set('er-pr503', 'stopped');
+  assert.deepEqual(w.tick(T(10, 30)).launched, ['er-pr504']);
+  assert.equal(w.sessions().at(-1).attempt, 2);
+});
+
+test('a reopened PR adopts a live reviewer when capacity returns', () => {
+  const w = redeliverAfterClosure(50);
+  w.agent('er-pr503', { state: 'working', record: false });
+  const result = w.tick(T(10, 25));
+  assert.deepEqual(result.launched, []);
+  assert.ok(result.events.some((e) => e.type === 'adopt' && e.session === 'er-pr503'));
+  assert.equal(w.ledger().rows[0].session, 'er-pr503');
+  assert.deepEqual(w.tick(T(10, 30)).launched, []);
 });
 
 test('a logged-out account keeps the shared general-cap judgment across a legacy loop restart', () => {
@@ -3327,6 +3380,125 @@ function heldCodexHandoff() {
     exitCode: 0, handoff: true, sessionId: 'fixture-thread' }));
   return { w, rec, checkpoint: `coordinator PR handoff for ${name}` };
 }
+
+function deliveredCodexHandoff() {
+  const { w, checkpoint } = heldCodexHandoff();
+  w.issues[41].labels = [];
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  assert.equal(w.ledger().rows[0].next, checkpoint);
+  assert.deepEqual(w.pending().map((e) => e.type), ['implement-handoff']);
+  w.issues[41].pr = { number: 50 };
+  return w;
+}
+
+function redeliverArchivedHandoff(number) {
+  const w = deliveredCodexHandoff();
+  assert.deepEqual(w.tick(T(11, 5)).launched, ['er-pr50']);
+  const records = w.sessions();
+  Object.assign(records[0], { managedThread: true, named: true, archived: true });
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(records));
+  w.set('er-pr50', 'stopped');
+  assert.deepEqual(w.tick(T(11, 10)).launched, ['er-pr502']);
+  w.set('er-pr502', 'stopped');
+  w.issues[41].pr.closed = true;
+  assert.deepEqual(w.tick(T(11, 15)).launched, []);
+  assert.equal(w.ledger().rows[0].next, 'coordinator PR handoff for er-i41a');
+  assert.deepEqual(w.sessions().map((s) => [s.stage, s.attempt]), [['implement', 1], ['review', 1], ['review', 2]]);
+
+  if (number === 50) w.issues[41].pr.closed = false;
+  else w.issues[41] = { refined: true, mention: w.issues[41].pr, pr: { number } };
+  configure(w, { review_usage_cap: '10' });
+  assert.deepEqual(w.tick(T(11, 20)).launched, []);
+  const [waiting] = w.ledger().rows;
+  assert.deepEqual([waiting.status, waiting.pr, waiting.session, waiting.next],
+    ['reviewing', number, null, 'waiting for independent review capacity']);
+  return w;
+}
+
+for (const [number, kind] of [[51, 'replacement'], [50, 'reopened']]) {
+  test(`an owner question during the capacity wait stops review of a ${kind} PR from an archived Codex handoff`, () => {
+    const w = redeliverArchivedHandoff(number);
+    const q = ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T11:22:00Z');
+    w.issues[41].comments = [q];
+    configure(w, { review_usage_cap: '70' });
+    const owner = row(1, 41, { status: 'owner', pr: number, head: HEAD.slice(0, 7), next: `[decision on #41](${q.url})` });
+    checkTick(w, T(11, 25), [owner], { events: ['owner-question'] });
+    checkTick(w, T(11, 30), [owner], { wrote: false });
+    assert.equal(w.launches().length, 2);
+  });
+
+  test(`a ${kind} PR from an archived Codex handoff starts at attempt one and keeps its retry after a wait`, () => {
+    const w = redeliverArchivedHandoff(number);
+    assert.deepEqual(w.tick(T(11, 25)).events, []);
+    configure(w, { review_usage_cap: '70' });
+    const name = number === 50 ? 'er-pr503' : 'er-pr51';
+    assert.deepEqual(w.tick(T(11, 30)).launched, [name]);
+    assert.equal(w.sessions().at(-1).attempt, 1);
+
+    w.set(name, 'stopped');
+    configure(w, { review_usage_cap: '10' });
+    assert.deepEqual(w.tick(T(11, 35)).launched, []);
+    assert.equal(w.ledger().rows[0].session, name);
+    configure(w, { review_usage_cap: '70' });
+    assert.deepEqual(w.tick(T(11, 40)).launched, [number === 50 ? 'er-pr504' : 'er-pr512']);
+    assert.equal(w.sessions().at(-1).attempt, 2);
+  });
+}
+
+function assertReviewLaunched(w, result) {
+  assert.deepEqual(result.launched, ['er-pr50']);
+  assert.equal(result.events.some((e) => e.type === 'implement-handoff' || e.type === 'accounts-at-cap'), false);
+  assert.deepEqual(w.launches().map((c) => c.args.at(-1)), ['/dev-review-pr pr=50 10 codex claude']);
+  const reviews = w.sessions().filter((s) => s.stage === 'review');
+  assert.deepEqual(reviews.map((s) => [s.pr, s.name, s.state]), [[50, 'er-pr50', 'working']]);
+  const [r] = w.ledger().rows;
+  assert.deepEqual([r.status, r.pr, r.head, r.session, r.next], ['reviewing', 50, HEAD.slice(0, 7), reviews[0].name, '']);
+}
+
+test('a delivered Codex handoff waits once for review capacity and launches one reviewer on recovery', () => {
+  const w = deliveredCodexHandoff();
+  const usage = (pct) => writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: pct } }));
+  usage(98);
+  const first = w.tick(T(11, 5));
+  const [waiting] = w.ledger().rows;
+  assert.deepEqual([waiting.status, waiting.pr, waiting.head, waiting.session, waiting.next],
+    ['reviewing', 50, HEAD.slice(0, 7), null, 'waiting for independent review capacity']);
+  assert.deepEqual(first.launched, []);
+  assert.deepEqual(first.events.map((e) => e.type).filter((type) => ['implement-handoff', 'accounts-at-cap'].includes(type)), ['accounts-at-cap']);
+
+  const repeat = w.tick(T(11, 10));
+  assert.deepEqual(w.ledger().rows[0], waiting);
+  assert.deepEqual(repeat.launched, []);
+  assert.deepEqual(repeat.events, []);
+  assert.deepEqual(w.launches(), []);
+  assert.deepEqual(w.pending().map((e) => e.type).sort(), ['accounts-at-cap', 'implement-handoff']);
+
+  usage(10);
+  assertReviewLaunched(w, w.tick(T(11, 15)));
+  assert.deepEqual(w.tick(T(11, 20)).launched, []);
+  assert.deepEqual(w.sessions().map((s) => [s.name, s.state]), [['er-i41a', 'stopped'], ['er-pr50', 'working']]);
+});
+
+test('an unanswered owner question during the first review capacity wait stops launch on recovery', () => {
+  const w = deliveredCodexHandoff();
+  configure(w, { review_usage_cap: '10' });
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.equal(w.ledger().rows[0].next, 'waiting for independent review capacity');
+
+  const q = ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T11:07:00Z');
+  w.issues[41].comments = [q];
+  configure(w, { review_usage_cap: '70' });
+  const owner = row(1, 41, { status: 'owner', pr: 50, head: HEAD.slice(0, 7), next: `[decision on #41](${q.url})` });
+  checkTick(w, T(11, 10), [owner], { events: ['owner-question'] });
+  checkTick(w, T(11, 15), [owner], { wrote: false });
+  assert.deepEqual(w.launches(), []);
+});
+
+test('a delivered Codex handoff launches review immediately with eligible usage', () => {
+  const w = deliveredCodexHandoff();
+  assertReviewLaunched(w, w.tick(T(11, 5)));
+});
 
 test('#74 AC-4 takeover defers the saved Codex PR handoff and reconciles an existing PR on release', () => {
   for (const existingPr of [false, true]) {

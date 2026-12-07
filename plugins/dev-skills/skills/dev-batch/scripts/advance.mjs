@@ -214,7 +214,13 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   } else if (!refineWait && row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
     out = !q ? to('owner', row.next) : facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : goTo('owner');
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
-    out = inStage(STAGE_OF[row.status], latest(STAGE_OF[row.status]));
+    const stage = STAGE_OF[row.status];
+    const s = latest(stage);
+    // Only the first capacity wait clears Session. A reused handoff can predate the last review.
+    const pendingReview = stage === 'review' && !row.session && facts.pr && !LIVE.has(s?.state);
+    const delivery = pendingReview && latest('implement');
+    if (delivery) out = inStage('implement', delivery);
+    else out = inStage(stage, s);
   } else out = goTo(want); // queued, waiting, and the waits above
   if (!out) return { ...keep(row), refineWait };
 
