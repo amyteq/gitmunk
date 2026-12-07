@@ -215,7 +215,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     const pendingReview = stage === 'review' && !row.session && facts.pr && !LIVE.has(s?.state);
     const delivery = pendingReview && latest('implement');
     if (delivery) out = inStage('implement', delivery);
-    else if (pendingReview && s?.pr && s.pr !== facts.pr.number) out = goTo(want);
     else out = inStage(stage, s);
   } else out = goTo(want); // queued, waiting, and the waits above
   if (!out) return { ...keep(row), refineWait };
