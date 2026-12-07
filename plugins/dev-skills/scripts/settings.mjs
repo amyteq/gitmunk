@@ -1,13 +1,41 @@
 // The timer's Python entry point consumes the same key and type inventory.
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { claudeCompaction } from './compaction.mjs';
 
 const schema = JSON.parse(readFileSync(new URL('./settings-schema.json', import.meta.url), 'utf8'));
 
+export function expandHome(path, env = process.env) {
+  return path === '~' || path.startsWith('~/') ? join(env.HOME || homedir(), path.slice(1)) : path;
+}
+
 export function settingsPath(env = process.env) {
-  return env.DEV_SKILLS_CONFIG ?? join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), '.config'), 'gitmunk', 'dev-skills.json');
+  if (env.DEV_SKILLS_CONFIG === '') return '';
+  if (env.DEV_SKILLS_CONFIG != null) return resolve(expandHome(env.DEV_SKILLS_CONFIG, env));
+  return resolve(expandHome(env.XDG_CONFIG_HOME || '~/.config', env), 'gitmunk', 'dev-skills.json');
+}
+
+// Replace comments with whitespace so tokens on either side cannot merge.
+function stripComments(text) {
+  let result = '', start = 0, quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    if (quoted && text[i] === '\\') { i++; continue; }
+    if (text[i] === '"') quoted = !quoted;
+    if (quoted || text[i] !== '/') continue;
+    const next = text[i + 1];
+    if (next !== '/' && next !== '*') continue;
+    result += text.slice(start, i) + ' ';
+    if (next === '/') {
+      while (i + 1 < text.length && !'\r\n'.includes(text[i + 1])) i++;
+    } else {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) throw new SyntaxError('unterminated block comment');
+      i = end + 1;
+    }
+    start = i + 1;
+  }
+  return result + text.slice(start);
 }
 
 export function aliasesFor(skill) {
@@ -87,8 +115,10 @@ export function readSettings(env = process.env) {
     throw new SettingsError(`${path}: cannot read settings (${error.code})`);
   }
   let settings;
-  try { settings = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)); }
-  catch { throw new SettingsError(`${path}: invalid JSON (expected UTF-8)`); }
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    settings = JSON.parse(stripComments(text));
+  } catch { throw new SettingsError(`${path}: invalid JSON (expected UTF-8)`); }
   const fail = (message) => { throw new SettingsError(`${path}: ${message}`); };
   if (!object(settings)) fail('expected a JSON object');
   function checkFields(location, fields, rules) {
@@ -124,5 +154,20 @@ export function readSettings(env = process.env) {
       settings[skill] = fields;
     }
   }
+  // Resolve only the file layer, before invocation and environment overrides are mixed in.
+  const fromFile = (value) => resolve(dirname(path), expandHome(value, env));
+  for (const section of [settings, settings['dev-batch'], settings['dev-eval']]) {
+    if (!section?.accounts) continue;
+    section.accounts = section.accounts.map((a) => typeof a === 'string' ? fromFile(a) : { ...a, dir: fromFile(a.dir) });
+    if (!accounts(section.accounts)) fail('accounts: expected distinct account directories');
+  }
+  const out = settings['dev-export']?.out;
+  if (out) {
+    // A trailing slash requests a directory even when it does not exist yet.
+    const target = fromFile(out);
+    settings['dev-export'].out = out.endsWith('/') ? join(target, '/') : target;
+  }
+  const root = settings['dev-analyse-rp']?.root;
+  if (root) settings['dev-analyse-rp'].root = fromFile(root);
   return settings;
 }

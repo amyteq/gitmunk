@@ -790,12 +790,49 @@ def valid_setting(rule, value):
     return ("min" not in rule or value >= rule["min"]) and ("max" not in rule or value <= rule["max"])
 
 
-def read_settings(path):
+def expand_home(path, env):
+    if path == "~" or path.startswith("~/"):
+        home = env.get("HOME") or os.path.expanduser("~")
+        return home if path == "~" else os.path.join(home, path[2:].lstrip("/"))
+    return path
+
+
+def strip_comments(text):
+    """Treat comments as whitespace and leave JSON string escapes to the decoder."""
+    parts = []
+    quoted = False
+    start = i = 0
+    while i < len(text):
+        if quoted and text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            quoted = not quoted
+        if quoted or text[i:i + 2] not in ("//", "/*"):
+            i += 1
+            continue
+        parts.append(text[start:i])
+        if text[i + 1] == "/":
+            # The text stream translates CR and CRLF to LF.
+            end = text.find("\n", i + 2)
+            i = len(text) if end < 0 else end
+        else:
+            end = text.find("*/", i + 2)
+            if end < 0:
+                raise ValueError("unterminated block comment")
+            i = end + 2
+        start = i
+    parts.append(text[start:])
+    return " ".join(parts)
+
+
+def read_settings_document(path, env):
     if not path:
         return {}
+    path = os.path.abspath(expand_home(os.fspath(path), env))
     try:
         with open(path, encoding="utf-8") as f:
-            settings = json.load(f, parse_constant=reject_constant)
+            settings = json.loads(strip_comments(f.read()), parse_constant=reject_constant)
     except FileNotFoundError:
         return {}
     except (ValueError, UnicodeError) as exc:
@@ -856,7 +893,28 @@ def read_settings(path):
                 parser(clean[key])
             except argparse.ArgumentTypeError as exc:
                 raise ValueError(f"{path}: dev-clean.{key}: {exc}") from exc
-    return clean
+
+    def from_file(value):
+        return os.path.abspath(os.path.join(os.path.dirname(path), expand_home(value, env)))
+
+    for section in (settings, settings.get("dev-batch", {}), settings.get("dev-eval", {})):
+        if "accounts" in section:
+            section["accounts"] = [from_file(a) if isinstance(a, str) else {**a, "dir": from_file(a["dir"])}
+                                   for a in section["accounts"]]
+            if not accounts_valid(section["accounts"]):
+                raise ValueError(f"{path}: accounts: expected distinct account directories")
+    out = settings.get("dev-export", {}).get("out")
+    if out:
+        target = from_file(out)
+        settings["dev-export"]["out"] = os.path.join(target, "") if out.endswith("/") else target
+    root = settings.get("dev-analyse-rp", {}).get("root")
+    if root:
+        settings["dev-analyse-rp"]["root"] = from_file(root)
+    return settings
+
+
+def read_settings(path, env=None):
+    return read_settings_document(path, os.environ if env is None else env).get("dev-clean", {})
 
 
 def reject_constant(token):
@@ -874,8 +932,8 @@ def parse_args(argv=None, env=None):
         prog="dev-clean", description=__doc__.splitlines()[0],
         epilog="Each option's default comes from the environment variable in brackets when it is set.")
     try:
-        config_home = env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".config")
-        file = read_settings(env.get("DEV_SKILLS_CONFIG", os.path.join(config_home, "gitmunk", "dev-skills.json")))
+        config_home = env.get("XDG_CONFIG_HOME") or "~/.config"
+        file = read_settings(env.get("DEV_SKILLS_CONFIG", os.path.join(config_home, "gitmunk", "dev-skills.json")), env)
     except ValueError as exc:
         ap.error(str(exc))
     ap.add_argument("--dry-run", action="store_true", help="list what would go and why the rest stays; change nothing")

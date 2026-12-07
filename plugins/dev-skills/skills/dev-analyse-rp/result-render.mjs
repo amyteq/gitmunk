@@ -7,7 +7,7 @@
 //
 // `node result-render.mjs render --root <packet-root>`
 // Exit 0 = rendered, 1 = stop (the result cannot post as rendered), 2 = usage, or an unreadable, unparseable or mistyped input.
-import { readSettings, SettingsError } from '../../scripts/settings.mjs';
+import { expandHome, readSettings, SettingsError } from '../../scripts/settings.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isMainModule, KEY_RES } from './check-proposal.mjs';
@@ -375,7 +375,7 @@ export function main(argv) {
     console.error('usage: result-render.mjs render --root <packet-root>');
     return 2;
   }
-  const root = argv[2];
+  const root = expandHome(argv[2]);
   let result;
   try {
     readSettings();

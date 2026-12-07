@@ -36,7 +36,11 @@ The skills also need `gh` (authenticated), and `dev-review-pr` needs the `claude
 
 ## Shared JSON settings
 
-With `DEV_SKILLS_CONFIG` unset, helpers read `${XDG_CONFIG_HOME:-~/.config}/gitmunk/dev-skills.json`. Set the variable to an explicit path to select another file, or to an empty string to disable discovery. Use absolute paths across working directories. A missing selected file uses defaults. An unreadable or malformed file, an unknown key anywhere, or a value of the wrong type stops the operation. The file must be UTF-8 JSON.
+With `DEV_SKILLS_CONFIG` unset, helpers read `${XDG_CONFIG_HOME:-~/.config}/gitmunk/dev-skills.json`. Set the variable to an explicit path to select another file, or to an empty string to disable discovery. A missing selected file uses defaults. An unreadable or malformed file, an unknown key anywhere, or a value of the wrong type stops the operation.
+
+- In paths, `~` and a leading `~/` use `HOME` or the operating system's home directory if unset. This includes a literal `DEV_SKILLS_CONFIG='~/cfg/dev-skills.json'`. Helpers leave `~name` and environment variable references such as `$HOME` literal.
+- Relative account directories in `accounts`, `dev-batch.accounts` and `dev-eval.accounts`, plus `dev-export.out` and `dev-analyse-rp.root`, start at the settings file's directory. For example, `"out": "archives/"` in that file writes under `~/cfg/archives/`. Relative arguments and environment values, including the file selector, start at the caller's working directory.
+- Use UTF-8 JSON. Outside strings, `//` starts a line comment and `/* ... */` encloses a block comment. Comments count as whitespace. URLs and comment markers inside strings stay intact. All other JSON syntax remains strict, including the ban on trailing commas.
 
 ```json
 {
