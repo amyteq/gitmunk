@@ -186,6 +186,9 @@ function recordHolds(next, row, holds, repo) {
 
 // §16: one metrics.jsonl line per session, read from its transcript and its subagents' when it stops or ends.
 function writeMetrics(dir, rec, account, outcome, row) {
+  // The metrics snapshot at the first stop or end excludes usage after resumption.
+  // A second row from the cumulative transcript would count earlier requests twice.
+  if (rec.metrics) return;
   const path = account && rec.sessionId ? sessions.transcriptPath(account.dir, rec.sessionId) : null;
   const lines = (file) => readFileSync(file, 'utf8').split('\n');
   const subs = path && join(path.slice(0, -'.jsonl'.length), 'subagents');
@@ -357,12 +360,23 @@ export function tick(ctx) {
     }
     const agent = rec.id ? list.find((x) => x.id === rec.id) : list.find((x) => x.name === rec.name && inRepo(repoOf(rec), x));
     const was = rec.state;
+    // A stopped agent can still be listed as done. Keep its receipt until we observe new work.
+    if (was === 'stopped' && rec.endedAt && rec.metrics && agent?.state === 'done'
+        && rec.id === agent.id && rec.sessionId && rec.sessionId === agent.sessionId) continue;
+    // An agent ID can outlive a native session. Each session needs its own end time and metrics row.
+    if (agent?.sessionId && agent.sessionId !== rec.sessionId) {
+      delete rec.metrics;
+      rec.endedAt = null;
+    }
     // A readable account that does not list it: gone, unless it was launched so recently that it is still registering.
     rec.state = agent?.state ?? (ENDED.has(was) ? was : registering(rec, now) ? 'working' : 'stopped');
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
     rec.sessionId = agent?.sessionId ?? rec.sessionId;
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
-    if (agent?.state === 'working') delete rec.limited; // listed as resumed (not merely registering): a later end is its own
+    if (agent?.state === 'working') { // listed as resumed (not merely registering): a later end is its own
+      rec.endedAt = null;
+      delete rec.limited;
+    }
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
     const until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
@@ -467,7 +481,6 @@ export function tick(ctx) {
   }
   for (const rec of ended) {
     const row = decided.find((d) => keyOf(d.row) === keyOf(rec))?.next ?? { issue: rec.issue, ...(v2 && { repo: repoOf(rec) }) };
-    if (rec.metrics) continue;
     const f = facts.get(keyOf(rec));
     const checkpoint = row.labelHolds?.length && f && stageReached(rec.stage, f);
     writeMetrics(dir, rec, account.get(rec.account), checkpoint ? 'fact reached' : outcomeOf(rec, row.status), row);

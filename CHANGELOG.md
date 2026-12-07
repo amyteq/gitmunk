@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.18 updates the `dev-batch` ledger after PR delivery. When usage limits delay independent review, the row shows the wait and leaves Session empty until the reviewer starts (#172).
+- `dev-skills` 0.10.19 updates the `dev-batch` ledger after PR delivery. When usage limits delay independent review, the row shows the wait and leaves Session empty until the reviewer starts (#172).
+
+- `dev-skills` 0.10.18 fixes repeated stops when Claude keeps listing a finished `dev-batch` worker as `done`. The loop tracks resumed work through its next stop and records metrics once per native session (#171).
 
 - `dev-skills` 0.10.17 sends numbered refinement requests to the assigned coordinator and accepts compatible repository policies for bounded Codex implementation (#168, #169).
 
