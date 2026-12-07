@@ -186,7 +186,9 @@ function recordHolds(next, row, holds, repo) {
 
 // §16: one metrics.jsonl line per session, read from its transcript and its subagents' when it stops or ends.
 function writeMetrics(dir, rec, account, outcome, row) {
-  if (rec.metrics) return; // A resumed Claude session still has the same cumulative transcript.
+  // The metrics snapshot at the first stop or end excludes usage after resumption.
+  // A second row from the cumulative transcript would count earlier requests twice.
+  if (rec.metrics) return;
   const path = account && rec.sessionId ? sessions.transcriptPath(account.dir, rec.sessionId) : null;
   const lines = (file) => readFileSync(file, 'utf8').split('\n');
   const subs = path && join(path.slice(0, -'.jsonl'.length), 'subagents');
@@ -361,6 +363,7 @@ export function tick(ctx) {
     // A stopped agent can still be listed as done. Keep its receipt until we observe new work.
     if (was === 'stopped' && rec.endedAt && rec.metrics && agent?.state === 'done'
         && rec.id === agent.id && rec.sessionId && rec.sessionId === agent.sessionId) continue;
+    // An agent ID can outlive a native session. Each session needs its own end time and metrics row.
     if (agent?.sessionId && agent.sessionId !== rec.sessionId) {
       delete rec.metrics;
       rec.endedAt = null;
