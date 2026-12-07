@@ -606,8 +606,9 @@ export function tick(ctx) {
     const choice = !needsAccount ? { alias: null } : chooseAccount({ ...accountOptions, reviewUsageCap: stage === 'review' ? s.review_usage_cap : null });
     if (needsAccount && !choice.alias) {
       if (stage === 'review' && d.row.status === 'implementing') {
-        // The matching PR finished implementation even though review cannot start yet.
-        Object.assign(d.next, { session: null, next: 'Waiting for independent review capacity' });
+        // Without a reviewer launch, the row would retain the implementer's session.
+        // Capacity also covers missing usage readings and unavailable accounts.
+        Object.assign(d.next, { session: null, next: 'waiting for independent review capacity' });
       } else keep();
       if (stage === 'review' && chooseAccount(accountOptions).alias) {
         if (!st.reviewAtCap) {

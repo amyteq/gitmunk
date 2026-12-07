@@ -2600,6 +2600,9 @@ test('review headroom queues one judgment across an implement launch and rearms 
   w.set('er-i42a', 'done');
   usageUntil(T(11));
   assert.deepEqual(w.tick(T(10, 15)).launched, []);
+  const native = w.ledger().rows.find((r) => r.issue === 42);
+  assert.deepEqual([native.status, native.pr, native.head, native.session, native.next],
+    ['reviewing', 51, HEAD.slice(0, 7), null, 'waiting for independent review capacity']);
   assert.equal(w.pending().filter((e) => e.type === 'accounts-at-cap').length, 2);
 });
 
@@ -3169,7 +3172,7 @@ test('a delivered Codex handoff waits once for review capacity and launches one 
   const first = w.tick(T(11, 5));
   const [waiting] = w.ledger().rows;
   assert.deepEqual([waiting.status, waiting.pr, waiting.head, waiting.session, waiting.next],
-    ['reviewing', 50, HEAD.slice(0, 7), null, 'Waiting for independent review capacity']);
+    ['reviewing', 50, HEAD.slice(0, 7), null, 'waiting for independent review capacity']);
   assert.deepEqual(first.launched, []);
   assert.deepEqual(first.events.map((e) => e.type).filter((type) => ['implement-handoff', 'accounts-at-cap'].includes(type)), ['accounts-at-cap']);
 
