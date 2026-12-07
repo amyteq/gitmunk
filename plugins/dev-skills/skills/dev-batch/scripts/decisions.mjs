@@ -1,7 +1,7 @@
 // The host acknowledges display separately from queue delivery. Both answer routes share one ledger reservation.
 import { looksLikeReviewPayload, publicationFindings } from '../../../scripts/check-publication.mjs';
 import { createComment, sourceUrl, unmarked } from './facts.mjs';
-import { digest, interview, interviewHeadings, plannedRows, questionKey, requestedIds } from './interviews.mjs';
+import { digest, editKey, hasInterview, interview, interviewHeadings, plannedRows, questionKey, requestedIds } from './interviews.mjs';
 
 export { digest };
 export const recheckName = url => `recheck-${digest(url.toLowerCase())}`;
@@ -32,6 +32,7 @@ function reserveInterview(q, body, allowed) {
   if (rows.some(r => !allowed.includes(r.id))) return q.attempt.record ? reconcile : { status: 'rejected' };
   const { attempt } = q;
   const prior = attempt.records ?? (attempt.record ? [attempt.record] : []);
+  if (rows.some(r => prior.includes(r.hash))) return reconcile;
   q.reserve({ ...attempt, mode: 'interview', record: digest(body), records: [...prior, ...rows.map(r => r.hash)] });
   return { status: 'reserved', url: q.url };
 }
@@ -42,10 +43,11 @@ export function decision({ repo, parent, login, gh, fresh, action, fingerprint, 
   const { attempt, url, replies } = q;
   const source = digest(q.body);
   const body = input && normalize(input);
-  if (attempt?.mode === 'interview' || attempt?.seen || interviewHeadings(q.body).length) {
+  if (hasInterview(q, attempt)) {
+    const seen = editKey(q);
     const result = interview(q, login);
     if (action === 'confirm' && result.confirmable && fingerprint === result.fingerprint) {
-      const confirmed = { ...attempt, confirmed: fingerprint, seen: fingerprint };
+      const confirmed = { ...attempt, confirmed: fingerprint, seen };
       q.reserve(confirmed);
       return interview({ ...q, attempt: confirmed }, login);
     }
@@ -53,7 +55,7 @@ export function decision({ repo, parent, login, gh, fresh, action, fingerprint, 
       return reserveInterview(q, body, result.missing);
     }
     if (action !== 'check' && !(action === 'interview' && body && digest(body) === attempt?.record)) return reconcile;
-    if (result.status === 'verified' && attempt.seen !== result.fingerprint) q.reserve({ ...attempt, seen: result.fingerprint });
+    if (result.status === 'verified' && attempt?.seen !== seen) q.reserve({ ...attempt, seen });
     return result;
   }
   if (action === 'confirm') return reconcile;

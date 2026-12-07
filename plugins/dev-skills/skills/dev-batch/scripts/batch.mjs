@@ -18,7 +18,7 @@ import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import { decision, digest, marker, readReceipts, recheckName } from './decisions.mjs';
-import { interview, interviewHeadings } from './interviews.mjs';
+import { hasInterview, interview } from './interviews.mjs';
 import * as events from './events.mjs';
 import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
@@ -641,27 +641,27 @@ function launchStage(dir, flags) {
     // A coordinator must identify the exact interview, even when an eligible reply also exists.
     const linked = row.status === 'owner' && row.next.match(/\((https:\/\/github\.com\/[^)]+#issuecomment-\d+)\)$/)?.[1];
     const receipt = linked && (readReceipts(onGithub.decisions) ?? refuse('decision-deferred'))[digest(linked.toLowerCase())];
-    const pickup = flags.comment || flags.selection || (linked && (receipt?.mode === 'interview' || receipt?.seen
-      || interviewHeadings(facts.ownerQuestion?.body ?? '').length));
+    const pickup = flags.comment || flags.selection || (linked && hasInterview(facts.ownerQuestion, receipt));
+    if (pickup && (!flags.comment || !flags.selection)) refuse('decision-deferred', { detail: 'Interview pickup requires --comment and --selection' });
     const claimPickup = lists => {
-      if (!pickup) return;
-      if (!flags.comment || !flags.selection) refuse('decision-deferred', { detail: 'Interview pickup requires --comment and --selection' });
       for (const account of s.accounts) {
         const list = lists ? lists.get(account.alias) : sessions.listAgents(cli(account));
         if (!Array.isArray(list)) refuse('session-unknown');
+        if (receipt?.retry && list.some(agent => agent.name === receipt.retry
+          && (!agent.cwd || sessions.inCheckout(checkout, agent)))) refuse('session-unknown');
         if (list.some(agent => loop.RUNNING.has(agent.state) && (
           (agent.name === row.session && sessions.inCheckout(checkout, agent))
           || records.some(r => same(r) && r.account === account.alias && r.id && r.id === agent.id)))) refuse('session-working');
       }
-      ownerDecision(dir, { ...flags, action: 'check' }, { stage, pr });
+      return ownerDecision(dir, { ...flags, action: 'check' }, { stage, pr });
     };
     if (stage === 'refine' && (display.refineOwner === 'coordinator' || display.refineOwner === 'unknown' || assigned)) {
+      if (pickup && assigned) refuse('decision-deferred');
       if (display.refineOwner === 'unknown') refuse('refine-owner-unknown', { detail: selectOwner });
       if (s.paused) refuse('batch-paused', { detail: 'resume before requesting coordinator refinement' });
       if (pr || !dependenciesMet(live, new Map(onGithub.rows.map(r => [rowKey(r), r])), new Set())) refuse('row-inactive', { detail: 'refinement requires met dependencies and no current PR' });
       if (old.some(r => loop.RUNNING.has(r.state))) refuse('session-working', { detail: 'reconcile the existing refine worker first' });
-      claimPickup();
-      const tick = brief(loop.tick({ ...loopCtx(dir), refine: rowKey(row) }));
+      const tick = brief(loop.tick({ ...loopCtx(dir), refine: rowKey(row), claimPickup: pickup ? claimPickup : null }));
       if (tick.githubDown) refuse('github-unavailable', { tick });
       const current = ledgerOf(dir).rows.find(same);
       const [request] = refinements([current], events.judgments(dir), s.repo, display);
@@ -713,15 +713,16 @@ function launchStage(dir, flags) {
     const lockRepo = repo === s.repo ? undefined : repo;
     const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
     if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
-    claimPickup(lists);
-    const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
+    const nonStart = pickup ? claimPickup(lists) : null;
+    const claim = stage === 'merge' && loop.claimLock(dir, issue, now, lockRepo);
+    if (stage === 'merge' && !claim) refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}), retryable: nonStart?.(name) });
     const startedAt = new Date(now).toISOString();
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
     for (const r of limited) {
       const home = s.accounts.find((a) => a.alias === r.account);
       if (!(home && r.id && sessions.stop(cli(home), r.id))) { // by id only (C29); a lock it claimed stays, as in the loop
         writeJson(join(dir, 'sessions.json'), records); // the ones already stopped
-        refuse('stop-failed', { detail: `${r.name} is limited and could not be stopped; launch again once it is` });
+        refuse('stop-failed', { retryable: nonStart?.(name), detail: `${r.name} is limited and could not be stopped; launch again once it is` });
       }
       Object.assign(r, { state: 'stopped', limited: true }); // no endedAt yet: the next tick records its end and metrics
     }
@@ -734,11 +735,17 @@ function launchStage(dir, flags) {
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
     const opts = { name, model, effort, compaction,
       mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: rec.runId }), prompt };
-    const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
-    if (launched.error) {
+    if (pickup && settingsOf(dir).paused) {
       writeJson(join(dir, 'sessions.json'), records);
       if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo);
-      refuse('launch-failed', { detail: launched.error });
+      refuse('batch-paused', { retryable: nonStart(name) });
+    }
+    const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
+    if (launched.error) {
+      if (pickup && !launched.notStarted) refuse('launch-failed', { detail: launched.error, session: name });
+      writeJson(join(dir, 'sessions.json'), records);
+      if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo);
+      refuse('launch-failed', { detail: launched.error, retryable: nonStart?.(name) });
     }
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
       { ...rec, id: launched.id, compaction: onCodex ? launched.compaction : compaction }]);
@@ -1111,7 +1118,7 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
     // The loop flushes the queue before publishing its ledger update.
     if (![row, live].every(linked)) refuse('decision-deferred');
     if (pickup) {
-      const stage = receipts[key]?.stage ?? sessions.findLast(r => r.name === row.session)?.stage ?? (!row.session && !row.pr ? 'refine' : null);
+      const stage = loop.askingStage(row, receipts[key], sessions);
       if (pickup.stage !== stage || row.session !== live.session || pickup.pr !== (pr?.number ?? null)
         || sessions.some(r => loop.RUNNING.has(r.state) || Date.parse(r.startedAt) > Date.parse(q.at))) refuse('decision-deferred');
       if (![base, ledger].every(l => dependenciesMet(l.rows.find(same), new Map(l.rows.map(r => [rowKey(r), r])), new Set())))
@@ -1122,9 +1129,16 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
   if (pickup) {
     const q = fresh();
     if (!q || interview(q, s.login).status !== 'verified') refuse('decision-deferred');
-    // Persist before dispatch. An interrupted launch is reconciled from sessions, never blindly retried.
-    q.reserve({ ...q.attempt, picked: true });
-    return;
+    const picked = randomUUID();
+    q.reserve({ ...q.attempt, picked });
+    // Only a proven non-start can release this claim, once across hosts and restarts.
+    return name => {
+      const { receipts, save } = decisionLedger(s);
+      const attempt = receipts[key];
+      if (attempt?.picked !== picked || attempt.retry || receipts.active !== digest(selection)) return false;
+      save({ ...receipts, [key]: { ...attempt, picked: false, retry: name } });
+      return true;
+    };
   }
   return decision({ repo, parent, login: s.login, gh, fresh, action, fingerprint, input: file && readFileSync(file, 'utf8') });
 }

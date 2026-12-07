@@ -3,24 +3,36 @@ import { createHash } from 'node:crypto';
 import { headings, sectionRange, unfenced } from '../../../scripts/edit-body.mjs';
 
 export const digest = text => createHash('sha256').update(text).digest('hex');
-export const editKey = q => digest(JSON.stringify([q.url, q.at, q.body, q.editedAt, q.editor]));
+// Pagination can change editor metadata without changing the question or answers.
+export const editKey = q => digest(JSON.stringify([q.url, q.at, q.body, q.replies.map(r => [r.url, r.body])]));
+const linkedRows = q => q.replies.some(r => /^\s*\|/m.test(r.body) && r.body.split(/[\s()<>{}]+/).includes(q.url));
+export const hasInterview = (q, attempt) => attempt?.mode === 'interview' || attempt?.seen
+  || (q && (interviewHeadings(q.body).length || linkedRows(q)));
 export const interviewHeadings = body => headings(body).filter(h => h.text.endsWith('(dev-interview)'));
 
 const label = /^(?:#{1,6} |[-*+] |\d+[.)] )?(?:\[[ x]\] |[⏳❓⚠🔄✅]️? )?(?:\*\*|`)?([A-Z]+\d+)\b/u;
 export function requestedIds(text, managed) {
   const ids = [];
+  const unlabelled = [];
   const lines = unfenced(text).split('\n').slice(1);
   for (const line of lines) {
     if (/^(?: {4}|\s*[>|]|\s*Examples?\b)/i.test(line)) continue;
-    const matches = line.match(/\b[A-Z]+\d+\b/g);
-    if (!matches) continue;
+    const matches = line.match(/\b[A-Z]+\d+\b/gi);
+    if (matches?.some(id => id !== id.toUpperCase())) return [];
+    if (!matches) {
+      if (line.trim()) unlabelled.push(line.trim());
+      continue;
+    }
     const plain = line.trim().replaceAll('**', '').replaceAll('`', '');
     if (matches.length === 1 && label.test(plain)) ids.push(matches[0]);
     else if (/^(?:(?:please )?(?:decide|confirm|resolve|choose)|(?:requested )?decisions?[: ]+)\s*[A-Z]+\d+(?:(?:,\s*(?:and )?| and )[A-Z]+\d+)+[.?:]?$/i.test(plain)) ids.push(...matches);
     else return [];
   }
   // Older managed interviews used Q1 for an otherwise unlabelled single question.
-  if (!ids.length && managed && lines.filter(line => line.trim()).length === 1) return ['Q1'];
+  const [question, ...options] = unlabelled.join('\n').split(/(?<=[?？])\s+|\n/);
+  if (ids.length && /[?？]/.test(unlabelled.join(''))) return [];
+  const option = /^(?:(?:[-*+]|[A-D1-4][.)]|Options?:) [^?？]+|\S+ or \S+[?？]?)$/i;
+  if (!ids.length && managed && question && options.every(line => option.test(line))) return ['Q1'];
   return new Set(ids).size === ids.length ? ids : [];
 }
 
@@ -60,10 +72,11 @@ export function interview(q, login) {
   const range = heading && sectionRange(body, heading.text);
   const text = range?.ok ? body.split('\n').slice(0, heading.line).join('\n').trimEnd() + body.slice(range.end) : body;
   const requested = requestedIds(text, managed);
-  const evidence = { url: q.url, requested, recorded: [], missing: [...requested], fingerprint: editKey(q) };
+  const fingerprint = digest(JSON.stringify([editKey(q), q.editedAt, q.editor, replies]));
+  const evidence = { url: q.url, requested, recorded: [], missing: [...requested], fingerprint };
   const wait = reason => ({ ...evidence, status: 'reconcile', reason });
   const [reply] = replies;
-  const fallback = managed && !heading && replies.length === 1 && reply.author === login && reply.body.split(/[\s()<>{}]+/).includes(q.url);
+  const fallback = !heading && replies.length === 1 && linkedRows(q) && (!managed || reply.author === login);
   if (reply && !fallback) return { ...wait('Check conflicting reply evidence'), replies: replies.map(r => r.url) };
   if (!requested.length) return wait('Ambiguous requested decision IDs');
   if (attempt?.question ? questionKey(text) !== attempt.question : attempt?.source && digest(text) !== attempt.source)
@@ -80,15 +93,16 @@ export function interview(q, login) {
   }
   if (!rows?.length) return wait('Missing or unsupported interview rows');
   evidence.recorded = rows.map(r => r.id);
-  evidence.missing = requested.filter(id => !rows.some(r => r.id === id && !r.partial));
+  const completed = new Set();
   for (const { id, partial } of rows) {
     if (!requested.includes(id)) return wait(`Unexpected decision ${id}`);
-    if (rows.filter(r => r.id === id).length > 1) return wait(`Conflicting records for ${id}`);
-    if (partial) return wait(`Partial answer for ${id}`);
+    if (completed.has(id)) return wait(`Conflicting records for ${id}`);
+    if (!partial) completed.add(id);
   }
+  evidence.missing = requested.filter(id => !completed.has(id));
   if (managed) {
     const reserved = attempt.records ?? [attempt.record];
-    if (reserved.length !== rows.length || !reserved.every(hash => rows.some(r => r.hash === hash)))
+    if (reserved.length !== rows.length || !reserved.every((hash, i) => rows[i].hash === hash))
       return wait('Recorded rows do not match the reservation');
   }
   if (attempt?.mode === 'reply') return wait('Conflicting reply reservation');
@@ -96,6 +110,10 @@ export function interview(q, login) {
   const verified = attempt?.confirmed === evidence.fingerprint || (managed && (fallback || attributed));
   if (!verified && (managed || !evidence.missing.length))
     return { ...wait('Confirm the current edit attribution, original question and each recorded owner choice'), confirmable: true };
-  if (evidence.missing.length) return { ...wait(`Missing ${evidence.missing.join(', ')}`), canContinue: managed && !reply };
+  if (evidence.missing.length) {
+    const partial = rows.find(r => r.partial && evidence.missing.includes(r.id));
+    const reason = partial ? `Partial answer for ${partial.id}` : `Missing ${evidence.missing.join(', ')}`;
+    return { ...wait(reason), canContinue: managed && !reply };
+  }
   return { ...evidence, status: 'verified', url: reply?.url ?? q.url, pickup: reply ? 'owner-reply' : 'launch' };
 }

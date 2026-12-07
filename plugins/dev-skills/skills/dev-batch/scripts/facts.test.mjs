@@ -765,6 +765,7 @@ test('a managed edit without editor metadata needs confirmation before the next 
 test('a pre-upgrade single-row receipt still verifies Q1 but cannot cover a pair', () => {
   for (const [body, row, expected] of [
     ['<!-- dev-batch:owner issue=41 -->\nWhich format?', csv.replace('F004', 'Q1'), 'verified'],
+    ['<!-- dev-batch:owner issue=41 -->\nWhich format?\nA. CSV\nB. JSON', csv.replace('F004', 'Q1'), 'verified'],
     [pair, csv, 'reconcile'],
   ]) {
     const attempt = { mode: 'interview', source: digest(body), record: digest(row) };
@@ -774,4 +775,98 @@ test('a pre-upgrade single-row receipt still verifies Q1 but cannot cover a pair
     assert.equal(check.status, expected);
     if (expected === 'reconcile') assert.deepEqual(check.missing, ['F005']);
   }
+});
+
+test('guarded status changes preserve list prefixes and distinguish other question edits', () => {
+  for (const [prefix, mark, done] of [['- ', '[ ]', '[x]'], ['1. ', '⚠️', '✅'], ['* ', '❓', '✅'], ['+ ', '🔄', '✅'], ['', '⏳', '✅']]) {
+    const source = pair.replaceAll('- F', prefix + mark + ' F');
+    const w = interview(source);
+    const rows = csv + '\n' + utf;
+    w.show();
+    assert.equal(w.act('interview', rows).status, 'reserved');
+    w.edit(rows, source.replaceAll(mark, done));
+    assert.equal(w.act().pickup, 'launch', mark);
+    w.edit(rows, source.replaceAll(mark, done).replace('encoding', 'font'));
+    assert.match(w.act().reason, /changed/);
+  }
+});
+
+test('managed Q1 accepts multiline options but never absorbs a second question or ambiguous IDs', () => {
+  const row = csv.replace('F004', 'Q1');
+  for (const options of ['A. CSV\nB. JSON', 'CSV or JSON?', 'Options: CSV, JSON', '- CSV\n- JSON']) {
+    const w = interview(pair.split('\n')[0] + '\nWhich format?\n' + options);
+    w.show();
+    assert.equal(w.act('interview', row).status, 'reserved', options);
+    w.edit(row);
+    assert.equal(w.act().pickup, 'launch');
+  }
+  for (const text of ['Which format?\nWhich encoding?', 'Which format? Which encoding?', 'F004 or F005?', 'Decide F004 and f005.', 'F004: Format?\nWhich encoding?']) {
+    const w = interview(pair.split('\n')[0] + '\n' + text);
+    w.show();
+    assert.equal(w.act('interview', text.includes('F004') ? csv : row).status, 'rejected', text);
+  }
+});
+
+test('standalone linked rows require the full set and confirmation bound to the reply', () => {
+  const w = interview();
+  const reply = w.reply();
+  reply.body = '[source](' + w.source.url + ')\n' + stamped(csv);
+  assert.deepEqual(w.act().missing, ['F005']);
+  reply.body += '\n' + stamped(utf);
+  const check = w.act();
+  assert.equal(check.confirmable, true);
+  assert.equal(w.act('confirm', null, check.fingerprint).pickup, 'owner-reply');
+  reply.body = reply.body.replace('UTF-8', 'ASCII');
+  assert.equal(w.act().pickup, undefined);
+  assert.equal(w.act('confirm', null, check.fingerprint).pickup, undefined);
+  const ordinary = interview();
+  ordinary.reply().body = 'Use CSV for [this](' + ordinary.source.url + ').';
+  assert.equal(ordinary.act().status, 'answered');
+});
+
+test('managed continuation reserves only after readback of the partial and verifies its appended completion', () => {
+  const w = interview();
+  const partial = utf.replace('Use', 'Partial: Use');
+  const first = csv + '\n' + partial;
+  w.show();
+  assert.equal(w.act('interview', first).status, 'reserved');
+  w.edit(csv);
+  assert.equal(w.act('interview', utf).status, 'reconcile');
+  w.edit(first);
+  assert.deepEqual(w.act().missing, ['F005']);
+  assert.equal(w.act().canContinue, true);
+  assert.equal(w.act('interview', partial).status, 'reconcile');
+  assert.equal(w.act('interview', utf).status, 'reserved');
+  assert.equal(w.act('interview', utf).status, 'reconcile');
+  w.edit(first + '\n' + utf);
+  assert.equal(w.act().pickup, 'launch');
+  w.edit(csv + '\n' + utf + '\n' + partial);
+  assert.equal(w.act().pickup, undefined);
+});
+
+test('explicit decision lists require every label and partial markers keep the item open', () => {
+  for (const request of ['Please decide F004 and F005.', 'Requested decisions: F004, F005', 'Confirm F004, and F005?', 'Resolve F004, F005', 'Choose F004 and F005']) {
+    for (const mark of ['Partial:', '**Partial:**', '部分：', '待定', 'TBD', 'Pending', '—', '-']) {
+      const w = interview(pair.split('\n')[0] + '\n' + request);
+      w.edit(csv + '\n' + utf.replace('Use UTF-8', mark));
+      assert.deepEqual(w.act().requested, ['F004', 'F005'], request);
+      assert.match(w.act().reason, /Partial.*F005/, mark);
+    }
+  }
+});
+
+test('REST readback keeps the observation but cannot inherit GraphQL edit attribution', () => {
+  const rows = csv + '\n' + utf;
+  const q = comment(pair + table + stamped(rows), { editor: { login: LOGIN }, lastEditedAt: '2026-01-03T01:00:00Z' });
+  const raw = build(n => { n.comments.nodes.push(q); });
+  let attempt = { mode: 'interview', source: digest(pair), records: [digest(csv), digest(utf)] };
+  const fresh = () => ({ ...facts(raw).ownerQuestion, attempt, reserve: value => { attempt = value; } });
+  const check = () => decision({ fresh, login: LOGIN, action: 'check' });
+  assert.equal(check().status, 'verified');
+  const seen = attempt.seen;
+  raw.extra[41] = [{ id: q.databaseId, body: q.body, user: q.author, author_association: q.authorAssociation,
+    html_url: q.url, created_at: q.createdAt, updated_at: '2026-01-03T01:01:00Z' }];
+  assert.equal(check().confirmable, true);
+  assert.equal(check().pickup, undefined);
+  assert.equal(attempt.seen, seen);
 });

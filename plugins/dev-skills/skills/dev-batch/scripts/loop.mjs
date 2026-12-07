@@ -9,7 +9,7 @@ import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refin
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
-import { editKey, interviewHeadings, questionKey } from './interviews.mjs';
+import { editKey, hasInterview, questionKey } from './interviews.mjs';
 import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
@@ -26,6 +26,8 @@ const HOUR = 3_600_000;
 const GRACE_MS = 120_000; // a session `claude agents` does not list yet is still registering for this long after its launch
 const STATUS_OF = { refine: 'refining', implement: 'implementing', review: 'reviewing', merge: 'merging' };
 const STAGE_OF = Object.fromEntries(Object.entries(STATUS_OF).map(([stage, status]) => [status, stage]));
+export const askingStage = (row, receipt, records) => receipt?.stage ?? records.findLast(r => r.name === row.session)?.stage
+  ?? STAGE_OF[row.status] ?? (!row.session && !row.pr ? 'refine' : null);
 const PIPELINE = ['refining', 'implementing', 'reviewing', 'merging', 'merged'];
 // Holds a cap slot. A limited session resumes by itself after the reset, so it holds its slot until it is stopped (§12).
 export const RUNNING = new Set(['working', 'blocked', 'unknown', 'limited']);
@@ -670,6 +672,7 @@ export function tick(ctx) {
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
     if (coordinatorRefines) {
+      if (ctx.refine === keyOf(d.row)) ctx.claimPickup?.();
       Object.assign(d.next, { status: 'refining', session: null, next: checkpoint(iso(now)) });
       const command = `${display.identity?.agent === 'codex' ? '$' : '/'}dev-refine-issue ${issue}`;
       const detail = { command, selection: display.selection, ...refineBaseline(d.facts), slots };
@@ -763,12 +766,11 @@ export function tick(ctx) {
     if (receipts && q && d.next.status === 'owner' && d.next.next.endsWith(`(${q.url})`)) {
       const key = digest(q.url.toLowerCase());
       const receipt = receipts[key];
-      const edited = interviewHeadings(q.body).length || receipt?.seen;
-      const stage = receipt?.stage ?? records.findLast(r => keyOf(r) === keyOf(d.row) && r.name === d.row.session)?.stage
-        ?? STAGE_OF[d.row.status];
+      const edited = hasInterview(q) || receipt?.seen;
+      const stage = askingStage(d.row, receipt, records.filter(r => keyOf(r) === keyOf(d.row)));
       if (!edited && !receipt) observations.set(key, { question: questionKey(q.body), stage });
       if (edited) {
-        d.actions = d.actions.filter(a => a.kind !== 'owner-question');
+        d.actions = d.actions.filter(a => a.kind !== 'owner-question' && a.kind !== 'owner-reply');
         const fingerprint = editKey(q);
         if (!receipt?.picked && receipt?.seen !== fingerprint && !s.paused && !isHeld(d.next) && !d.next.labelHolds?.length) {
           const detail = { url: q.url, fingerprint };
@@ -790,7 +792,9 @@ export function tick(ctx) {
       ev({ type: a.kind, ...tag(d.row), detail, judgment: a.judgment || gap }, detail);
     }
   }
-  const waits = Object.fromEntries(decided.filter(d => d.refineWait).map(d => [qualified(d.row), d.refineWait]));
+  // An unassigned interview must pass pickup checks again, even after a late hold or failed read.
+  const waits = Object.fromEntries(decided.filter(d => d.refineWait
+    && !(ctx.claimPickup && ctx.refine === keyOf(d.row) && d.next.status !== 'refining')).map(d => [qualified(d.row), d.refineWait]));
   if (JSON.stringify(waits) !== JSON.stringify(st.refineWaits ?? {})) {
     st.refineWaits = waits;
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.

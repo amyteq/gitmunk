@@ -5,7 +5,7 @@ import test from 'node:test';
 import { resolveSettings } from './config.mjs';
 import { takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
-import { reconcile, run, tick } from './loop.mjs';
+import { askingStage, reconcile, run, tick } from './loop.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const REPO = 'example-org/example-repo';
@@ -3713,4 +3713,38 @@ test('unreadable decision receipts never break polling for other rows or overwri
   w.edit(l => { l.decisions = broken; });
   assert.deepEqual(w.tick(T(11)).launched, ['er-i42r']);
   assert.equal(w.ledger().decisions, broken);
+});
+
+test('crossing 100 comments preserves the interview event identity without trusting REST attribution', () => {
+  const w = asked();
+  const { comments } = w.issues[41];
+  const [q] = comments;
+  q.body += '\nQ1: Format?\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-11-19 10:40 UTC | Q1 | CSV | — | — |';
+  q.editor = { login: LOGIN };
+  q.lastEditedAt = '2026-11-19T10:40:00Z';
+  while (comments.length < 98) comments.push(ask('Older text', '2026-11-19T09:00:00Z'));
+  w.tick(T(11));
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-interview', 'implement']]);
+  const gh = w.gh;
+  w.gh = args => args.at(-1).endsWith('/comments') ? ok([issueNode(41, w.issues[41]).comments.nodes.map(c => ({
+    id: c.databaseId, html_url: c.url, body: c.body, user: c.author, author_association: c.authorAssociation,
+    created_at: c.createdAt, updated_at: '2026-11-19T10:45:00Z',
+  }))]) : gh(args);
+  comments.push(ask('Another old comment', '2026-11-19T09:01:00Z'));
+  w.tick(T(11, 1));
+  assert.equal(w.pending().length, 1);
+  q.body = q.body.replace('CSV', 'JSON');
+  w.tick(T(11, 2));
+  assert.equal(w.pending().length, 2);
+});
+
+test('polling and pickup resolve the asking stage from the same evidence', () => {
+  const owner = row(1, 41, { status: 'owner' });
+  const reviewing = { ...owner, pr: 50, session: 'er-pr50' };
+  const history = [{ name: 'er-pr50', stage: 'review' }];
+  assert.equal(askingStage(owner, null, []), 'refine');
+  assert.equal(askingStage(reviewing, null, []), null);
+  assert.equal(askingStage({ ...reviewing, status: 'reviewing' }, null, []), 'review');
+  assert.equal(askingStage(reviewing, null, history), 'review');
+  assert.equal(askingStage(reviewing, { stage: 'merge' }, history), 'merge');
 });
