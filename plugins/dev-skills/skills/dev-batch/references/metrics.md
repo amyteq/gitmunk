@@ -52,9 +52,7 @@ A judgment is an event that the coordinator must decide. Its record goes to `eve
 
 `wait` claims each pending file by renaming it into `delivered/`, in name order, and prints `{ "events": [ … ] }` with exit `0`. Every 60 s it also checks the lease: when the batch is active and not paused and no live loop on this host holds the lease, it queues one `loop-not-running` judgment, once per `wait`. A lease of another host cannot be checked and counts as held. With `--timeout` it prints `{ "timeout": true }` and exits `3` when nothing arrived. Two waits never deliver the same event: the rename decides. A delivered file stays in `delivered/`, so a coordinator that ended before handling it can be recovered from there.
 
-For example, a v1 question has `"type":"owner-question"`, `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"`. Its repository is the batch source’s. In v2 use the event’s `repo` and the qualified task in the link text. A new comment ID on the same 👤 row is a new judgment. Both manual wait and a configured Codex wake drain claim the same queue.
-
-Both drains return other judgments first, preserving order within each group. Delivery can precede a crash or failed read. The active coordinator [checks each source](../SKILL.md#asking-the-owner) and stores presentation and recording receipts in the [ledger](ledger.md). A GitHub reply can cross the prompt after that check. Chat display and GitHub writes are separate operations.
+A v1 `owner-question` has `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"` in the source repository. In v2 use the event’s `repo` and qualified task. Each new comment ID can prompt once. Both drains return other judgments first, preserving order within each group. A hold or pause at the [freshness check](../SKILL.md#asking-the-owner) schedules one recheck on release or resume. Delivery alone never confirms display. The [ledger](ledger.md) retains presentation and recording receipts. A GitHub reply can cross the prompt after the check.
 
 ## metrics.jsonl
 

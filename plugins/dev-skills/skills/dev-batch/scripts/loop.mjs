@@ -8,6 +8,7 @@ import { basename, dirname, join } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
+import { digest } from './decisions.mjs';
 import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
@@ -433,6 +434,8 @@ export function tick(ctx) {
     const assignment = assignments.find(x => keyOf(x) === k);
     const prior = st.refineWaits?.[qualified(row)];
     const requestRefine = ctx.refine === k;
+    const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(`recheck-${digest(f.ownerQuestion.url.toLowerCase())}`);
+    if (retry && existsSync(retry)) row.recheck = retry;
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
@@ -744,8 +747,7 @@ export function tick(ctx) {
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
-      // A retried write or a hold release can replay a transition. The permalink survives a v1 to v2 upgrade.
-      if (a.kind === 'owner-question' && a.judgment && judgments.some(e => e?.type === a.kind
+      if (a.kind === 'owner-question' && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
         && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${d.facts.ownerQuestion.url})`))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
       const gap = a.kind === 'authorization-missing' && lineOk;
@@ -759,6 +761,7 @@ export function tick(ctx) {
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }
   flush();
+  for (const d of decided) if (d.row.recheck && d.actions.some(a => a.kind === 'owner-question' && a.judgment)) rmSync(d.row.recheck);
   const newRows = decided.map((d) => d.next);
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
@@ -820,12 +823,9 @@ export function tick(ctx) {
       // The owner edited the region since step 1: keep ledger.next.md; the next tick applies the edit on top of it.
       const latest = fresh.slice(region.start, region.end);
       const original = body.slice(found.start, found.end);
-      if (latest !== original) {
-        // A verified local takeover can rotate the selection while this tick is running.
-        const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
-        if (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original) return false;
-        ledger.decisions = line;
-      }
+      const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
+      if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
+      ledger.decisions = line;
       writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
       return true;
     });

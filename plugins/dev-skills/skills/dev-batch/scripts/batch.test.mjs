@@ -1374,7 +1374,9 @@ for (const gate of ['manual hold', 'label hold', 'pause', 'worker']) {
     if (gate === 'pause') w.cli('resume');
     if (gate === 'worker') saveJson(w.file('sessions.json'), []);
     w.tick();
+    if (gate !== 'worker') assert.deepEqual(w.wait().out.events?.map(e => e.type), ['owner-question']);
     w.show();
+    w.tick();
     assert.equal(w.decision('check').status, 'shown');
     assert.equal(w.wait().code, 3);
   });
@@ -1425,13 +1427,39 @@ for (const shown of [false, true]) {
   });
 }
 
-test('a marked reply cannot reserve a write and later owner clarifications remain available for pickup', () => {
+test('a stale tick after selection rotation blocks both sessions until a fresh takeover preserves shown', async () => {
+  const w = decisionBatch();
+  w.wait();
+  w.show();
+  const prior = w.ledger().decisions;
+  const take = async () => {
+    const result = w.cli('takeover', '--coordinator', 'codex', '--refine-owner', 'coordinator');
+    assert.equal(result.code, 0, result.text);
+    await stopLoopOf(w, w.dir, result);
+    return result.out.selection;
+  };
+  const joined = await take();
+  // Simulate the older tick's write landing after the new selection passed readback.
+  w.set(v => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(w.ledger().decisions, prior); });
+  assert.equal(w.decision('check').error, 'inactive-coordinator');
+  w.selection = joined;
+  assert.equal(w.decision('check').error, 'inactive-coordinator');
+  w.selection = await take();
+  assert.equal(w.decision('check').status, 'shown');
+  assert.deepEqual(w.get().comments, []);
+});
+
+test('invalid answer files cannot reserve a write and later owner clarifications remain available for pickup', () => {
   const w = decisionBatch();
   w.wait();
   w.show();
   const file = join(w.root, 'answer.md');
+  writeFileSync(file, '| {{now}} | Q1 | CSV | — | — |\nAnother row');
+  assert.equal(w.decision('interview', '--body-file', file).status, 'rejected');
+  assert.equal(w.decision('check').status, 'shown');
   writeFileSync(file, '<!-- dev-batch:owner issue=41 -->\nCSV.');
-  assert.equal(w.decision('reply', '--body-file', file).status, 'reconcile');
+  assert.equal(w.decision('reply', '--body-file', file).status, 'rejected');
+  assert.equal(w.decision('check').status, 'shown');
   writeFileSync(file, 'CSV.');
   assert.equal(w.decision('reply', '--body-file', file).status, 'verified');
   const clarification = decisionComment(12, 'CSV with a header.');
@@ -1480,9 +1508,24 @@ test('a configured Codex wake drains the question once and leaves presentation t
   assert.equal(w.decision('check').error, 'decision-deferred');
   w.set(v => { v.sources[ISSUE].body = published; v.factsDown = true; });
   assert.equal(w.decision('check').error, 'github-unavailable');
-  w.set(v => { v.factsDown = false; });
-  w.show();
+  w.set(v => { v.factsDown = false; v.node.labels = { totalCount: 1, nodes: [{ name: 'hold' }] }; });
+  assert.equal(w.decision('check').error, 'decision-deferred');
   w.tick();
+  assert.equal(w.wait('--wake').code, 3);
+  w.set(v => { v.node.labels = PLAIN.labels; });
+  w.tick();
+  assert.equal((await wake.scanAt(301000)).batches[0].status, 'submitted');
+  assert.deepEqual(w.wait('--wake').out.events.map(e => e.type), ['owner-question']);
+  w.show();
+  assert.equal(w.cli('pause').code, 0);
+  assert.equal(w.decision('check').error, 'batch-paused');
+  w.tick();
+  assert.equal(w.wait('--wake').code, 3);
+  assert.equal(w.cli('resume').code, 0);
+  w.tick();
+  assert.deepEqual(w.wait('--wake').out.events.map(e => e.type), ['owner-question']);
+  w.tick();
+  assert.equal(w.wait('--wake').code, 3);
   assert.equal(w.decision('check').status, 'shown');
   const take = w.cli('takeover', '--coordinator', 'claude', '--refine-owner', 'coordinator');
   assert.equal(take.code, 0, take.text);
@@ -1518,6 +1561,12 @@ test('v2 keeps identical issue and comment numbers in separate repositories inde
   assert.deepEqual(events.map(e => [e.type, e.repo, e.task]), [['owner-question', REPO, 41], ['owner-question', LIB, 41]]);
   for (const e of events) {
     const args = ['decision', '--selection', json(w.file('coordinator-display.json')).selection, '--task', e.repo + '#41', '--comment', '10', '--action'];
+    if (e.repo === LIB) {
+      assert.equal(w.cli('config', '--authorization', AUTH).code, 0);
+      assert.equal(w.cli(...args, 'check').out.error, 'not-authorized');
+      assert.equal(w.cli('launch', '--task', LIB + '#41', '--stage', 'refine').out.error, 'not-authorized');
+      assert.equal(w.cli('config', '--authorization', AUTH2).code, 0);
+    }
     const check = w.cli(...args, 'check').out;
     assert.equal(check.status, 'prompt');
     assert.equal(check.url, question(10, e.repo).url);
@@ -1566,6 +1615,10 @@ for (const interview of [false, true]) {
       });
       assert.equal(edit.status, 'written');
       assert.equal(w.decision('check').status, 'verified');
+      const published = w.body();
+      w.set(v => { v.sources[ISSUE].body = w.beforeQuestion.replace(/<!-- dev-batch:decisions .* -->/, w.ledger().decisions); });
+      assert.equal(w.decision('check').error, 'decision-deferred');
+      w.set(v => { v.sources[ISSUE].body = published; });
     } else assert.equal(record().status, 'verified');
     assert.equal(record().status, 'verified');
     writeFileSync(file, 'Actually, JSON.');
@@ -1576,6 +1629,7 @@ for (const interview of [false, true]) {
     assert.deepEqual(w.wait().out.events?.map(e => e.type) ?? [], interview ? [] : ['owner-reply']);
     assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.assignment, 'coordinator-refine');
     assert.deepEqual(w.wait().out.events.map(e => e.detail.command), ['$dev-refine-issue 41']);
+    assert.deepEqual(w.decision('check'), { status: 'stale' });
   });
 }
 
@@ -1592,6 +1646,9 @@ test('uncertain direct publication and a changed question never cause another wr
   w.comments(question(10));
   w.set(v => { v.lostReply = true; });
   assert.equal(reply().status, 'reconcile');
+  writeFileSync(file, '');
+  assert.equal(reply().status, 'reconcile');
+  writeFileSync(file, 'CSV.');
   assert.equal(reply().status, 'reconcile');
   const confirmation = decisionComment(11, 'Confirmed CSV, including a header.');
   w.comments({ ...question(10), body: question(10).body + ' Or XML?' }, confirmation);

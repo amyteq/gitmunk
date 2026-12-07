@@ -369,6 +369,8 @@ function taskOf(value, s, ledger) {
   return { repo, issue: task.number, ref: v2 ? `${repo}#${task.number}` : `#${task.number}` };
 }
 const sameTask = (s, task) => (x) => x.issue === task.issue && (x.repo ?? s.repo) === task.repo; // a record or row without `repo` is the source's (D9)
+const matchesAuthorization = (s, live) => s.authorization && live.authorization?.trim() === s.authorization.trim();
+const coversTask = (s, base, repo) => base.version !== 2 || coveredRepos(s.authorization, base.repos.map(r => r.repo), s.repo).has(repo);
 
 // The ask round's `model_effort` answer ("opus high") is two settings; `keep` leaves a setting as it is.
 function settingArgs(args) {
@@ -616,11 +618,11 @@ function launchStage(dir, flags) {
     const running = [...records, ...assignments].filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r) && !(r === assigned && stage === 'refine'));
     if (running.length >= s.cap) refuse('at-cap', { detail: `cap ${s.cap}: ${running.map((r) => r.name).join(', ')} hold every slot` });
     const { ledger: onGithub } = regionOf(readSource({ repo: s.repo, src: s.src, gh }).body, s.repo);
-    if (!s.authorization || onGithub.authorization?.trim() !== s.authorization.trim()) {
+    if (!matchesAuthorization(s, onGithub)) {
       refuse('not-authorized', { detail: "the region's authorization line is not the one the owner recorded (§11)" });
     }
     // D7 (OD4 = A): the line covers the repositories it names; one that names none covers only the source's.
-    if (v2 && !coveredRepos(s.authorization, base.repos.map((r) => r.repo), s.repo).has(repo)) {
+    if (!coversTask(s, base, repo)) {
       refuse('not-authorized', { detail: `the owner's authorization line does not name ${repo}: the owner's config --authorization names it (D7)` });
     }
     const checkout = loop.checkoutOf(s, repo); // D5: the source's was checked on entry
@@ -1050,9 +1052,8 @@ function decisionLedger(s) {
 function ownerDecision(dir, flags) {
   const s = settingsOf(dir);
   const base = ledgerOf(dir);
-  const task = taskOf(flags.task, s, base);
-  const { repo, issue } = task;
-  const same = sameTask(s, task);
+  const { repo, issue } = taskOf(flags.task, s, base);
+  const same = sameTask(s, { repo, issue });
   const comment = positiveNumber(flags.comment) || bad('--comment must be the source comment ID');
   const { action, fingerprint, selection, 'body-file': file } = flags;
   if (!selection || selection !== loop.coordinatorDisplay(dir, s).selection) refuse('inactive-coordinator');
@@ -1061,21 +1062,24 @@ function ownerDecision(dir, flags) {
   const key = digest(url.toLowerCase());
   if (!['check', 'shown', 'reply', 'interview'].includes(action)) bad('--action must be check, shown, reply or interview');
   const row = base.rows.find(same) ?? refuse('no-such-task');
+  const defer = error => {
+    writeAtomic(join(dir, `recheck-${key}`), url);
+    refuse(error);
+  };
   const fresh = () => {
     const { ledger, receipts, save } = decisionLedger(s);
     if (receipts.active !== digest(selection)) refuse('inactive-coordinator');
     const live = ledger.rows.find(same);
     if (!live || [row, live].some(r => ['removed', 'merged'].includes(r.status))) return null;
-    if ([row, live].some(isHeld)) refuse('decision-deferred');
+    if ([row, live].some(isHeld)) defer('decision-deferred');
     const linked = r => r?.status === 'owner' && r.next.toLowerCase().includes(`(${url.toLowerCase()})`);
     const last = parseLedger(read(join(dir, 'ledger.last.md')) ?? '', s).ledger.rows.find(same);
     if (live.status === 'queued' && linked(last)) return null;
     const latest = !linked(live) && events.judgments(dir).filter(e => e?.task === issue && (e.repo ?? s.repo) === repo
       && ['owner-question', 'owner-reply'].includes(e.type)).sort((a, b) => a.at.localeCompare(b.at)).at(-1);
-    if (latest?.type === 'owner-reply') return null;
-    if (!s.authorization || ledger.authorization?.trim() !== s.authorization.trim()
-      || (base.version === 2 && !coveredRepos(s.authorization, base.repos.map(r => r.repo), s.repo).has(repo))) refuse('not-authorized');
-    if (s.paused) refuse('batch-paused');
+    if (latest?.type === 'owner-reply' || (receipts[key]?.mode === 'interview' && ![row, live].some(linked))) return null;
+    if (!matchesAuthorization(s, ledger) || !coversTask(s, base, repo)) refuse('not-authorized');
+    if (s.paused) defer('batch-paused');
     if (ghJson(['api', 'user']).login !== s.login) refuse('account-changed');
     const sessions = codex.records(dir).filter(same);
     if (sessions.some(r => !r.endedAt && !r.idleAt)) refuse('session-working');
@@ -1085,7 +1089,7 @@ function ownerDecision(dir, flags) {
     const facts = issueFacts(raw, issue, { repo, login: s.login, pr: live.pr, sessions, gh });
     const q = facts.ownerQuestion;
     if (facts.closedAs || q?.url?.toLowerCase() !== url.toLowerCase()) return null;
-    if (facts.labelHolds.length) refuse('decision-deferred');
+    if (facts.labelHolds.length) defer('decision-deferred');
     // The loop flushes the queue before publishing its ledger update.
     if (![row, live].every(linked)) refuse('decision-deferred');
     return { ...q, attempt: receipts[key], reserve: attempt => save({ ...receipts, [key]: attempt }) };
