@@ -25,6 +25,15 @@ test('wait returns pending events in queue order, moves them, exits 0', async ()
   assert.equal(readdirSync(join(dir, 'delivered')).length, 3);
 });
 
+test('wait puts handoffs and other judgments ahead of questions and keeps draining during silence', async () => {
+  const dir = tempDir();
+  for (const type of ['owner-question', 'implement-handoff', 'stall', 'owner-question']) queueJudgment(dir, { type });
+  const drain = async () => (await wait(dir, { timeoutSeconds: 0 })).events.map(e => e.type);
+  assert.deepEqual(await drain(), ['implement-handoff', 'stall', 'owner-question', 'owner-question']);
+  queueJudgment(dir, { type: 'owner-reply' });
+  assert.deepEqual(await drain(), ['owner-reply']);
+});
+
 test('two concurrent waits never deliver the same event', async () => {
   const dir = tempDir();
   for (let n = 0; n < 20; n++) queueJudgment(dir, { type: 'stall', task: `i${n}` });

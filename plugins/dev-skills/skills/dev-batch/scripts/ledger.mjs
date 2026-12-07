@@ -209,7 +209,8 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
         cap: Number(/\d+/.exec(cap ?? '')?.[0]), merge: manual ? null : clause.trim().replace(/^merge /, ''),
         ...(manual && { mergeClause: clause }), changed: changed.replace(/^changed /, ''),
       });
-    } else if (line.startsWith('Owner authorization')) ledger.authorization = line;
+    } else if (!h && !fold && line.startsWith('<!-- dev-batch:decisions ')) ledger.decisions = line;
+    else if (line.startsWith('Owner authorization')) ledger.authorization = line;
     else if (batchLine && !h && !fold && line.startsWith('<!-- dev-batch:routing ')) {
       const route = /^<!-- dev-batch:routing locator=([\w.-]+) preferred-account=([\w.-]+) -->$/.exec(line);
       if (route) {
@@ -343,6 +344,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
     v2 ? OPEN2 : OPEN, '### Batch ledger', '',
     ...(ledger.summary ? [ledger.summary[0], '', ...ledger.summary.slice(1), '', `Batch: ${batch}`]
       : [`Coordinator: ${h.alias}${h.metered ? ' · metered' : ''} · \`${h.coordinator}\` · ${batch}`]),
+    ...(ledger.decisions ? [ledger.decisions] : []),
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []),
     ...(ledger.summary ? [`<!-- dev-batch:routing locator=${publicLocator(h.coordinator) ?? '-'} preferred-account=${publicName(h.alias) ?? '-'} -->`] : []), '', LEGEND, '',

@@ -165,7 +165,8 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
       r.status = e.type === 'hold' ? 'hold' : 'removed';
       delete r.held;
     } else if (e.type === 'answered' || e.type === 'release') {
-      Object.assign(r, { status: 'queued', next: '' });
+      if (e.type === 'release' && r.next.startsWith('[decision on ')) r.status = 'owner';
+      else Object.assign(r, { status: 'queued', next: '' });
       delete r.held;
     }
     ev({ type: 'owner-edit', ...(e.issue !== undefined && tag(e)), detail: `${e.type}${e.issue ? ` ${ref(e)}` : ''}${e.value === undefined ? '' : ` ${JSON.stringify(e.value)}`}` });
@@ -790,7 +791,7 @@ export function tick(ctx) {
   if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
-    preserved,
+    preserved, decisions: current.decisions,
     ...(v2 && { version: 2 }),
     summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
     header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
@@ -817,13 +818,20 @@ export function tick(ctx) {
       const region = findRegion(fresh);
       if (!region || region.error) return false; // gone or broken since step 1: the next tick raises it
       // The owner edited the region since step 1: keep ledger.next.md; the next tick applies the edit on top of it.
-      if (fresh.slice(region.start, region.end) !== body.slice(found.start, found.end)) return false;
+      const latest = fresh.slice(region.start, region.end);
+      const original = body.slice(found.start, found.end);
+      if (latest !== original) {
+        // A verified local takeover can rotate the selection while this tick is running.
+        const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
+        if (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original) return false;
+        ledger.decisions = line;
+      }
       writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
       return true;
     });
     if (written.down) return written.down;
     if (written.value) {
-      writeAtomic(at('ledger.last.md'), text);
+      writeAtomic(at('ledger.last.md'), renderLedger(ledger));
       rmSync(at('ledger.next.md'), { force: true });
       rmSync(at('ledger.seen.md'), { force: true });
       out.wrote = true;

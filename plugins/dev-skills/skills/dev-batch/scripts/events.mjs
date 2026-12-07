@@ -40,7 +40,7 @@ function claim(dir) {
       if (event.type !== 'coordinator-refine' || event.detail?.selection === readJson(join(dir, 'coordinator-display.json'))?.selection) events.push(event);
     } catch { /* claimed by another wait, or unreadable: skip, keep what is claimed */ }
   }
-  return events;
+  return events.sort((a, b) => Number(a.type === 'owner-question') - Number(b.type === 'owner-question'));
 }
 
 // With `host`, every `checkMs` it also checks that a live loop holds the lease (I7): a loop killed by the OOM killer,

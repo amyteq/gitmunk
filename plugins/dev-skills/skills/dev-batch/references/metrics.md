@@ -54,7 +54,7 @@ A judgment is an event that the coordinator must decide. Its record goes to `eve
 
 For example, a v1 question has `"type":"owner-question"`, `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"`. Its repository is the batch source’s. In v2 use the event’s `repo` and the qualified task in the link text. A new comment ID on the same 👤 row is a new judgment. Both manual wait and a configured Codex wake drain claim the same queue.
 
-Delivery can precede a crash or a failed freshness read. Keep [presentation and recording receipts](ledger.md#local-state) across restart and takeover. The active coordinator [checks each source](../SKILL.md#asking-the-owner) before asking. A GitHub reply can cross the prompt after that check. Chat display, local acknowledgment and GitHub writes are separate operations.
+Both drains return other judgments first, preserving order within each group. Delivery can precede a crash or failed read. The active coordinator [checks each source](../SKILL.md#asking-the-owner) and stores presentation and recording receipts in the [ledger](ledger.md). A GitHub reply can cross the prompt after that check. Chat display and GitHub writes are separate operations.
 
 ## metrics.jsonl
 

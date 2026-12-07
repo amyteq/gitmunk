@@ -208,6 +208,7 @@ export function fetchFactsByRepo({ groups, gh }) {
 const time = (x) => String(x ?? '');
 const newest = (times) => times.filter(Boolean).reduce((a, b) => (b > a ? b : a), '') || null;
 const firstLine = (body) => String(body ?? '').split(/\r\n|\n|\r/)[0].trim();
+export const unmarked = body => !/<!-- dev-[a-z-]+/.test(body);
 const isTrusted = (c, login) => TRUSTED.has(c.association) || c.author === login;
 const byTime = (a, b) => (time(a.createdAt) < time(b.createdAt) ? -1 : time(a.createdAt) > time(b.createdAt) ? 1 : 0);
 
@@ -323,8 +324,8 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
     const to = endedAt ?? idleAt;
     return Date.parse(t) >= Date.parse(from) && (!to || Date.parse(t) <= Date.parse(to));
   });
-  const replies = q && mine.filter((c) => time(c.createdAt) > time(q.createdAt) && !/<!-- dev-[a-z-]+/.test(c.body) && !during(c.createdAt));
-  const ownerQuestion = q ? { id: q.id, url: q.url, at: q.createdAt, body: q.body, replies } : null;
+  const replies = q && mine.filter((c) => time(c.createdAt) > time(q.createdAt) && unmarked(c.body) && !during(c.createdAt));
+  const ownerQuestion = q ? { url: q.url, at: q.createdAt, body: q.body, replies } : null;
   const ownerAnswer = replies?.length ? { at: replies[0].createdAt } : null;
 
   // C1: the task's own PR, by the signed-in login into this repository. The row's PR stays unless it was closed

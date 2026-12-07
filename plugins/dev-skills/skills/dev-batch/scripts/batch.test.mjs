@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runGuardedEdit } from '../../../scripts/edit-body.mjs';
 import { savedSettings } from './config.mjs';
+import { digest } from './decisions.mjs';
 import { queueJudgment } from './events.mjs';
 import { configureWake, scan } from './wake.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
@@ -991,7 +992,9 @@ test('takeover with no local state preserves legacy rows, merge text and every i
   assert.equal(w.cli('pause').code, 0);
   assert.equal(w.cli('tick').out.wrote, true);
   const writes = w.get().writes;
-  for (const body of [writes[0], writes.at(-1)]) {
+  const withoutSelection = text => text.replace(/^<!-- dev-batch:decisions .* -->$/m, '');
+  assert.equal(withoutSelection(writes[0]), withoutSelection(`Before.\n\n${legacy}\n\nAfter.  \n`));
+  for (const body of [writes[1], writes.at(-1)]) {
     assert.ok(body.startsWith('Before.\n\n') && body.endsWith('\n\nAfter.  \n'));
     assert.ok(body.includes(` · ${clause} · changed`));
     assert.match(activeSummary(body), /Active coordinator: unknown · session unknown · Claude account unknown/);
@@ -1321,7 +1324,9 @@ const question = (id, repo) => decisionComment(id, '<!-- dev-batch:owner issue=4
 
 function decisionBatch(refineOwner = 'coordinator') {
   const w = world();
-  assert.equal(w.init('40', '--coordinator', 'codex', '--refine-owner', refineOwner).code, 0);
+  const init = w.init('40', '--coordinator', 'codex', '--refine-owner', refineOwner);
+  assert.equal(init.code, 0, init.text);
+  w.selection = init.out.selection;
   w.tick = () => assert.equal(w.cli('tick').code, 0);
   w.wait = (...args) => w.cli('wait', '--timeout', '0', ...args);
   w.tick();
@@ -1341,7 +1346,7 @@ function decisionBatch(refineOwner = 'coordinator') {
     assert.equal(w.wait().out.events[0].type, 'coordinator-refine');
     w.ask();
   }
-  w.decision = (action, ...args) => w.cli('decision', '--task', '41', '--comment', '10', '--action', action, ...args).out;
+  w.decision = (action, ...args) => w.cli('decision', '--selection', w.selection, '--task', '41', '--comment', '10', '--action', action, ...args).out;
   w.show = () => {
     const check = w.decision('check');
     assert.equal(check.status, 'prompt', JSON.stringify(check));
@@ -1350,6 +1355,84 @@ function decisionBatch(refineOwner = 'coordinator') {
   };
   return w;
 }
+
+for (const gate of ['manual hold', 'label hold', 'pause', 'worker']) {
+  test(`a delivered decision survives a ${gate} and prompts once after release`, () => {
+    const w = decisionBatch();
+    assert.equal(w.wait().out.events[0].type, 'owner-question');
+    const status = value => w.set(v => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(/\| (👤|⏸️) \|/, `| ${value} |`); });
+    const labels = nodes => w.set(v => { v.node.labels = { nodes, totalCount: nodes.length }; });
+    if (gate === 'manual hold') status('⏸️');
+    if (gate === 'label hold') labels([{ name: 'hold' }]);
+    if (gate === 'pause') w.cli('pause');
+    if (gate === 'worker') saveJson(w.file('sessions.json'), [{ issue: 41, state: 'working' }]);
+    const error = gate === 'pause' ? 'batch-paused' : gate === 'worker' ? 'session-working' : 'decision-deferred';
+    assert.equal(w.decision('check').error, error);
+    if (gate.endsWith('hold')) w.tick();
+    if (gate === 'manual hold') status('🆕');
+    if (gate === 'label hold') labels([]);
+    if (gate === 'pause') w.cli('resume');
+    if (gate === 'worker') saveJson(w.file('sessions.json'), []);
+    w.tick();
+    w.show();
+    assert.equal(w.decision('check').status, 'shown');
+    assert.equal(w.wait().code, 3);
+  });
+}
+
+test('an owner reset of the published decision retires it before and after the tick', () => {
+  const w = decisionBatch();
+  w.wait();
+  w.set(v => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace('| 👤 |', '| 🆕 |'); });
+  assert.equal(w.decision('check').status, 'stale');
+  w.tick();
+  assert.equal(w.decision('check').status, 'stale');
+  assert.ok(w.wait().out.events.some(e => e.type === 'owner-reply'));
+});
+
+for (const shown of [false, true]) {
+  test(`forced rebuild fences the old host and retains a ${shown ? 'shown' : 'claimed'} decision`, async () => {
+    const w = decisionBatch();
+    w.wait();
+    if (shown) w.show();
+    else assert.equal(w.decision('check').status, 'prompt');
+    assert.equal(w.decision('check').status, shown ? 'shown' : 'reconcile');
+    w.tick();
+    const old = w.env.XDG_STATE_HOME;
+    w.env.XDG_STATE_HOME = join(w.root, 'rebuilt');
+    const take = w.cli('takeover', 'src=40', '--force', '--coordinator', 'claude', '--refine-owner', 'coordinator');
+    assert.equal(take.code, 0, take.text);
+    await stopLoopOf(w, take.out.rebuilt, take);
+    assert.equal(w.cli('config', '--authorization', AUTH).code, 0);
+    w.tick();
+    w.env.XDG_STATE_HOME = old;
+    assert.equal(w.decision('check').error, 'inactive-coordinator');
+    w.env.XDG_STATE_HOME = join(w.root, 'rebuilt');
+    w.selection = take.out.selection;
+    assert.equal(w.decision('check').status, shown ? 'shown' : 'reconcile');
+    assert.deepEqual(w.get().comments, []);
+  });
+}
+
+test('a marked reply cannot reserve a write and later owner clarifications remain available for pickup', () => {
+  const w = decisionBatch();
+  w.wait();
+  w.show();
+  const file = join(w.root, 'answer.md');
+  writeFileSync(file, '<!-- dev-batch:owner issue=41 -->\nCSV.');
+  assert.equal(w.decision('reply', '--body-file', file).status, 'reconcile');
+  writeFileSync(file, 'CSV.');
+  assert.equal(w.decision('reply', '--body-file', file).status, 'verified');
+  const clarification = decisionComment(12, 'CSV with a header.');
+  w.comments(...w.get().node.comments.nodes, clarification);
+  const check = w.decision('check');
+  assert.equal(check.status, 'reconcile');
+  assert.ok(check.replies.includes(clarification.url));
+  assert.equal(w.get().comments.length, 1);
+  w.tick();
+  assert.equal(w.wait().out.events[0].type, 'owner-reply');
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.assignment, 'coordinator-refine');
+});
 
 test('an armed B wait receives the ended worker’s question and its source permalink once', async () => {
   const w = decisionBatch('native');
@@ -1393,12 +1476,14 @@ test('a configured Codex wake drains the question once and leaves presentation t
   const take = w.cli('takeover', '--coordinator', 'claude', '--refine-owner', 'coordinator');
   assert.equal(take.code, 0, take.text);
   await stopLoopOf(w, w.dir, take);
+  assert.equal(w.decision('check').error, 'inactive-coordinator');
+  w.selection = take.out.selection;
   assert.equal(w.decision('check').status, 'shown');
   assert.deepEqual(w.get().comments, []);
   w.comments(question(10), question(11));
   w.tick();
   assert.equal(w.decision('check').status, 'stale');
-  assert.equal(w.cli('decision', '--task', '41', '--comment', '11', '--action', 'check').out.status, 'prompt');
+  assert.equal(w.cli('decision', '--selection', w.selection, '--task', '41', '--comment', '11', '--action', 'check').out.status, 'prompt');
   assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-question']);
 });
 
@@ -1421,7 +1506,7 @@ test('v2 keeps identical issue and comment numbers in separate repositories inde
   const events = wait();
   assert.deepEqual(events.map(e => [e.type, e.repo, e.task]), [['owner-question', REPO, 41], ['owner-question', LIB, 41]]);
   for (const e of events) {
-    const args = ['decision', '--task', e.repo + '#41', '--comment', '10', '--action'];
+    const args = ['decision', '--selection', json(w.file('coordinator-display.json')).selection, '--task', e.repo + '#41', '--comment', '10', '--action'];
     const check = w.cli(...args, 'check').out;
     assert.equal(check.status, 'prompt');
     assert.equal(check.url, question(10, e.repo).url);
@@ -1497,6 +1582,13 @@ test('uncertain direct publication and a changed question never cause another wr
   w.set(v => { v.lostReply = true; });
   assert.equal(reply().status, 'reconcile');
   assert.equal(reply().status, 'reconcile');
+  const confirmation = decisionComment(11, 'Confirmed CSV, including a header.');
+  w.comments({ ...question(10), body: question(10).body + ' Or XML?' }, confirmation);
+  assert.deepEqual(w.decision('check'), { status: 'reconcile', replies: [confirmation.url] });
+  assert.equal(reply().status, 'reconcile');
+  w.tick();
+  assert.equal(w.wait().out.events[0].type, 'owner-reply');
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.assignment, 'coordinator-refine');
   assert.deepEqual(w.get().comments, ['CSV.']);
 });
 
@@ -2137,14 +2229,19 @@ test('launch --task of an el row refuses not-authorized while the owner\'s line 
   }
 });
 
-// Full v1 CLI output across rewrites, with timestamps masked.
+// Full v1 CLI output across rewrites, checking the random selection separately and masking timestamps.
 const GOLDEN = fileURLToPath(new URL('./fixtures/golden-v1.json', import.meta.url));
 test('a batch whose rows are all in the source writes the v1 region at init, add, rm, config and tick', () => {
   const w = world({ body: 'Intro text.\n\n- [ ] #41 Export\n- [x] #42 Import\n\nOutro.\n' });
-  const mask = () => region(w.body()).replace(/\d{4}-\d\d-\d\d/g, 'YYYY-MM-DD').replace(/\b\d\d-\d\d (?=\d\d:\d\d)/g, 'MM-DD ').replace(/\b\d\d:\d\d\b/g, 'HH:MM');
-  const got = {};
-  assert.equal(w.init().code, 0);
-  got.init = mask();
+  const init = w.init();
+  assert.equal(init.code, 0);
+  const active = `<!-- dev-batch:decisions {"active":"${digest(init.out.selection)}"} -->\n`;
+  const mask = () => {
+    const text = region(w.body());
+    assert.ok(text.includes(active));
+    return text.replace(active, '').replace(/\d{4}-\d\d-\d\d/g, 'YYYY-MM-DD').replace(/\b\d\d-\d\d (?=\d\d:\d\d)/g, 'MM-DD ').replace(/\b\d\d:\d\d\b/g, 'HH:MM');
+  };
+  const got = { init: mask() };
   w.cli('pause');
   assert.equal(w.cli('add', '--tasks', w.tasks([{ issue: 43, title: 'Bulk delete', deps: [] }]), '--pos', '1').code, 0);
   assert.equal(w.cli('add', '--tasks', w.tasks([{ issue: 44, title: 'Follow-up', deps: [42] }]), '--hold', 'follow-up, not queued').code, 0);
