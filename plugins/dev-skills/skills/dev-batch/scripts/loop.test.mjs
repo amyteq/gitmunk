@@ -2685,7 +2685,7 @@ test('review headroom queues one judgment across an implement launch and rearms 
   assert.equal(w.pending().filter((e) => e.type === 'accounts-at-cap').length, 2);
 });
 
-test('a replacement PR waiting for capacity starts review at attempt one after the old PR closed', () => {
+function redeliverAfterClosure(number) {
   const w = world({ rows: [row(1, 41)] });
   w.issues[41] = { refined: true, pr: { number: 50 } };
   assert.deepEqual(w.tick(T(10)).launched, ['er-pr50']);
@@ -2696,18 +2696,43 @@ test('a replacement PR waiting for capacity starts review at attempt one after t
   assert.deepEqual(w.tick(T(10, 10)).launched, ['er-i41a']);
 
   w.set('er-i41a', 'done');
-  w.issues[41] = { refined: true, mention: w.issues[41].pr, pr: { number: 51 } };
+  if (number === 50) w.issues[41].pr.closed = false;
+  else w.issues[41] = { refined: true, mention: w.issues[41].pr, pr: { number } };
   configure(w, { review_usage_cap: '10' });
   assert.deepEqual(w.tick(T(10, 15)).launched, []);
   const [waiting] = w.ledger().rows;
   assert.deepEqual([waiting.status, waiting.pr, waiting.session, waiting.next],
-    ['reviewing', 51, null, 'waiting for independent review capacity']);
+    ['reviewing', number, null, 'waiting for independent review capacity']);
   assert.deepEqual(w.tick(T(10, 20)).events, []);
   assert.deepEqual(w.ledger().rows[0], waiting);
 
   configure(w, { review_usage_cap: '70' });
+  return w;
+}
+
+test('a replacement PR waiting for capacity starts review at attempt one after the old PR closed', () => {
+  const w = redeliverAfterClosure(51);
   assert.deepEqual(w.tick(T(10, 25)).launched, ['er-pr51']);
   assert.deepEqual(w.sessions().filter((s) => s.stage === 'review').map((s) => [s.pr, s.attempt]), [[50, 1], [50, 2], [51, 1]]);
+});
+
+test('a reopened PR starts review at attempt one after fresh delivery and a capacity wait', () => {
+  const w = redeliverAfterClosure(50);
+  assert.deepEqual(w.tick(T(10, 25)).launched, ['er-pr503']);
+  assert.equal(w.sessions().at(-1).attempt, 1);
+  w.set('er-pr503', 'stopped');
+  assert.deepEqual(w.tick(T(10, 30)).launched, ['er-pr504']);
+  assert.equal(w.sessions().at(-1).attempt, 2);
+});
+
+test('a reopened PR adopts a live reviewer when capacity returns', () => {
+  const w = redeliverAfterClosure(50);
+  w.agent('er-pr503', { state: 'working', record: false });
+  const result = w.tick(T(10, 25));
+  assert.deepEqual(result.launched, []);
+  assert.ok(result.events.some((e) => e.type === 'adopt' && e.session === 'er-pr503'));
+  assert.equal(w.ledger().rows[0].session, 'er-pr503');
+  assert.deepEqual(w.tick(T(10, 30)).launched, []);
 });
 
 test('a logged-out account keeps the shared general-cap judgment across a legacy loop restart', () => {
@@ -3291,6 +3316,21 @@ test('a delivered Codex handoff waits once for review capacity and launches one 
   assertReviewLaunched(w, w.tick(T(11, 15)));
   assert.deepEqual(w.tick(T(11, 20)).launched, []);
   assert.deepEqual(w.sessions().map((s) => [s.name, s.state]), [['er-i41a', 'stopped'], ['er-pr50', 'working']]);
+});
+
+test('an unanswered owner question during the first review capacity wait stops launch on recovery', () => {
+  const w = deliveredCodexHandoff();
+  configure(w, { review_usage_cap: '10' });
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.equal(w.ledger().rows[0].next, 'waiting for independent review capacity');
+
+  const q = ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T11:07:00Z');
+  w.issues[41].comments = [q];
+  configure(w, { review_usage_cap: '70' });
+  const owner = row(1, 41, { status: 'owner', pr: 50, head: HEAD.slice(0, 7), next: `[decision on #41](${q.url})` });
+  checkTick(w, T(11, 10), [owner], { events: ['owner-question'] });
+  checkTick(w, T(11, 15), [owner], { wrote: false });
+  assert.deepEqual(w.launches(), []);
 });
 
 test('a delivered Codex handoff launches review immediately with eligible usage', () => {

@@ -211,9 +211,12 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     const stage = STAGE_OF[row.status];
     const s = latest(stage);
-    // While the replacement PR waits for its first reviewer, an ended review of the old PR cannot supply its attempt or question.
-    const oldReview = stage === 'review' && !row.session && s?.pr && facts.pr && s.pr !== facts.pr.number && !LIVE.has(s.state);
-    out = oldReview ? goTo(want) : inStage(stage, s);
+    // Until the first reviewer starts, recheck the implementation handoff even if the same PR reopened.
+    const pendingReview = stage === 'review' && !row.session && facts.pr && !LIVE.has(s?.state);
+    const last = pendingReview && sessions.findLast((x) => x.stage === 'implement' || x.stage === 'review');
+    if (last?.stage === 'implement') out = inStage('implement', last);
+    else if (pendingReview && s?.pr && s.pr !== facts.pr.number) out = goTo(want);
+    else out = inStage(stage, s);
   } else out = goTo(want); // queued, waiting, and the waits above
   if (!out) return { ...keep(row), refineWait };
 
