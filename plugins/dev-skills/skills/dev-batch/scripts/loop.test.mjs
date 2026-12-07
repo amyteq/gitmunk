@@ -3141,6 +3141,56 @@ function heldCodexHandoff() {
   return { w, rec, checkpoint: `coordinator PR handoff for ${name}` };
 }
 
+function deliveredCodexHandoff() {
+  const { w, checkpoint } = heldCodexHandoff();
+  w.issues[41].labels = [];
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  assert.equal(w.ledger().rows[0].next, checkpoint);
+  assert.deepEqual(w.pending().map((e) => e.type), ['implement-handoff']);
+  w.issues[41].pr = { number: 50 };
+  return w;
+}
+
+function assertReviewLaunched(w, result) {
+  assert.deepEqual(result.launched, ['er-pr50']);
+  assert.equal(result.events.some((e) => e.type === 'implement-handoff' || e.type === 'accounts-at-cap'), false);
+  assert.deepEqual(w.launches().map((c) => c.args.at(-1)), ['/dev-review-pr pr=50 10 codex claude']);
+  const reviews = w.sessions().filter((s) => s.stage === 'review');
+  assert.deepEqual(reviews.map((s) => [s.pr, s.name, s.state]), [[50, 'er-pr50', 'working']]);
+  const [r] = w.ledger().rows;
+  assert.deepEqual([r.status, r.pr, r.head, r.session, r.next], ['reviewing', 50, HEAD.slice(0, 7), reviews[0].name, '']);
+}
+
+test('a delivered Codex handoff waits once for review capacity and launches one reviewer on recovery', () => {
+  const w = deliveredCodexHandoff();
+  const usage = (pct) => writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: pct } }));
+  usage(98);
+  const first = w.tick(T(11, 5));
+  const [waiting] = w.ledger().rows;
+  assert.deepEqual([waiting.status, waiting.pr, waiting.head, waiting.session, waiting.next],
+    ['reviewing', 50, HEAD.slice(0, 7), null, 'Waiting for independent review capacity']);
+  assert.deepEqual(first.launched, []);
+  assert.deepEqual(first.events.map((e) => e.type).filter((type) => ['implement-handoff', 'accounts-at-cap'].includes(type)), ['accounts-at-cap']);
+
+  const repeat = w.tick(T(11, 10));
+  assert.deepEqual(w.ledger().rows[0], waiting);
+  assert.deepEqual(repeat.launched, []);
+  assert.deepEqual(repeat.events, []);
+  assert.deepEqual(w.launches(), []);
+  assert.deepEqual(w.pending().map((e) => e.type).sort(), ['accounts-at-cap', 'implement-handoff']);
+
+  usage(10);
+  assertReviewLaunched(w, w.tick(T(11, 15)));
+  assert.deepEqual(w.tick(T(11, 20)).launched, []);
+  assert.deepEqual(w.sessions().map((s) => [s.name, s.state]), [['er-i41a', 'stopped'], ['er-pr50', 'working']]);
+});
+
+test('a delivered Codex handoff launches review immediately with eligible usage', () => {
+  const w = deliveredCodexHandoff();
+  assertReviewLaunched(w, w.tick(T(11, 5)));
+});
+
 test('#74 AC-4 takeover defers the saved Codex PR handoff and reconciles an existing PR on release', () => {
   for (const existingPr of [false, true]) {
     const { w, rec, checkpoint } = heldCodexHandoff();

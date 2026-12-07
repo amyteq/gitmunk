@@ -605,7 +605,10 @@ export function tick(ctx) {
       coordinatorAlias: coordinator.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
     const choice = !needsAccount ? { alias: null } : chooseAccount({ ...accountOptions, reviewUsageCap: stage === 'review' ? s.review_usage_cap : null });
     if (needsAccount && !choice.alias) {
-      keep();
+      if (stage === 'review' && d.row.status === 'implementing') {
+        // The matching PR finished implementation even though review cannot start yet.
+        Object.assign(d.next, { session: null, next: 'Waiting for independent review capacity' });
+      } else keep();
       if (stage === 'review' && chooseAccount(accountOptions).alias) {
         if (!st.reviewAtCap) {
           const reset = choice.waitUntil ? ` (earliest known reset ${iso(choice.waitUntil)})` : '';
