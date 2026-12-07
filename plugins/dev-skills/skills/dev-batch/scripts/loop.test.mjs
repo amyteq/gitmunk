@@ -2606,6 +2606,31 @@ test('review headroom queues one judgment across an implement launch and rearms 
   assert.equal(w.pending().filter((e) => e.type === 'accounts-at-cap').length, 2);
 });
 
+test('a replacement PR waiting for capacity starts review at attempt one after the old PR closed', () => {
+  const w = world({ rows: [row(1, 41)] });
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  assert.deepEqual(w.tick(T(10)).launched, ['er-pr50']);
+  w.set('er-pr50', 'stopped');
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['er-pr502']);
+  w.set('er-pr502', 'stopped');
+  w.issues[41].pr.closed = true;
+  assert.deepEqual(w.tick(T(10, 10)).launched, ['er-i41a']);
+
+  w.set('er-i41a', 'done');
+  w.issues[41] = { refined: true, mention: w.issues[41].pr, pr: { number: 51 } };
+  configure(w, { review_usage_cap: '10' });
+  assert.deepEqual(w.tick(T(10, 15)).launched, []);
+  const [waiting] = w.ledger().rows;
+  assert.deepEqual([waiting.status, waiting.pr, waiting.session, waiting.next],
+    ['reviewing', 51, null, 'waiting for independent review capacity']);
+  assert.deepEqual(w.tick(T(10, 20)).events, []);
+  assert.deepEqual(w.ledger().rows[0], waiting);
+
+  configure(w, { review_usage_cap: '70' });
+  assert.deepEqual(w.tick(T(10, 25)).launched, ['er-pr51']);
+  assert.deepEqual(w.sessions().filter((s) => s.stage === 'review').map((s) => [s.pr, s.attempt]), [[50, 1], [50, 2], [51, 1]]);
+});
+
 test('a logged-out account keeps the shared general-cap judgment across a legacy loop restart', () => {
   const w = world({ rows: [row(1, 41), row(2, 42)] });
   w.issues[41] = { pr: { number: 50 } };
