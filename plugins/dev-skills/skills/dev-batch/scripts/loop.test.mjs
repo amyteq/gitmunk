@@ -2949,6 +2949,20 @@ for (const [i, name] of [
   });
 }
 
+test('a question first seen on manual hold is delivered once on release', async () => {
+  const w = heldBotWorld();
+  botSteps[0](w);
+  botSteps[1](w);
+  assert.deepEqual(w.pending(), []);
+  w.edit(l => { l.rows[0].status = 'queued'; delete l.rows[0].held; });
+  w.tick(T(10, 40));
+  const { events } = await wait(w.dir, { timeoutSeconds: 0 });
+  assert.deepEqual(events?.map(e => [e.type, e.repo, e.task]), [['owner-question', LIB, 7]]);
+  assert.ok(events[0].detail.includes(botQuestion.url));
+  w.tick(T(10, 45));
+  assert.deepEqual(w.pending(), []);
+});
+
 test('#127 AC-6 case 5: the next tick at each held review transition is silent', () => {
   const w = heldBotWorld();
   const repeats = [[21, botReview], [36, botDecision], [46, botReview], [56, botReview]];

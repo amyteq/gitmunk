@@ -1380,6 +1380,17 @@ for (const gate of ['manual hold', 'label hold', 'pause', 'worker']) {
   });
 }
 
+test('a GitHub reply drained with its question retires the question after pickup', () => {
+  const w = decisionBatch();
+  const reply = decisionComment(11, 'CSV.');
+  w.comments(question(10), reply);
+  w.tick();
+  assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-reply', 'owner-question']);
+  assert.deepEqual(w.decision('check'), { status: 'answered', url: reply.url });
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.assignment, 'coordinator-refine');
+  assert.deepEqual(w.decision('check'), { status: 'stale' });
+});
+
 test('an owner reset of the published decision retires it before and after the tick', () => {
   const w = decisionBatch();
   w.wait();

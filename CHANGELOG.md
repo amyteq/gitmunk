@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.20 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173).
+- `dev-skills` 0.10.20 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173). After upgrading an existing batch, run `/dev-batch takeover src=<source>` to obtain the coordinator selection required for decision checks.
 
 - `dev-skills` 0.10.19 accepts line and block comments in shared settings and expands home paths (#174). Relative account, export and analysis paths in existing files now start at the settings file's directory. If they relied on the caller's working directory, update them to keep the same destinations.
 

@@ -233,7 +233,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   // C24: every merge launch, a limited merge session's replacement included, needs merge=auto under the merge clause.
   if (settings.merge !== 'auto' && actions.some((a) => a.type === 'launch' && a.stage === 'merge')) ({ status, next, actions } = to('owner', WAITING.merge));
   if (status === row.status && next === row.next) {
-    const released = row.labelHolds?.length && !facts.labelHolds?.length;
+    const released = (row.released || row.labelHolds?.length) && !facts.labelHolds?.length;
     actions = actions.filter(a => a.type !== 'event' || (released && ['implement-handoff', 'owner-question'].includes(a.kind)));
   }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.

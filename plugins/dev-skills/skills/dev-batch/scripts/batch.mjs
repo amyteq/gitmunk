@@ -1072,7 +1072,7 @@ function ownerDecision(dir, flags) {
     if (live.status === 'queued' && linked(last)) return null;
     const latest = !linked(live) && events.judgments(dir).filter(e => e?.task === issue && (e.repo ?? s.repo) === repo
       && ['owner-question', 'owner-reply'].includes(e.type)).sort((a, b) => a.at.localeCompare(b.at)).at(-1);
-    if (latest?.detail?.endsWith('the owner set the row back to queued')) return null;
+    if (latest?.type === 'owner-reply') return null;
     if (!s.authorization || ledger.authorization?.trim() !== s.authorization.trim()
       || (base.version === 2 && !coveredRepos(s.authorization, base.repos.map(r => r.repo), s.repo).has(repo))) refuse('not-authorized');
     if (s.paused) refuse('batch-paused');

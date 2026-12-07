@@ -165,7 +165,7 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
       r.status = e.type === 'hold' ? 'hold' : 'removed';
       delete r.held;
     } else if (e.type === 'answered' || e.type === 'release') {
-      if (e.type === 'release' && r.next.startsWith('[decision on ')) r.status = 'owner';
+      if (e.type === 'release' && r.next.startsWith('[decision on ')) Object.assign(r, { status: 'owner', released: true });
       else Object.assign(r, { status: 'queued', next: '' });
       delete r.held;
     }
