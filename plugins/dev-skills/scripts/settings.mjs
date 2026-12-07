@@ -1,4 +1,5 @@
 // The timer's Python entry point consumes the same key and type inventory.
+// Keep comment parsing and path resolution in sync with read_settings_document in plugins/dev-skills/skills/dev-clean/scripts/dev_clean.py.
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
