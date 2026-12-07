@@ -8,7 +8,8 @@ import { basename, dirname, join } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
-import { recheckName } from './decisions.mjs';
+import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
+import { editKey, interviewHeadings, questionKey } from './interviews.mjs';
 import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
@@ -729,6 +730,17 @@ export function tick(ctx) {
     st.checkoutMissing = [...raised];
   }
 
+  // Publish only observation fields over the latest receipts, even if takeover rotated the selection mid-tick.
+  const receipts = readReceipts(current.decisions);
+  const observations = new Map();
+  const withObservations = line => {
+    if (!observations.size) return line;
+    const latest = readReceipts(line);
+    if (!latest) return line;
+    for (const [key, fields] of observations) latest[key] = { ...latest[key], ...fields };
+    return marker(latest);
+  };
+
   // 8. Events: a stage-done for each stage the facts finished, then advance's own events.
   for (const d of decided) {
     const pr = d.facts?.pr;
@@ -746,6 +758,25 @@ export function tick(ctx) {
       const trigger = pr.observations.find((m) => m.round >= s.review_long_round || m.reopens >= s.review_long_reopens);
       if (trigger && !seenRun) ev({ type: 'review-long', repo, task: d.row.issue, stage: 'review', judgment: true,
         detail: { pr: pr.number, run: pr.run, ...trigger } });
+    }
+    const q = d.facts?.ownerQuestion;
+    if (receipts && q && d.next.status === 'owner' && d.next.next.endsWith(`(${q.url})`)) {
+      const key = digest(q.url.toLowerCase());
+      const receipt = receipts[key];
+      const edited = interviewHeadings(q.body).length || receipt?.seen;
+      const stage = receipt?.stage ?? records.findLast(r => keyOf(r) === keyOf(d.row) && r.name === d.row.session)?.stage
+        ?? STAGE_OF[d.row.status];
+      if (!edited && !receipt) observations.set(key, { question: questionKey(q.body), stage });
+      if (edited) {
+        d.actions = d.actions.filter(a => a.kind !== 'owner-question');
+        const fingerprint = editKey(q);
+        if (!receipt?.picked && receipt?.seen !== fingerprint && !s.paused && !isHeld(d.next) && !d.next.labelHolds?.length) {
+          const detail = { url: q.url, fingerprint };
+          if (!judgments.some(e => e?.type === 'owner-interview' && e.detail?.fingerprint === fingerprint))
+            ev({ type: 'owner-interview', ...tag(d.row), stage, detail, judgment: true });
+          observations.set(key, { seen: fingerprint, stage });
+        }
+      }
     }
     const from = PIPELINE.indexOf(d.row.status);
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
@@ -798,7 +829,7 @@ export function tick(ctx) {
   if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
-    preserved, decisions: current.decisions,
+    preserved, decisions: withObservations(current.decisions),
     ...(v2 && { version: 2 }),
     summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
     header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
@@ -829,7 +860,7 @@ export function tick(ctx) {
       const original = body.slice(found.start, found.end);
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
-      ledger.decisions = line; // A joined takeover can update just this marker mid-tick, so keep its latest selection and presentation receipts.
+      ledger.decisions = withObservations(line);
       writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
       return true;
     });

@@ -3664,3 +3664,53 @@ test('#74 AC-3 releasing a PR label preserves the batch pause, authorization and
   rmSync(w.lock);
   assert.deepEqual(w.tick(T(14)).launched, ['er-pr50m']);
 });
+
+test('an edited interview wakes the linked row once per change across ticks and ledger recovery', async () => {
+  const w = asked();
+  const [q] = w.issues[41].comments;
+  q.body += '\nF004: Format?\nF005: Encoding?';
+  w.tick(T(11));
+  const drain = async world => (await wait(world.dir, { timeoutSeconds: 0 })).events ?? [];
+  assert.deepEqual((await drain(w)).map(e => e.type), ['owner-question']);
+  q.body += '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-11-19 11:01 UTC | F004 | CSV | — | — |';
+  w.tick(T(11, 2));
+  w.tick(T(11, 3));
+  const edit = await drain(w);
+  assert.deepEqual(edit.map(e => [e.type, e.task, e.detail.url]), [['owner-interview', 41, q.url]]);
+  const rebuilt = world({ rows: w.ledger().rows });
+  rebuilt.body = w.body;
+  rebuilt.issues = w.issues;
+  reconcile(rebuilt.ctx(T(11, 4)));
+  rebuilt.tick(T(11, 5));
+  assert.deepEqual(await drain(rebuilt), []);
+  q.body += '\n| 2026-11-19 11:06 UTC | F005 | UTF-8 | — | — |';
+  rebuilt.tick(T(11, 7));
+  rebuilt.tick(T(11, 8));
+  assert.deepEqual((await drain(rebuilt)).map(e => e.type), ['owner-interview']);
+  rebuilt.issues[41].comments.push(ask('<!-- dev-batch:owner issue=41 -->\nNew question?', '2026-11-19T11:09:00Z'));
+  rebuilt.tick(T(11, 10));
+  q.body += '\nold edit';
+  rebuilt.tick(T(11, 11));
+  assert.deepEqual((await drain(rebuilt)).map(e => e.type), ['owner-question']);
+});
+
+test('v2 first observation of an interview replaces the prompt only in its own repository', () => {
+  const q = ask('<!-- dev-batch:owner issue=41 -->\nQ1: Format?', '2026-11-19T10:30:00Z');
+  const other = { ...q, url: q.url.replace(REPO, LIB), body: q.body +
+    '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-11-19 10:40 UTC | Q1 | CSV | — | — |' };
+  const w = v2world([REPO, LIB].map((repo, i) => row2(i + 1, repo, 41, { status: 'owner' })));
+  w.issues[41] = { comments: [q] };
+  w.issues[lib(41)] = { comments: [other] };
+  w.tick(T(11));
+  w.tick(T(11, 1));
+  assert.deepEqual(w.pending().map(e => [e.type, e.repo, e.task]), [['owner-question', REPO, 41], ['owner-interview', LIB, 41]]);
+  assert.equal(w.pending()[1].detail.url, other.url);
+});
+
+test('unreadable decision receipts never break polling for other rows or overwrite the marker', () => {
+  const w = asked({ other: [row(2, 42)] });
+  const broken = '<!-- dev-batch:decisions { -->';
+  w.edit(l => { l.decisions = broken; });
+  assert.deepEqual(w.tick(T(11)).launched, ['er-i42r']);
+  assert.equal(w.ledger().decisions, broken);
+});

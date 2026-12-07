@@ -1322,8 +1322,10 @@ const decisionComment = (databaseId, body, repo = REPO) => ({
 });
 const question = (id, repo) => decisionComment(id, '<!-- dev-batch:owner issue=41 -->\nWhich format? CSV or JSON?', repo);
 
-function decisionBatch(refineOwner = 'coordinator') {
+function decisionBatch(refineOwner = 'coordinator', node = PLAIN) {
   const w = world();
+  if (node !== PLAIN) reviewSnapshot(w.accts[0].dir, 10, 10);
+  w.set(v => { v.node = node; });
   const init = w.init('40', '--coordinator', 'codex', '--refine-owner', refineOwner);
   assert.equal(init.code, 0, init.text);
   w.selection = init.out.selection;
@@ -1618,7 +1620,7 @@ for (const interview of [false, true]) {
       const edit = runGuardedEdit({
         gh: {
           get: () => w.get().node.comments.nodes[0],
-          patch: body => w.comments({ ...question(10), body }),
+          patch: body => w.comments({ ...question(10), body, editor: { login: LOGIN }, lastEditedAt: '2026-01-02T00:00:00Z' }),
         },
         edits: [{ create: { heading: '### Decisions (dev-interview)', content: '| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n' + row } }],
       });
@@ -1636,7 +1638,8 @@ for (const interview of [false, true]) {
     assert.equal(w.get().node.comments.nodes.filter(c => c.body.includes('Use CSV')).length, 1);
     w.tick();
     assert.deepEqual(w.wait().out.events?.map(e => e.type) ?? [], interview ? [] : ['owner-reply']);
-    assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.assignment, 'coordinator-refine');
+    const pickup = interview ? ['--selection', w.selection, '--comment', '10'] : [];
+    assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine', ...pickup).out.assignment, 'coordinator-refine');
     assert.deepEqual(w.wait().out.events.map(e => e.detail.command), ['$dev-refine-issue 41']);
     assert.deepEqual(w.decision('check'), { status: 'stale' });
   });
@@ -3592,4 +3595,113 @@ processTest('subscription implement sizing follows the selected child model afte
   const [{ argv }] = w.calls('codex', 'exec');
   for (const arg of ['model="small"', 'model_context_window=128000', 'model_auto_compact_token_limit=320000']) assert.ok(argv.includes(arg));
   assert.deepEqual(attempt.compaction, { requested: 320000, contextWindow: 128000, nativeLimit: 115200 });
+});
+
+test('only the current coordinator can pick up a complete interview once on the asking review stage', async () => {
+  const node = json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41;
+  const w = decisionBatch('native', node);
+  const q = decisionComment(10, '<!-- dev-batch:owner issue=41 -->\nF004: Format?\nF005: Encoding?');
+  w.comments(q);
+  w.tick();
+  assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-question']);
+  const launches = () => w.calls('claude', '--bg').length;
+  assert.equal(launches(), 1);
+  w.set(v => { v.agents[w.accts[0].dir] = []; });
+  const pick = (selection = w.selection, stage = 'review') =>
+    w.cli('launch', '--task', '41', '--stage', stage, '--comment', '10', '--selection', selection).out;
+  q.body += '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-01-02 10:10 UTC | F004 | CSV | — | — |\n| 2026-01-02 10:10 UTC | F005 | UTF-8 | — | — |';
+  w.comments(q);
+  w.tick();
+  w.tick();
+  assert.deepEqual(w.wait().out.events.map(e => [e.type, e.detail.url]), [['owner-interview', q.url]]);
+  const check = w.decision('check');
+  assert.equal(check.status, 'reconcile');
+  assert.equal(pick().error, 'decision-deferred');
+  assert.equal(w.decision('confirm', '--fingerprint', check.fingerprint).status, 'verified');
+  const ledger = w.body();
+  const setBody = body => w.set(v => { v.sources[ISSUE].body = body; });
+  const records = json(w.file('sessions.json'));
+  const sessions = (...extra) => saveJson(w.file('sessions.json'), [...records, ...extra]);
+  const working = issue => ({ state: 'working', stage: 'implement', issue, name: 'worker' + issue });
+  assert.equal(pick('former').error, 'inactive-coordinator');
+  assert.equal(pick(w.selection, 'refine').error, 'decision-deferred');
+  assert.equal(w.cli('pause').out.paused, true);
+  assert.equal(pick().error, 'batch-paused');
+  assert.equal(w.cli('resume').out.paused, false);
+  w.set(v => { v.factsDown = true; });
+  assert.equal(pick().error, 'github-unavailable');
+  w.set(v => { v.factsDown = false; v.node.labels = { totalCount: 1, nodes: [{ name: 'hold' }] }; });
+  assert.equal(pick().error, 'hold-label');
+  w.set(v => { v.node.labels = PLAIN.labels; });
+  setBody(ledger.replace('| 👤 |', '| ⏸️ |'));
+  assert.equal(pick().error, 'row-inactive');
+  setBody(ledger.replace(AUTH, ''));
+  assert.equal(pick().error, 'not-authorized');
+  setBody(ledger.replace('#41 Export | —', '#41 Export | #42'));
+  assert.equal(pick().error, 'row-inactive');
+  setBody(ledger);
+  w.set(v => { v.agents[w.accts[0].dir] = [{ ...records[0], cwd: w.checkout, state: 'working' }]; });
+  assert.equal(pick().error, 'session-working');
+  w.set(v => { v.agents[w.accts[0].dir] = []; });
+  sessions(working(41));
+  assert.equal(pick().error, 'session-working');
+  sessions(working(43), working(44));
+  assert.equal(pick().error, 'at-cap');
+  sessions();
+  w.comments(q, question(11));
+  assert.equal(pick().error, 'decision-deferred');
+  w.comments(q, { ...decisionComment(11, 'Use JSON.'), createdAt: new Date(Date.now() + 1000).toISOString() });
+  assert.equal(pick().error, 'decision-deferred');
+  w.comments(q);
+  assert.equal(launches(), 1);
+  assert.ok(pick().launched);
+  assert.equal(json(w.file('sessions.json')).at(-1).stage, 'review');
+  assert.equal(pick().launched, undefined);
+  const take = w.cli('takeover', '--coordinator', 'codex', '--refine-owner', 'native');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  assert.equal(pick(take.out.selection).launched, undefined);
+  w.selection = take.out.selection;
+  assert.equal(w.decision('check').status, 'stale');
+  assert.equal(launches(), 2);
+  assert.deepEqual(w.get().comments, []);
+});
+
+test('a tick between managed reservation and readback never authorizes a second edit or partial pickup', () => {
+  const w = decisionBatch('native');
+  const q = decisionComment(10, '<!-- dev-batch:owner issue=41 -->\nF004: Format?\nF005: Encoding?');
+  w.comments(q);
+  w.tick();
+  w.wait();
+  const check = () => w.decision('check');
+  assert.equal(w.decision('shown', '--fingerprint', check().fingerprint).status, 'shown');
+  const file = join(w.root, 'answer.md');
+  const reserve = () => w.decision('interview', '--body-file', file).status;
+  const first = '| {{now}} | F004 | CSV | — | — |';
+  const second = '| {{now}} | F005 | UTF-8 | — | — |';
+  writeFileSync(file, first + '\n' + second);
+  assert.equal(reserve(), 'reserved');
+  w.tick();
+  assert.equal(reserve(), 'reconcile');
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine', '--comment', '10', '--selection', w.selection).out.error, 'decision-deferred');
+  let writes = 0;
+  const edit = runGuardedEdit({
+    gh: {
+      get: () => w.get().node.comments.nodes[0],
+      patch: body => {
+        writes++;
+        w.comments({ ...q, body, editor: { login: LOGIN }, lastEditedAt: '2026-01-02T00:00:00Z' });
+        w.tick();
+      },
+    },
+    edits: [{ create: { heading: '### Decisions (dev-interview)', content: '| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n' + first + '\n' + second } }],
+  });
+  assert.equal(edit.status, 'written');
+  assert.equal(reserve(), 'verified');
+  assert.deepEqual(check().recorded, ['F004', 'F005']);
+  assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-interview']);
+  w.tick();
+  assert.equal(w.wait().code, 3);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.error, 'decision-deferred');
+  assert.deepEqual([writes, w.calls('claude', '--bg').length, w.get().comments], [1, 1, []]);
 });

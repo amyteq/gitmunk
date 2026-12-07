@@ -24,7 +24,7 @@ const PR_FIELDS = `fragment pr on PullRequest {
 }`;
 
 const ISSUE_FIELDS = `body state stateReason authorAssociation editor { login } ${LABELS}
-  comments(last: 100) { totalCount nodes { databaseId body authorAssociation createdAt url author { login } } }
+  comments(last: 100) { totalCount nodes { databaseId body authorAssociation createdAt lastEditedAt editor { login } url author { login } } }
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { ...pr } }
   timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 20) { nodes { ... on CrossReferencedEvent { willCloseTarget source { ... on PullRequest { ...pr } } } } }`;
 
@@ -212,8 +212,8 @@ export const unmarked = body => !/<!-- dev-[a-z-]+/.test(body);
 const isTrusted = (c, login) => TRUSTED.has(c.association) || c.author === login;
 const byTime = (a, b) => (time(a.createdAt) < time(b.createdAt) ? -1 : time(a.createdAt) > time(b.createdAt) ? 1 : 0);
 
-const normalizeGql = (c) => ({ id: c.databaseId, author: c.author?.login ?? '', association: c.authorAssociation, createdAt: c.createdAt, body: c.body ?? '', url: c.url });
-const normalizeRest = (c) => ({ id: c.id, author: c.user?.login ?? '', association: c.author_association, createdAt: c.created_at, body: c.body ?? '', url: c.html_url });
+const normalizeGql = (c) => ({ id: c.databaseId, editedAt: c.lastEditedAt, editor: c.editor?.login, author: c.author?.login ?? '', association: c.authorAssociation, createdAt: c.createdAt, body: c.body ?? '', url: c.url });
+const normalizeRest = (c) => ({ id: c.id, editedAt: c.updated_at, author: c.user?.login ?? '', association: c.author_association, createdAt: c.created_at, body: c.body ?? '', url: c.html_url });
 
 // §9: the issue's priority from its labels, 0 the highest: `P0`–`P9`, `priority:P1`, `priority/high`, `high priority`.
 // Several labels take the highest; none is null, which dispatch ranks as P2. A bare `high` or `low` is not a priority.
@@ -325,7 +325,7 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
     return Date.parse(t) >= Date.parse(from) && (!to || Date.parse(t) <= Date.parse(to));
   });
   const replies = q && mine.filter((c) => time(c.createdAt) > time(q.createdAt) && unmarked(c.body) && !during(c.createdAt));
-  const ownerQuestion = q ? { url: q.url, at: q.createdAt, body: q.body, replies, beforeVerdict: mine.indexOf(q) < mine.indexOf(v) } : null;
+  const ownerQuestion = q ? { url: q.url, at: q.createdAt, editedAt: q.editedAt, editor: q.editor, body: q.body, replies, beforeVerdict: mine.indexOf(q) < mine.indexOf(v) } : null;
   const ownerAnswer = replies?.length ? { at: replies[0].createdAt } : null;
 
   // C1: the task's own PR, by the signed-in login into this repository. The row's PR stays unless it was closed

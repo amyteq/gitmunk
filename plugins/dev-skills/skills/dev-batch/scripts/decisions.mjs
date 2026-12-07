@@ -1,31 +1,39 @@
 // The host acknowledges display separately from queue delivery. Both answer routes share one ledger reservation.
-import { createHash } from 'node:crypto';
 import { looksLikeReviewPayload, publicationFindings } from '../../../scripts/check-publication.mjs';
-import { headings, sectionRange, unfenced } from '../../../scripts/edit-body.mjs';
 import { createComment, sourceUrl, unmarked } from './facts.mjs';
+import { digest, interview, interviewHeadings, plannedRows, questionKey, requestedIds } from './interviews.mjs';
 
-export const digest = text => createHash('sha256').update(text).digest('hex');
+export { digest };
 export const recheckName = url => `recheck-${digest(url.toLowerCase())}`;
+export const marker = receipts => `<!-- dev-batch:decisions ${JSON.stringify(receipts)} -->`;
+export function readReceipts(line) {
+  if (!line) return {};
+  try {
+    const data = JSON.parse(line.slice('<!-- dev-batch:decisions '.length, -4));
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : null;
+  } catch { return null; }
+}
 const reconcile = { status: 'reconcile' };
 const normalize = text => text.replaceAll('\r\n', '\n').trim();
-const rowDigest = line => digest(line.trim().replace(/^\| \d{4}-\d\d-\d\d \d\d:\d\d UTC \|/, '| {{now}} |'));
-const hasRow = (body, record) => unfenced(body).split('\n').filter(line => rowDigest(line) === record).length === 1;
-const interviewHeadings = body => headings(body).filter(h => h.text.endsWith('(dev-interview)'));
+const publishable = body => body && unmarked(body) && !looksLikeReviewPayload(body) && !publicationFindings(body).length;
 
-function verify(q, attempt, login) {
+function verifyReply(q, attempt, login) {
   const [reply] = q.replies;
-  const sections = interviewHeadings(q.body);
-  if (reply) {
-    const matches = attempt.mode === 'reply' ? digest(normalize(reply.body)) === attempt.record
-      : reply.body.includes(q.url) && hasRow(reply.body, attempt.record);
-    if (!matches || sections.length || q.replies.length !== 1 || reply.author !== login || digest(q.body) !== attempt.source)
-      return { ...reconcile, replies: q.replies.map(r => r.url) };
-    return { status: 'verified', url: reply.url, pickup: 'owner-reply' };
-  }
-  if (attempt.mode !== 'interview' || sections.length !== 1) return reconcile;
-  const range = sectionRange(q.body, sections[0].text);
-  if (!range.ok || !hasRow(q.body.slice(range.start, range.end), attempt.record)) return reconcile;
-  return { status: 'verified', url: q.url, pickup: 'launch' };
+  if (!reply) return reconcile;
+  if (digest(normalize(reply.body)) !== attempt.record || interviewHeadings(q.body).length
+    || q.replies.length !== 1 || reply.author !== login || digest(q.body) !== attempt.source)
+    return { ...reconcile, replies: q.replies.map(r => r.url) };
+  return { status: 'verified', url: reply.url, pickup: 'owner-reply' };
+}
+
+function reserveInterview(q, body, allowed) {
+  const rows = publishable(body) && plannedRows(body);
+  if (!rows?.length || new Set(rows.map(r => r.id)).size !== rows.length) return { status: 'rejected' };
+  if (rows.some(r => !allowed.includes(r.id))) return q.attempt.record ? reconcile : { status: 'rejected' };
+  const { attempt } = q;
+  const prior = attempt.records ?? (attempt.record ? [attempt.record] : []);
+  q.reserve({ ...attempt, mode: 'interview', record: digest(body), records: [...prior, ...rows.map(r => r.hash)] });
+  return { status: 'reserved', url: q.url };
 }
 
 export function decision({ repo, parent, login, gh, fresh, action, fingerprint, input }) {
@@ -34,32 +42,45 @@ export function decision({ repo, parent, login, gh, fresh, action, fingerprint, 
   const { attempt, url, replies } = q;
   const source = digest(q.body);
   const body = input && normalize(input);
+  if (attempt?.mode === 'interview' || attempt?.seen || interviewHeadings(q.body).length) {
+    const result = interview(q, login);
+    if (action === 'confirm' && result.confirmable && fingerprint === result.fingerprint) {
+      const confirmed = { ...attempt, confirmed: fingerprint, seen: fingerprint };
+      q.reserve(confirmed);
+      return interview({ ...q, attempt: confirmed }, login);
+    }
+    if (action === 'interview' && result.canContinue && body && digest(body) !== attempt.record) {
+      return reserveInterview(q, body, result.missing);
+    }
+    if (action !== 'check' && !(action === 'interview' && body && digest(body) === attempt?.record)) return reconcile;
+    if (result.status === 'verified' && attempt.seen !== result.fingerprint) q.reserve({ ...attempt, seen: result.fingerprint });
+    return result;
+  }
+  if (action === 'confirm') return reconcile;
   if (replies.length > 1) return { ...reconcile, replies: replies.map(r => r.url) };
   if (attempt?.record) {
     if (action !== 'check' && (action !== attempt.mode || !body || digest(body) !== attempt.record)) return reconcile;
-    return verify(q, attempt, login);
+    return verifyReply(q, attempt, login);
   }
-  if (interviewHeadings(q.body).length) return reconcile;
   if (replies.length) return { status: 'answered', url: replies[0].url };
-  if (attempt && attempt.source !== source) return reconcile;
-  if (action === 'shown' && attempt && fingerprint === source) {
-    q.reserve({ source, mode: 'shown' });
+  if ((attempt?.source && attempt.source !== source) || (attempt?.question && attempt.question !== questionKey(q.body)))
+    return { ...reconcile, reason: 'Question text changed' };
+  if (action === 'shown' && attempt?.mode && fingerprint === source) {
+    q.reserve({ ...attempt, mode: 'shown' });
     return { status: 'shown' };
   }
-  if (attempt && attempt.mode !== 'shown') return reconcile;
+  if (attempt?.mode && attempt.mode !== 'shown') return reconcile;
   if (action === 'check') {
-    if (!attempt) q.reserve({ source, mode: 'presenting' });
-    return { status: attempt ? 'shown' : 'prompt', url, body: q.body, fingerprint: source };
+    if (!attempt?.mode) q.reserve({ ...attempt, source, question: questionKey(q.body), mode: 'presenting' });
+    return { status: attempt?.mode ? 'shown' : 'prompt', url, body: q.body, fingerprint: source };
   }
-  if (!attempt || action === 'shown') return reconcile;
-  const interview = action === 'interview';
-  if (!body || !unmarked(body) || looksLikeReviewPayload(body) || publicationFindings(body).length
-    || (interview && (!body.startsWith('| {{now}} |') || body.includes('\n')))) return { status: 'rejected' };
-  const write = { mode: action, source, record: digest(body) };
+  if (!attempt?.mode || action === 'shown') return reconcile;
+  if (action === 'interview') return reserveInterview(q, body, requestedIds(q.body, true));
+  if (!publishable(body)) return { status: 'rejected' };
+  const write = { ...attempt, mode: action, source, record: digest(body) };
   q.reserve(write);
-  if (interview) return { status: 'reserved', url };
   const result = createComment({ repo, parent, body, gh });
   const back = fresh();
   if (back?.replies[0]?.url?.toLowerCase() !== sourceUrl(repo, result).toLowerCase()) return reconcile;
-  return verify(back, write, login);
+  return verifyReply(back, write, login);
 }

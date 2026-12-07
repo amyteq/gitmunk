@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { decision, digest } from './decisions.mjs';
 import { advance } from './advance.mjs';
 import { createComment, discussionCommentNode, factsQuery, factsQueryByRepo, fetchFacts, fetchFactsByRepo, issueFacts, priorityOf, readSource, sourceKind, sourceUrl, writeSource, GithubUnavailable } from './facts.mjs';
 
@@ -597,5 +598,180 @@ test('#74 AC-1 reads every label and resolves a recorded PR outside the referenc
   for (const labels of [null, { nodes: [] }, { totalCount: 2, nodes: [null] }]) {
     recorded.labels = labels;
     assert.throws(() => fetchFacts({ repo: REPO, issues: [41], prs: [51], gh }), GithubUnavailable);
+  }
+});
+
+const pair = '<!-- dev-batch:owner issue=41 -->\n- F004: Choose format?\n- F005: Choose encoding?';
+const table = '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n';
+const csv = '| {{now}} | F004 | Use CSV | — | — |';
+const utf = '| {{now}} | F005 | Use UTF-8 | — | — |';
+const stamped = text => text.replaceAll('{{now}}', '2026-01-03 01:00 UTC');
+
+
+function interview(body = pair) {
+  const source = comment(body, { lastEditedAt: '2026-01-03T01:00:00Z', editor: { login: LOGIN } });
+  const node = build(n => { n.comments.nodes.push(source); n.comments.totalCount++; });
+  let attempt;
+  const fresh = () => ({ ...facts(node).ownerQuestion, attempt, reserve: value => { attempt = value; } });
+  const act = (action = 'check', input, fingerprint) => decision({ fresh, action, input, fingerprint, login: LOGIN });
+  const show = () => assert.equal(act('shown', null, act().fingerprint).status, 'shown');
+  const edit = (rows, prefix = body) => { source.body = prefix + table + stamped(rows); };
+  const reply = () => {
+    const answer = comment('Actually use JSON.', { createdAt: '2026-01-04T00:00:00Z', url: source.url + '1' });
+    node.repository.issue_41.comments.nodes.push(answer);
+    return answer;
+  };
+  return { act, show, edit, source, reply };
+}
+
+test('one matching managed row cannot release a two-decision question', () => {
+  const w = interview();
+  w.show();
+  assert.equal(w.act('interview', csv).status, 'reserved');
+  w.edit(csv);
+  const check = w.act();
+  assert.equal(check.status, 'reconcile');
+  assert.deepEqual([check.requested, check.recorded, check.missing, check.pickup], [['F004', 'F005'], ['F004'], ['F005'], undefined]);
+  assert.equal(w.act('interview', csv).status, 'reconcile');
+  assert.equal(w.act('interview', utf).status, 'reserved');
+  w.edit(csv + '\n' + utf);
+  assert.equal(w.act().pickup, 'launch');
+});
+
+test('a managed round reserves both decisions before one edit and verifies them on replay', () => {
+  const w = interview();
+  w.show();
+  const rows = csv + '\n' + utf;
+  assert.equal(w.act('interview', rows).status, 'reserved');
+  assert.equal(w.act('interview', rows).status, 'reconcile');
+  w.edit(rows);
+  assert.equal(w.act('interview', rows).status, 'verified');
+  w.edit(csv);
+  assert.equal(w.act().pickup, undefined);
+});
+
+test('a separate interview needs fresh confirmation of the edit and the owner choices', () => {
+  const w = interview();
+  w.edit(csv);
+  const first = w.act();
+  assert.deepEqual(first.missing, ['F005']);
+  w.edit(csv + '\n' + utf);
+  const check = w.act();
+  assert.match(check.reason, /confirm.*edit.*owner/i);
+  assert.equal(w.act('confirm', null, first.fingerprint).pickup, undefined);
+  assert.equal(w.act('confirm', null, check.fingerprint).pickup, 'launch');
+  assert.equal(w.act().pickup, 'launch');
+  w.reply();
+  assert.equal(w.act().pickup, undefined);
+  assert.match(w.act().reason, /reply/);
+});
+
+test('interview evidence cannot infer another choice from examples, prose or an ambiguous source', () => {
+  const rows = csv + '\n' + utf;
+  for (const [name, prefix, record, reason] of [
+    ['partial', pair, csv + '\n' + utf.replace('Use', 'Partial: Use'), /Partial.*F005/],
+    ['formatted partial', pair, csv + '\n' + utf.replace('Use', '**Partial:** Use'), /Partial.*F005/],
+    ['conflict', pair, rows + '\n' + csv.replace('CSV', 'JSON'), /Conflicting.*F004/],
+    ['heading', pair, '', /rows/],
+    ['prose', pair, 'F004 and F005 confirmed', /rows/],
+    ['fence', pair, '~~~md\n' + rows + '\n~~~', /rows/],
+    ['placeholder', pair, rows.replace('Use UTF-8', '—'), /F005/],
+    ['ambiguous', pair.split('\n')[0] + '\nChoose F004 or F005?', rows, /Ambiguous/],
+    ['unrelated', pair, rows.replace('F005', 'F009'), /F009/],
+  ]) {
+    const w = interview(prefix);
+    w.edit(record);
+    const check = w.act();
+    assert.equal(check.status, 'reconcile', name);
+    assert.match(check.reason, reason, name);
+    assert.equal(w.act('confirm', null, check.fingerprint).pickup, undefined, name);
+  }
+  const w = interview(pair + '\n~~~\nF009: Example?\n~~~\n| F008 | Example |');
+  w.edit(rows);
+  assert.deepEqual(w.act().requested, ['F004', 'F005']);
+  const bogus = interview();
+  bogus.edit(rows);
+  bogus.source.body = bogus.source.body.replace('2026-01-03 01:00 UTC', '2026-02-30 01:00 UTC');
+  assert.equal(bogus.act().confirmable, undefined);
+  const changed = interview();
+  changed.show();
+  changed.edit(rows, pair.replace('format', 'font'));
+  assert.match(changed.act().reason, /changed/);
+});
+
+test('managed evidence binds the source, all reserved choices and the edit attribution', () => {
+  const w = interview();
+  const rows = csv + '\n' + utf;
+  w.show();
+  assert.equal(w.act('interview', csv.replace('F004', 'F009')).status, 'rejected');
+  assert.equal(w.act('interview', rows).status, 'reserved');
+  w.edit(rows.replace('CSV', 'JSON'));
+  assert.match(w.act().reason, /reservation/);
+  w.edit(rows);
+  w.source.editor = null;
+  const check = w.act();
+  assert.match(check.reason, /attribution/);
+  assert.equal(check.pickup, undefined);
+  w.source.editor = { login: LOGIN };
+  assert.equal(w.act('confirm', null, check.fingerprint).pickup, undefined);
+  assert.equal(w.act().pickup, 'launch');
+  w.edit(rows, pair.replace('format', 'font'));
+  assert.match(w.act().reason, /changed/);
+});
+
+test('a guarded interview can mark completed items and escape pipes in verbatim words', () => {
+  const w = interview(pair.replaceAll('- F', '- [ ] F'));
+  const rows = csv.replace('—', 'A \\| B') + '\n' + utf;
+  w.show();
+  assert.equal(w.act('interview', rows).status, 'reserved');
+  w.edit(rows, pair.replaceAll('- F', '- [x] F'));
+  assert.equal(w.act().pickup, 'launch');
+});
+
+test('a pipe between options cannot hide a requested ID or turn an example into an answer', () => {
+  const w = interview(pair.replace('Choose encoding?', 'UTF-8 | ASCII?'));
+  w.show();
+  assert.equal(w.act('interview', csv).status, 'reserved');
+  w.edit(csv);
+  assert.deepEqual(w.act().missing, ['F005']);
+});
+
+test('a managed fallback reply must link this exact question and contain the reserved set', () => {
+  const w = interview();
+  const rows = csv + '\n' + utf;
+  w.show();
+  assert.equal(w.act('interview', rows).status, 'reserved');
+  const reply = w.reply();
+  reply.body = w.source.url + '0\n' + stamped(rows);
+  assert.equal(w.act().pickup, undefined);
+  reply.body = w.source.url + '\n' + stamped(rows);
+  assert.equal(w.act().pickup, 'owner-reply');
+});
+
+test('a managed edit without editor metadata needs confirmation before the next round', () => {
+  const w = interview();
+  w.show();
+  assert.equal(w.act('interview', csv).status, 'reserved');
+  w.edit(csv);
+  w.source.editor = null;
+  const first = w.act();
+  assert.equal(first.confirmable, true);
+  assert.equal(w.act('interview', utf).status, 'reconcile');
+  const confirmed = w.act('confirm', null, first.fingerprint);
+  assert.deepEqual([confirmed.missing, confirmed.pickup, confirmed.canContinue], [['F005'], undefined, true]);
+  assert.equal(w.act('interview', utf).status, 'reserved');
+});
+
+test('a pre-upgrade single-row receipt still verifies Q1 but cannot cover a pair', () => {
+  for (const [body, row, expected] of [
+    ['<!-- dev-batch:owner issue=41 -->\nWhich format?', csv.replace('F004', 'Q1'), 'verified'],
+    [pair, csv, 'reconcile'],
+  ]) {
+    const attempt = { mode: 'interview', source: digest(body), record: digest(row) };
+    const q = { body: body + table + stamped(row), url: comment(body).url, at: comment(body).createdAt,
+      editedAt: '2026-01-03T01:00:00Z', editor: LOGIN, replies: [], attempt, reserve: value => Object.assign(attempt, value) };
+    const check = decision({ action: 'check', login: LOGIN, fresh: () => q });
+    assert.equal(check.status, expected);
+    if (expected === 'reconcile') assert.deepEqual(check.missing, ['F005']);
   }
 });
