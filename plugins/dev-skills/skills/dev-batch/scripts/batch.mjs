@@ -17,6 +17,7 @@ import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accou
 import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
+import { decision, digest, recheckName } from './decisions.mjs';
 import * as events from './events.mjs';
 import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
@@ -58,7 +59,7 @@ function writeAtomic(path, text) {
   renameSync(tmp, path);
 }
 const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
-const saveDisplay = (dir, display) => writeJson(join(dir, 'coordinator-display.json'), { ...display, selection: randomUUID() });
+const saveDisplay = (dir, display) => writeJson(join(dir, 'coordinator-display.json'), { selection: randomUUID(), ...display });
 function settingsOf(dir) {
   const path = join(dir, 'settings.json');
   const stored = readJson(path) ?? refuse('bad-settings', { detail: `${path} is unreadable` });
@@ -368,6 +369,8 @@ function taskOf(value, s, ledger) {
   return { repo, issue: task.number, ref: v2 ? `${repo}#${task.number}` : `#${task.number}` };
 }
 const sameTask = (s, task) => (x) => x.issue === task.issue && (x.repo ?? s.repo) === task.repo; // a record or row without `repo` is the source's (D9)
+const matchesAuthorization = (s, live) => s.authorization && live.authorization?.trim() === s.authorization.trim();
+const coversTask = (s, base, repo) => base.version !== 2 || coveredRepos(s.authorization, base.repos.map(r => r.repo), s.repo).has(repo);
 
 // The ask round's `model_effort` answer ("opus high") is two settings; `keep` leaves a setting as it is.
 function settingArgs(args) {
@@ -471,7 +474,9 @@ function init(flags) {
     if (isMetered(auth, values.first_party_provider)) metered.add(a.alias);
   }
   const refineOwner = flags['refine-owner'] ?? 'native';
+  const selection = randomUUID();
   const ledger = {
+    decisions: marker({ active: digest(selection) }),
     ...(joined.v2 && { version: 2 }),
     summary: stageSummary(values, identity, refineOwner, metered.has(publicAccount(identity, values.accounts))),
     header: { alias: coordinator?.alias, coordinator: locator, loop: 'running', cap: values.cap, merge: values.merge, changed: `${utc()} UTC`, waiting: 0 },
@@ -498,10 +503,10 @@ function init(flags) {
   const dir = stateDir({ owner, repo: name, src }, env);
   mkdirSync(dir, { recursive: true });
   loop.saveCoordinator(dir, { alias: coordinator?.alias ?? null, coordinator: locator, metered: metered.has(coordinator?.alias) });
-  saveDisplay(dir, { identity, refineOwner });
+  saveDisplay(dir, { identity, refineOwner, selection });
   saveSettings(dir, { ...values, abbr, repo, src, login, authorization, extra, paused: false, sources, cwd, ...(Object.keys(joined.added).length && { repos: joined.added }) });
   writeAtomic(join(dir, 'ledger.last.md'), renderLedger(ledger));
-  return { initialized: true, dir, src: sourceUrl(repo, src), tasks: tasks.length, batches: Object.fromEntries(batches), ...(movedToComment && { movedToComment }), warnings };
+  return { initialized: true, selection, dir, src: sourceUrl(repo, src), tasks: tasks.length, batches: Object.fromEntries(batches), ...(movedToComment && { movedToComment }), warnings };
 }
 
 function add(dir, flags) {
@@ -613,11 +618,11 @@ function launchStage(dir, flags) {
     const running = [...records, ...assignments].filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r) && !(r === assigned && stage === 'refine'));
     if (running.length >= s.cap) refuse('at-cap', { detail: `cap ${s.cap}: ${running.map((r) => r.name).join(', ')} hold every slot` });
     const { ledger: onGithub } = regionOf(readSource({ repo: s.repo, src: s.src, gh }).body, s.repo);
-    if (!s.authorization || onGithub.authorization?.trim() !== s.authorization.trim()) {
+    if (!matchesAuthorization(s, onGithub)) {
       refuse('not-authorized', { detail: "the region's authorization line is not the one the owner recorded (§11)" });
     }
     // D7 (OD4 = A): the line covers the repositories it names; one that names none covers only the source's.
-    if (v2 && !coveredRepos(s.authorization, base.repos.map((r) => r.repo), s.repo).has(repo)) {
+    if (!coversTask(s, base, repo)) {
       refuse('not-authorized', { detail: `the owner's authorization line does not name ${repo}: the owner's config --authorization names it (D7)` });
     }
     const checkout = loop.checkoutOf(s, repo); // D5: the source's was checked on entry
@@ -814,6 +819,7 @@ async function takeover(flags, words) {
   }
   if (!rebuilt.rebuilt && Object.keys(settingWords).length) bad('key=value settings apply only when takeover rebuilds a batch: change them with config');
   enter(dir, 'takeover');
+  const selection = randomUUID();
   const recordTakeover = () => {
     const s = settingsOf(dir);
     const route = ledgerOf(dir).header;
@@ -826,14 +832,16 @@ async function takeover(flags, words) {
     }
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
     invalidateWake(dir); // Retire the old thread's drain authority before publishing the new identity.
-    saveDisplay(dir, { identity, refineOwner });
+    const { receipts, save } = decisionLedger(s);
+    save({ ...receipts, active: digest(selection) });
+    saveDisplay(dir, { identity, refineOwner, selection });
     return { s, route };
   };
   const joinHeld = (lease) => {
     if (lease.holder != null || localCommand(lease) !== `${process.execPath} ${SELF} run --batch ${dir}`
       || !lease.nonce || readJson(join(dir, 'loop-generation.json')) !== lease.nonce) return;
     recordTakeover();
-    return { loop: { started: false, pid: lease.pid } };
+    return { selection, loop: { started: false, pid: lease.pid } };
   };
   const out = await underLease(dir, () => {
     const { s, route } = recordTakeover();
@@ -846,7 +854,7 @@ async function takeover(flags, words) {
   // §12: every account is checked here; the loop's hourly check keeps one that is not logged in from launching.
   const warnings = settingsOf(dir).accounts.filter((a) => !sessions.authStatus(cli(a)).loggedIn)
     .map((a) => `account ${a.alias} (${a.dir}) is not logged in: no session launches in it until it is`);
-  return { ...rebuilt, ...out, warnings, loop: startLoop(dir) };
+  return { ...rebuilt, ...out, selection, warnings, loop: startLoop(dir) };
 }
 
 // §14: stop the sessions this batch launched whose stage is finished and that are idle. Never a working or unknown
@@ -1023,6 +1031,70 @@ async function runLoop(dir) {
   return r;
 }
 
+const marker = receipts => `<!-- dev-batch:decisions ${JSON.stringify(receipts)} -->`;
+function decisionLedger(s) {
+  const target = { repo: s.repo, src: s.src, gh };
+  const read = () => readSource(target).body;
+  const body = read();
+  const { found, ledger } = regionOf(body, s.repo);
+  const region = body.slice(found.start, found.end);
+  const line = ledger.decisions;
+  const receipts = line ? JSON.parse(line.slice('<!-- dev-batch:decisions '.length, -4)) : {};
+  const save = next => {
+    const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
+    if (read() !== body) refuse('decision-deferred');
+    writeSource({ ...target, body: spliceLedger(body, updated) });
+    if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');
+  };
+  return { ledger, receipts, save };
+}
+
+function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'body-file': file }) {
+  const s = settingsOf(dir);
+  const base = ledgerOf(dir);
+  const { repo, issue } = taskOf(task, s, base);
+  const same = sameTask(s, { repo, issue });
+  const id = positiveNumber(comment) || bad('--comment must be the source comment ID');
+  if (!selection || selection !== loop.coordinatorDisplay(dir, s).selection) refuse('inactive-coordinator');
+  const parent = { kind: 'issue', number: issue };
+  const url = sourceUrl(repo, { kind: 'comment', parent, id });
+  const key = digest(url.toLowerCase());
+  if (!['check', 'shown', 'reply', 'interview'].includes(action)) bad('--action must be check, shown, reply or interview');
+  const row = base.rows.find(same) ?? refuse('no-such-task');
+  const defer = error => {
+    writeAtomic(join(dir, recheckName(url)), url);
+    refuse(error, { recheckScheduled: true });
+  };
+  const fresh = () => {
+    const { ledger, receipts, save } = decisionLedger(s);
+    if (receipts.active !== digest(selection)) refuse('inactive-coordinator');
+    const live = ledger.rows.find(same);
+    if (!live || [row, live].some(r => ['removed', 'merged'].includes(r.status))) return null;
+    if ([row, live].some(isHeld)) defer('decision-deferred');
+    const linked = r => r?.status === 'owner' && r.next.toLowerCase().includes(`(${url.toLowerCase()})`);
+    const last = parseLedger(read(join(dir, 'ledger.last.md')) ?? '', s).ledger.rows.find(same);
+    if (live.status === 'queued' && linked(last)) return null;
+    const latest = !linked(live) && events.judgments(dir).filter(e => e?.task === issue && (e.repo ?? s.repo) === repo
+      && ['owner-question', 'owner-reply'].includes(e.type)).sort((a, b) => a.at.localeCompare(b.at)).at(-1);
+    if (latest?.type === 'owner-reply' || (receipts[key]?.mode === 'interview' && ![row, live].some(linked))) return null;
+    if (!matchesAuthorization(s, ledger) || !coversTask(s, base, repo)) refuse('not-authorized');
+    if (s.paused) defer('batch-paused');
+    if (ghJson(['api', 'user']).login !== s.login) refuse('account-changed');
+    const sessions = codex.records(dir).filter(same);
+    if (sessions.some(r => !r.endedAt && !r.idleAt)) refuse('session-working');
+    const raw = fetchFacts({ repo, issues: [issue], prs: live.pr ? [live.pr] : [], gh });
+    const comments = raw.repository[`issue_${issue}`].comments;
+    if (!comments || (raw.extra[issue] ?? comments.nodes).length !== comments.totalCount) refuse('github-unavailable');
+    const { ownerQuestion: q, closedAs, labelHolds } = issueFacts(raw, issue, { repo, login: s.login, pr: live.pr, sessions, gh });
+    if (closedAs || q?.url?.toLowerCase() !== url.toLowerCase()) return null;
+    if (labelHolds.length) defer('decision-deferred');
+    // The loop flushes the queue before publishing its ledger update.
+    if (![row, live].every(linked)) refuse('decision-deferred');
+    return { ...q, attempt: receipts[key], reserve: attempt => save({ ...receipts, [key]: attempt }) };
+  };
+  return decision({ repo, parent, login: s.login, gh, fresh, action, fingerprint, input: file && readFileSync(file, 'utf8') });
+}
+
 async function waitEvents(dir, flags) {
   const timeoutSeconds = flags.timeout === undefined ? Infinity : /^\d+$/.test(flags.timeout) ? Number(flags.timeout) : bad('--timeout must be a whole number of seconds');
   if (flags.wake && timeoutSeconds !== 0) bad('--wake requires --timeout 0');
@@ -1043,6 +1115,7 @@ const FLAGS = {
   ask: {}, init: { ...IDENTITY_FLAGS, src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
   pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B },
+  decision: { selection: S, task: S, comment: S, action: S, fingerprint: S, 'body-file': S },
   wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), ...Object.keys(BATCH_ALIASES), 'model_effort'];
@@ -1053,7 +1126,7 @@ function setPaused(dir, paused) {
   return { paused };
 }
 const HANDLERS = {
-  add, rm, launch: launchStage, handover, takeover, clear, status, config, start, stop, run: runLoop, wait: waitEvents,
+  decision: (dir, flags) => underLease(dir, () => ownerDecision(dir, flags)), add, rm, launch: launchStage, handover, takeover, clear, status, config, start, stop, run: runLoop, wait: waitEvents,
   'wake-config': async (dir, flags) => {
     try { return await configureWake(dir, flags); } catch (e) { refuse('wake-config', { detail: e.message }); }
   },

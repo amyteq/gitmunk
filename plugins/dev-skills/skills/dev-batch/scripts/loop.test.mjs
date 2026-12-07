@@ -297,6 +297,7 @@ async function claimedAfterNativeQuestion() {
   w.issues[41] = { refined: true, verdict: 'owner', comments: [question41()] };
   w.set('er-i41r', 'done');
   assert.deepEqual(w.tick(T(11)).stopped, ['er-i41r']);
+  assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events.map(e => e.type), ['owner-question']);
   w.issues[41].comments.push(ask('Use CSV.', new Date(T(11, 10)).toISOString()));
   w.tick(T(11, 15));
   assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events.map(e => e.type), ['owner-reply']);
@@ -1175,8 +1176,8 @@ test('a closed issue is done only through its own merged closing PR, closed as c
 
 // A worker asks the owner on #41 at 10:30 and goes idle; the owner answers by comment at 11:10.
 const ask = (body, at) => ({ databaseId: Date.parse(at) / 1000, body, authorAssociation: 'OWNER', createdAt: at, url: `https://github.com/${REPO}/issues/41#issuecomment-${Date.parse(at) / 1000}`, author: { login: LOGIN } });
-function asked({ stopFails = false } = {}) {
-  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })] });
+function asked({ stopFails = false, other = [] } = {}) {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), ...other] });
   w.issues[41] = { refined: true, comments: [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T10:30:00Z')] };
   w.agent('er-i41a', { state: 'working', stage: 'implement', issue: 41 });
   w.stopFails = stopFails;
@@ -1184,13 +1185,104 @@ function asked({ stopFails = false } = {}) {
   return w;
 }
 
+test('a worker question wakes an armed wait once per source while another row proceeds', async () => {
+  const w = asked({ other: [row(2, 42)] });
+  const armed = wait(w.dir, { timeoutSeconds: 1, pollMs: 5 });
+  const result = w.tick(T(11));
+  assert.deepEqual([w.status(), result.launched], [{ 41: 'owner', 42: 'refining' }, ['er-i42r']]);
+  assert.equal(w.ledger().header.waiting, 1);
+  const first = await armed;
+  assert.deepEqual(first.events.map(e => [e.type, e.task, 'repo' in e]), [['owner-question', 41, false]]);
+  assert.ok(first.events[0].detail.includes(w.issues[41].comments[0].url));
+  w.tick(T(11, 1));
+  reconcile(w.ctx(T(11, 2)));
+  assert.deepEqual(w.pending(), []);
+  const next = ask('<!-- dev-batch:owner issue=41 -->\nWhich encoding?', '2026-11-19T11:03:00Z');
+  w.issues[41].comments.push(next);
+  w.tick(T(11, 4));
+  w.tick(T(11, 5));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+  assert.ok(w.pending()[0].detail.includes(next.url));
+  assert.ok(w.ledger().rows[0].next.includes(next.url));
+});
+
+for (const refineOwner of ['native', 'coordinator']) {
+  test(`a queued reset retires the old question through a markerless ${refineOwner} verdict and rebuild`, () => {
+    const old = question41();
+    const w = world({ rows: [row(1, 41, { status: 'owner', next: `[decision on #41](${old.url})` })] });
+    writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner, selection: 'active' }));
+    w.issues[41] = { refined: true, verdict: 'owner', comments: [old] };
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    const [worker] = w.tick(T(11)).launched;
+    assert.equal(w.status()[41], 'refining');
+    assert.ok(w.pending().some(e => e.type === 'owner-reply'));
+    if (refineOwner === 'native') w.set(worker, 'done');
+    else assert.equal(w.ledger().rows[0].session, null);
+    w.issues[41].comments.push(ask('<!-- dev-batch:verdict issue=41 revision=1 state=owner -->', new Date(T(11, 5)).toISOString()));
+    w.tick(T(11, 6));
+    const [generic] = w.ledger().rows;
+    assert.deepEqual([generic.status, generic.next], ['owner', 'decision needed on #41']);
+    w.tick(T(11, 7));
+    assert.equal(w.ledger().rows[0].next, generic.next);
+    assert.equal(w.pending().some(e => e.type === 'owner-question'), false);
+
+    const rebuilt = world({ rows: [generic] });
+    rebuilt.issues[41] = w.issues[41];
+    reconcile(rebuilt.ctx(T(12)));
+    assert.equal(rebuilt.ledger().rows[0].next, generic.next);
+    assert.deepEqual(rebuilt.pending(), []);
+    const next = ask(old.body, new Date(T(12, 1)).toISOString());
+    rebuilt.issues[41].comments.push(next);
+    rebuilt.tick(T(12, 2));
+    rebuilt.tick(T(12, 3));
+    assert.deepEqual(rebuilt.pending().map(e => e.type), ['owner-question']);
+    assert.ok(rebuilt.ledger().rows[0].next.includes(next.url));
+  });
+}
+
+test('the published refinement checkpoint alone retires an old question before a markerless owner verdict', () => {
+  const w = world({ rows: [row(1, 41)] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, verdict: 'owner', comments: [question41()] };
+  w.tick(T(11));
+  const [checkpoint] = w.ledger().rows;
+  assert.equal(checkpoint.next, 'awaiting coordinator refinement requested 2026-11-19T11:00:00.000Z');
+  const rebuilt = world({ rows: [checkpoint] });
+  rebuilt.issues[41] = w.issues[41];
+  rebuilt.issues[41].comments.push(ask('<!-- dev-batch:verdict issue=41 revision=1 state=owner -->', new Date(T(11, 2)).toISOString()));
+  reconcile(rebuilt.ctx(T(11, 3)));
+  const [generic] = rebuilt.ledger().rows;
+  assert.deepEqual([generic.status, generic.next], ['owner', 'decision needed on #41']);
+  rebuilt.tick(T(11, 4));
+  assert.equal(rebuilt.ledger().rows[0].next, generic.next);
+  assert.deepEqual(rebuilt.pending(), []);
+});
+
+test('a new coordinator question preceding its owner verdict survives the next tick', () => {
+  const w = world({ rows: [row(1, 41)] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, verdict: 'owner', comments: [question41()] };
+  w.tick(T(11));
+  const rebuilt = world({ rows: w.ledger().rows });
+  rebuilt.issues[41] = w.issues[41];
+  const next = ask(question41().body, new Date(T(11, 1)).toISOString());
+  w.issues[41].comments.push(next, ask('<!-- dev-batch:verdict issue=41 revision=1 state=owner -->', new Date(T(11, 2)).toISOString()));
+  w.tick(T(11, 3));
+  w.tick(T(11, 4));
+  assert.deepEqual(w.pending().map(e => e.type), ['coordinator-refine', 'owner-question']);
+  assert.ok(w.ledger().rows[0].next.includes(next.url));
+  reconcile(rebuilt.ctx(T(11, 5))); // Only the published checkpoint survives, with no assignment receipt or native session.
+  assert.deepEqual(rebuilt.pending().map(e => e.type), ['owner-question']);
+  assert.ok(rebuilt.ledger().rows[0].next.includes(next.url));
+});
+
 test('a session idle after its owner question is stopped, and a later comment is the answer (I4)', () => {
   const w = asked();
   const r = w.tick(T(11));
   assert.deepEqual([w.status()[41], r.stopped], ['owner', ['er-i41a']]);
   w.issues[41].comments.push(ask('Take CSV.', '2026-11-19T11:10:00Z'));
   w.tick(T(11, 15));
-  assert.deepEqual(w.pending().map((e) => e.type), ['owner-reply']);
+  assert.deepEqual(w.pending().map((e) => e.type), ['owner-question', 'owner-reply']);
   assert.match(w.ledger().rows[0].next, /^owner replied: /);
 });
 
@@ -1201,7 +1293,7 @@ test('when the asking session cannot be stopped, its window closes when it left 
   assert.equal(w.sessions()[0].idleAt, new Date(T(11)).toISOString());
   w.issues[41].comments.push(ask('Take CSV.', '2026-11-19T11:10:00Z'));
   w.tick(T(11, 15));
-  assert.deepEqual(w.pending().map((e) => e.type), ['owner-reply']);
+  assert.deepEqual(w.pending().map((e) => e.type), ['owner-question', 'owner-reply']);
 });
 
 test('owner edits: order, hold and a deleted row', () => {
@@ -2803,7 +2895,7 @@ test('review replacement waits for headroom and a successful stop before taking 
 const question41 = () => ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T10:30:00Z');
 
 const pick = (r) => Object.fromEntries(['n', 'repo', 'issue', 'deps', 'batch', 'status', 'held', 'pr', 'head', 'reviewProgress', 'session', 'next'].map((key) => [key, r[key]]));
-function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], events = [], adopted, allowStageDone = false } = {}) {
+function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], events = [], judgments = [], adopted, allowStageDone = false } = {}) {
   const before = w.events().length;
   const pending = w.pending();
   const result = adopted === undefined ? w.tick(now) : reconcile(w.ctx(now));
@@ -2815,7 +2907,9 @@ function checkTick(w, now, rows, { wrote = true, launched = [], stopped = [], ev
   const appended = w.events().slice(before).map((e) => e.type);
   const types = allowStageDone ? appended.filter((type) => type !== 'stage-done') : appended;
   assert.deepEqual(types.sort(), [...events, ...(wrote ? ['ledger-write'] : [])].sort());
-  assert.deepEqual(w.pending(), pending);
+  const after = w.pending();
+  assert.deepEqual(after.slice(0, pending.length), pending);
+  assert.deepEqual(after.slice(pending.length).map(e => e.type), judgments);
 }
 
 const blocked55 = row(1, 41, { status: 'blocked', pr: 55, head: 'bbbbbbb', session: 'er-pr55', next: 'er-pr55 needs input' });
@@ -2862,7 +2956,7 @@ test('#127 AC-2 case 5: the resumed review ends with one owner question and one 
   w.issues[41].comments.push(q);
   w.set('er-pr55', 'done');
   const rows = [{ ...reviewing55, status: 'owner', next: `[decision on #41](${q.url})` }];
-  checkTick(w, T(11, 1), rows, { stopped: ['er-pr55'], events: ['stop', 'owner-question'] });
+  checkTick(w, T(11, 1), rows, { stopped: ['er-pr55'], events: ['stop', 'owner-question'], judgments: ['owner-question'] });
   checkTick(w, T(11, 2), rows, { wrote: false });
 });
 
@@ -2977,6 +3071,20 @@ for (const [i, name] of [
     for (const step of botSteps.slice(0, i + 1)) step(w);
   });
 }
+
+test('a question first seen on manual hold is delivered once on release', async () => {
+  const w = heldBotWorld();
+  botSteps[0](w);
+  botSteps[1](w);
+  assert.deepEqual(w.pending(), []);
+  w.edit(l => { l.rows[0].status = 'queued'; delete l.rows[0].held; });
+  w.tick(T(10, 40));
+  const { events } = await wait(w.dir, { timeoutSeconds: 0 });
+  assert.deepEqual(events?.map(e => [e.type, e.repo, e.task]), [['owner-question', LIB, 7]]);
+  assert.ok(events[0].detail.includes(botQuestion.url));
+  w.tick(T(10, 45));
+  assert.deepEqual(w.pending(), []);
+});
 
 test('#127 AC-6 case 5: the next tick at each held review transition is silent', () => {
   const w = heldBotWorld();
@@ -3314,7 +3422,7 @@ for (const [number, kind] of [[51, 'replacement'], [50, 'reopened']]) {
     w.issues[41].comments = [q];
     configure(w, { review_usage_cap: '70' });
     const owner = row(1, 41, { status: 'owner', pr: number, head: HEAD.slice(0, 7), next: `[decision on #41](${q.url})` });
-    checkTick(w, T(11, 25), [owner], { events: ['owner-question'] });
+    checkTick(w, T(11, 25), [owner], { events: ['owner-question'], judgments: ['owner-question'] });
     checkTick(w, T(11, 30), [owner], { wrote: false });
     assert.equal(w.launches().length, 2);
   });
@@ -3382,7 +3490,7 @@ test('an unanswered owner question during the first review capacity wait stops l
   w.issues[41].comments = [q];
   configure(w, { review_usage_cap: '70' });
   const owner = row(1, 41, { status: 'owner', pr: 50, head: HEAD.slice(0, 7), next: `[decision on #41](${q.url})` });
-  checkTick(w, T(11, 10), [owner], { events: ['owner-question'] });
+  checkTick(w, T(11, 10), [owner], { events: ['owner-question'], judgments: ['owner-question'] });
   checkTick(w, T(11, 15), [owner], { wrote: false });
   assert.deepEqual(w.launches(), []);
 });
@@ -3512,9 +3620,11 @@ test('#74 AC-2 a held owner question keeps its link through takeover', () => {
   assert.deepEqual([owner.status, owner.labelHolds, owner.next], ['owner', [issueHold(41)], `[decision on #41](${q.url})`]);
   assert.deepEqual(reconcile(w.ctx(T(12))).launched, []);
   assert.deepEqual(w.ledger().rows[0], owner);
+  assert.deepEqual(w.pending(), []);
   w.issues[41].labels = [];
   assert.deepEqual(w.tick(T(13)).launched, []);
   assert.equal(w.ledger().rows[0].next, owner.next);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
 });
 
 test('#74 AC-1 a second label page holds a ready issue and an incomplete page defers dispatch', () => {

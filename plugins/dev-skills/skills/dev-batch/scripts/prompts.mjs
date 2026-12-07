@@ -68,7 +68,7 @@ export function appendedScope({ stage, issue, settings = {}, authorization, extr
   else parts.push('No owner authorization is recorded: take no action that needs one.');
   parts.push(DECISION_POLICY);
   parts.push(coordinator
-    ? 'Never block on an owner question: post it on the source and keep waiting on events.'
+    ? 'Never block on an owner question. Handle other judgments first. Reuse a worker’s marked question in chat under Asking the owner. Use numbered text if waiting could delay work. Post only new batch-wide questions on the source.'
     : `To ask the owner a question, post it on the issue with the first line <!-- dev-batch:owner issue=${issue} --> and end your session; do not wait for an answer.`);
   if (stage === 'refine') parts.push(`As your last step post exactly one verdict comment whose first line is <!-- dev-batch:verdict issue=${issue} revision=<R> state=ready|owner|not-ready --> (R is the revision of the task comment you refined), followed by one plain sentence.`);
   if (stage === 'review') {

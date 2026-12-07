@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.21 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173). For an existing batch, first stop any verified local loop running the old version with `B stop --batch <dir>` and confirm it has exited. The old loop can erase decision receipts. Then run `/dev-batch takeover src=<source>` with the updated helper to obtain the coordinator selection required for decision checks.
+
 - `dev-skills` 0.10.20 updates the `dev-batch` ledger after PR delivery. When usage limits delay independent review, the row shows the wait and leaves Session empty until the reviewer starts (#172).
 
 - `dev-skills` 0.10.19 accepts line and block comments in shared settings and expands home paths (#174). Relative account, export and analysis paths in existing files now start at the settings file's directory. If they relied on the caller's working directory, update them to keep the same destinations.

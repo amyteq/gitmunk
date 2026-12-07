@@ -8,6 +8,7 @@ import { basename, dirname, join } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
+import { recheckName } from './decisions.mjs';
 import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
@@ -165,7 +166,8 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
       r.status = e.type === 'hold' ? 'hold' : 'removed';
       delete r.held;
     } else if (e.type === 'answered' || e.type === 'release') {
-      Object.assign(r, { status: 'queued', next: '' });
+      if (e.type === 'release' && r.next.startsWith('[decision on ')) Object.assign(r, { status: 'owner', released: true });
+      else Object.assign(r, { status: 'queued', next: '' });
       delete r.held;
     }
     ev({ type: 'owner-edit', ...(e.issue !== undefined && tag(e)), detail: `${e.type}${e.issue ? ` ${ref(e)}` : ''}${e.value === undefined ? '' : ` ${JSON.stringify(e.value)}`}` });
@@ -432,6 +434,8 @@ export function tick(ctx) {
     const assignment = assignments.find(x => keyOf(x) === k);
     const prior = st.refineWaits?.[qualified(row)];
     const requestRefine = ctx.refine === k;
+    const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(recheckName(f.ownerQuestion.url));
+    if (retry && existsSync(retry)) row.recheck = retry;
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
@@ -747,6 +751,8 @@ export function tick(ctx) {
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
+      if (a.kind === 'owner-question' && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
+        && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${d.facts.ownerQuestion.url})`))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
       const gap = a.kind === 'authorization-missing' && lineOk;
       const detail = gap ? `${ref(d.row)}: the authorization line does not name ${repoOf(d.row)}` : a.detail;
@@ -759,6 +765,7 @@ export function tick(ctx) {
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }
   flush();
+  for (const d of decided) if (d.row.recheck && d.actions.some(a => a.kind === 'owner-question' && a.judgment)) rmSync(d.row.recheck);
   const newRows = decided.map((d) => d.next);
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
@@ -791,7 +798,7 @@ export function tick(ctx) {
   if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
-    preserved,
+    preserved, decisions: current.decisions,
     ...(v2 && { version: 2 }),
     summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
     header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
@@ -818,13 +825,17 @@ export function tick(ctx) {
       const region = findRegion(fresh);
       if (!region || region.error) return false; // gone or broken since step 1: the next tick raises it
       // The owner edited the region since step 1: keep ledger.next.md; the next tick applies the edit on top of it.
-      if (fresh.slice(region.start, region.end) !== body.slice(found.start, found.end)) return false;
+      const latest = fresh.slice(region.start, region.end);
+      const original = body.slice(found.start, found.end);
+      const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
+      if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
+      ledger.decisions = line; // A joined takeover can update just this marker mid-tick, so keep its latest selection and presentation receipts.
       writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
       return true;
     });
     if (written.down) return written.down;
     if (written.value) {
-      writeAtomic(at('ledger.last.md'), text);
+      writeAtomic(at('ledger.last.md'), renderLedger(ledger));
       rmSync(at('ledger.next.md'), { force: true });
       rmSync(at('ledger.seen.md'), { force: true });
       out.wrote = true;

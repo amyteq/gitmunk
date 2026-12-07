@@ -103,11 +103,17 @@ const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr
 export function advance({ row, facts, sessions, settings, authorized, mergeLock, now, assignment, refineOwner, requestRefine, refineWait }) {
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
-  const q = facts.ownerQuestion;
+  const baseline = assignment ? assignment.event?.detail : refineWait; // Retire the exact question known at dispatch.
+  const start = assignment ? row.next.slice(checkpoint('').length) : sessions.at(-1)?.startedAt; // Without a baseline, prefer the start over verdict order.
+  let q = baseline && !isHeld(row) && baseline.question === facts.ownerQuestion?.url ? null : facts.ownerQuestion;
+  if (q && !baseline && row.status === 'refining' && (start ? Date.parse(q.at) <= Date.parse(start) : q.beforeVerdict)) q = null;
+  if (q?.beforeVerdict && row.status === 'owner' && row.next.startsWith('decision needed on ') && !isHeld(row)) q = null;
   const ref = row.repo ? `${row.repo}#${row.issue}` : `#${row.issue}`; // #56: a `v=2` row names its repository
   const decision = q ? `[decision on ${ref}](${q.url})` : `decision needed on ${ref}`;
   const to = (status, next = '', ...actions) => ({ status, next, actions });
-  const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: JUDGMENT.has(kind), detail: `${ref}: ${next}` });
+  const pendingQuestion = !!q?.url && !facts.ownerAnswer && !isHeld(row) && !facts.labelHolds?.length;
+  const judgment = kind => kind === 'owner-question' ? pendingQuestion : JUDGMENT.has(kind);
+  const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: judgment(kind), detail: `${ref}: ${next}` });
   // The owner's manual pause retains the legacy progress display for its recorded PR.
   function manualProgress() {
     const implement = sessions.findLast((s) => s.stage === 'implement');
@@ -139,7 +145,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   }
 
   const answered = row.status === 'queued' || (row.status === 'waiting' && row.next !== selectOwner);
-  const baseline = assignment ? assignment.event?.detail : refineWait;
   let want = wanted(facts);
   // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
   if (baseline && !facts.pr && !facts.closedAs) {
@@ -207,7 +212,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   } else if (row.status === 'refining') {
     out = nativeRefiner && (!liveRefiner || LIVE.has(nativeRefiner.state)) ? inStage('refine', nativeRefiner) : goTo(want);
   } else if (!refineWait && row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
-    out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : to('owner', row.next);
+    out = !q ? to('owner', row.next) : facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : goTo('owner');
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     const stage = STAGE_OF[row.status];
     const s = latest(stage);
@@ -237,7 +242,10 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (refineOwner === 'unknown' && actions.some(a => a.type === 'launch' && a.stage === 'refine')) ({ status, next, actions } = halt('waiting', selectOwner, 'refine-owner-unknown'));
   // C24: every merge launch, a limited merge session's replacement included, needs merge=auto under the merge clause.
   if (settings.merge !== 'auto' && actions.some((a) => a.type === 'launch' && a.stage === 'merge')) ({ status, next, actions } = to('owner', WAITING.merge));
-  if (status === row.status && next === row.next) actions = actions.filter((a) => a.type !== 'event' || (a.kind === 'implement-handoff' && row.labelHolds?.length)); // raised on an earlier tick
+  if (status === row.status && next === row.next) {
+    const released = (row.released || row.labelHolds?.length) && !facts.labelHolds?.length;
+    actions = actions.filter(a => a.type !== 'event' || (a.kind === 'owner-question' && (released || row.recheck)) || (released && a.kind === 'implement-handoff'));
+  }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
   const needsLock = want !== 'merged' && (actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
   const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];

@@ -34,7 +34,7 @@ Fields that do not apply are absent.
 | `stop`, `stop-failed` | The loop stopped, or failed to stop, a session whose stage is finished or a limited session before its replacement launches |
 | `limit` | A session hit a usage limit; its account cools ([accounts.md](accounts.md#usage-limits)) |
 | `owner-edit` | An owner edit of the region: `order`, `deps`, `batch`, `hold`, `answered`, `release`, `deleted` or `authorization`, with the issue and new value |
-| `owner-question` | A worker asked the owner; the row is 👤 |
+| `owner-question` | A 👤 decision wait. A trusted, unanswered question with a source link on an unheld row is a judgment. Generic waits without a source stay in the log |
 | `authorization-missing` | A launch waits for the owner's authorization line; the row is 👤. In a `v=2` batch, a recorded line that does not name the row's repository makes it a judgment |
 | `account-unreadable` | `claude agents` failed for an account |
 | `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value |
@@ -42,9 +42,9 @@ Fields that do not apply are absent.
 | `ledger-write` | The tick wrote the ledger region to the source |
 | `setting-change` | `config` (detail `config: <changed keys>`), `pause` (`paused`) or `resume` (`resumed`) changed the settings |
 | `wake` | `wait` returned events; the detail lists their types |
-| Judgment types | `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
+| Judgment types | `owner-question` (when linked and pending), `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
 
-Coordinator decisions are not recorded as events in v1.
+A v1 `owner-question` carries `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"` in the source repository. In v2 use the event’s `repo` and qualified task. Both drains return other judgments first and preserve order within each group. Each source comment can prompt once. Refinement excludes the question recorded at dispatch. Without that record, only questions newer than the native session start or published coordinator checkpoint qualify, even if they precede the verdict. With neither timestamp, verdict order is the fallback. A generic `decision needed on …` wait keeps earlier markers retired until a new question follows the verdict. After a hold or pause at the [freshness check](../SKILL.md#asking-the-owner), the loop removes the local recheck file only after queuing the pending question on release or resume. Delivery does not confirm display. A reply can arrive after the check. The [ledger](ledger.md) retains presentation and recording receipts. Answers stay on the task issue or question comment.
 
 ## Judgments
 
