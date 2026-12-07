@@ -135,11 +135,12 @@ test('both readers reject the whole document before touching state or calling ex
   writeFileSync(sentinel, 'keep');
   for (const [raw, problem] of [
     ['{', /JSON/i], ['[]', /object/], ['{"dev-clean":[]}', /dev-clean/],
-    ['{} /* unfinished', /invalid JSON/], ['{"dev-clean":{}, /* comment */}', /invalid JSON/],
+    ['{} /* unfinished', /invalid JSON \(unterminated block comment\)/], ['{"dev-clean":{}, /* comment */}', /invalid JSON/],
     ['{"dev-batch":{"cap":1/**/2}}', /invalid JSON/], ['{"dev-clean":{"docker":tr/**/ue}}', /invalid JSON/],
     ['{/* comment */"dev-clean":{"typo":1}}', /unknown/],
-    ['{"accounts":["~","./"]}', /accounts/],
-    ['{"dev-eval":{"accounts":["one",{"dir":"./one"}]}}', /accounts/],
+    ['{"accounts":["~","./"]}', /: accounts: expected distinct/],
+    ['{"dev-batch":{"accounts":["one","./one"]}}', /dev-batch\.accounts: expected distinct/],
+    ['{"dev-eval":{"accounts":["one",{"dir":"./one"}]}}', /dev-eval\.accounts: expected distinct/],
     ['{"unknown":{}}', /unknown/], ['{"lang":"de"}', /lang/],
     ['{"dev-reply":{"sinc":"2d"}}', /dev-reply\.sinc/], ['{"dev-batch":{"cap":{}}}', /dev-batch\.cap/],
     ['{"dev-batch":{"authorization":"yes"}}', /dev-batch\.authorization/],

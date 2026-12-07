@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.18 accepts line and block comments in shared settings, expands home paths and resolves relative account, export and analysis paths from the settings file's directory (#174).
+- `dev-skills` 0.10.18 accepts line and block comments in shared settings and expands home paths (#174). Relative account, export and analysis paths in existing files now start at the settings file's directory. If they relied on the caller's working directory, update them to keep the same destinations.
 
 - `dev-skills` 0.10.17 sends numbered refinement requests to the assigned coordinator and accepts compatible repository policies for bounded Codex implementation (#168, #169).
 

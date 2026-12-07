@@ -17,7 +17,7 @@ export function settingsPath(env = process.env) {
 }
 
 // Replace comments with whitespace so tokens on either side cannot merge.
-function stripComments(text) {
+function stripComments(text, fail) {
   let result = '', start = 0, quoted = false;
   for (let i = 0; i < text.length; i++) {
     if (quoted && text[i] === '\\') { i++; continue; }
@@ -30,7 +30,7 @@ function stripComments(text) {
       while (i + 1 < text.length && !'\r\n'.includes(text[i + 1])) i++;
     } else {
       const end = text.indexOf('*/', i + 2);
-      if (end < 0) throw new SyntaxError('unterminated block comment');
+      if (end < 0) fail('invalid JSON (unterminated block comment)');
       i = end + 1;
     }
     start = i + 1;
@@ -114,12 +114,14 @@ export function readSettings(env = process.env) {
     if (error.code === 'ENOENT') return {};
     throw new SettingsError(`${path}: cannot read settings (${error.code})`);
   }
-  let settings;
-  try {
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    settings = JSON.parse(stripComments(text));
-  } catch { throw new SettingsError(`${path}: invalid JSON (expected UTF-8)`); }
   const fail = (message) => { throw new SettingsError(`${path}: ${message}`); };
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch { fail('invalid JSON (expected UTF-8)'); }
+  const json = stripComments(text, fail);
+  let settings;
+  try { settings = JSON.parse(json); } catch { fail('invalid JSON'); }
   if (!object(settings)) fail('expected a JSON object');
   function checkFields(location, fields, rules) {
     if (!object(fields)) fail(`${location} must be an object`);
@@ -156,10 +158,12 @@ export function readSettings(env = process.env) {
   }
   // Resolve only the file layer, before invocation and environment overrides are mixed in.
   const fromFile = (value) => resolve(dirname(path), expandHome(value, env));
-  for (const section of [settings, settings['dev-batch'], settings['dev-eval']]) {
+  for (const [location, section] of [
+    ['accounts', settings], ['dev-batch.accounts', settings['dev-batch']], ['dev-eval.accounts', settings['dev-eval']],
+  ]) {
     if (!section?.accounts) continue;
     section.accounts = section.accounts.map((a) => typeof a === 'string' ? fromFile(a) : { ...a, dir: fromFile(a.dir) });
-    if (!accounts(section.accounts)) fail('accounts: expected distinct account directories');
+    if (!accounts(section.accounts)) fail(`${location}: expected distinct account directories`);
   }
   const out = settings['dev-export']?.out;
   if (out) {

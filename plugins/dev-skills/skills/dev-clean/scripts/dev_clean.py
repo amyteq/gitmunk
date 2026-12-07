@@ -894,15 +894,17 @@ def read_settings_document(path, env):
             except argparse.ArgumentTypeError as exc:
                 raise ValueError(f"{path}: dev-clean.{key}: {exc}") from exc
 
+    # Normalize the whole document to match the Node reader, even though cleanup uses only dev-clean.
     def from_file(value):
         return os.path.abspath(os.path.join(os.path.dirname(path), expand_home(value, env)))
 
-    for section in (settings, settings.get("dev-batch", {}), settings.get("dev-eval", {})):
+    for location, section in (("accounts", settings), ("dev-batch.accounts", settings.get("dev-batch", {})),
+                              ("dev-eval.accounts", settings.get("dev-eval", {}))):
         if "accounts" in section:
             section["accounts"] = [from_file(a) if isinstance(a, str) else {**a, "dir": from_file(a["dir"])}
                                    for a in section["accounts"]]
             if not accounts_valid(section["accounts"]):
-                raise ValueError(f"{path}: accounts: expected distinct account directories")
+                raise ValueError(f"{path}: {location}: expected distinct account directories")
     out = settings.get("dev-export", {}).get("out")
     if out:
         target = from_file(out)

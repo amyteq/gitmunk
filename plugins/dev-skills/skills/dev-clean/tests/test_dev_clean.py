@@ -134,6 +134,11 @@ class SettingsTest(Fixture):
         with mock.patch("os.path.expanduser", return_value=self.root):
             self.assertEqual(dev_clean.parse_args([], {"DEV_SKILLS_CONFIG": "~/cfg/dev-skills.json"}).min_age_hours, 11)
 
+        write(path, json.dumps({"dev-export": {"out": "~/archive.zip"}, "dev-analyse-rp": {"root": "rel/packets"}}))
+        settings = dev_clean.read_settings_document(path, env)
+        self.assertEqual(settings["dev-export"]["out"], os.path.join(self.root, "archive.zip"))
+        self.assertEqual(settings["dev-analyse-rp"]["root"], os.path.join(cfg, "rel/packets"))
+
     def test_settings_comments_leave_json_strings_and_token_boundaries_intact(self):
         path = os.path.join(self.root, "settings.json")
         clean = {"docker_protect": 'https://example.invalid/"//keep/*text*/', "min_age_hours": 11}
