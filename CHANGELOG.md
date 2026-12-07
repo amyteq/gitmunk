@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.18 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173).
+
 - `dev-skills` 0.10.17 sends numbered refinement requests to the assigned coordinator and accepts compatible repository policies for bounded Codex implementation (#168, #169).
 
 - `dev-skills` 0.10.16 gives managed Codex implementation threads their ledger names and archives completed jobs with their history after handoff. The Claude session launcher also accepts discussion sources for coordinator names (#166).

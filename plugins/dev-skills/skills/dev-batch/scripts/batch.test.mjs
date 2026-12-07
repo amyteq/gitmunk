@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runGuardedEdit } from '../../../scripts/edit-body.mjs';
 import { savedSettings } from './config.mjs';
 import { queueJudgment } from './events.mjs';
 import { configureWake, scan } from './wake.mjs';
@@ -78,7 +79,15 @@ else if (q.includes(': repository(owner: $owner_')) {
   })) });
 }
 else if (q.includes(': issueOrPullRequest(number') || q.includes(': pullRequest(number')) out({ data: { repository: nodes(named, q) } });
-else if (argv.includes('POST')) { w.comments.push(body()); save(); out({ id: 900 }); }
+else if (argv.includes('POST')) {
+  w.comments.push(body());
+  if (argv[3] === 'repos/' + w.repo + '/issues/41/comments' && !w.lostReply) {
+    w.node.comments.nodes.push({ databaseId: null, body: body(), author: { login: w.login }, authorAssociation: 'OWNER',
+      url: 'https://github.com/' + w.repo + '/issues/41#issuecomment-900', createdAt: '2026-01-02T00:00:00Z' });
+    w.node.comments.totalCount++;
+  }
+  save(); out({ id: 900 });
+}
 else if (argv.includes('PATCH')) { w.sources[argv[3]].body = body(); w.writes?.push(w.sources[argv[3]].body); save(); out({}); }
 else if (w.sources[argv[1]]) out(w.sources[argv[1]]);
 else { process.stderr.write('unexpected gh ' + argv.join(' ')); process.exitCode = 1; }
@@ -1301,6 +1310,194 @@ test('local takeover retains an original native selection', async () => {
   assert.deepEqual(take.out.tick.launched, ['er-i41r']);
   assert.match(activeSummary(w.body()), /^- Refine: native Claude /m);
   assert.equal(w.cli('wait', '--timeout', '0').code, 3);
+});
+
+const decisionComment = (databaseId, body, repo = REPO) => ({
+  databaseId, body, authorAssociation: 'OWNER', author: { login: LOGIN },
+  url: `https://github.com/${repo}/issues/41#issuecomment-${databaseId}`,
+  createdAt: new Date(Date.UTC(2026, 0, 1, 10, databaseId)).toISOString(),
+});
+const question = (id, repo) => decisionComment(id, '<!-- dev-batch:owner issue=41 -->\nWhich format? CSV or JSON?', repo);
+
+function decisionBatch(refineOwner = 'coordinator') {
+  const w = world();
+  assert.equal(w.init('40', '--coordinator', 'codex', '--refine-owner', refineOwner).code, 0);
+  w.tick = () => assert.equal(w.cli('tick').code, 0);
+  w.wait = (...args) => w.cli('wait', '--timeout', '0', ...args);
+  w.tick();
+  w.comments = (...nodes) => w.set(v => { v.node.comments = { totalCount: nodes.length, nodes }; });
+  w.beforeQuestion = w.body();
+  w.ask = () => {
+    w.comments(question(10));
+    w.tick();
+    assert.equal(w.ledger().rows[0].status, 'owner');
+  };
+  if (refineOwner === 'native') {
+    const [worker] = json(w.file('sessions.json'));
+    worker.startedAt = '2026-01-01T10:00:00Z';
+    saveJson(w.file('sessions.json'), [worker]);
+    w.set(v => { v.agents[w.accts[0].dir] = [{ ...worker, cwd: w.checkout, state: 'done' }]; });
+  } else {
+    assert.equal(w.wait().out.events[0].type, 'coordinator-refine');
+    w.ask();
+  }
+  w.decision = (action, ...args) => w.cli('decision', '--task', '41', '--comment', '10', '--action', action, ...args).out;
+  w.show = () => {
+    const check = w.decision('check');
+    assert.equal(check.status, 'prompt', JSON.stringify(check));
+    assert.equal(check.body, question(10).body);
+    assert.equal(w.decision('shown', '--fingerprint', check.fingerprint).status, 'shown');
+  };
+  return w;
+}
+
+test('an armed B wait receives the ended worker’s question and its source permalink once', async () => {
+  const w = decisionBatch('native');
+  const child = spawn(process.execPath, [BATCH, 'wait', '--batch', w.dir, '--timeout', '10'], { cwd: w.root, env: w.env });
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  const closed = new Promise(resolve => child.on('close', resolve));
+  for (let i = 0; i < 100 && !existsSync(w.file('delivered')); i++) await sleep(20);
+  assert.ok(existsSync(w.file('delivered')));
+  w.ask();
+  assert.equal(await closed, 0);
+  const { events } = JSON.parse(output);
+  assert.deepEqual(events.map(e => [e.type, e.task]), [['owner-question', 41]]);
+  assert.ok(events[0].detail.includes(question(10).url));
+  assert.equal(w.wait().code, 3);
+});
+
+test('a configured Codex wake drains the question once and leaves presentation to the active coordinator', { skip: process.platform !== 'linux' }, async () => {
+  const w = decisionBatch('native');
+  w.env.CODEX_THREAD_ID = '00000000-0000-4000-8000-000000000001';
+  const wake = await registerCoordinator(w, w.env.CODEX_THREAD_ID);
+  w.ask();
+  assert.equal(w.ledger().header.waiting, 1);
+  assert.equal((await wake.scanAt(1000)).batches[0].status, 'submitted');
+  assert.equal(wake.queued.length, 1);
+  assert.match(wake.queued[0].input[0].text, /owner-question.*reuse/i);
+  const events = w.wait('--wake').out.events;
+  assert.deepEqual(events.map(e => [e.type, e.task, 'repo' in e]), [['owner-question', 41, false]]);
+  assert.ok(events[0].detail.includes(question(10).url));
+  assert.equal(w.wait('--wake').code, 3);
+  // Step 8 can wake a coordinator before step 9 publishes the new row.
+  const published = w.body();
+  w.set(v => { v.sources[ISSUE].body = w.beforeQuestion; });
+  assert.equal(w.decision('check').error, 'decision-deferred');
+  w.set(v => { v.sources[ISSUE].body = published; v.factsDown = true; });
+  assert.equal(w.decision('check').error, 'github-unavailable');
+  w.set(v => { v.factsDown = false; });
+  w.show();
+  w.tick();
+  assert.equal(w.decision('check').status, 'shown');
+  const take = w.cli('takeover', '--coordinator', 'claude', '--refine-owner', 'coordinator');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  assert.equal(w.decision('check').status, 'shown');
+  assert.deepEqual(w.get().comments, []);
+  w.comments(question(10), question(11));
+  w.tick();
+  assert.equal(w.decision('check').status, 'stale');
+  assert.equal(w.cli('decision', '--task', '41', '--comment', '11', '--action', 'check').out.status, 'prompt');
+  assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-question']);
+});
+
+test('v2 keeps identical issue and comment numbers in separate repositories independent', () => {
+  const w = multi();
+  w.set(v => { v.kinds[LIB + '#41'] = 'Issue'; });
+  assert.equal(w.initWith([T41, { repo: LIB, issue: 41, title: 'Parser', deps: [] }],
+    [...w.checkouts([EL7]), '--coordinator', 'codex', '--refine-owner', 'coordinator']).code, 0);
+  const wait = () => w.cli('wait', '--timeout', '0').out.events;
+  assert.equal(w.cli('tick').code, 0);
+  wait();
+  w.set(v => {
+    for (const repo of [REPO, LIB]) {
+      const node = { ...PLAIN, comments: { totalCount: 1, nodes: [question(10, repo)] } };
+      if (repo === REPO) v.node = node;
+      else v.nodes[LIB + '#41'] = node;
+    }
+  });
+  assert.equal(w.cli('tick').code, 0);
+  const events = wait();
+  assert.deepEqual(events.map(e => [e.type, e.repo, e.task]), [['owner-question', REPO, 41], ['owner-question', LIB, 41]]);
+  for (const e of events) {
+    const args = ['decision', '--task', e.repo + '#41', '--comment', '10', '--action'];
+    const check = w.cli(...args, 'check').out;
+    assert.equal(check.status, 'prompt');
+    assert.equal(check.url, question(10, e.repo).url);
+    assert.ok(e.detail.includes(check.url));
+    assert.equal(w.cli(...args, 'shown', '--fingerprint', check.fingerprint).out.status, 'shown');
+  }
+});
+
+test('an eligible GitHub answer suppresses both a delivered prompt and a racing chat write', () => {
+  const w = decisionBatch();
+  w.wait();
+  w.comments({ ...question(10), authorAssociation: 'NONE', author: { login: 'visitor' } });
+  assert.equal(w.decision('check').status, 'stale');
+  w.comments(question(10), decisionComment(11, 'CSV.'));
+  assert.equal(w.decision('check').status, 'answered');
+  w.comments({ ...question(10), body: question(10).body + '\n### Decisions (dev-interview)\n\n| Q1 | CSV |' });
+  assert.equal(w.decision('check').status, 'reconcile');
+  w.comments(question(10));
+  w.show();
+  w.comments(question(10), decisionComment(11, 'JSON.'));
+  const file = join(w.root, 'answer.md');
+  writeFileSync(file, 'CSV.');
+  assert.equal(w.decision('reply', '--body-file', file).status, 'answered');
+  assert.deepEqual(w.get().comments, []);
+});
+
+for (const interview of [false, true]) {
+  test(`${interview ? 'interview edit' : 'direct reply'} records once and the authorized stage picks up the answer`, () => {
+    const w = decisionBatch();
+    w.wait();
+    w.show();
+    const file = join(w.root, 'answer.md');
+    const row = '| {{now}} | Q1 | Use CSV | — | — |';
+    writeFileSync(file, interview ? row : `Use CSV for [this question](${question(10).url}).`);
+    const record = () => w.decision(interview ? 'interview' : 'reply', '--body-file', file);
+    if (interview) {
+      assert.equal(record().status, 'reserved');
+      assert.equal(record().status, 'reconcile');
+      assert.equal(w.decision('reply', '--body-file', file).status, 'reconcile');
+      const edit = runGuardedEdit({
+        gh: {
+          get: () => w.get().node.comments.nodes[0],
+          patch: body => w.comments({ ...question(10), body }),
+        },
+        edits: [{ create: { heading: '### Decisions (dev-interview)', content: '| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n' + row } }],
+      });
+      assert.equal(edit.status, 'written');
+      assert.equal(w.decision('check').status, 'verified');
+    } else assert.equal(record().status, 'verified');
+    assert.equal(record().status, 'verified');
+    writeFileSync(file, 'Actually, JSON.');
+    assert.equal(record().status, 'reconcile');
+    assert.equal(w.get().comments.length, interview ? 0 : 1);
+    assert.equal(w.get().node.comments.nodes.filter(c => c.body.includes('Use CSV')).length, 1);
+    w.tick();
+    assert.deepEqual(w.wait().out.events?.map(e => e.type) ?? [], interview ? [] : ['owner-reply']);
+    assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.assignment, 'coordinator-refine');
+    assert.deepEqual(w.wait().out.events.map(e => e.detail.command), ['$dev-refine-issue 41']);
+  });
+}
+
+test('uncertain direct publication and a changed question never cause another write', () => {
+  const w = decisionBatch();
+  w.wait();
+  w.show();
+  const file = join(w.root, 'answer.md');
+  writeFileSync(file, 'CSV.');
+  const reply = () => w.decision('reply', '--body-file', file);
+  w.comments({ ...question(10), body: question(10).body + ' Or XML?' });
+  assert.equal(reply().status, 'reconcile');
+  assert.deepEqual(w.get().comments, []);
+  w.comments(question(10));
+  w.set(v => { v.lostReply = true; });
+  assert.equal(reply().status, 'reconcile');
+  assert.equal(reply().status, 'reconcile');
+  assert.deepEqual(w.get().comments, ['CSV.']);
 });
 
 test('a coordinator receives the owner reply before explicit re-refinement in the row checkout', () => {

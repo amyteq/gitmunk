@@ -17,6 +17,7 @@ import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accou
 import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
+import { decision } from './decisions.mjs';
 import * as events from './events.mjs';
 import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
@@ -1023,6 +1024,39 @@ async function runLoop(dir) {
   return r;
 }
 
+function ownerDecision(dir, flags) {
+  const s = settingsOf(dir);
+  const base = ledgerOf(dir);
+  const task = taskOf(flags.task, s, base);
+  const { repo, issue } = task;
+  const same = sameTask(s, task);
+  const comment = positiveNumber(flags.comment) || bad('--comment must be the source comment ID');
+  const { action, fingerprint } = flags;
+  if (!['check', 'shown', 'reply', 'interview'].includes(action)) bad('--action must be check, shown, reply or interview');
+  const row = base.rows.find(same) ?? refuse('no-such-task');
+  const fresh = () => {
+    const { ledger } = regionOf(readSource({ repo: s.repo, src: s.src, gh }).body, s.repo);
+    const live = ledger.rows.find(same);
+    if (!live || [row, live].some(r => isHeld(r) || ['removed', 'merged'].includes(r.status))) return null;
+    if (!s.authorization || ledger.authorization?.trim() !== s.authorization.trim()
+      || (base.version === 2 && !coveredRepos(s.authorization, base.repos.map(r => r.repo), s.repo).has(repo))) refuse('not-authorized');
+    if (s.paused) refuse('batch-paused');
+    if (action !== 'check' && ghJson(['api', 'user']).login !== s.login) refuse('account-changed');
+    const sessions = codex.records(dir).filter(same);
+    if (sessions.some(r => !r.endedAt && !r.idleAt)) refuse('session-working');
+    const raw = fetchFacts({ repo, issues: [issue], prs: live.pr ? [live.pr] : [], gh });
+    const comments = raw.repository[`issue_${issue}`].comments;
+    if (!comments || (raw.extra[issue] ?? comments.nodes).length !== comments.totalCount) refuse('github-unavailable');
+    const facts = issueFacts(raw, issue, { repo, login: s.login, pr: live.pr, sessions, gh });
+    const q = facts.ownerQuestion;
+    if (facts.closedAs || facts.labelHolds.length || !q?.url?.endsWith(`#issuecomment-${comment}`)) return null;
+    // The loop flushes the queue before publishing its ledger update.
+    if ([row, live].some(r => r.status !== 'owner' || !r.next.includes(`(${q.url})`))) refuse('decision-deferred');
+    return q;
+  };
+  return decision({ dir, repo, issue, comment, login: s.login, gh, fresh, action, fingerprint, file: flags['body-file'] });
+}
+
 async function waitEvents(dir, flags) {
   const timeoutSeconds = flags.timeout === undefined ? Infinity : /^\d+$/.test(flags.timeout) ? Number(flags.timeout) : bad('--timeout must be a whole number of seconds');
   if (flags.wake && timeoutSeconds !== 0) bad('--wake requires --timeout 0');
@@ -1043,6 +1077,7 @@ const FLAGS = {
   ask: {}, init: { ...IDENTITY_FLAGS, src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
   pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B },
+  decision: { task: S, comment: S, action: S, fingerprint: S, 'body-file': S },
   wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), ...Object.keys(BATCH_ALIASES), 'model_effort'];
@@ -1053,7 +1088,7 @@ function setPaused(dir, paused) {
   return { paused };
 }
 const HANDLERS = {
-  add, rm, launch: launchStage, handover, takeover, clear, status, config, start, stop, run: runLoop, wait: waitEvents,
+  decision: ownerDecision, add, rm, launch: launchStage, handover, takeover, clear, status, config, start, stop, run: runLoop, wait: waitEvents,
   'wake-config': async (dir, flags) => {
     try { return await configureWake(dir, flags); } catch (e) { refuse('wake-config', { detail: e.message }); }
   },

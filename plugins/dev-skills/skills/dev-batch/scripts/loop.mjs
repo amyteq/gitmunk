@@ -730,6 +730,9 @@ export function tick(ctx) {
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
+      // A retried write or a hold release can replay a transition. The permalink survives a v1 to v2 upgrade.
+      if (a.kind === 'owner-question' && a.judgment && judgments.some(e => e?.type === a.kind
+        && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${d.facts.ownerQuestion.url})`))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
       const gap = a.kind === 'authorization-missing' && lineOk;
       const detail = gap ? `${ref(d.row)}: the authorization line does not name ${repoOf(d.row)}` : a.detail;

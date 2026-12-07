@@ -202,6 +202,7 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `ledger.seen.md` | The region that `ledger.next.md` was decided from. Owner edits are compared with it, so each applies once |
 | `sessions.json` | One record per session the batch launched: name, stage, issue, PR, attempt, account alias, ids, start, end, when it last left `working` (`idleAt`), and state. In a `v=2` batch each record also names its row's `repo`; one without it is the source's |
 | `loop.json` | The loop's counters: failed GitHub ticks and launches, cooling accounts, hourly login checks |
+| `decisions/<hash>.shown`, `decisions/<hash>.recording` | Per source permalink (repository, issue and comment ID), the displayed source fingerprint and the exclusive recording attempt with its mode and digests. Shared by local coordinators. A recording attempt alone proves no write |
 | `events.jsonl` | Every event ([metrics.md](metrics.md#eventsjsonl)) |
 | `pending/` | Judgments not yet delivered to the coordinator |
 | `delivered/` | Judgments that `wait` already handed over. They are the recovery source when a coordinator ended before handling them |

@@ -110,7 +110,7 @@ async function queued(rpc, threadId) {
 
 function prompt(dir) {
   const quoted = "'" + dir.replaceAll("'", "'\\''") + "'";
-  return `Run B wait --batch ${quoted} --timeout 0 --wake once with the installed dev-batch helper. Exit 3 or stale-wake ends this turn immediately. Handle the returned events under the batch skill's judgment and authorization rules. Begin any owner question on the task issue with <!-- dev-batch:owner issue=<N> --> and leave its row at 👤. End this turn without re-arming wait.`;
+  return `Run B wait --batch ${quoted} --timeout 0 --wake once with the installed dev-batch helper. Exit 3 or stale-wake ends this turn immediately. Handle the returned events under the batch skill's judgment and authorization rules. For owner-question, reuse the linked comment and follow Asking the owner in chat. Never repost it. Begin only a new task question with <!-- dev-batch:owner issue=<N> --> and leave its row at 👤. End this turn without re-arming wait.`;
 }
 
 function ensureOutageEvent(dir, clock) {

@@ -107,7 +107,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const ref = row.repo ? `${row.repo}#${row.issue}` : `#${row.issue}`; // #56: a `v=2` row names its repository
   const decision = q ? `[decision on ${ref}](${q.url})` : `decision needed on ${ref}`;
   const to = (status, next = '', ...actions) => ({ status, next, actions });
-  const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: JUDGMENT.has(kind), detail: `${ref}: ${next}` });
+  const halt = (status, next, kind, judgment = JUDGMENT.has(kind)) => to(status, next, { type: 'event', kind, judgment, detail: `${ref}: ${next}` });
+  const ask = () => halt('owner', decision, 'owner-question', !!q?.url && !facts.ownerAnswer && !isHeld(row) && !facts.labelHolds?.length);
   // The owner's manual pause retains the legacy progress display for its recorded PR.
   function manualProgress() {
     const implement = sessions.findLast((s) => s.stage === 'implement');
@@ -125,7 +126,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (recorded.state !== 'OPEN') return keep(row);
     if (q && !facts.ownerAnswer && (!sessions.length || Date.parse(q.at) > Date.parse(sessions.at(-1).startedAt))) {
       const raised = row.status === 'owner' && row.next === decision;
-      return { ...pr, held: true, ...(raised ? to('owner', decision) : halt('owner', decision, 'owner-question')) };
+      return { ...pr, held: true, ...(raised ? to('owner', decision) : ask()) };
     }
     return { ...pr, held: true, ...to('reviewing') };
   }
@@ -153,7 +154,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   // Move to what GitHub asks for, adopting a live session of that stage instead of starting a second one.
   function goTo(step) {
     if (step === 'checks') return to('reviewing', WAITING.checks);
-    if (step === 'owner') return halt('owner', decision, 'owner-question');
+    if (step === 'owner') return ask();
     if (step === 'not-ready') return halt('blocked', 'refine: not ready', 'refine-not-ready');
     if (step === 'no-goal') return halt('blocked', 'ready verdict without a /goal line', 'stage-failed');
     const s = step === 'refine' ? liveRefiner ?? (baseline ? null : nativeRefiner) : latest(step);
@@ -176,7 +177,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       return to(STATUS_OF[stage], s === assignment ? row.next : '');
     }
     // §11: a worker that needs the owner posts its question and ends.
-    if (s && !answered && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
+    if (s && !answered && q && Date.parse(q.at) > Date.parse(s.startedAt)) return ask();
     if (want !== stage || !s) return goTo(want);
     if (stage === 'implement' && s.handoff && s.commentId === facts.task.commentId && s.revision === facts.task.revision) {
       return halt('implementing', `coordinator PR handoff for ${s.name}`, 'implement-handoff');
@@ -198,7 +199,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
     const s = sessions.findLast((x) => x.name === row.session);
     if (s?.state === 'working') out = inStage(s.stage, s);
-    else if (s?.state === 'done' && q && !facts.ownerAnswer && Date.parse(q.at) > Date.parse(s.startedAt)) out = halt('owner', decision, 'owner-question');
+    else if (s?.state === 'done' && q && !facts.ownerAnswer && Date.parse(q.at) > Date.parse(s.startedAt)) out = ask();
     else out = to(row.status, row.next);
   } else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next);
   else if (want === 'closed') out = halt('blocked', `issue closed (${facts.closedAs}) without a merged PR of this batch`, 'issue-closed');
@@ -207,7 +208,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   } else if (row.status === 'refining') {
     out = nativeRefiner && (!liveRefiner || LIVE.has(nativeRefiner.state)) ? inStage('refine', nativeRefiner) : goTo(want);
   } else if (!refineWait && row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
-    out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : to('owner', row.next);
+    out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : q ? ask() : to('owner', row.next);
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     out = inStage(STAGE_OF[row.status], latest(STAGE_OF[row.status]));
   } else out = goTo(want); // queued, waiting, and the waits above
@@ -231,7 +232,10 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (refineOwner === 'unknown' && actions.some(a => a.type === 'launch' && a.stage === 'refine')) ({ status, next, actions } = halt('waiting', selectOwner, 'refine-owner-unknown'));
   // C24: every merge launch, a limited merge session's replacement included, needs merge=auto under the merge clause.
   if (settings.merge !== 'auto' && actions.some((a) => a.type === 'launch' && a.stage === 'merge')) ({ status, next, actions } = to('owner', WAITING.merge));
-  if (status === row.status && next === row.next) actions = actions.filter((a) => a.type !== 'event' || (a.kind === 'implement-handoff' && row.labelHolds?.length)); // raised on an earlier tick
+  if (status === row.status && next === row.next) {
+    const released = row.labelHolds?.length && !facts.labelHolds?.length;
+    actions = actions.filter(a => a.type !== 'event' || (released && ['implement-handoff', 'owner-question'].includes(a.kind)));
+  }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
   const needsLock = want !== 'merged' && (actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
   const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];

@@ -34,7 +34,7 @@ Fields that do not apply are absent.
 | `stop`, `stop-failed` | The loop stopped, or failed to stop, a session whose stage is finished or a limited session before its replacement launches |
 | `limit` | A session hit a usage limit; its account cools ([accounts.md](accounts.md#usage-limits)) |
 | `owner-edit` | An owner edit of the region: `order`, `deps`, `batch`, `hold`, `answered`, `release`, `deleted` or `authorization`, with the issue and new value |
-| `owner-question` | A worker asked the owner; the row is 👤 |
+| `owner-question` | A 👤 decision wait. A trusted, unanswered question with a source link on an unheld row is a judgment. Generic waits without a source stay in the log |
 | `authorization-missing` | A launch waits for the owner's authorization line; the row is 👤. In a `v=2` batch, a recorded line that does not name the row's repository makes it a judgment |
 | `account-unreadable` | `claude agents` failed for an account |
 | `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value |
@@ -42,15 +42,19 @@ Fields that do not apply are absent.
 | `ledger-write` | The tick wrote the ledger region to the source |
 | `setting-change` | `config` (detail `config: <changed keys>`), `pause` (`paused`) or `resume` (`resumed`) changed the settings |
 | `wake` | `wait` returned events; the detail lists their types |
-| Judgment types | `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
+| Judgment types | `owner-question` (when linked and pending), `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
 
-Coordinator decisions are not recorded as events in v1.
+The event log omits chat answers. The authoritative answer stays on the task issue or its question comment.
 
 ## Judgments
 
 A judgment is an event that the coordinator must decide. Its record goes to `events.jsonl` and, identically, to `pending/<epoch ms, 13 digits>-<sequence, 8 digits>.json`. The file is written under a `.tmp` name and renamed, so `wait` never reads half a file.
 
 `wait` claims each pending file by renaming it into `delivered/`, in name order, and prints `{ "events": [ … ] }` with exit `0`. Every 60 s it also checks the lease: when the batch is active and not paused and no live loop on this host holds the lease, it queues one `loop-not-running` judgment, once per `wait`. A lease of another host cannot be checked and counts as held. With `--timeout` it prints `{ "timeout": true }` and exits `3` when nothing arrived. Two waits never deliver the same event: the rename decides. A delivered file stays in `delivered/`, so a coordinator that ended before handling it can be recovered from there.
+
+For example, a v1 question has `"type":"owner-question"`, `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"`. Its repository is the batch source’s. In v2 use the event’s `repo` and the qualified task in the link text. A new comment ID on the same 👤 row is a new judgment. Both manual wait and a configured Codex wake drain claim the same queue.
+
+Delivery can precede a crash or a failed freshness read. Keep [presentation and recording receipts](ledger.md#local-state) across restart and takeover. The active coordinator [checks each source](../SKILL.md#asking-the-owner) before asking. A GitHub reply can cross the prompt after that check. Chat display, local acknowledgment and GitHub writes are separate operations.
 
 ## metrics.jsonl
 
