@@ -211,10 +211,10 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     const stage = STAGE_OF[row.status];
     const s = latest(stage);
-    // Until the first reviewer starts, recheck the implementation handoff even if the same PR reopened.
+    // Only the first capacity wait clears Session. A reused handoff can predate the last review.
     const pendingReview = stage === 'review' && !row.session && facts.pr && !LIVE.has(s?.state);
-    const last = pendingReview && sessions.findLast((x) => x.stage === 'implement' || x.stage === 'review');
-    if (last?.stage === 'implement') out = inStage('implement', last);
+    const delivery = pendingReview && latest('implement');
+    if (delivery) out = inStage('implement', delivery);
     else if (pendingReview && s?.pr && s.pr !== facts.pr.number) out = goTo(want);
     else out = inStage(stage, s);
   } else out = goTo(want); // queued, waiting, and the waits above

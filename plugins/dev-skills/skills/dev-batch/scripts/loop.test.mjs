@@ -3283,6 +3283,60 @@ function deliveredCodexHandoff() {
   return w;
 }
 
+function redeliverArchivedHandoff(number) {
+  const w = deliveredCodexHandoff();
+  assert.deepEqual(w.tick(T(11, 5)).launched, ['er-pr50']);
+  const records = w.sessions();
+  Object.assign(records[0], { managedThread: true, named: true, archived: true });
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(records));
+  w.set('er-pr50', 'stopped');
+  assert.deepEqual(w.tick(T(11, 10)).launched, ['er-pr502']);
+  w.set('er-pr502', 'stopped');
+  w.issues[41].pr.closed = true;
+  assert.deepEqual(w.tick(T(11, 15)).launched, []);
+  assert.equal(w.ledger().rows[0].next, 'coordinator PR handoff for er-i41a');
+  assert.deepEqual(w.sessions().map((s) => [s.stage, s.attempt]), [['implement', 1], ['review', 1], ['review', 2]]);
+
+  if (number === 50) w.issues[41].pr.closed = false;
+  else w.issues[41] = { refined: true, mention: w.issues[41].pr, pr: { number } };
+  configure(w, { review_usage_cap: '10' });
+  assert.deepEqual(w.tick(T(11, 20)).launched, []);
+  const [waiting] = w.ledger().rows;
+  assert.deepEqual([waiting.status, waiting.pr, waiting.session, waiting.next],
+    ['reviewing', number, null, 'waiting for independent review capacity']);
+  return w;
+}
+
+for (const [number, kind] of [[51, 'replacement'], [50, 'reopened']]) {
+  test(`an owner question during the capacity wait stops review of a ${kind} PR from an archived Codex handoff`, () => {
+    const w = redeliverArchivedHandoff(number);
+    const q = ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T11:22:00Z');
+    w.issues[41].comments = [q];
+    configure(w, { review_usage_cap: '70' });
+    const owner = row(1, 41, { status: 'owner', pr: number, head: HEAD.slice(0, 7), next: `[decision on #41](${q.url})` });
+    checkTick(w, T(11, 25), [owner], { events: ['owner-question'] });
+    checkTick(w, T(11, 30), [owner], { wrote: false });
+    assert.equal(w.launches().length, 2);
+  });
+
+  test(`a ${kind} PR from an archived Codex handoff starts at attempt one and keeps its retry after a wait`, () => {
+    const w = redeliverArchivedHandoff(number);
+    assert.deepEqual(w.tick(T(11, 25)).events, []);
+    configure(w, { review_usage_cap: '70' });
+    const name = number === 50 ? 'er-pr503' : 'er-pr51';
+    assert.deepEqual(w.tick(T(11, 30)).launched, [name]);
+    assert.equal(w.sessions().at(-1).attempt, 1);
+
+    w.set(name, 'stopped');
+    configure(w, { review_usage_cap: '10' });
+    assert.deepEqual(w.tick(T(11, 35)).launched, []);
+    assert.equal(w.ledger().rows[0].session, name);
+    configure(w, { review_usage_cap: '70' });
+    assert.deepEqual(w.tick(T(11, 40)).launched, [number === 50 ? 'er-pr504' : 'er-pr512']);
+    assert.equal(w.sessions().at(-1).attempt, 2);
+  });
+}
+
 function assertReviewLaunched(w, result) {
   assert.deepEqual(result.launched, ['er-pr50']);
   assert.equal(result.events.some((e) => e.type === 'implement-handoff' || e.type === 'accounts-at-cap'), false);
