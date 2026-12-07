@@ -2,7 +2,8 @@
 // dev-export: write one local zip (format dev-export, version 1; see ../references/archive.md) of this account's
 // Claude Code session records. It only reads transcripts and settings files and opens no connection.
 // Usage: export.mjs <session id> [arguments file]. Prints the archive path, a blank line and the report's summary.
-import { readSettings, settingsPath } from '../../../scripts/settings.mjs';
+import { expandHome, readSettings, settingsPath } from '../../../scripts/settings.mjs';
+import { currentAccountDir } from '../../../scripts/session.mjs';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from 'node:fs';
@@ -32,7 +33,6 @@ const usage = (m) => new Stop(2, m); // usage errors exit 2
 const guard = (m) => new Stop(1, m); // content guards exit 1
 
 const home = homedir();
-const expand = (p) => (p === '~' || p.startsWith('~/') ? join(home, p.slice(1)) : p);
 const within = (base, p) => { const r = relative(base, p); return r === '' || (!isAbsolute(r) && r !== '..' && !r.startsWith(`..${sep}`)); };
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const alt = (xs, flags) => (xs.length ? new RegExp([...xs].sort((a, b) => b.length - a.length).map(esc).join('|'), flags) : null);
@@ -59,7 +59,7 @@ function parseArgs(text) {
 function parseLabels(text = '') {
   return text.split(',').map((s) => s.trim()).filter(Boolean).map((pair, n) => {
     const i = pair.lastIndexOf('=');
-    const key = expand(pair.slice(0, i).trim()), label = pair.slice(i + 1).trim();
+    const key = expandHome(pair.slice(0, i).trim()), label = pair.slice(i + 1).trim();
     const path = isAbsolute(key);
     if (i < 1 || !(path || REPO.test(key)) || !NAME.test(label)) throw usage(`DEV_EXPORT_LABELS entry ${n + 1} is not <absolute path or owner/repo>=<label>`);
     return { key: path ? resolve(key) : key, label, path };
@@ -297,11 +297,11 @@ function main(sessionId, argsText) {
   const file = readSettings()['dev-export'] ?? {};
   const a = parseArgs(argsText);
   const labels = exportLabels(process.env, file);
-  const configDir = resolve(expand(process.env.CLAUDE_CONFIG_DIR || join(home, '.claude')));
+  const configDir = currentAccountDir(process.env);
   const now = new Date(), createdAt = now.toISOString();
   const fileName = `dev-export-${createdAt.replace(/[-:]/g, '').replace(/\.\d+/, '')}.zip`;
   const given = a.out ?? process.env.DEV_EXPORT_OUT ?? file.out;
-  let out = resolve(expand(given || join(configDir, 'exports')));
+  let out = resolve(expandHome(given || join(configDir, 'exports')));
   if (!given || given.endsWith('/') || (existsSync(out) && statSync(out).isDirectory())) out = join(out, fileName);
   if (existsSync(out)) throw usage(`${out} already exists; it is kept unchanged; pass another out= path`);
 
@@ -312,7 +312,7 @@ function main(sessionId, argsText) {
     candidates = candidates.filter((t) => t.id === sessionId).slice(0, 1);
     if (!candidates.length) throw usage(`no transcript for session ${one(sessionId)} in ${join(configDir, 'projects')}`);
   }
-  const projectPath = a.project && resolve(expand(a.project));
+  const projectPath = a.project && resolve(expandHome(a.project));
   const sessions = [];
   for (const t of candidates) {
     const main = readLines(t.file), subs = t.subs.map((s) => readLines(s.file));

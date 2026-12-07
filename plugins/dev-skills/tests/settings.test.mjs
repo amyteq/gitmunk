@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { readSettings } from '../scripts/settings.mjs';
 
 const skills = fileURLToPath(new URL('../skills/', import.meta.url));
 const fixture = fileURLToPath(new URL('./settings.json', import.meta.url));
@@ -15,10 +16,13 @@ const cleaner = join(skills, 'dev-clean/scripts/dev_clean.py');
 function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), 'settings-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const env = { HOME: dir, PATH: process.env.PATH, DEV_SKILLS_CONFIG: fixture };
-  const exec = (cmd, args, extra = {}) => spawnSync(cmd, args, { cwd: dir, env: { ...env, ...extra }, encoding: 'utf8' });
-  const run = (cmd, args, extra) => {
-    const result = exec(cmd, args, extra);
+  const config = join(dir, 'cfg', 'dev-skills.json');
+  mkdirSync(dirname(config));
+  copyFileSync(fixture, config);
+  const env = { HOME: dir, PATH: process.env.PATH, DEV_SKILLS_CONFIG: config };
+  const exec = (cmd, args, extra = {}, cwd = dir) => spawnSync(cmd, args, { cwd, env: { ...env, ...extra }, encoding: 'utf8' });
+  const run = (cmd, args, extra, cwd) => {
+    const result = exec(cmd, args, extra, cwd);
     assert.equal(result.status, 0, result.stderr + result.stdout);
     return result.stdout.trim();
   };
@@ -30,6 +34,60 @@ const parseClean = ['-I', '-c', `import json, runpy, sys
 a = runpy.run_path(sys.argv[1])["parse_args"](sys.argv[2:])
 print(json.dumps([a.min_age_hours, a.container_age_days, a.server_age_hours, sorted(a.server_ports),
                   a.docker, sorted(a.docker_protect), [p.pattern for p in a.tmp_names]]))`];
+
+test('a literal home selector and file paths stay fixed across working directories', (t) => {
+  const { dir, env, run } = workspace(t);
+  const config = env.DEV_SKILLS_CONFIG;
+  const cfg = dirname(config);
+  writeFileSync(config, JSON.stringify({
+    accounts: ['~', { alias: 'second', dir: '~/other' }, '~name', '$HOME', 'rel/dir', join(dir, 'abs')],
+    'dev-batch': { cap: 9, accounts: ['rel/dir', '~/other'] },
+    'dev-eval': { accounts: [{ dir: 'rel/dir' }, '~/other'] },
+    'dev-clean': { min_age_hours: 9 },
+    'dev-export': { out: '~/archive.zip' }, 'dev-analyse-rp': { root: 'rel/dir' },
+  }));
+  const file = readSettings(env);
+  assert.deepEqual(file.accounts, [dir, { alias: 'second', dir: join(dir, 'other') }, join(cfg, '~name'),
+    join(cfg, '$HOME'), join(cfg, 'rel/dir'), join(dir, 'abs')]);
+  assert.deepEqual(file['dev-eval'].accounts, [{ dir: join(cfg, 'rel/dir') }, join(dir, 'other')]);
+  assert.equal(file['dev-export'].out, join(dir, 'archive.zip'));
+  assert.equal(file['dev-analyse-rp'].root, join(cfg, 'rel/dir'));
+  assert.equal(readSettings({ DEV_SKILLS_CONFIG: config }).accounts[0], homedir());
+  for (const name of ['first', 'second']) {
+    const cwd = join(dir, name);
+    mkdirSync(cwd);
+    for (const selector of ['~/cfg/dev-skills.json', '../cfg/dev-skills.json']) {
+      const vars = { DEV_SKILLS_CONFIG: selector };
+      const ask = (args, extra) => JSON.parse(run(process.execPath, [batch, 'ask', 'init', ...args], { ...vars, ...extra }, cwd)).settings;
+      const settings = ask([]);
+      assert.equal(settings.cap, 9);
+      assert.equal(JSON.parse(run('python3', [...parseClean, cleaner], vars, cwd))[0], 9);
+      assert.deepEqual(settings.accounts.map((a) => a.dir), [join(cfg, 'rel/dir'), join(dir, 'other')]);
+      const overrides = { DEV_BATCH_ACCOUNTS: 'rel/dir,~' };
+      assert.deepEqual(ask([], overrides).accounts.map((a) => a.dir), [join(cwd, 'rel/dir'), dir]);
+      assert.deepEqual(ask(['accounts=~/other,rel/dir'], overrides).accounts.map((a) => a.dir), [join(dir, 'other'), join(cwd, 'rel/dir')]);
+    }
+  }
+  writeFileSync(config, '{"dev-analyse-rp":{"root":"~/packets"},"dev-export":{"out":""}}');
+  const other = readSettings(env);
+  assert.equal(other['dev-analyse-rp'].root, join(dir, 'packets'));
+  assert.equal(other['dev-export'].out, '');
+});
+
+test('both readers preserve quoted comment markers and accept comments between tokens', (t) => {
+  const { env, run } = workspace(t);
+  const label = 'https://example.invalid/"//keep/*literal*/' + '\\';
+  const doc = { 'dev-clean': { docker_protect: label, min_age_hours: 17 } };
+  const read = () => [readSettings(env), JSON.parse(run('python3', [...parseClean, cleaner]))];
+  writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify(doc));
+  const strict = read();
+  assert.deepEqual(strict[0], doc);
+  writeFileSync(env.DEV_SKILLS_CONFIG, `// header\r{"dev-clean"/* multi
+  line */:{"docker_protect":${JSON.stringify(label)}, // /* ignored
+  "min_age_hours":17}}/*end*/ // eof`);
+  run(process.execPath, [join(skills, '../scripts/check-settings.mjs')]);
+  assert.deepEqual(read(), strict);
+});
 
 function checkPrecedence(t) {
   const { dir, run } = workspace(t);
@@ -77,6 +135,12 @@ test('both readers reject the whole document before touching state or calling ex
   writeFileSync(sentinel, 'keep');
   for (const [raw, problem] of [
     ['{', /JSON/i], ['[]', /object/], ['{"dev-clean":[]}', /dev-clean/],
+    ['{} /* unfinished', /invalid JSON \(unterminated block comment\)/], ['{"dev-clean":{}, /* comment */}', /invalid JSON/],
+    ['{"dev-batch":{"cap":1/**/2}}', /invalid JSON/], ['{"dev-clean":{"docker":tr/**/ue}}', /invalid JSON/],
+    ['{/* comment */"dev-clean":{"typo":1}}', /unknown/],
+    ['{"accounts":["~","./"]}', /: accounts: expected distinct/],
+    ['{"dev-batch":{"accounts":["one","./one"]}}', /dev-batch\.accounts: expected distinct/],
+    ['{"dev-eval":{"accounts":["one",{"dir":"./one"}]}}', /dev-eval\.accounts: expected distinct/],
     ['{"unknown":{}}', /unknown/], ['{"lang":"de"}', /lang/],
     ['{"dev-reply":{"sinc":"2d"}}', /dev-reply\.sinc/], ['{"dev-batch":{"cap":{}}}', /dev-batch\.cap/],
     ['{"dev-batch":{"authorization":"yes"}}', /dev-batch\.authorization/],
@@ -132,11 +196,16 @@ function checkSkillHelpers(t) {
   run('git', ['init', '-q']);
   writeFileSync(join(dir, '.gitignore'), 'packets/\noutput/\nnotes/\n');
   const id = '20260101T120000Z-aabbccdd';
-  const packet = JSON.parse(run(process.execPath, [join(skills, 'dev-analyse-rp/result-packet.mjs'), 'root', '--run', id]));
-  assert.equal(packet.root, join(dir, 'packets', id));
+  const script = join(skills, 'dev-analyse-rp/result-packet.mjs');
+  const root = (env) => JSON.parse(run(process.execPath, [script, 'root', '--run', id], env));
+  const packet = root();
+  assert.equal(packet.root, join(dir, 'cfg/packets', id));
   assert.equal(packet.cite, `dev-analyse-rp.root/${id}/`);
   assert.ok(existsSync(packet.root));
+  assert.equal(root({ DEV_ANALYSE_RP_ROOT: 'packets' }).root, join(dir, 'packets', id));
+  assert.equal(root({ HOME: join(dir, 'cfg'), DEV_ANALYSE_RP_ROOT: '~/packets' }).root, join(dir, 'cfg/packets', id));
   rmSync(join(dir, 'packets'), { recursive: true });
+  rmSync(join(dir, 'cfg/packets'), { recursive: true });
   for (const name of ['output', 'notes']) {
     mkdirSync(join(dir, name));
     writeFileSync(join(dir, name, 'example'), 'sample');
@@ -161,21 +230,30 @@ function checkRecords(t) {
   writeFileSync(join(projects, session + '.jsonl'), JSON.stringify(record) + '\n');
   const args = join(dir, 'args');
   writeFileSync(args, 'transcripts=yes');
-  const result = run(process.execPath, [join(skills, 'dev-export/scripts/export.mjs'), session, args], { CLAUDE_CONFIG_DIR: source });
-  assert.equal(result.split('\n')[0], join(dir, 'archive.zip'));
+  const archive = (extra) => run(process.execPath, [join(skills, 'dev-export/scripts/export.mjs'), session, args],
+    { CLAUDE_CONFIG_DIR: source, ...extra }).split('\n')[0];
+  assert.equal(archive(), join(dir, 'cfg/archive.zip'));
   const entries = JSON.parse(run('python3', ['-I', '-c', `import zipfile, json
-with zipfile.ZipFile("archive.zip") as z:
+with zipfile.ZipFile("cfg/archive.zip") as z:
     print(json.dumps([json.loads(z.read("metrics.jsonl")), z.read("transcripts/${session}.jsonl").decode()]))`]));
   assert.equal(entries[0].project, 'sample');
   assert.ok(entries[1].includes('Read example'));
   assert.ok(!entries[1].includes(repo));
+  assert.equal(archive({ DEV_EXPORT_OUT: 'archive.zip' }), join(dir, 'archive.zip'));
+  assert.equal(archive({ HOME: join(dir, 'cfg'), DEV_EXPORT_OUT: '~/env.zip' }), join(dir, 'cfg/env.zip'));
+  writeFileSync(args, 'out=arg.zip');
+  assert.equal(archive({ DEV_EXPORT_OUT: '~/unused.zip' }), join(dir, 'arg.zip'));
+  writeFileSync(args, '');
+  writeFileSync(env.DEV_SKILLS_CONFIG, '{"dev-export":{"out":"new/"}}');
+  assert.equal(dirname(archive()), join(dir, 'cfg/new'));
+  copyFileSync(fixture, env.DEV_SKILLS_CONFIG);
   const evalModule = new URL('../skills/dev-eval/scripts/eval.mjs', import.meta.url);
   const records = JSON.parse(run(process.execPath, ['--input-type=module', '-e',
     `import { localRecords } from ${JSON.stringify(evalModule.href)}; console.log(JSON.stringify(localRecords('eval-records')))`]));
   assert.equal(records[0].project, 'sample');
 
   const stub = join(dir, 'claude');
-  writeFileSync(stub, '#!/bin/sh\nprintf \'%s\\n\' \'{"email":"reader@example.invalid"}\'\n');
+  writeFileSync(stub, '#!/bin/sh\n[ "$CLAUDE_CONFIG_DIR" = "$EXPECTED" ] || exit 1\nprintf \'%s\\n\' \'{"email":"reader@example.invalid"}\'\n');
   chmodSync(stub, 0o755);
   writeFileSync(args, 'dev-reply reader@example.invalid');
   const fallback = join(dir, 'fallback.json');
@@ -189,14 +267,14 @@ with zipfile.ZipFile("archive.zip") as z:
   const override = join(dir, 'override.json');
   data['dev-eval'] = { accounts: [{ alias: 'per-skill', dir: 'eval-records' }] };
   writeFileSync(override, JSON.stringify(data));
-  for (const [file, extra, expected] of [
+  for (const [file, extra, expected, expectedDir = source] of [
     [shared, {}, 'shared'], [override, {}, 'per-skill'],
-    [fixture, {}, 'eval-example'], [fallback, {}, 'batch-example'],
-    [fixture, { DEV_BATCH_ACCOUNTS: '[{"alias":"batch-env","dir":"eval-records"}]' }, 'batch-env'],
-    [fixture, { DEV_BATCH_ACCOUNTS: 'batch-records', DEV_EVAL_ACCOUNTS: '[{"alias":"eval-env","dir":"eval-records"}]' }, 'eval-env'],
+    [env.DEV_SKILLS_CONFIG, {}, 'eval-example', join(dir, 'cfg/eval-records')], [fallback, {}, 'batch-example', join(dir, 'batch-records')],
+    [env.DEV_SKILLS_CONFIG, { DEV_BATCH_ACCOUNTS: '[{"alias":"batch-env","dir":"~/eval-records"}]' }, 'batch-env'],
+    [env.DEV_SKILLS_CONFIG, { DEV_BATCH_ACCOUNTS: 'batch-records', DEV_EVAL_ACCOUNTS: '[{"alias":"eval-env","dir":"eval-records"}]' }, 'eval-env'],
   ]) {
     const evaluation = JSON.parse(run(process.execPath, [join(skills, 'dev-eval/scripts/eval.mjs'), args],
-      { PATH: dir + ':' + env.PATH, DEV_SKILLS_CONFIG: file, ...extra }));
+      { PATH: dir + ':' + env.PATH, DEV_SKILLS_CONFIG: file, EXPECTED: expectedDir, ...extra }));
     assert.equal(evaluation.source.account, expected);
   }
 }
@@ -234,6 +312,7 @@ test('JavaScript and standalone Python discover, override and disable the same f
   write(config(xdg), 2);
   write(config(join(dir, '.config')), 3);
   check(env, 2);
+  check({ ...env, XDG_CONFIG_HOME: '~/xdg' }, 2);
   check({ ...env, XDG_CONFIG_HOME: undefined }, 3);
   const explicit = join(dir, 'explicit.json');
   write(explicit, 5);

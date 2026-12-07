@@ -3,7 +3,8 @@
 // ../references/method.md). A local source goes through dev-export's own extractor; a /dev-export zip is read in memory.
 // For dev-batch with a local source it adds a per-stage view of every batch in the dev-batch state root, with
 // read-only `gh api` facts. It prints one JSON result and writes no file. Usage: eval.mjs <arguments file>
-import { readSettings, settingsPath } from '../../../scripts/settings.mjs';
+import { expandHome, readSettings, settingsPath } from '../../../scripts/settings.mjs';
+import { currentAccountDir, defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
@@ -11,7 +12,6 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
-import { SETTINGS } from '../../dev-batch/scripts/config.mjs';
 import { batchSummary, summarizeTranscript } from '../../dev-batch/scripts/metrics.mjs';
 
 import * as X from '../../dev-export/scripts/export.mjs';
@@ -90,28 +90,26 @@ const kindOf = (p) => { try { const s = statSync(p); return s.isFile() ? 'file' 
 
 // D2: absent → the current config dir; `….zip` → an archive; one `@` → an email of a listed account; else a config dir.
 function resolveSource(source, env, run, file) {
-  const home = env.HOME || homedir();
-  const expand = (p) => resolve(p === '~' || p.startsWith('~/') ? join(home, p.slice(1)) : p);
-  if (source === undefined) return { kind: 'local', via: 'current', dir: expand(env.CLAUDE_CONFIG_DIR || join(home, '.claude')) };
+  const expand = (p) => resolve(expandHome(p, env));
+  if (source === undefined) return { kind: 'local', via: 'current', dir: currentAccountDir(env) };
   if (source.endsWith('.zip')) {
     if (kindOf(expand(source)) !== 'file') throw usage(`${one(source)} is not a .zip file`);
     return { kind: 'archive', file: expand(source) };
   }
   if (source.split('@').length === 2) {
     const name = ['DEV_EVAL_ACCOUNTS', 'DEV_BATCH_ACCOUNTS'].find((k) => env[k]);
-    const setting = SETTINGS.find((s) => s.key === 'accounts'); // dev-batch's account list format and default
     const fileAccounts = file['dev-eval']?.accounts ?? file['dev-batch']?.accounts ?? file.accounts;
     const raw = name ? env[name] : JSON.stringify(fileAccounts);
     let accounts;
-    try { accounts = raw ? setting.parse(raw) : setting.default(env); } catch (e) { throw usage(`${name ?? settingsPath(env)}: ${e.message}`); }
+    try { accounts = raw ? parseAccounts(raw, env) : defaultAccounts(env); } catch (e) { throw usage(`${name ?? settingsPath(env)}: ${e.message}`); }
     const hits = accounts.filter(({ dir }) => {
       let r;
-      try { r = run('claude', ['auth', 'status', '--json'], { env: { ...env, CLAUDE_CONFIG_DIR: expand(dir) } }); } catch { return false; }
+      try { r = run('claude', ['auth', 'status', '--json'], { env: { ...env, CLAUDE_CONFIG_DIR: dir } }); } catch { return false; }
       try { return r.code === 0 && String(JSON.parse(r.stdout).email ?? '').toLowerCase() === source.toLowerCase(); } catch { return false; }
     });
     const list = name ?? (fileAccounts ? settingsPath(env) : 'the current config dir');
     if (hits.length !== 1) throw usage(hits.length ? `${hits.length} config dirs of ${list} report that email; list only one` : `no config dir of ${list} reports that email`);
-    return { kind: 'local', via: 'email', account: hits[0].alias, dir: expand(hits[0].dir) };
+    return { kind: 'local', via: 'email', account: hits[0].alias, dir: hits[0].dir };
   }
   if (kindOf(join(expand(source), 'projects')) !== 'dir') throw usage(`${one(source)} is neither a .zip file nor a config dir containing projects/`);
   return { kind: 'local', via: 'path', dir: expand(source) };

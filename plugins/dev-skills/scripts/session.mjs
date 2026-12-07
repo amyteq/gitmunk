@@ -2,12 +2,11 @@
 // Shared Claude background launch and batch session names. Callers own dispatch policy.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { LIMIT, claudeCompaction, claudeEnvironment } from './compaction.mjs';
-import { readSettings } from './settings.mjs';
+import { expandHome, readSettings } from './settings.mjs';
 
 const SUFFIX = { refine: (n) => `i${n}r`, implement: (n) => `i${n}a`, review: (_, m) => `pr${m}`, merge: (_, m) => `pr${m}m` };
 export const attemptName = (base, attempt) => attempt > 1 ? base + attempt : base;
@@ -29,10 +28,11 @@ export function nextFreeName(base, takenNames, firstAttempt = 1) {
   return attemptName(base, attempt);
 }
 
-export const defaultAccounts = (env) => [{ alias: 'A1', dir: env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), '.claude') }];
+export const currentAccountDir = (env) => resolve(expandHome(env.CLAUDE_CONFIG_DIR || '~/.claude', env));
+export const defaultAccounts = (env) => [{ alias: 'A1', dir: currentAccountDir(env) }];
 
 // The batch accepts a JSON array of directories or { alias, dir } objects, or a comma-separated list.
-export function parseAccounts(value) {
+export function parseAccounts(value, env = process.env) {
   let items;
   if (value.trim().startsWith('[')) {
     try { items = JSON.parse(value); } catch { throw new Error(`accounts is not valid JSON: ${value}`); }
@@ -42,7 +42,7 @@ export function parseAccounts(value) {
     const entry = typeof item === 'string' ? { dir: item } : item;
     if (typeof entry?.dir !== 'string' || !entry.dir || (entry.alias !== undefined && (typeof entry.alias !== 'string' || !entry.alias)))
       throw new Error(`accounts entry ${i + 1} must be a directory or { "alias", "dir" }`);
-    return { alias: entry.alias ?? `A${i + 1}`, dir: entry.dir };
+    return { alias: entry.alias ?? `A${i + 1}`, dir: resolve(expandHome(entry.dir, env)) };
   });
   for (const key of ['alias', 'dir'])
     if (new Set(accounts.map((a) => a[key])).size !== accounts.length) throw new Error(`accounts has a duplicate ${key}`);
@@ -150,8 +150,8 @@ function manualLaunch({ name, account, cwd, model, effort, 'prompt-file': file }
     throw new Error('Use a canonical batch session name.');
   }
   if (!account || !cwd || !file) throw new Error('Provide --account, --cwd and --prompt-file.');
-  const explicit = account.includes('/') || account === '.' || account === '..';
-  const dir = explicit ? account : configuredAccounts().find((a) => a.alias === account)?.dir;
+  const explicit = account.includes('/') || account === '~' || account === '.' || account === '..';
+  const dir = explicit ? expandHome(account) : configuredAccounts().find((a) => a.alias === account)?.dir;
   if (!dir) throw new Error(`Unknown account alias: ${account}`);
   const ctx = { configDir: directory(dir), cwd: directory(cwd) };
   const settings = readSettings();
