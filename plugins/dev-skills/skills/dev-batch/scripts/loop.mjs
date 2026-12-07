@@ -618,7 +618,11 @@ export function tick(ctx) {
       coordinatorAlias: coordinator.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
     const choice = !needsAccount ? { alias: null } : chooseAccount({ ...accountOptions, reviewUsageCap: stage === 'review' ? s.review_usage_cap : null });
     if (needsAccount && !choice.alias) {
-      keep();
+      if (stage === 'review' && d.row.status === 'implementing') {
+        // Without a reviewer launch, the row would retain the implementer's session.
+        // Capacity also covers missing usage readings and unavailable accounts.
+        Object.assign(d.next, { session: null, next: 'waiting for independent review capacity' });
+      } else keep();
       if (stage === 'review' && chooseAccount(accountOptions).alias) {
         if (!st.reviewAtCap) {
           const reset = choice.waitUntil ? ` (earliest known reset ${iso(choice.waitUntil)})` : '';
