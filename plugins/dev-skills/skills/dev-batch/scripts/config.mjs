@@ -208,7 +208,7 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
     const configured = fileSource === 'file' ? file[key] : sharedSetting(shared, key, values);
     let fileValue;
     if (configured !== undefined) {
-      try { fileValue = parse(key === 'accounts' ? JSON.stringify(configured) : String(configured)); }
+      try { fileValue = parse(key === 'accounts' ? JSON.stringify(configured) : String(configured), env); }
       catch (error) { fail(`${settingsPath(env)}: dev-batch.${key}: ${error.message}`); }
     }
     const [raw, source] = args[key] !== undefined ? [args[key], 'argument']
@@ -216,7 +216,7 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
       : fileValue !== undefined ? [undefined, fileSource] : [undefined, 'default'];
     try {
       if (source === 'file' || source === 'shared') values[key] = fileValue;
-      else if (raw !== undefined) values[key] = parse(String(raw));
+      else if (raw !== undefined) values[key] = parse(String(raw), env);
       else values[key] = typeof dflt === 'function' ? dflt(env, values) : dflt;
     } catch (error) {
       fail(source === 'environment' ? `${name}: ${error.message}` : error.message);

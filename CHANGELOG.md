@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.19 updates the `dev-batch` ledger after PR delivery. When usage limits delay independent review, the row shows the wait and leaves Session empty until the reviewer starts (#172).
+- `dev-skills` 0.10.20 updates the `dev-batch` ledger after PR delivery. When usage limits delay independent review, the row shows the wait and leaves Session empty until the reviewer starts (#172).
+
+- `dev-skills` 0.10.19 accepts line and block comments in shared settings and expands home paths (#174). Relative account, export and analysis paths in existing files now start at the settings file's directory. If they relied on the caller's working directory, update them to keep the same destinations.
 
 - `dev-skills` 0.10.18 fixes repeated stops when Claude keeps listing a finished `dev-batch` worker as `done`. The loop tracks resumed work through its next stop and records metrics once per native session (#171).
 

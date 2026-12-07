@@ -11,7 +11,7 @@
 // `node result-packet.mjs manifest --root <dir> --run <run-id> --baseline <sha> --verdict <state>`
 // `node result-packet.mjs drift --root <dir>`
 // Exit 0 = proceed, 1 = stop, 2 = usage, or an unreadable, unparseable or mistyped input.
-import { readSettings, SettingsError } from '../../scripts/settings.mjs';
+import { expandHome, readSettings, SettingsError } from '../../scripts/settings.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -148,9 +148,9 @@ export function readInput(argv, env = process.env) {
   if (given.run !== undefined && !RUN_RE.test(given.run)) fail('--run must be <YYYYMMDDTHHMMSSZ>-<8 hex>');
   if (given.baseline !== undefined && !SHA_RE.test(given.baseline)) fail('--baseline must be a 40-hex commit');
   if (given.verdict !== undefined && !VERDICTS.includes(given.verdict)) fail(`--verdict must be one of ${VERDICTS.join(', ')}`);
-  if (given.root !== undefined) given.root = path.resolve(directory(given.root));
+  if (given.root !== undefined) given.root = path.resolve(directory(expandHome(given.root, env)));
   if (command === 'classify') return { command, issue: Number(given.issue), baseline: given.baseline, mode };
-  if (command === 'root') return { command, run: given.run, env: env[ENV], fileRoot };
+  if (command === 'root') return { command, run: given.run, env: env[ENV] && expandHome(env[ENV], env), fileRoot };
   if (command === 'manifest') return { command, ...given };
   let proposal;
   try { proposal = JSON.parse(fs.readFileSync(path.join(given.root, 'proposal.json'), 'utf8')); } catch (e) { fail(`cannot read proposal.json: ${e.message}`); }

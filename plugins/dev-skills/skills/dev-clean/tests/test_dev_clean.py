@@ -4,6 +4,7 @@ systemctl. Nothing touches this machine's /tmp, worktrees, Docker, processes or 
 import configparser
 import getpass
 import io
+import json
 import os
 import re
 import signal
@@ -109,6 +110,44 @@ class Fixture(unittest.TestCase):
 
 class SettingsTest(Fixture):
     """AC-1: built-in names, DEV_CLEAN_TMP_NAMES and the parsed defaults."""
+
+    def test_shared_paths_use_the_selected_file_and_supplied_home(self):
+        cfg = os.path.join(self.root, "cfg")
+        os.mkdir(cfg)
+        path = os.path.join(cfg, "dev-skills.json")
+        env = {"HOME": self.root, "DEV_SKILLS_CONFIG": "~/cfg/dev-skills.json"}
+        write(path, json.dumps({
+            "dev-clean": {"min_age_hours": 11},
+            "accounts": ["~", {"dir": "~/other"}, "~name", "$HOME", os.path.join(self.root, "abs")],
+            "dev-eval": {"accounts": ["rel/dir"]}, "dev-batch": {"accounts": [{"dir": "rel/dir"}]},
+            "dev-export": {"out": "new/"}, "dev-analyse-rp": {"root": "~/packets"},
+        }))
+        self.assertEqual(dev_clean.parse_args([], env).min_age_hours, 11)
+        settings = dev_clean.read_settings_document(path, env)
+        self.assertEqual(settings["accounts"], [
+            self.root, {"dir": os.path.join(self.root, "other")}, os.path.join(cfg, "~name"),
+            os.path.join(cfg, "$HOME"), os.path.join(self.root, "abs")])
+        self.assertEqual(settings["dev-eval"]["accounts"], [os.path.join(cfg, "rel/dir")])
+        self.assertEqual(settings["dev-batch"]["accounts"], [{"dir": os.path.join(cfg, "rel/dir")}])
+        self.assertEqual(settings["dev-export"]["out"], os.path.join(cfg, "new/"))
+        self.assertEqual(settings["dev-analyse-rp"]["root"], os.path.join(self.root, "packets"))
+        with mock.patch("os.path.expanduser", return_value=self.root):
+            self.assertEqual(dev_clean.parse_args([], {"DEV_SKILLS_CONFIG": "~/cfg/dev-skills.json"}).min_age_hours, 11)
+
+        write(path, json.dumps({"dev-export": {"out": "~/archive.zip"}, "dev-analyse-rp": {"root": "rel/packets"}}))
+        settings = dev_clean.read_settings_document(path, env)
+        self.assertEqual(settings["dev-export"]["out"], os.path.join(self.root, "archive.zip"))
+        self.assertEqual(settings["dev-analyse-rp"]["root"], os.path.join(cfg, "rel/packets"))
+
+    def test_settings_comments_leave_json_strings_and_token_boundaries_intact(self):
+        path = os.path.join(self.root, "settings.json")
+        clean = {"docker_protect": 'https://example.invalid/"//keep/*text*/', "min_age_hours": 11}
+        write(path, '// header\n{"dev-clean": /* multi\nline */' + json.dumps(clean) + '} // end')
+        self.assertEqual(dev_clean.read_settings(path), clean)
+        for text in ('{} /*', '{"dev-clean":{},/**/}', '{"dev-clean":{"min_age_hours":1/**/2}}'):
+            write(path, text)
+            with self.assertRaisesRegex(ValueError, "invalid JSON"):
+                dev_clean.read_settings(path)
 
     def test_builtin_names_match_exactly(self):  # AC-1 (a)
         for name in ("playwright-artifacts-AbC123", "playwright_chromiumdev_profile-AbC123",
