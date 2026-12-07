@@ -5,6 +5,7 @@ import { headings, sectionRange, unfenced } from '../../../scripts/edit-body.mjs
 import { createComment, sourceUrl, unmarked } from './facts.mjs';
 
 export const digest = text => createHash('sha256').update(text).digest('hex');
+export const recheckName = url => `recheck-${digest(url.toLowerCase())}`;
 const reconcile = { status: 'reconcile' };
 const normalize = text => text.replaceAll('\r\n', '\n').trim();
 const rowDigest = line => digest(line.trim().replace(/^\| \d{4}-\d\d-\d\d \d\d:\d\d UTC \|/, '| {{now}} |'));

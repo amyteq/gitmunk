@@ -7,7 +7,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runGuardedEdit } from '../../../scripts/edit-body.mjs';
 import { savedSettings } from './config.mjs';
-import { digest } from './decisions.mjs';
+import { digest, recheckName } from './decisions.mjs';
 import { queueJudgment } from './events.mjs';
 import { configureWake, scan } from './wake.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
@@ -1368,12 +1368,18 @@ for (const gate of ['manual hold', 'label hold', 'pause', 'worker']) {
     if (gate === 'worker') saveJson(w.file('sessions.json'), [{ issue: 41, state: 'working' }]);
     const error = gate === 'pause' ? 'batch-paused' : gate === 'worker' ? 'session-working' : 'decision-deferred';
     assert.equal(w.decision('check').error, error);
-    if (gate.endsWith('hold')) w.tick();
+    const retry = w.file(recheckName(question(10).url.toUpperCase()));
+    assert.equal(existsSync(retry), gate !== 'worker');
+    if (gate !== 'worker') {
+      w.tick();
+      assert.ok(existsSync(retry));
+    }
     if (gate === 'manual hold') status('🆕');
     if (gate === 'label hold') labels([]);
     if (gate === 'pause') w.cli('resume');
     if (gate === 'worker') saveJson(w.file('sessions.json'), []);
     w.tick();
+    assert.equal(existsSync(retry), false);
     if (gate !== 'worker') assert.deepEqual(w.wait().out.events?.map(e => e.type), ['owner-question']);
     w.show();
     w.tick();

@@ -1206,6 +1206,58 @@ test('a worker question wakes an armed wait once per source while another row pr
   assert.ok(w.ledger().rows[0].next.includes(next.url));
 });
 
+for (const refineOwner of ['native', 'coordinator']) {
+  test(`a queued reset retires the old question through a markerless ${refineOwner} verdict and rebuild`, () => {
+    const old = question41();
+    const w = world({ rows: [row(1, 41, { status: 'owner', next: `[decision on #41](${old.url})` })] });
+    writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner, selection: 'active' }));
+    w.issues[41] = { refined: true, verdict: 'owner', comments: [old] };
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    const [worker] = w.tick(T(11)).launched;
+    assert.equal(w.status()[41], 'refining');
+    assert.ok(w.pending().some(e => e.type === 'owner-reply'));
+    if (refineOwner === 'native') w.set(worker, 'done');
+    else assert.equal(w.ledger().rows[0].session, null);
+    w.issues[41].comments.push(ask('<!-- dev-batch:verdict issue=41 revision=1 state=owner -->', new Date(T(11, 5)).toISOString()));
+    w.tick(T(11, 6));
+    const [generic] = w.ledger().rows;
+    assert.deepEqual([generic.status, generic.next], ['owner', 'decision needed on #41']);
+    w.tick(T(11, 7));
+    assert.equal(w.ledger().rows[0].next, generic.next);
+    assert.equal(w.pending().some(e => e.type === 'owner-question'), false);
+
+    const rebuilt = world({ rows: [generic] });
+    rebuilt.issues[41] = w.issues[41];
+    reconcile(rebuilt.ctx(T(12)));
+    assert.equal(rebuilt.ledger().rows[0].next, generic.next);
+    assert.deepEqual(rebuilt.pending(), []);
+    const next = ask(old.body, new Date(T(12, 1)).toISOString());
+    rebuilt.issues[41].comments.push(next);
+    rebuilt.tick(T(12, 2));
+    rebuilt.tick(T(12, 3));
+    assert.deepEqual(rebuilt.pending().map(e => e.type), ['owner-question']);
+    assert.ok(rebuilt.ledger().rows[0].next.includes(next.url));
+  });
+}
+
+test('a new coordinator question preceding its owner verdict survives the next tick', () => {
+  const w = world({ rows: [row(1, 41)] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, verdict: 'owner', comments: [question41()] };
+  w.tick(T(11));
+  const rebuilt = world({ rows: w.ledger().rows });
+  rebuilt.issues[41] = w.issues[41];
+  const next = ask(question41().body, new Date(T(11, 1)).toISOString());
+  w.issues[41].comments.push(next, ask('<!-- dev-batch:verdict issue=41 revision=1 state=owner -->', new Date(T(11, 2)).toISOString()));
+  w.tick(T(11, 3));
+  w.tick(T(11, 4));
+  assert.deepEqual(w.pending().map(e => e.type), ['coordinator-refine', 'owner-question']);
+  assert.ok(w.ledger().rows[0].next.includes(next.url));
+  reconcile(rebuilt.ctx(T(11, 5))); // Only the published checkpoint survives, with no assignment receipt or native session.
+  assert.deepEqual(rebuilt.pending().map(e => e.type), ['owner-question']);
+  assert.ok(rebuilt.ledger().rows[0].next.includes(next.url));
+});
+
 test('a session idle after its owner question is stopped, and a later comment is the answer (I4)', () => {
   const w = asked();
   const r = w.tick(T(11));

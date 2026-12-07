@@ -103,7 +103,11 @@ const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr
 export function advance({ row, facts, sessions, settings, authorized, mergeLock, now, assignment, refineOwner, requestRefine, refineWait }) {
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
-  const q = facts.ownerQuestion;
+  const baseline = assignment ? assignment.event?.detail : refineWait;
+  const start = assignment ? row.next.slice(checkpoint('').length) : sessions.at(-1)?.startedAt;
+  let q = baseline && !isHeld(row) && baseline.question === facts.ownerQuestion?.url ? null : facts.ownerQuestion;
+  if (q && !baseline && row.status === 'refining' && (start ? Date.parse(q.at) <= Date.parse(start) : q.beforeVerdict)) q = null;
+  if (q?.beforeVerdict && row.status === 'owner' && row.next.startsWith('decision needed on ') && !isHeld(row)) q = null;
   const ref = row.repo ? `${row.repo}#${row.issue}` : `#${row.issue}`; // #56: a `v=2` row names its repository
   const decision = q ? `[decision on ${ref}](${q.url})` : `decision needed on ${ref}`;
   const to = (status, next = '', ...actions) => ({ status, next, actions });
@@ -141,7 +145,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   }
 
   const answered = row.status === 'queued' || (row.status === 'waiting' && row.next !== selectOwner);
-  const baseline = assignment ? assignment.event?.detail : refineWait;
   let want = wanted(facts);
   // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
   if (baseline && !facts.pr && !facts.closedAs) {
@@ -209,7 +212,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   } else if (row.status === 'refining') {
     out = nativeRefiner && (!liveRefiner || LIVE.has(nativeRefiner.state)) ? inStage('refine', nativeRefiner) : goTo(want);
   } else if (!refineWait && row.status === 'owner' && row.next !== WAITING.authorization && row.next !== WAITING.merge) {
-    out = facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : q ? goTo('owner') : to('owner', row.next);
+    out = !q ? to('owner', row.next) : facts.ownerAnswer ? halt('owner', `owner replied: ${decision}`, 'owner-reply') : goTo('owner');
   } else if (STAGE_OF[row.status] && row.next !== WAITING.checks && row.next !== WAITING.lock) {
     out = inStage(STAGE_OF[row.status], latest(STAGE_OF[row.status]));
   } else out = goTo(want); // queued, waiting, and the waits above

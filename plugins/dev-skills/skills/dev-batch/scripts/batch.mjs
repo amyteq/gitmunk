@@ -17,7 +17,7 @@ import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accou
 import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
-import { decision, digest } from './decisions.mjs';
+import { decision, digest, recheckName } from './decisions.mjs';
 import * as events from './events.mjs';
 import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
@@ -1049,21 +1049,20 @@ function decisionLedger(s) {
   return { ledger, receipts, save };
 }
 
-function ownerDecision(dir, flags) {
+function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'body-file': file }) {
   const s = settingsOf(dir);
   const base = ledgerOf(dir);
-  const { repo, issue } = taskOf(flags.task, s, base);
+  const { repo, issue } = taskOf(task, s, base);
   const same = sameTask(s, { repo, issue });
-  const comment = positiveNumber(flags.comment) || bad('--comment must be the source comment ID');
-  const { action, fingerprint, selection, 'body-file': file } = flags;
+  const id = positiveNumber(comment) || bad('--comment must be the source comment ID');
   if (!selection || selection !== loop.coordinatorDisplay(dir, s).selection) refuse('inactive-coordinator');
   const parent = { kind: 'issue', number: issue };
-  const url = sourceUrl(repo, { kind: 'comment', parent, id: comment });
+  const url = sourceUrl(repo, { kind: 'comment', parent, id });
   const key = digest(url.toLowerCase());
   if (!['check', 'shown', 'reply', 'interview'].includes(action)) bad('--action must be check, shown, reply or interview');
   const row = base.rows.find(same) ?? refuse('no-such-task');
   const defer = error => {
-    writeAtomic(join(dir, `recheck-${key}`), url);
+    writeAtomic(join(dir, recheckName(url)), url);
     refuse(error);
   };
   const fresh = () => {
@@ -1086,10 +1085,9 @@ function ownerDecision(dir, flags) {
     const raw = fetchFacts({ repo, issues: [issue], prs: live.pr ? [live.pr] : [], gh });
     const comments = raw.repository[`issue_${issue}`].comments;
     if (!comments || (raw.extra[issue] ?? comments.nodes).length !== comments.totalCount) refuse('github-unavailable');
-    const facts = issueFacts(raw, issue, { repo, login: s.login, pr: live.pr, sessions, gh });
-    const q = facts.ownerQuestion;
-    if (facts.closedAs || q?.url?.toLowerCase() !== url.toLowerCase()) return null;
-    if (facts.labelHolds.length) defer('decision-deferred');
+    const { ownerQuestion: q, closedAs, labelHolds } = issueFacts(raw, issue, { repo, login: s.login, pr: live.pr, sessions, gh });
+    if (closedAs || q?.url?.toLowerCase() !== url.toLowerCase()) return null;
+    if (labelHolds.length) defer('decision-deferred');
     // The loop flushes the queue before publishing its ledger update.
     if (![row, live].every(linked)) refuse('decision-deferred');
     return { ...q, attempt: receipts[key], reserve: attempt => save({ ...receipts, [key]: attempt }) };

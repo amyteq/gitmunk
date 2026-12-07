@@ -325,7 +325,7 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
     return Date.parse(t) >= Date.parse(from) && (!to || Date.parse(t) <= Date.parse(to));
   });
   const replies = q && mine.filter((c) => time(c.createdAt) > time(q.createdAt) && unmarked(c.body) && !during(c.createdAt));
-  const ownerQuestion = q ? { url: q.url, at: q.createdAt, body: q.body, replies } : null;
+  const ownerQuestion = q ? { url: q.url, at: q.createdAt, body: q.body, replies, beforeVerdict: mine.indexOf(q) < mine.indexOf(v) } : null;
   const ownerAnswer = replies?.length ? { at: replies[0].createdAt } : null;
 
   // C1: the task's own PR, by the signed-in login into this repository. The row's PR stays unless it was closed

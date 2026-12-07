@@ -44,15 +44,13 @@ Fields that do not apply are absent.
 | `wake` | `wait` returned events; the detail lists their types |
 | Judgment types | `owner-question` (when linked and pending), `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
 
-The event log omits chat answers. The authoritative answer stays on the task issue or its question comment.
+A v1 `owner-question` carries `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"` in the source repository. In v2 use the event’s `repo` and qualified task. Both drains return other judgments first and preserve order within each group. Each source comment can prompt once. After a hold or pause at the [freshness check](../SKILL.md#asking-the-owner), the loop removes the local recheck file only after queuing the pending question on release or resume. Delivery does not confirm display. A reply can arrive after the check. The [ledger](ledger.md) retains presentation and recording receipts. Answers stay on the task issue or question comment.
 
 ## Judgments
 
 A judgment is an event that the coordinator must decide. Its record goes to `events.jsonl` and, identically, to `pending/<epoch ms, 13 digits>-<sequence, 8 digits>.json`. The file is written under a `.tmp` name and renamed, so `wait` never reads half a file.
 
 `wait` claims each pending file by renaming it into `delivered/`, in name order, and prints `{ "events": [ … ] }` with exit `0`. Every 60 s it also checks the lease: when the batch is active and not paused and no live loop on this host holds the lease, it queues one `loop-not-running` judgment, once per `wait`. A lease of another host cannot be checked and counts as held. With `--timeout` it prints `{ "timeout": true }` and exits `3` when nothing arrived. Two waits never deliver the same event: the rename decides. A delivered file stays in `delivered/`, so a coordinator that ended before handling it can be recovered from there.
-
-A v1 `owner-question` has `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"` in the source repository. In v2 use the event’s `repo` and qualified task. Each new comment ID can prompt once. Both drains return other judgments first, preserving order within each group. A hold or pause at the [freshness check](../SKILL.md#asking-the-owner) schedules one recheck on release or resume. Delivery alone never confirms display. The [ledger](ledger.md) retains presentation and recording receipts. A GitHub reply can cross the prompt after the check.
 
 ## metrics.jsonl
 
