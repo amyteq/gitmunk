@@ -447,6 +447,85 @@ test('two dependent issues run to merge', () => {
   assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map((m) => `${m.name} ${m.outcome}`), ['er-i41r fact reached', 'er-i41a fact reached', 'er-pr50 fact reached', 'er-pr50m fact reached']);
 });
 
+function finishedImplementation() {
+  const name = 'er-i41a';
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: name })] });
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  const id = w.agent(name, { stage: 'implement', issue: 41 });
+  const record = () => w.sessions().find(s => s.id === id);
+  const { sessionId } = record();
+  const metrics = () => lines(join(w.dir, 'metrics.jsonl')).filter(m => m.sessionId === sessionId);
+  const attempts = () => w.claudeCalls.filter(c => c.args[0] === 'stop' && c.args[1] === id).length;
+  function poll(minute, state, expectedEvent) {
+    w.set(name, state); // A successful fake stop changes the listing to stopped. Recreate each CLI observation.
+    const result = w.tick(T(10, minute));
+    assert.equal(result.stopped.includes(name), expectedEvent === 'stop');
+    assert.deepEqual(result.events.filter(e => e.session === name && e.type.startsWith('stop')).map(e => e.type),
+      expectedEvent ? [expectedEvent] : []);
+    return record();
+  }
+  return { w, sessionId, metrics, attempts, poll };
+}
+
+test('#171 AC-1 repeated done listings preserve the original Claude stop and metrics', () => {
+  const { sessionId, metrics, attempts, poll } = finishedImplementation();
+  const first = poll(5, 'done', 'stop');
+  assert.deepEqual([first.sessionId, first.state, first.endedAt, first.metrics], [sessionId, 'stopped', new Date(T(10, 5)).toISOString(), true]);
+  const original = metrics();
+  assert.equal(original.length, 1);
+  for (const minute of [10, 15]) {
+    assert.deepEqual(poll(minute, 'done'), first);
+    assert.deepEqual(metrics(), original);
+  }
+  assert.equal(attempts(), 1);
+});
+
+test('#171 AC-2 resumed Claude work stops again without recounting the transcript', () => {
+  const { w, sessionId, metrics, attempts, poll } = finishedImplementation();
+  const project = join(w.accts[0].dir, 'projects', 'fixture');
+  mkdirSync(project, { recursive: true });
+  const request = id => JSON.stringify({ type: 'assistant', message: { id, usage: { input_tokens: 10 } } }) + '\n';
+  const transcript = join(project, `${sessionId}.jsonl`);
+  writeFileSync(transcript, request('first'));
+  poll(5, 'done', 'stop');
+  const original = metrics();
+  assert.deepEqual(original.map(m => m.requests), [1]);
+  const resumed = poll(10, 'working');
+  assert.deepEqual([resumed.state, resumed.endedAt, attempts()], ['working', null, 1]);
+  writeFileSync(transcript, request('second'), { flag: 'a' });
+  const finished = poll(15, 'done', 'stop');
+  assert.deepEqual([finished.state, finished.endedAt], ['stopped', new Date(T(10, 15)).toISOString()]);
+  assert.deepEqual(metrics(), original);
+  assert.deepEqual(poll(20, 'done'), finished);
+  assert.equal(attempts(), 2);
+  assert.deepEqual(metrics(), original);
+});
+
+test('#171 AC-3 a failed Claude stop retries until the first success', () => {
+  const { w, metrics, attempts, poll } = finishedImplementation();
+  w.stopFails = true;
+  const failed = poll(5, 'done', 'stop-failed');
+  assert.deepEqual([failed.state, failed.endedAt, !!failed.metrics, metrics(), attempts()], ['done', null, false, [], 1]);
+  w.stopFails = false;
+  const stopped = poll(10, 'done', 'stop');
+  assert.deepEqual([stopped.state, stopped.endedAt, stopped.metrics], ['stopped', new Date(T(10, 10)).toISOString(), true]);
+  assert.deepEqual(poll(15, 'done'), stopped);
+  assert.deepEqual([attempts(), metrics().length], [2, 1]);
+});
+
+test('a finished row keeps separate receipts for distinct native Claude sessions', () => {
+  const { w, sessionId, attempts, poll } = finishedImplementation();
+  const first = poll(5, 'done', 'stop');
+  w.issues[41].pr.merged = true;
+  assert.deepEqual(poll(10, 'done'), first);
+  w.agents[w.accts[0].dir].find(a => a.id === first.id).sessionId = 'another-session';
+  const next = poll(15, 'done', 'stop');
+  assert.deepEqual(poll(20, 'done'), next);
+  assert.equal(attempts(), 2);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).filter(m => m.name === first.name).map(m => m.sessionId),
+    [sessionId, 'another-session']);
+});
+
 function setReadyGoal(w, units) {
   const goalLineOf = (node) => node.body.split('\n').find((line) => line.startsWith('/goal '));
   const ready = issueNode(41, { refined: true });
