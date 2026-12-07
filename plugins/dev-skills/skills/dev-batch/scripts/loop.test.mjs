@@ -3422,7 +3422,7 @@ for (const [number, kind] of [[51, 'replacement'], [50, 'reopened']]) {
     w.issues[41].comments = [q];
     configure(w, { review_usage_cap: '70' });
     const owner = row(1, 41, { status: 'owner', pr: number, head: HEAD.slice(0, 7), next: `[decision on #41](${q.url})` });
-    checkTick(w, T(11, 25), [owner], { events: ['owner-question'] });
+    checkTick(w, T(11, 25), [owner], { events: ['owner-question'], judgments: ['owner-question'] });
     checkTick(w, T(11, 30), [owner], { wrote: false });
     assert.equal(w.launches().length, 2);
   });
@@ -3490,7 +3490,7 @@ test('an unanswered owner question during the first review capacity wait stops l
   w.issues[41].comments = [q];
   configure(w, { review_usage_cap: '70' });
   const owner = row(1, 41, { status: 'owner', pr: 50, head: HEAD.slice(0, 7), next: `[decision on #41](${q.url})` });
-  checkTick(w, T(11, 10), [owner], { events: ['owner-question'] });
+  checkTick(w, T(11, 10), [owner], { events: ['owner-question'], judgments: ['owner-question'] });
   checkTick(w, T(11, 15), [owner], { wrote: false });
   assert.deepEqual(w.launches(), []);
 });
