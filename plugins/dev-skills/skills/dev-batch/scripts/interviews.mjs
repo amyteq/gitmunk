@@ -13,14 +13,14 @@ export const interviewHeadings = body => headings(body).filter(h => h.text.endsW
 const label = /^(?:#{1,6} |[-*+] |\d+[.)] )?(?:\[[ x]\] |[⏳❓⚠🔄✅]️? )?(?:\*\*|`)?([A-Z]+\d+)\b/u;
 export function requestedIds(text, managed) {
   const ids = [];
-  const unlabelled = [];
+  const questions = [];
   const lines = unfenced(text).split('\n').slice(1);
   for (const line of lines) {
-    if (/^(?: {4}|\s*[>|]|\s*Examples?\b)/i.test(line)) continue;
+    if (/^\s*(?:[>|]|Examples?\b)/i.test(line)) continue;
     const matches = line.match(/\b[A-Z]+\d+\b/gi);
     if (matches?.some(id => id !== id.toUpperCase())) return [];
     if (!matches) {
-      if (line.trim()) unlabelled.push(line.trim());
+      questions.push(...line.split(/[?？]/).slice(0, -1));
       continue;
     }
     const plain = line.trim().replaceAll('**', '').replaceAll('`', '');
@@ -29,10 +29,10 @@ export function requestedIds(text, managed) {
     else return [];
   }
   // Older managed interviews used Q1 for an otherwise unlabelled single question.
-  const [question, ...options] = unlabelled.join('\n').split(/(?<=[?？])\s+|\n/);
-  if (ids.length && /[?？]/.test(unlabelled.join(''))) return [];
-  const option = /^(?:(?:[-*+]|[A-D1-4][.)]|Options?:) [^?？]+|\S+ or \S+[?？]?)$/i;
-  if (!ids.length && managed && question && options.every(line => option.test(line))) return ['Q1'];
+  if (ids.length && questions.length) return [];
+  const choices = /^\s*\S+ or \S+\s*$/i;
+  if (questions.length === 2 && !choices.test(questions[0]) && choices.test(questions[1])) questions.pop();
+  if (managed && questions.length === 1 && questions[0].trim()) return ['Q1'];
   return new Set(ids).size === ids.length ? ids : [];
 }
 
@@ -57,7 +57,7 @@ function parseRows(lines, planned) {
     if (values.length !== 5 || values.some(x => !x) || !/^[A-Z]+\d+$/.test(id)
       || (planned ? !line.startsWith('| {{now}} |') : !utcStamp(date))) return null;
     rows.push({ id, hash: digest(line.replace(/^\| [^|]+ \|/, '| {{now}} |')),
-      partial: /^[*_]*(?:partial\b|部分|待定|—$|-$|TBD\b|pending\b)/i.test(answer) });
+      partial: /[:：]|^[*_]*(?:partial\b|部分|待定|—$|-$|TBD\b|pending\b)/i.test(answer) });
   }
   return rows;
 }

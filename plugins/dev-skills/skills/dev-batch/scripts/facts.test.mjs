@@ -655,6 +655,8 @@ test('a separate interview needs fresh confirmation of the edit and the owner ch
   w.edit(csv);
   const first = w.act();
   assert.deepEqual(first.missing, ['F005']);
+  assert.equal(first.canContinue, false);
+  assert.equal(w.act('interview', utf).status, 'reconcile');
   w.edit(csv + '\n' + utf);
   const check = w.act();
   assert.match(check.reason, /confirm.*edit.*owner/i);
@@ -736,6 +738,22 @@ test('a pipe between options cannot hide a requested ID or turn an example into 
   assert.deepEqual(w.act().missing, ['F005']);
 });
 
+test('a nested decision stays outstanding after its parent is answered', () => {
+  for (const managed of [false, true]) {
+    const w = interview(pair.replace('- F005', '    - F005'));
+    if (managed) {
+      w.show();
+      assert.equal(w.act('interview', csv).status, 'reserved');
+    }
+    w.edit(csv);
+    const check = w.act();
+    assert.deepEqual(check.requested, ['F004', 'F005']);
+    assert.deepEqual(check.missing, ['F005']);
+    assert.equal(check.pickup, undefined);
+    assert.equal(w.act('confirm', null, check.fingerprint).pickup, undefined);
+  }
+});
+
 test('a managed fallback reply must link this exact question and contain the reserved set', () => {
   const w = interview();
   const rows = csv + '\n' + utf;
@@ -766,6 +784,8 @@ test('a pre-upgrade single-row receipt still verifies Q1 but cannot cover a pair
   for (const [body, row, expected] of [
     ['<!-- dev-batch:owner issue=41 -->\nWhich format?', csv.replace('F004', 'Q1'), 'verified'],
     ['<!-- dev-batch:owner issue=41 -->\nWhich format?\nA. CSV\nB. JSON', csv.replace('F004', 'Q1'), 'verified'],
+    ['<!-- dev-batch:owner issue=41 -->\nExport is blocked.\nWhich format?', csv.replace('F004', 'Q1'), 'verified'],
+    ['<!-- dev-batch:owner issue=41 -->\nWhich format?\nThe default is CSV.', csv.replace('F004', 'Q1'), 'verified'],
     [pair, csv, 'reconcile'],
   ]) {
     const attempt = { mode: 'interview', source: digest(body), record: digest(row) };
@@ -791,19 +811,45 @@ test('guarded status changes preserve list prefixes and distinguish other questi
   }
 });
 
-test('managed Q1 accepts multiline options but never absorbs a second question or ambiguous IDs', () => {
+test('managed Q1 accepts context and options but never absorbs a second question or ambiguous IDs', () => {
   const row = csv.replace('F004', 'Q1');
-  for (const options of ['A. CSV\nB. JSON', 'CSV or JSON?', 'Options: CSV, JSON', '- CSV\n- JSON']) {
-    const w = interview(pair.split('\n')[0] + '\nWhich format?\n' + options);
+  for (const text of [
+    'Which format?\nA. CSV\nB. JSON', 'Which format?\nCSV or JSON?', 'Which format?\nOptions: CSV, JSON',
+    'Which format?\n- CSV\n- JSON', 'Export is blocked.\nWhich format?', 'Which format?\nThe default is CSV.',
+    'Export is blocked.\nWhich format？\nThe default is CSV.',
+  ]) {
+    const w = interview(pair.split('\n')[0] + '\n' + text);
     w.show();
-    assert.equal(w.act('interview', row).status, 'reserved', options);
+    assert.equal(w.act('interview', row).status, 'reserved', text);
     w.edit(row);
     assert.equal(w.act().pickup, 'launch');
   }
-  for (const text of ['Which format?\nWhich encoding?', 'Which format? Which encoding?', 'F004 or F005?', 'Decide F004 and f005.', 'F004: Format?\nWhich encoding?']) {
+  for (const text of [
+    'Which format?\nWhich encoding?', 'Which format? Which encoding?', 'Export is blocked.\nWhich format?\nWhich encoding?',
+    'CSV or JSON?\nASCII or UTF-8?', 'F004 or F005?', 'Decide F004 and f005.', 'F004: Format?\nWhich encoding?', 'Export is blocked.',
+  ]) {
     const w = interview(pair.split('\n')[0] + '\n' + text);
     w.show();
     assert.equal(w.act('interview', text.includes('F004') ? csv : row).status, 'rejected', text);
+  }
+});
+
+test('a localized partial cannot complete a managed round even with matching attribution and receipts', () => {
+  for (const answer of ['Parcial: usar UTF-8', '**Respuesta parcial:** usar UTF-8', '一部：UTF-8']) {
+    const w = interview();
+    const rows = csv + '\n' + utf.replace('Use UTF-8', answer);
+    w.show();
+    assert.equal(w.act('interview', rows).status, 'reserved');
+    w.edit(rows);
+    const check = w.act();
+    assert.deepEqual(check.missing, ['F005'], answer);
+    assert.match(check.reason, /Partial.*F005/);
+    assert.equal(check.pickup, undefined);
+    assert.equal(w.act('confirm', null, check.fingerprint).pickup, undefined);
+    const complete = utf.replace('—', 'Confirmed: UTF-8');
+    assert.equal(w.act('interview', complete).status, 'reserved');
+    w.edit(rows + '\n' + complete);
+    assert.equal(w.act().pickup, 'launch');
   }
 });
 

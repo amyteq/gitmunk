@@ -742,6 +742,7 @@ function launchStage(dir, flags) {
     }
     const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
     if (launched.error) {
+      // A pickup may have started. Keep its claim, pending session and any merge lock for reconciliation.
       if (pickup && !launched.notStarted) refuse('launch-failed', { detail: launched.error, session: name });
       writeJson(join(dir, 'sessions.json'), records);
       if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo);
