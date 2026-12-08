@@ -1,6 +1,6 @@
 // The timer's Python entry point consumes the same key and type inventory.
 // Keep comment parsing and path resolution in sync with read_settings_document in plugins/dev-skills/skills/dev-clean/scripts/dev_clean.py.
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { claudeCompaction } from './compaction.mjs';
@@ -75,6 +75,26 @@ export function sharedSetting(defaults, key, agents) {
 
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonempty = (v) => typeof v === 'string' && v.length > 0;
+
+export function declaredAliases(pool = []) {
+  return new Set(pool.map((a, i) => a.alias ?? `A${i + 1}`));
+}
+
+function isDirectory(path) {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+}
+
+export function accountDirectoryError(items, declared, base) {
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const alias = declared.has(item);
+    if (!alias && (item.includes('/') || item.startsWith('~') || isDirectory(resolve(base, item)))) continue;
+    const entry = JSON.stringify(item);
+    const problem = alias ? `${entry} is a declared account alias` : `no directory named ${entry} in ${base}`;
+    return `${problem}. Use { "alias": ${entry}, "dir": "<config dir>" } to name an account`;
+  }
+}
+
 function accounts(value) {
   if (!Array.isArray(value) || !value.length) return false;
   const aliases = new Set(), dirs = new Set();
@@ -129,12 +149,16 @@ export function readSettings(env = process.env) {
     for (const [key, value] of Object.entries(fields)) {
       if (!Object.hasOwn(rules, key)) fail(`unknown setting ${location}.${key}`);
       const rule = rules[key];
+      if (rule.type === 'accounts' && Array.isArray(value)) {
+        const problem = accountDirectoryError(value, declared, dirname(path));
+        if (problem) fail(`${location}.${key}: ${problem}`);
+      }
       if (!valid(rule, value)) fail(`${location}.${key}: expected ${rule.type ?? rule.enum?.join(' or ') ?? rule.pattern}`);
     }
   }
 
   if ('accounts' in settings && !accounts(settings.accounts)) fail('accounts: expected distinct account aliases and directories');
-  const declared = new Set((settings.accounts ?? []).map((a, i) => a.alias ?? `A${i + 1}`));
+  const declared = declaredAliases(settings.accounts);
   for (const [skill, section] of Object.entries(settings)) {
     if (!Object.hasOwn(schema, skill)) fail(`unknown section ${skill}`);
     if (skill === 'model_auto_compact_token_limit') {
