@@ -3798,6 +3798,21 @@ test('no eligible profile waits without an attempt and raises one judgment acros
   }
 });
 
+test('a profile wait records refine completion once when implementation launches', () => {
+  const { w, run } = codexProfileWorld();
+  w.issues[41].refined = false;
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  w.set('er-i41r', 'done');
+  w.issues[41].refined = true;
+
+  const wait = run(T(11), codexReading(75), ['chatgpt']);
+  assert.deepEqual(wait.launched, []);
+  assert.ok(!wait.events.some(e => e.type === 'stage-done'));
+
+  assert.deepEqual(run(T(13), codexReading(65), ['chatgpt']).launched, ['er-i41a']);
+  assert.deepEqual(w.events().filter(e => e.type === 'stage-done').map(e => [e.task, e.stage]), [[41, 'refine']]);
+});
+
 for (const limited of [false, true]) {
   const cause = limited ? 'a rate-limited second attempt' : 'a failed first attempt';
   test(`a profile wait and pause preserve attempt 2 after ${cause}`, () => {
