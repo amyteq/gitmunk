@@ -186,16 +186,10 @@ async function wakeBatch(dir, clock, server) {
         if (monitor && submitted) {
           status = await readCoordinator(rpc, binding, { requireLoaded: false });
           turn = await newestTurn(rpc, threadId);
-          if (failedWake(turn, submitted)) {
-            if (binding.limitedTurn !== turn.id) save(dir, bindingFile, { ...binding, limitedTurn: turn.id });
-            return { status: 'usage-limited' };
-          }
         }
-        if (binding.limitedTurn) {
-          delete binding.limitedTurn;
-          save(dir, bindingFile, binding);
-        }
-        if (skip) return { status: skip };
+        const limitedTurn = failedWake(turn, submitted) ? turn.id : undefined;
+        if (limitedTurn !== binding.limitedTurn) save(dir, bindingFile, { ...binding, limitedTurn });
+        if (skip) return { status: limitedTurn ? 'usage-limited' : skip };
         if (monitor && submitted) record('checking');
         if (await queued(rpc, threadId)) return record('deferred', { reason: 'server has queued input' });
         if ((status ?? await readCoordinator(rpc, binding)) !== 'idle') return record('deferred', { reason: 'thread busy' });

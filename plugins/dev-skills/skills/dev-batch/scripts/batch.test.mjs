@@ -3655,6 +3655,24 @@ test('joined takeover publishes its account and session, preserves the lease and
   assert.equal(w.cli('stop').out.exited, true);
 });
 
+test('an unverified takeover keeps its selection when the predecessor account is cooling', async () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  w.env.DEV_BATCH_COORDINATOR_FAILOVER = 'on';
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  saveJson(w.file('loop.json'), { cooling: { A1: Date.now() + 3_600_000 } });
+  reviewSnapshot(w.accts[1].dir, 20, 20);
+  w.env.CLAUDE_CONFIG_DIR = w.accts[1].dir;
+  const take = w.cli('takeover', '--coordinator', 'claude', '--session-label', 'second');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  assert.equal(w.calls('claude', '--bg').filter(c => c.argv.at(-1).startsWith('/dev-batch takeover ')).length, 0);
+  assert.deepEqual(json(w.file('coordinator.json')), { alias: null, coordinator: 'second', metered: false });
+  assert.equal(json(w.file('coordinator-display.json')).selection, take.out.selection);
+  const [listed] = w.cli('coordinators').out.batches;
+  assert.deepEqual([listed.session, listed.account, listed.conflicts], ['second', null, []]);
+});
+
 test('coordinators reads unfinished batches outside a checkout and reports conflicts and unreadable records', () => {
   const w = world();
   stubBin(join(w.root, 'bin'), 'codex');

@@ -812,11 +812,12 @@ async function takeover(flags, words) {
     if (handedOver) identity.accountDir = old.identity.accountDir;
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
     const account = s.accounts.find(a => resolve(a.dir) === identity.accountDir);
-    const next = {
-      coordinator: (identity.agent === 'claude' ? identity.locator ?? identity.label : null) ?? route.coordinator ?? coordinatorName(s),
-      alias: account?.alias ?? route.alias,
-      metered: account ? isMetered(sessions.authStatus(cli(account)), s.first_party_provider) : route.metered,
-    };
+    const next = { alias: route.alias, metered: route.metered, coordinator: route.coordinator ?? coordinatorName(s) };
+    if (identity.agent === 'claude') {
+      next.coordinator = identity.locator ?? identity.label ?? next.coordinator;
+      next.alias = account?.alias ?? null;
+      next.metered = !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider);
+    }
     const summary = stageSummary(s, identity, refineOwner, !!account && next.metered);
     const header = region => coordinatorHeader(region, next, summary);
     invalidateWake(dir); // Retire the old thread's drain authority before publishing the new identity.

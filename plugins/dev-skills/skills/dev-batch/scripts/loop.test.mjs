@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { resolveSettings } from './config.mjs';
-import { takeLease, wait } from './events.mjs';
+import { queueJudgment, takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { reconcile, run, tick } from './loop.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
+import { scan } from './wake.mjs';
 
 const REPO = 'example-org/example-repo';
 const LOGIN = 'bot-user';
@@ -3870,9 +3872,43 @@ test('a reassigned account alias cannot identify a same-named session for retire
   assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop' && c.args[1] === unrelated));
 });
 
+test('a same-named coordinator in another checkout stays outside retirement', () => {
+  const w = failoverWorld();
+  const id = w.agent('er-i40c', { record: false, state: 'blocked', cwd: '/other' });
+  w.logs[id] = "You've hit your session limit · resets 2pm (UTC)";
+  w.tick(T(10));
+  assert.equal(w.handoffs().length, 0);
+  w.put('loop.json', { cooling: { A1: T(14) } });
+  w.tick(T(10, 5));
+  assert.equal(w.handoffs().length, 1);
+  assert.deepEqual(w.loop().failover.retired, []);
+  assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop'), []);
+});
+
+test('retirement rechecks the checkout before stopping a previously listed coordinator', () => {
+  const w = failoverWorld();
+  const id = w.agent('er-i40c', { record: false, state: 'working' });
+  w.put('loop.json', { cooling: { A1: T(14) } });
+  w.tick(T(10));
+  assert.deepEqual(w.loop().failover.retired.map(s => s.id), [id]);
+  Object.assign(w.agents[w.accts[0].dir][0], { cwd: '/other', state: 'done' });
+  w.tick(T(10, 5));
+  assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop'), []);
+  assert.deepEqual(w.loop().failover.retired, []);
+});
+
+function codexFailoverWorld(setting) {
+  const w = failoverWorld({ setting });
+  const threadId = '00000000-0000-4000-8000-000000000001';
+  w.put('coordinator-display.json', { identity: { agent: 'codex', label: 'lead' }, selection: 'codex' });
+  w.put('settings.json', { ...w.get('settings.json'), cwd: w.root });
+  w.put('lease.json', { ...w.get('lease.json'), host: hostname() });
+  w.put('wake-binding.json', { host: hostname(), cwd: w.root, threadId, socket: join(w.root, 'socket') });
+  w.put('wake-attempt.json', { status: 'submitted', startedAt: T(10), threadId });
+  return { w, threadId };
+}
+
 test('wake scan hands only a failed usage-limited wake to the loop, even after the queue was drained', async () => {
-  const { scan } = await import('./wake.mjs');
-  const { hostname } = await import('node:os');
   for (const [code, start, status, setting, eligible, expected] of [
     ['usageLimitExceeded', 0, 'failed', 'on', true, 'handed'],
     ['usageLimitExceeded', 0, 'failed', 'on', false, 'deferred'],
@@ -3882,13 +3918,7 @@ test('wake scan hands only a failed usage-limited wake to the loop, even after t
     ...['rateLimitExceeded', 'apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded', 'other', null]
       .map(error => [error, 0, 'failed', 'on', true, 'unchanged']),
   ]) {
-    const w = failoverWorld({ setting });
-    const threadId = '00000000-0000-4000-8000-000000000001';
-    w.put('coordinator-display.json', { identity: { agent: 'codex', label: 'lead' }, selection: 'codex' });
-    w.put('settings.json', { ...w.get('settings.json'), cwd: w.root });
-    w.put('lease.json', { ...w.get('lease.json'), host: hostname() });
-    w.put('wake-binding.json', { host: hostname(), cwd: w.root, threadId, socket: join(w.root, 'socket') });
-    w.put('wake-attempt.json', { status: 'submitted', startedAt: T(10), threadId });
+    const { w, threadId } = codexFailoverWorld(setting);
     for (const [i] of w.accts.entries()) w.usage(i, eligible && i === 2 ? 20 : 90, 10);
     const calls = [];
     const server = (binding, action) => action((method, params) => {
@@ -3909,4 +3939,33 @@ test('wake scan hands only a failed usage-limited wake to the loop, even after t
     if (setting === 'off') assert.deepEqual(calls, []);
     if (expected === 'handed') assert.equal(w.get('coordinator.json').alias, 'A3');
   }
+});
+
+test('Codex wakes resume after the cooldown when no Claude target is eligible', async () => {
+  const { w, threadId } = codexFailoverWorld('on');
+  for (const [i] of w.accts.entries()) w.usage(i, 90, 90, T(14));
+  let turn = { id: 'limited', status: 'failed', startedAt: T(10) / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } };
+  let submissions = 0;
+  const server = (binding, action) => action((method, params) => {
+    if (method === 'thread/read') return { thread: { id: threadId, cwd: w.root, status: { type: 'idle' } } };
+    if (method === 'thread/turns/list') return { data: [turn] };
+    if (method === 'thread/queue/list') return { data: [] };
+    assert.equal(method, 'thread/queue/add');
+    submissions++;
+    return { queuedSubmission: { id: 'retry', clientUserMessageId: params.clientUserMessageId } };
+  });
+  const scanAt = now => scan(join(w.root, 'state'), { clock: () => now, server });
+  queueJudgment(w.dir, { type: 'stall' }, T(10));
+  await scanAt(T(10, 1));
+  w.tick(T(10, 1));
+  assert.equal(w.events().filter(e => e.type === 'coordinator-failover-deferred').length, 1);
+  await scanAt(T(10, 4));
+  assert.equal(submissions, 0);
+  assert.equal((await scanAt(T(10, 5))).batches[0].status, 'submitted');
+  assert.equal(submissions, 1);
+  assert.equal(w.get('wake-binding.json').limitedTurn, 'limited');
+  turn = { id: 'recovered', status: 'completed', startedAt: T(10, 5) / 1000 };
+  await scanAt(T(10, 6));
+  assert.equal(w.get('wake-binding.json').limitedTurn, undefined);
+  assert.equal(w.handoffs().length, 0);
 });

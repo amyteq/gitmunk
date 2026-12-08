@@ -83,9 +83,9 @@ export function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
-// Serialised by a short mutex (mkdir lease.lock is exclusive). Returns { ok, nonce }, { held: lease }, or
-// { busy: true } when another taker is inside its critical section (retry shortly). A verified join returns
-// { joined } after joinHeld records it under the same mutex. insideLock is a test hook.
+// The loop holds lease.lock for its entire tick. Returns { busy: true } while the lock is held.
+// Under the lock, returns { ok, nonce }, { held: lease }, or { joined } after joinHeld records
+// a verified join. insideLock is a test hook.
 // `holder: 'cli'` marks a short-lived batch.mjs command, which is never signalled to stop like the loop.
 export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Date.now(), force = false, insideLock, joinHeld }) {
   return tryLeaseLock(dir, () => {

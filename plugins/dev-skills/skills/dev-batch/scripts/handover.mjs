@@ -77,7 +77,7 @@ function stopRetired({ settings, cli, ev }, state, current) {
     const account = cli(old.alias);
     const listing = sessions.listAgents(account);
     if (!Array.isArray(listing)) return false;
-    const named = listing.filter(a => a.name === old.name);
+    const named = listing.filter(a => a.name === old.name && sessions.inCheckout(settings.cwd, a));
     if (named.length !== 1 || named[0].id !== old.id || !named[0].state
       || (old.sessionId && old.sessionId !== named[0].sessionId)) return false;
     if (named[0].state === 'working' || !sessions.stop(account, old.id)) return true;
@@ -95,7 +95,7 @@ export function automaticHandover(ctx) {
   const account = settings.accounts.find(a => a.alias === alias);
   const name = display.identity?.locator ?? display.identity?.label;
   const sameAccount = !display.identity?.accountDir || display.identity.accountDir === account?.dir;
-  const named = name && sameAccount && agents[alias]?.filter(a => a.name === name);
+  const named = name && sameAccount && agents[alias]?.filter(a => a.name === name && sessions.inCheckout(settings.cwd, a));
   const listed = named?.length === 1 ? named[0] : null;
   let current = route;
 
