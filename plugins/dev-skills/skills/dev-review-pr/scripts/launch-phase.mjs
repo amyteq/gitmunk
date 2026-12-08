@@ -212,19 +212,40 @@ export function readToml(text) {
 // outside the sandbox. It inherits only the model settings, the selected provider's definition and where the login is
 // stored, passed explicitly. A profile or provider that sets anything else cannot be honoured safely, so the phase refuses.
 const MODEL_SETTING = /^model(?:_(?!providers$)[a-z_]+)?$/;
+const PROFILE_NAME = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}|[A-Za-z0-9_-]{1,64})$/;
 // A provider's literal `http_headers` or bearer token would put a credential on the command line, so neither is passed.
 const PROVIDER_SETTINGS = new Set(['name', 'base_url', 'env_key', 'env_key_instructions', 'wire_api', 'query_params', 'env_http_headers',
   'requires_openai_auth', 'request_max_retries', 'stream_max_retries', 'stream_idle_timeout_ms']);
 const plain = (value) => ['string', 'number', 'boolean'].includes(typeof value) || (isTable(value) && Object.values(value).every(plain));
 
+function isProfileFile(path) {
+  try { return statSync(path).isFile(); }
+  catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return false;
+    throw error;
+  }
+}
+
 function codexSettings(home, request) {
   const path = join(home, 'config.toml');
+  const unreadableConfig = (file, error) => ({ blocker: `codex-config: ${file} cannot be read (${error.message}), so its model settings cannot be honoured` });
   let config;
-  try { config = existsSync(path) ? readToml(readFileSync(path, 'utf8')) : {}; } catch (error) {
-    return { blocker: `codex-config: ${path} cannot be read (${error.message}), so its model settings cannot be honoured` }; }
+  try { config = existsSync(path) ? readToml(readFileSync(path, 'utf8')) : {}; }
+  catch (error) { return unreadableConfig(path, error); }
   const name = request.profile ?? config.profile;
-  const profile = name === undefined ? {} : config.profiles?.[name];
-  if (!isTable(profile)) return { blocker: `codex-profile: ${JSON.stringify(name)} is not a profile in ${path}` };
+  let profile = {};
+  if (name !== undefined) {
+    const file = typeof name === 'string' && PROFILE_NAME.test(name) ? join(home, `${name}.config.toml`) : null;
+    try {
+      profile = file && isProfileFile(file)
+        ? readToml(readFileSync(file, 'utf8')) : config.profiles?.[name];
+    } catch (error) { return unreadableConfig(file ?? path, error); }
+    if (!isTable(profile)) {
+      const key = typeof name === 'string' && /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
+      const fileStatus = file ? `no profile at ${file}` : 'invalid name for NAME.config.toml';
+      return { blocker: `codex-profile: ${fileStatus} and no [profiles.${key}] in ${path}` };
+    }
+  }
   const extra = Object.keys(profile).filter((key) => !MODEL_SETTING.test(key));
   if (extra.length) return { blocker: `codex-profile: ${name} also sets ${extra.join(', ')}; a role session honours only model settings` };
   const settings = { ...Object.fromEntries(Object.entries(config).filter(([key]) => MODEL_SETTING.test(key) || key === 'cli_auth_credentials_store')),
@@ -734,7 +755,7 @@ function reviewSettings(argv, file, env) {
 function checkRoute(given) {
   if (given.model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/.test(given.model)) fail('--model must be one installed CLI model identifier');
   if (given.effort !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(given.effort)) fail('--effort must be one installed CLI effort value');
-  if (given.profile !== undefined && (given.provider !== 'codex' || !/^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}|[A-Za-z0-9_-]{1,64})$/.test(given.profile))) fail('--profile names one existing Codex configuration profile');
+  if (given.profile !== undefined && (given.provider !== 'codex' || !PROFILE_NAME.test(given.profile))) fail('--profile names one existing Codex configuration profile');
 }
 
 function readInput(argv) {

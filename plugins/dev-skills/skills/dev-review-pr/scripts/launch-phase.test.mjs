@@ -309,9 +309,105 @@ test('a Codex reviewer and a named-profile writer inherit model and provider set
   }
 });
 
+test('Codex reviewer and writer use a profile file for model, provider and effort', () => {
+  for (const role of ['reviewer', 'writer']) {
+    const f = fixture();
+    const home = join(f.home, '.codex');
+    writeFileSync(join(home, 'config.toml'), '[model_providers.custom]\nname = "Custom"\n');
+    writeFileSync(join(home, 'work.config.toml'), 'model = "file-model"\nmodel_provider = "custom"\nmodel_reasoning_effort = "high"\n');
+    const run = launch(f, { role, flags: { profile: 'work' } });
+    assert.deepEqual([run.code, run.record.status], [0, 'completed'], run.recordText);
+    const { argv } = run.exec;
+    for (const value of ['model="file-model"', 'model_provider="custom"', 'model_reasoning_effort="high"', 'model_providers.custom={"name"="Custom"}']) {
+      assert.ok(hasPair(argv, '-c', value), value);
+    }
+    assert.ok(!argv.includes('--profile'));
+    const { model, provider, effort } = run.record.observed;
+    assert.deepEqual([model, provider, effort], ['file-model (requested)', 'custom (requested)', 'high (requested)']);
+  }
+});
+
+test('a Codex profile file takes precedence over the profile table', () => {
+  const f = fixture();
+  const home = join(f.home, '.codex');
+  writeFileSync(join(home, 'config.toml'), '[profiles.work]\nmodel = "table-model"\nmodel_verbosity = "table-only"\n');
+  writeFileSync(join(home, 'work.config.toml'), 'model = "file-model"\n');
+  const run = launch(f, { flags: { profile: 'work' } });
+  assert.equal(run.code, 0, run.recordText);
+  assert.ok(hasPair(run.exec.argv, '-c', 'model="file-model"'));
+  assert.ok(!run.log.some(({ argv }) => argv.some((arg) => /table-model|table-only/.test(arg))));
+});
+
+test('a default Codex profile follows a symlink to its profile file', () => {
+  const f = fixture();
+  const home = join(f.home, '.codex');
+  writeFileSync(join(home, 'config.toml'), 'profile = "work.v2"\n');
+  writeFileSync(join(home, 'settings.toml'), 'model = "linked-model"\n');
+  symlinkSync('settings.toml', join(home, 'work.v2.config.toml'));
+  const run = launch(f);
+  assert.equal(run.code, 0, run.recordText);
+  assert.ok(hasPair(run.exec.argv, '-c', 'model="linked-model"'));
+});
+
+for (const kind of ['directory', 'symlink loop']) test(`a ${kind} at the Codex profile file path counts as absent`, () => {
+  const f = fixture();
+  const home = join(f.home, '.codex');
+  const file = join(home, 'work.config.toml');
+  if (kind === 'directory') mkdirSync(file);
+  else symlinkSync('work.config.toml', file);
+  const options = { flags: { profile: 'work' } };
+  const missing = launch(f, options);
+  assert.deepEqual([missing.code, missing.record.status], [1, 'refused']);
+  assert.match(missing.record.blockers.join('\n'), /^codex-profile: .*\/work\.config\.toml.*\[profiles\.work\] in .*\/config\.toml/);
+  assert.deepEqual(missing.log, []);
+
+  writeFileSync(join(home, 'config.toml'), '[profiles.work]\nmodel = "table-model"\n');
+  const run = launch(f, options);
+  assert.equal(run.code, 0, run.recordText);
+  assert.ok(hasPair(run.exec.argv, '-c', 'model="table-model"'));
+});
+
+test('a configured Codex profile outside the name pattern selects only its table', () => {
+  const f = fixture();
+  const config = join(f.home, '.codex', 'config.toml');
+  const selector = 'profile = "../work"\n';
+  writeFileSync(config, selector);
+  writeFileSync(join(f.home, 'work.config.toml'), 'model = "outside-model"\n');
+  const missing = launch(f);
+  assert.deepEqual([missing.code, missing.record.status], [1, 'refused']);
+  assert.match(missing.record.blockers.join('\n'), /^codex-profile: .*\[profiles\."\.\.\/work"\] in .*\/config\.toml/);
+  assert.deepEqual(missing.log, []);
+
+  writeFileSync(config, selector + '[profiles."../work"]\nmodel = "table-model"\n');
+  const run = launch(f);
+  assert.equal(run.code, 0, run.recordText);
+  assert.ok(hasPair(run.exec.argv, '-c', 'model="table-model"'));
+  assert.ok(!run.log.some(({ argv }) => argv.some((arg) => arg.includes('outside-model'))));
+});
+
+test('invalid Codex profile files refuse before any CLI starts even with a valid table', () => {
+  for (const [contents, blocker] of [
+    ['model = "m"\nsandbox_mode = "read-only"\n', /^codex-profile: work also sets sandbox_mode/],
+    ['[mcp_servers.x]\ncommand = "node"\n', /^codex-profile: work also sets mcp_servers/],
+    ['[model_providers.p]\nname = "P"\n', /^codex-profile: work also sets model_providers/],
+    ['model = "unterminated\n', /^codex-config: .*\/work\.config\.toml cannot be read/],
+  ]) {
+    const f = fixture();
+    const home = join(f.home, '.codex');
+    writeFileSync(join(home, 'config.toml'), '[profiles.work]\nmodel = "table-model"\n');
+    writeFileSync(join(home, 'work.config.toml'), contents);
+    const run = launch(f, { flags: { profile: 'work' } });
+    assert.deepEqual([run.code, run.record.status], [1, 'refused'], contents);
+    assert.match(run.record.blockers.join('\n'), blocker);
+    assert.deepEqual(run.log, []);
+  }
+});
+
 test('a Codex configuration that cannot be honoured safely refuses before any CLI starts', () => {
+  const missingProfile = /^codex-profile: .*\/\.codex\/absent\.config\.toml.*\[profiles\.absent\] in .*\/\.codex\/config\.toml/;
   for (const [config, flags, blocker] of [
-    ['model = "m"\n', { profile: 'absent' }, /^codex-profile: "absent" is not a profile/],
+    ['model = "m"\n', { profile: 'absent' }, missingProfile],
+    ['profile = "absent"\n', {}, missingProfile],
     ['[profiles.work]\nmodel = "m"\nsandbox_mode = "danger-full-access"\n', { profile: 'work' }, /^codex-profile: work also sets sandbox_mode/],
     ['profile = "work"\n[profiles.work.mcp_servers.x]\ncommand = "node"\n', {}, /^codex-profile: work also sets mcp_servers/],
     ['model_provider = "p"\n[model_providers.p]\nbase_url = "http://127.0.0.1:9"\nhttp_headers = { Authorization = "Bearer synthetic" }\n', {},
