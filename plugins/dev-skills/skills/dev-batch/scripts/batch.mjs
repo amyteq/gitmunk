@@ -31,6 +31,7 @@ import { coordinatorName, currentAccountDir, nextFreeName, sessionName } from '.
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
+import { profileWait } from '../../../scripts/codex-profiles.mjs';
 import { applySetup, planSetup } from './setup.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -375,6 +376,7 @@ const coversTask = (s, base, repo) => base.version !== 2 || coveredRepos(s.autho
 function settingArgs(args) {
   const out = {};
   for (const [key, value] of Object.entries(normalizeAliases(args, BATCH_ALIASES, 'invocation'))) {
+    if (key.endsWith('_profile') && Array.isArray(value)) { out[key] = value; continue; }
     const namedTransport = key.endsWith('_profile') || key === 'first_party_provider';
     const text = typeof value === 'string' ? value : namedTransport ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
     if (text === 'keep' && !namedTransport) continue; // Providers and profiles can be named `keep`.
@@ -690,6 +692,14 @@ function launchStage(dir, flags) {
     const lockRepo = repo === s.repo ? undefined : repo;
     const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
     if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
+    const reader = codex.usageReader(dir, now);
+    let selection;
+    if (onCodex) {
+      const cooling = readJson(join(dir, 'loop.json'), {}).codexCooling ?? {};
+      try { selection = codex.chooseImplementation(s, () => reader(checkout), cooling, now); }
+      catch (error) { refuse('launch-refused', { detail: error.message }); }
+      if (selection.waitUntil !== undefined) refuse('no-account', { detail: profileWait(s.impl_profile, s.codex_usage_cap, selection.waitUntil) });
+    }
     const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const startedAt = new Date(now).toISOString();
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
@@ -705,7 +715,7 @@ function launchStage(dir, flags) {
     const { model, effort } = stageModels(s, stage);
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact: compaction.window ?? null };
     Object.assign(rec, reviewRun(stage, s));
-    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
+    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, selection));
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
     const opts = { name, model, effort, compaction,
@@ -720,8 +730,10 @@ function launchStage(dir, flags) {
       { ...rec, id: launched.id, compaction: onCodex ? launched.compaction : compaction }]);
     changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '',
       ...(stage === 'review' && { reviewProgress: null }) }));
-    events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias, detail: 'relaunched by the coordinator' }, now);
-    return { launched: name, account: choice.alias, compaction: onCodex ? launched.compaction : compaction, tick: tickNow(dir) };
+    events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias,
+      detail: rec.codex_usage ? { transport: 'codex', profile: rec.profile } : 'relaunched by the coordinator' }, now);
+    return { launched: name, account: choice.alias, compaction: onCodex ? launched.compaction : compaction,
+      tick: brief(loop.tick({ ...loopCtx(dir), readCodexUsage: reader })) };
   });
 }
 
@@ -901,7 +913,11 @@ function status(dir) {
   const s = settingsOf(dir);
   const l = ledgerOf(dir);
   const lease = leaseOf(dir);
-  const login = readJson(join(dir, 'loop.json'), {}).login ?? {};
+  const state = readJson(join(dir, 'loop.json'), {});
+  const login = state.login ?? {};
+  const usage = state.codexUsage;
+  const reading = !usage ? 'none taken' : usage.error ? `no reading (${usage.error})`
+    : usage.windows.map(w => `${w.name} ${w.usedPercent}%`).concat(usage.rateLimitReachedType || []).join(', ');
   const accountLabel = (alias) => {
     if (alias == null) return alias;
     const metered = alias === l.header.alias ? l.header.metered : isMetered(login[alias], s.first_party_provider);
@@ -914,6 +930,7 @@ function status(dir) {
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
     dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall,
+    codexUsage: `Codex usage: ${reading}${usage ? ' at ' + usage.at : ''}`, codexCooling: state.codexCooling ?? {},
     rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason, labelHolds }) =>
       line ? { n, line, reason, ...(labelHolds && { labelHolds }) } : { n, ...(labelHolds && { labelHolds }), ...(repo && { repo }), issue, title, status: st, pr, session, next }),
     sessions: codex.observedRecords(dir)

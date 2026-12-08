@@ -650,7 +650,7 @@ SETTINGS_SCHEMA = {
       "agent": {"enum":["codex","claude"]},
       "model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
       "effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
-      "profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+      "profile": {"type":"profile"},
       "accounts": {"type":"aliases"}
     }
   },
@@ -658,7 +658,11 @@ SETTINGS_SCHEMA = {
     "model_auto_compact_token_limit": {"type":"integer"},
     "cap": {"type":"integer","min":1},
     "usage_cap": {"type":"integer","min":1,"max":100},
+<<<<<<< HEAD
     "coordinator_failover": {"enum":["off","on"]},
+=======
+    "codex_usage_cap": {"type":"integer","min":1,"max":100},
+>>>>>>> a3a7db9a3819d68ad0d4917047739e1b3b1516fc
     "review_usage_cap": {"type":"integer","min":1,"max":100},
     "review_long_round": {"type":"integer","min":1,"max":9007199254740991},
     "review_long_reopens": {"type":"integer","min":1,"max":9007199254740991},
@@ -676,7 +680,7 @@ SETTINGS_SCHEMA = {
     "writer_model": {"aliasFor":"fixer_model"},
     "writer_effort": {"aliasFor":"fixer_effort"},
     "implement_profile": {"aliasFor":"impl_profile"},
-    "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "reviewer_profile": {"type":"profile"},
     "writer_profile": {"aliasFor":"fixer_profile"},
     "autocompact": {"type":"claudeWindow"},
     "abbr": {"pattern":"^[A-Za-z0-9]{1,8}$"},
@@ -684,9 +688,9 @@ SETTINGS_SCHEMA = {
     "slots": {"type":"string"},
     "cost_alert": {"type":"cost"},
     "impl": {"enum":["codex","claude"]},
-    "impl_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "impl_profile": {"type":"profile"},
     "fixer": {"enum":["codex","claude"]},
-    "fixer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "fixer_profile": {"type":"profile"},
     "fixer_model": {"pattern":"\\S"},
     "fixer_effort": {"pattern":"\\S"},
     "impl_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
@@ -717,14 +721,15 @@ SETTINGS_SCHEMA = {
   "dev-eval": {"accounts":{"type":"accounts"}},
   "dev-review-pr": {
     "usage_cap": {"type":"integer","min":1,"max":100},
+    "codex_usage_cap": {"type":"integer","min":1,"max":100},
     "model_auto_compact_token_limit": {"type":"integer"},
     "run_dir_helper": {"type":"boolean"},
     "reviewer": {"enum":["codex","claude"]},
-    "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "reviewer_profile": {"type":"profile"},
     "reviewer_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
     "reviewer_effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
     "fixer": {"enum":["codex","claude"]},
-    "fixer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "fixer_profile": {"type":"profile"},
     "fixer_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
     "fixer_effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
     "rounds": {"type":"integer","min":1}
@@ -773,6 +778,9 @@ def valid_setting(rule, value):
             except ValueError:
                 return False
         return valid_setting({"type": "integer"}, value)
+    if kind == "profile":
+        names = value if isinstance(value, list) else [value]
+        return bool(names) and all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v) for v in names) and len(set(names)) == len(names)
     if kind == "aliases":
         return isinstance(value, list) and bool(value) and all(isinstance(v, str) and v for v in value) and len(set(value)) == len(value)
     if kind == "accounts":

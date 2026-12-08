@@ -62,6 +62,13 @@ test('review scope carries models; extra is appended', () => {
   assert.ok(!appendedScope({ stage: 'implement', issue: 41, settings, authorization: 'go' }).includes('verdict'));
 });
 
+test('the batch review prompt preserves the list policy for a single Codex profile', () => {
+  const scope = appendedScope({ stage: 'review', issue: 41, settings: {
+    reviewer: 'codex', reviewer_profile: ['chatgpt'], fixer: 'codex', fixer_profile: ['chatgpt', 'azure'],
+  } });
+  assert.ok(scope.includes('reviewer codex: profile ["chatgpt"]; fixer codex: profile chatgpt,azure.'));
+});
+
 test('implement prompt is the issue\'s /goal line verbatim', () => {
   assert.equal(stagePrompt({ stage: 'implement', goal: '/goal do it  now' }), '/goal do it  now');
   assert.throws(() => stagePrompt({ stage: 'implement', goal: 'do it' }));
