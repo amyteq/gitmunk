@@ -14,7 +14,7 @@ import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJ
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
-import { generatedLocator, publicAccount, publicLocator, stageSummary } from './summary.mjs';
+import { generatedLocator, publicAccount, publicLocator, publicProfileNames, stageSummary } from './summary.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -682,12 +682,12 @@ export function tick(ctx) {
     if (onCodex) {
       try { selection = codex.chooseImplementation(s, () => usage(home(repo)), st.codexCooling, now); }
       catch (error) {
-        d.next = { ...d.next, status: 'blocked', next: error.message };
+        d.next = { ...d.next, status: 'blocked', next: 'Could not select impl_profile (see local launch-refused event)' };
         ev({ type: 'launch-refused', ...tag(d.row), stage, detail: error.message, judgment: true });
         continue;
       }
       if (selection.waitUntil !== undefined) {
-        const detail = profileWait(s.impl_profile, s.codex_usage_cap, selection.waitUntil);
+        const detail = profileWait(publicProfileNames(s.impl_profile), s.codex_usage_cap, selection.waitUntil);
         d.next = { ...d.next, status: 'waiting', next: detail };
         if (!st.codexAtCap) ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
         st.codexAtCap = true;

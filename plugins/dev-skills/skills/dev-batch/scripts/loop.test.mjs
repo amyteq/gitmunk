@@ -3711,6 +3711,35 @@ function codexProfileWorld(count = 1) {
 }
 const codexReading = (percent, at = T(13)) => ({ windows: [{ name: 'primary', usedPercent: percent, resetsAt: at / 1000 }] });
 
+test('a missing implementation profile keeps its path in the local refusal', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), codexReading(65), ['chatgpt', 'missing']);
+  const refusal = w.pending().find(event => event.type === 'launch-refused');
+  assert.ok(refusal.detail.includes(join(w.root, '.codex', 'missing.config.toml')));
+  const [row] = w.ledger().rows;
+  assert.equal(row.status, 'blocked');
+  assert.ok(!w.body.includes(w.root), 'the published ledger contains the profile path');
+  assert.match(row.next, /impl_profile/);
+});
+
+test('a profile wait hides private names in both Next and Log', () => {
+  const { w, run } = codexProfileWorld();
+  const privateName = 'sk-example-profile';
+  writeFileSync(join(w.root, '.codex', privateName + '.config.toml'), 'model="plan"');
+  run(T(10), codexReading(75), ['chatgpt', privateName]);
+  const { rows, log } = w.ledger();
+  assert.match(rows[0].next, /Codex profiles chatgpt, unknown at cap 70%/);
+  assert.ok(log.some(entry => entry.event === rows[0].next));
+  assert.ok(!w.body.includes(privateName));
+});
+
+test('the stage summary renders each public profile in list order', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), codexReading(65), ['azure', 'sk-example-profile', 'chatgpt']);
+  const implement = w.ledger().summary.find(line => line.startsWith('- Implement:'));
+  assert.match(implement, /profile azure, unknown, chatgpt$/);
+});
+
 test('two implementation launches share a reading and record the route in session, journal and launch event', () => {
   for (const [usage, profile, reason] of [[codexReading(65), 'chatgpt', 'under-cap'], [codexReading(75), 'azure', 'metered'],
     [codexReading(70), 'azure', 'metered'], ...['timeout', 'app-server read failed', 'malformed answer'].map(error => [{ error }, 'chatgpt', 'no-reading'])]) {

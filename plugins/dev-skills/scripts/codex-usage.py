@@ -1,5 +1,6 @@
 """Bounded stdio exchange with the selected Codex executable. Only the rate-limit result leaves this process."""
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -11,7 +12,7 @@ def timeout(*_):
 
 def read(executable, milliseconds):
     server = subprocess.Popen([executable, "app-server", "--listen", "stdio://"], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     def send(message):
         server.stdin.write(json.dumps(message).encode() + b"\n")
         server.stdin.flush()
@@ -40,7 +41,10 @@ def read(executable, milliseconds):
         return rpc(2, "account/rateLimits/read", {})
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
-        server.kill()
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         server.wait()
 
 

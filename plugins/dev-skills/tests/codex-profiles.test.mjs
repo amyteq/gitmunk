@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -83,4 +84,27 @@ else: reply(i, json.loads(mode))
   { at, windows: [{ name: 'primary', ...primary }, { name: 'extra.secondary', ...primary, usedPercent: 75 }], rateLimitReachedType: 'weekly' });
   for (const [input, error] of [['exit', 'app-server read failed'], ['timeout', 'timeout'], ['malformed', 'malformed answer'],
     ['{"rateLimits":{"primary":{"usedPercent":"65"}}}', 'malformed answer']]) assert.deepEqual(read(input), { at, error });
+});
+
+test('a usage timeout stops the server child that ignores stdin EOF', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-usage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const exe = join(dir, 'codex');
+  writeFileSync(exe, `#!/usr/bin/env python3
+import fcntl, os, sys, time
+if sys.argv[1] == "probe":
+    with open("server.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+elif os.fork():
+    os.wait()
+else:
+    with open("server.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        while os.path.exists("server.lock"):
+            time.sleep(0.05)
+`, { mode: 0o755 });
+  const result = profiles.readCodexUsage(exe, { ...process.env, CODEX_HOME: dir }, now, 1000);
+  assert.equal(result.error, 'timeout');
+  // Only the server child holds the lock. A surviving child keeps the probe blocked.
+  execFileSync(exe, ['probe'], { cwd: dir, stdio: 'ignore', timeout: 1000 });
 });

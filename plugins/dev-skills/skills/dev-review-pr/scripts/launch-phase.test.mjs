@@ -375,6 +375,26 @@ test('a default Codex profile follows a symlink to its profile file', () => {
   assert.ok(hasPair(run.exec.argv, '-c', 'model="linked-model"'));
 });
 
+test('a phase without a profile flag uses the CLI profile even with role settings', () => {
+  const f = fixture();
+  const file = join(f.root, 'roles.json');
+  writeFileSync(join(f.home, '.codex', 'config.toml'),
+    'profile = "work"\n[profiles.work]\nmodel = "cli-model"\n[profiles.other]\nmodel = "role-model"\n');
+  for (const [role, settings, env] of [
+    ['reviewer', {}, { DEV_REVIEW_PR_REVIEWER_PROFILE: 'other' }],
+    ['writer', { 'dev-review-pr': { fixer_profile: 'other' } }, {}],
+    ['reviewer', { roles: { reviewer: { agent: 'codex', profile: ['other'] } } }, {}],
+  ]) {
+    writeFileSync(file, JSON.stringify(settings));
+    const run = launch(f, { role, env: { DEV_SKILLS_CONFIG: file, STUB_READING: snapshot(65), ...env } });
+    assert.equal(run.code, 0, run.stderr || run.recordText);
+    assert.equal(run.record.route, 'cli-configured');
+    assert.equal(run.record.requested.profile, null);
+    assert.ok(hasPair(run.exec.argv, '-c', 'model="cli-model"'));
+    assert.ok(!run.log.some(entry => entry.argv[0] === 'app-server'));
+  }
+});
+
 for (const kind of ['directory', 'symlink loop']) test(`a ${kind} at the Codex profile file path counts as absent`, () => {
   const f = fixture();
   const home = join(f.home, '.codex');

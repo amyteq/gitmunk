@@ -802,13 +802,6 @@ async function main(argv) {
     }
     const env = process.env;
     request.cap = usageCap(file, env);
-    if (request.profile === undefined && request.provider === 'codex') {
-      const role = request.role === 'writer' ? 'fixer' : 'reviewer';
-      const key = role + '_profile';
-      const profile = env['DEV_REVIEW_PR_' + key.toUpperCase()] ?? file?.[key]
-        ?? sharedSetting(roleDefaults(settings, [role]), key, { [role]: 'codex' });
-      if (profile && profile !== 'none') { request.profile = profile; checkRoute(request, key); }
-    }
     const flag = request.limit;
     const stage = flag ?? (env.DEV_REVIEW_PR_MODEL_AUTO_COMPACT_TOKEN_LIMIT || undefined) ?? file?.[LIMIT];
     request.limit = stage == null ? undefined : integerLimit(stage);
