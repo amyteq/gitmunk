@@ -50,8 +50,10 @@ function inspect(dir) {
   const displayNames = { 'coordinator-display.json': session, 'ledger.last.md (Active coordinator)': summary(active?.[2]) };
   // Init keeps the batch locator for routing even when the session has its own label.
   const source = settings?.src?.kind === 'comment' ? settings.src.parent : settings?.src;
-  const initialLocator = source && settings.abbr && coordinatorName({ abbr: settings.abbr, src: source });
   const routeName = route?.coordinator ?? last?.header.coordinator ?? lease?.coordinator;
+  // After config changes the abbreviation, the route still carries the original prefix.
+  const abbr = settings?.sources?.abbr === 'config' ? /^([a-z0-9]+)-/i.exec(routeName)?.[1] : settings?.abbr;
+  const initialLocator = abbr && ['issue', 'discussion'].includes(source?.kind) && coordinatorName({ abbr, src: source });
   const separateNames = agent !== 'claude' || (identity?.label && initialLocator && routeName === initialLocator);
   if (separateNames) compare('session', displayNames);
   else Object.assign(names, displayNames);

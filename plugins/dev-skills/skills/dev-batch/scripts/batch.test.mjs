@@ -3781,6 +3781,10 @@ test('coordinators distinguishes the initial batch locator from the session labe
   assert.equal(batch.session, 'first');
   assert.deepEqual(batch.conflicts, []);
 
+  const config = w.cli('config', 'abbr=zz');
+  assert.equal(config.code, 0, config.text);
+  assert.deepEqual(listed().conflicts, []);
+
   const display = json(w.file('coordinator-display.json'));
   display.identity.label = 'other';
   saveJson(w.file('coordinator-display.json'), display);
@@ -3790,6 +3794,40 @@ test('coordinators distinguishes the initial batch locator from the session labe
     { 'coordinator-display.json': 'other', 'ledger.last.md (Active coordinator)': 'first' });
   assert.deepEqual(conflicts.find(c => c.field === 'locator')?.values,
     { 'coordinator.json': 'er-i40c', 'lease.json': 'er-i40c2', 'ledger.last.md': 'er-i40c' });
+});
+
+test('coordinators reports a successor route that disagrees with the displayed session', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  const handover = w.cli('handover', '--acct', 'A2');
+  assert.equal(handover.code, 0, handover.text);
+  // An older joined takeover could update the display alone.
+  saveJson(w.file('coordinator-display.json'), { identity: { agent: 'claude', label: 'third', accountDir: w.accts[1].dir } });
+  const tick = w.cli('tick', '--batch', w.dir);
+  assert.equal(tick.code, 0, tick.text);
+  const [batch] = w.cli('coordinators').out.batches;
+  assert.deepEqual(batch.conflicts.find(c => c.field === 'session')?.values, {
+    'coordinator.json': 'er-i40c2', 'ledger.last.md': 'er-i40c2',
+    'coordinator-display.json': 'third', 'ledger.last.md (Active coordinator)': 'third',
+  });
+});
+
+test('coordinators lists both batches when one comment has no usable parent', () => {
+  const w = world();
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  const other = w.init('50');
+  assert.equal(other.code, 0, other.text);
+  const settings = json(w.file('settings.json'));
+  settings.src = { kind: 'comment', id: 5, parent: { kind: 'comment', id: 6 } };
+  saveJson(w.file('settings.json'), settings);
+  const list = w.cli('coordinators');
+  assert.equal(list.code, 0, list.text);
+  assert.deepEqual(list.out.batches.map(b => b.dir), [w.dir, other.out.dir]);
+  const conflict = list.out.batches[0].conflicts.find(c => c.field === 'session');
+  assert.equal(conflict?.values['coordinator.json'], 'er-i40c');
+  assert.equal(conflict?.values['coordinator-display.json'], 'first');
 });
 
 test('coordinators reads unfinished batches outside a checkout and reports conflicts and unreadable records', () => {
