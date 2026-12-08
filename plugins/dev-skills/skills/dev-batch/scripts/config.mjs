@@ -4,6 +4,7 @@ import { DEFAULT_LIMIT, LIMIT, claudeCompaction, integerLimit } from '../../../s
 import { homedir } from 'node:os';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { FIRST_PARTY_PROVIDER } from '../../../scripts/account-usage.mjs';
 import { defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
 
 export class InputError extends Error {}
@@ -35,8 +36,6 @@ function parseSlots(value) {
 const costAlert = (v) => (v === 'off' ? v : /^\d+(\.\d+)?$/.test(v) && Number(v) > 1 ? Number(v) : fail(`cost_alert must be off or a number greater than 1: ${v}`));
 
 const home = (env) => env.HOME || homedir();
-
-export const FIRST_PARTY_PROVIDER = 'firstParty';
 
 const reviewSettings = [
   { key: 'review_usage_cap', env: 'DEV_BATCH_REVIEW_USAGE_CAP', default: (_env, values) => values.usage_cap, parse: int('review_usage_cap', 1, 100) },
@@ -344,8 +343,6 @@ export function askQuestions(sub, resolved, context = {}) {
       q.push(keep('cap', ['2', '6']), keep('usage_cap', ['70', '90']), keep('merge', [values.merge === 'auto' ? 'off' : 'auto']),
         { key: 'model_effort', question: `model · effort (now ${values.model} · ${values.effort})?`, options: [opt('keep', 'keep'), ...modelEffort(resolved)] });
     }
-  } else if (sub === 'handover') {
-    if (missing('acct')) q.push({ key: 'acct', question: 'Hand over to which account?', options: context.accounts ?? [] });
   } else if (sub === 'takeover') {
     if (missing('src', 'session') && (context.batches?.length ?? 0) > 1) q.push({ key: 'src', question: 'Take over which batch?', options: context.batches });
     if (missing('force') && context.foreignLease) q.push({ key: 'force', question: 'The lease belongs to another host. Take it anyway?', options: [opt('no'), opt('yes')] });

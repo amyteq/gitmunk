@@ -109,7 +109,6 @@ function checkoutRoot() {
 const currentDir = () => currentAccountDir(env);
 const accountInDir = (accounts, dir) => accounts.find(a => resolve(a.dir) === dir);
 const cli = (account) => ({ configDir: account.dir });
-const usageText = (dir) => { const s = readSnapshot(dir, Date.now()); return s ? `5h ${s.five ?? '?'}% · 7d ${s.seven ?? '?'}%` : 'usage unknown'; };
 const loopCtx = (dir) => ({ dir, settings: settingsOf(dir), gh, now: Date.now(), host: HOST, pid: process.pid });
 const brief = (t) => ({ wrote: t.wrote, launched: t.launched, stopped: t.stopped, ...(t.githubDown && { githubDown: true }) });
 const tickNow = (dir) => brief(loop.tick(loopCtx(dir)));
@@ -400,9 +399,6 @@ function ask(words, flags = {}) {
   const resolved = saved ? resolveConfig(saved, args, env, batchFile, sharedDefaults) : resolveSettings(args, env, batchFile, sharedDefaults);
   if (sub === 'init' || sub === 'config') validateStageAccounts(resolved.values);
   const context = { args };
-  if (sub === 'handover') {
-    context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));
-  }
   if (sub === 'takeover') {
     try {
       const lease = leaseOf(locate({}, args));
@@ -723,27 +719,81 @@ function launchStage(dir, flags) {
   });
 }
 
-// §13: pause, stop the loop, record the new coordinator in the region, then launch it in the target account.
+function handoverTarget(dir, s, requested) {
+  const now = Date.now();
+  const current = currentDir();
+  const withLogin = (account) => {
+    const auth = sessions.authStatus(cli(account));
+    return { ...account, loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
+  };
+  if (requested !== undefined) {
+    if (!requested) warn('handover needs a target account; nothing changed');
+    const account = s.accounts.find((a) => a.alias === requested || resolve(a.dir) === resolve(expandHome(requested)));
+    if (!account) warn(`${requested} is not a configured account (${s.accounts.map((a) => a.alias).join(', ')}); nothing changed`);
+    if (resolve(account.dir) === current) warn(`${account.alias} is the current account; nothing changed`);
+    const target = withLogin(account);
+    if (!target.loggedIn) warn(`${target.alias} is not logged in; nothing changed`);
+    const reading = !target.metered && readSnapshot(target.dir, now);
+    if (reading && Math.max(reading.five ?? 0, reading.seven ?? 0) >= s.usage_cap) {
+      target.warning = `${target.alias} usage (5h ${reading.five ?? '?'}%, 7d ${reading.seven ?? '?'}%) reached the ${s.usage_cap}% cap`;
+    }
+    return target;
+  }
+  const accounts = s.accounts.filter((a) => resolve(a.dir) !== current).map(withLogin);
+  const choice = chooseAccount({ accounts, snapshots: Object.fromEntries(accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
+    cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap, now });
+  return accounts.find((a) => a.alias === choice.alias)
+    ?? warn("no eligible handover account. Check the other accounts' login, usage and cooling state");
+}
+
+// §13: choose before taking the lease so a refusal leaves the loop and ledger alone.
 async function handover(dir, flags) {
   const s = settingsOf(dir);
+<<<<<<< HEAD
   const target = flags.acct ? s.accounts.find((a) => a.alias === flags.acct || resolve(a.dir) === resolve(expandHome(flags.acct))) : null;
   if (!flags.acct) warn('handover needs a target account; nothing changed');
   if (!target) warn(`${flags.acct} is not a configured account (${s.accounts.map((a) => a.alias).join(', ')}); nothing changed`);
   if (resolve(target.dir) === currentDir()) warn(`${target.alias} is the current account; nothing changed`);
   const auth = sessions.authStatus(cli(target));
   if (!auth.loggedIn) warn(`${target.alias} is not logged in; nothing changed`);
+=======
+  const target = handoverTarget(dir, s, flags.acct);
+  const listed = new Set(s.accounts.flatMap((a) => { const l = sessions.listAgents(cli(a)); return Array.isArray(l) ? l.map((x) => x.name) : []; }));
+  const first = coordinatorName({ abbr: s.abbr, src: s.src });
+  const current = ledgerOf(dir).header.coordinator ?? '';
+  const k = current.startsWith(first) && /^\d*$/.test(current.slice(first.length)) ? Number(current.slice(first.length) || 1) : 0;
+  const name = nextFreeName(first, listed, k + 1);
+
+>>>>>>> d9649f3a62c7ae0d8e110a29eb895ecc9bb3550a
   return underLease(dir, () => {
     const cur = settingsOf(dir);
     invalidateWake(dir);
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     const old = loop.coordinatorDisplay(dir, s);
     const pausedTick = tickNow(dir);
+<<<<<<< HEAD
     const agents = Object.fromEntries(s.accounts.map(a => [a.alias, sessions.listAgents(cli(a))]));
     const launch = launchSuccessor({ dir, settings: s, route: ledgerOf(dir).header, display: old, agents, target,
       metered: isMetered(auth, s.first_party_provider), cli: cli(target) });
     if (launch.error) refuse('launch-failed', { detail: `${launch.error}; the batch is paused and its loop stopped`, tick: pausedTick });
     changeLedger(dir, l => l.log.push({ time: utc().slice(5), event: launch.line }));
     return { handedOver: target.alias, session: launch.name, id: launch.id, compaction: launch.compaction, tick: tickNow(dir) };
+=======
+    const compaction = stageCompaction(s, false);
+    const launched = sessions.launch(cli(target), { name, model: s.model, effort: s.effort, compaction, mcp: 'inherit',
+      scope: appendedScope({ settings: s, authorization: s.authorization, extra: s.extra, coordinator: true })
+        + `\n\nFor this named handover, pass --coordinator claude --session-label ${name} to the takeover helper.`,
+      prompt: `/dev-batch takeover src=${sourceUrl(s.repo, s.src)}` });
+    if (launched.error) refuse('launch-failed', { detail: `${launched.error}; the batch is paused and its loop stopped`, tick: pausedTick });
+    const identity = { agent: 'claude', locator: name, accountDir: resolve(target.dir) };
+    loop.saveCoordinator(dir, { alias: target.alias, coordinator: name, metered: target.metered });
+    saveDisplay(dir, { identity, handedOver: true, refineOwner: old.refineOwner === 'coordinator' ? 'unknown' : old.refineOwner });
+    changeLedger(dir, (l) => {
+      l.log.push({ time: utc().slice(5), event: `handover: ${publicAccount(old.identity, s.accounts) ?? 'unknown'} → ${publicAccount(identity, s.accounts) ?? 'unknown'}, coordinator ${name}` });
+    });
+    return { handedOver: target.alias, session: name, id: launched.id, compaction,
+      ...(target.warning && { warning: target.warning }), tick: tickNow(dir) };
+>>>>>>> d9649f3a62c7ae0d8e110a29eb895ecc9bb3550a
   }, { restart: false });
 }
 

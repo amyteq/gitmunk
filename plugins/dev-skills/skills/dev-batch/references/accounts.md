@@ -42,6 +42,8 @@ If only the review rule excludes an otherwise available subscription, the row wa
 
 Cooling subscriptions wait until their reset. An occupied metered account waits until its worker stops. Both kinds of account obey the batch cap and applicable named slots. If no account can take a worker, the loop raises one `accounts-at-cap` judgment and retries on later ticks.
 
+With no `acct=`, `/dev-batch handover` applies the batch's `usage_cap` and cooling records to accounts other than the current one. It prefers the lowest available subscription usage, followed by unknown usage and then metered accounts. If none qualifies, the helper exits 1 before pausing the batch. With `acct=`, it checks the named target's login and proceeds even if a subscription window has reached the cap. Its success result includes a usage warning in that case.
+
 `B status` labels a metered account, for example `A3 metered`. The ledger places `metered` beside the coordinator alias.
 
 Codex usage is not read in v1. A review blocked by a Codex limit surfaces as a judgment event.

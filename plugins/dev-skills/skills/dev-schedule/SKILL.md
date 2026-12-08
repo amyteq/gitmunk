@@ -1,7 +1,7 @@
 ---
 name: dev-schedule
 description: Schedule one literal prompt or slash command for a fresh named local Claude Code session at a specific time. Use the terminal helper to schedule while the subscription is rate limited.
-argument-hint: "time=<RFC3339> worktree=<path> profile=<path> prompt-file=<path> name=<name>"
+argument-hint: "time=<RFC3339> worktree=<path> profile=<alias-or-directory> prompt-file=<path> name=<name>"
 disable-model-invocation: true
 ---
 
@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 `dev-schedule` accepts one prompt file, an exact time with its UTC
 offset, the root of a Git worktree, the Claude Code subscription's
-config directory, and a name for a fresh local background session.
+alias or config directory, and a name for a fresh local background session.
 The scheduler requires Node.js 20+, Git, and Claude Code
 2.1.257 or later with local background sessions available. Run it on
 Linux or macOS.
@@ -33,6 +33,8 @@ node "$SCHEDULER" schedule \
   --prompt-file "$PROMPT_FILE" \
   --name 'scheduled-check'
 ```
+
+For `--profile`, pass an alias such as `A2` or a directory. A value containing `/`, or exactly `~`, `.` or `..`, selects a directory. Alias lookup uses `DEV_BATCH_ACCOUNTS`, then `dev-batch.accounts`, then shared `accounts`, then the current config directory as `A1`. An unknown alias exits 2 before job creation. The job stores the resolved directory and checks its login at dispatch.
 
 The helper rejects `--session` before creating a job. A pending job
 saved with a session UUID records `blocked` with that UUID and the

@@ -1103,6 +1103,53 @@ test('a failed handover keeps the verified coordinator and the batch paused', ()
   assert.match(activeSummary(w.body()), /Active coordinator: Codex · session batch-lead/);
 });
 
+test('automatic handover records the lowest-usage eligible alternative', () => {
+  const w = world({ accounts: ['A1', 'A2', 'A3'] });
+  w.init();
+  for (const [i, usage] of [5, 40, 20].entries()) reviewSnapshot(w.accts[i].dir, usage, usage);
+  const r = w.cli('handover', '--batch', w.dir);
+  assert.equal(r.code, 0, r.text);
+  assert.equal(r.out.handedOver, 'A3');
+  assert.equal(json(w.file('coordinator.json')).alias, 'A3');
+  assert.deepEqual(w.calls('claude', '--bg').map((c) => c.env.CLAUDE_CONFIG_DIR), [w.accts[2].dir]);
+});
+
+test('automatic handover leaves the batch running when alternatives are capped, cooling or logged out', () => {
+  const w = world({ accounts: ['A1', 'A2', 'A3'] });
+  w.init();
+  w.set((v) => { v.loggedOut = [w.accts[2].dir]; });
+  reviewSnapshot(w.accts[0].dir, 10, 10);
+  reviewSnapshot(w.accts[1].dir, 85, 10);
+  const state = () => [w.body(), ...['settings.json', 'ledger.last.md'].map((f) => readFileSync(w.file(f), 'utf8'))];
+  const before = state();
+  for (const cooling of [false, true]) {
+    if (cooling) {
+      reviewSnapshot(w.accts[1].dir, 20, 20);
+      saveJson(w.file('loop.json'), { cooling: { A2: Date.now() + 60_000 } });
+    }
+    const r = w.cli('handover', '--batch', w.dir);
+    assert.equal(r.code, 1, r.text);
+    assert.match(r.out.warning, /eligible|cap/i);
+    assert.deepEqual(state(), before);
+    assert.deepEqual(w.calls('claude', '--bg'), []);
+  }
+});
+
+test('explicit handover warns on a capped reading and accepts a low or unknown reading quietly', () => {
+  for (const [five, seven, expectWarning] of [
+    [85, 10, true], [10, 85, true], [10, 20, false], [null, null, false],
+  ]) {
+    const w = world({ accounts: ['A1', 'A2'] });
+    w.init();
+    if (five !== null) reviewSnapshot(w.accts[1].dir, five, seven);
+    const r = w.cli('handover', '--acct', 'A2');
+    assert.equal(r.code, 0, r.text);
+    assert.equal(r.out.handedOver, 'A2');
+    if (expectWarning) assert.match(r.out.warning, /A2.*85%.*80%/);
+    else assert.equal(r.out.warning, undefined);
+  }
+});
+
 test('handover pauses, records the new coordinator in the region and launches it in the target account', async () => {
   const w = world({ accounts: ['A1', 'A2'] });
   w.init();
@@ -3345,7 +3392,7 @@ test('shared settings supply stored values and sources but cannot authorize a la
   assert.equal(existsSync(join(w.checkout, 'sentinel')), false);
 });
 
-test('shared Claude routes use eligible role accounts and leave coordinator selection explicit', () => {
+test('shared Claude routes use eligible role accounts and leave the active coordinator in place', () => {
   for (const stage of ['implement', 'review']) {
     const w = world({ accounts: ['A1', 'A2', 'A3'] });
     delete w.env.DEV_BATCH_ACCOUNTS;
@@ -3358,7 +3405,7 @@ test('shared Claude routes use eligible role accounts and leave coordinator sele
       fixer: { agent: 'codex', profile: 'fix-profile', effort: 'medium' },
     } }));
     w.set((v) => {
-      v.loggedOut = [w.accts[1].dir];
+      v.loggedOut = [w.accts[1].dir, w.accts[2].dir];
       v.node = refinedNode(REPO, 41);
       if (stage === 'implement') v.node.closedByPullRequestsReferences.nodes = [];
     });
@@ -3368,6 +3415,7 @@ test('shared Claude routes use eligible role accounts and leave coordinator sele
       ['claude', 'codex', ['A2', 'A3'], 'shared']);
     assert.match(activeSummary(w.body()), /Active coordinator: unknown · session unknown · Claude account unknown/);
     assert.equal(w.cli('handover').code, 1);
+    w.set((v) => { v.loggedOut = [w.accts[1].dir]; }); // A3 signs in before the stage launches.
     writeFileSync(w.env.DEV_SKILLS_CONFIG, '{}');
     assert.equal(w.cli('tick').code, 0);
     const [call] = w.calls('claude', '--bg');

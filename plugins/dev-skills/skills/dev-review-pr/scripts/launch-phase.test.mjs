@@ -52,6 +52,10 @@ if (argv[0] === 'sandbox') {
 }
 if (argv[0] === '--version') { if (env.STUB_VERSION_FAIL) process.exit(1); console.log(cli + ' 9.9.9'); process.exit(0); }
 if (argv[0] === 'login') { console.log(env.STUB_LOGIN ?? 'Logged in using ChatGPT'); process.exit(0); }
+if (argv.join(' ') === 'auth status --json') {
+  console.log(JSON.stringify({ loggedIn: env.STUB_LOGGED_OUT !== env.CLAUDE_CONFIG_DIR, apiProvider: 'firstParty' }));
+  process.exit(0);
+}
 const prompt = readFileSync(0);
 if (env.STUB_PROMPT) writeFileSync(env.STUB_PROMPT, prompt);
 if (env.STUB_LEAK) { const value = env.SYNTHETIC_PROVIDER_KEY ?? env.AZURE_OPENAI_API_KEY; console.log(value); console.error('leak ' + value); }
@@ -1402,11 +1406,77 @@ test('AC2.i.6 a Codex phase records no sandbox or context, and reads no stderr l
   assert.ok(!run.recordText.includes('stderr-'), run.recordText);
 });
 
+function usage(dir, five, seven) {
+  writeFileSync(join(dir, 'dev-batch-usage.json'), JSON.stringify({
+    five_hour: { used_percentage: five }, seven_day: { used_percentage: seven },
+  }));
+}
+
+function reviewPlan(f, config, args, env = {}) {
+  const options = launchSpec(f)[1];
+  return spawnSync(process.execPath, [HELPER, 'settings', ...args], { ...options,
+    env: { ...Object.fromEntries(Object.entries(options.env).filter(([key]) => !key.startsWith('DEV_REVIEW_PR_'))),
+      DEV_SKILLS_CONFIG: config, ...env } });
+}
+
+test('standalone review settings choose and pin a Claude account for each listed role', () => {
+  const f = fixture();
+  const config = join(f.root, 'roles.json');
+  const accounts = ['A1', 'A2'].map((alias) => {
+    const dir = join(f.home, alias);
+    mkdirSync(dir);
+    return { alias, dir };
+  });
+  const [a1, a2] = accounts;
+  for (const role of ['reviewer', 'fixer']) {
+    const select = (cap, env = {}, listed = true) => {
+      writeFileSync(config, JSON.stringify({ accounts, roles: { [role]: { agent: 'claude', ...(listed && { accounts: ['A1', 'A2'] }) } },
+        'dev-review-pr': { usage_cap: cap } }));
+      return reviewPlan(f, config, [], { CLAUDE_CONFIG_DIR: a1.dir, ...env });
+    };
+    const chosen = (...args) => {
+      const r = select(...args);
+      assert.equal(r.status, 0, r.stderr);
+      return JSON.parse(r.stdout)[role].account;
+    };
+    usage(a1.dir, 95, 10);
+    usage(a2.dir, 40, 40);
+    assert.deepEqual(chosen(90), a2);
+    usage(a1.dir, 50, 50);
+    usage(a2.dir, 10, 10);
+    assert.deepEqual(chosen(90), a1);
+    usage(a1.dir, 85, 10);
+    usage(a2.dir, 40, 40);
+    assert.deepEqual(chosen(), a2);
+    assert.deepEqual(chosen(90), a1);
+    assert.deepEqual(chosen(80, { DEV_REVIEW_PR_USAGE_CAP: '90' }), a1);
+    usage(a1.dir, 95, 10);
+    for (const [seven, env, reason] of [
+      [40, { STUB_LOGGED_OUT: a2.dir }, /A2 is not logged in/],
+      [undefined, {}, /seven.day|both.*windows/i],
+      [90, {}, /cap|90%/i],
+    ]) {
+      usage(a2.dir, 40, seven);
+      const r = select(90, env);
+      assert.equal(r.status, 1, r.stderr);
+      assert.ok(r.stderr.includes(role), r.stderr);
+      assert.match(r.stderr, reason);
+      assert.equal(r.stdout, '');
+    }
+    const log = join(f.root, 'stub.log');
+    const calls = readFileSync(log, 'utf8');
+    assert.equal(chosen(90, { DEV_REVIEW_PR_BATCH_PRESET: '' }), undefined);
+    assert.equal(chosen(90, {}, false), undefined);
+    assert.equal(readFileSync(log, 'utf8'), calls);
+  }
+});
+
 test('review settings supply both bounded phases and explicit positional overrides', () => {
   const f = fixture();
   const config = join(f.root, 'roles.json');
   const account = join(f.home, 'account');
   mkdirSync(account);
+  usage(account, 40, 40);
   writeFileSync(config, JSON.stringify({
     accounts: [{ alias: 'Test', dir: account }],
     roles: { reviewer: { agent: 'claude', accounts: ['Test'], model: 'review-model', effort: 'low' },
@@ -1415,16 +1485,15 @@ test('review settings supply both bounded phases and explicit positional overrid
   }));
   writeFileSync(join(f.home, '.codex', 'config.toml'), '[profiles.test-fix]\nmodel = "profile-model"\n');
   function settings(args, env = {}) {
-    const r = spawnSync(process.execPath, [HELPER, 'settings', ...args],
-      { encoding: 'utf8', env: { HOME: f.home, DEV_SKILLS_CONFIG: config, ...env } });
+    const r = reviewPlan(f, config, args, env);
     assert.equal(r.status, 0, r.stderr);
     return JSON.parse(r.stdout);
   }
   const plan = settings(['pr=7'], { DEV_REVIEW_PR_FIXER_EFFORT: 'high' });
-  assert.deepEqual([plan.pr, plan.rounds, plan.reviewer.accounts], [7, 4, [{ alias: 'Test', dir: account }]]);
+  assert.deepEqual([plan.pr, plan.rounds, plan.reviewer.account], [7, 4, { alias: 'Test', dir: account }]);
   for (const [key, role] of [['reviewer', 'reviewer'], ['fixer', 'writer']]) {
-    const { provider, accounts, ...flags } = plan[key];
-    const result = launch(f, { provider, role, flags, env: accounts ? { CLAUDE_CONFIG_DIR: accounts[0].dir } : {} });
+    const { provider, account, ...flags } = plan[key];
+    const result = launch(f, { provider, role, flags, env: account ? { CLAUDE_CONFIG_DIR: account.dir } : {} });
     assert.equal(result.code, 0, result.stderr + result.recordText);
     assert.deepEqual([result.record.role, result.record.phase, result.record.requested], [
       role, role === 'writer' ? 'writer' : 'review',

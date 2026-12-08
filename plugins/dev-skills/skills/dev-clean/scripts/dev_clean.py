@@ -716,6 +716,7 @@ SETTINGS_SCHEMA = {
   "dev-export": {"out":{"type":"string"}, "labels":{"type":"string"}},
   "dev-eval": {"accounts":{"type":"accounts"}},
   "dev-review-pr": {
+    "usage_cap": {"type":"integer","min":1,"max":100},
     "model_auto_compact_token_limit": {"type":"integer"},
     "run_dir_helper": {"type":"boolean"},
     "reviewer": {"enum":["codex","claude"]},

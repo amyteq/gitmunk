@@ -32,7 +32,7 @@ fs.appendFileSync(process.env.CALLS, JSON.stringify({
   args, time: Date.now(), cwd: process.cwd(), profile: process.env.CLAUDE_CONFIG_DIR
 }) + '\\n');
 if (args[0] === 'auth') {
-  console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty' }));
+  console.log(JSON.stringify({ loggedIn: process.env.BEHAVIOR !== 'logged-out', authMethod: 'claude.ai', apiProvider: 'firstParty' }));
 } else if (args[0] === 'agents') {
   const launch = fs.readFileSync(process.env.CALLS, 'utf8').trim().split('\\n').map(JSON.parse)
     .findLast((call) => call.args[0] === '--bg');
@@ -67,7 +67,8 @@ if (args[0] === 'auth') {
 }
 `, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, XDG_STATE_HOME: join(root, 'state'),
-    CLAUDE_CONFIG_DIR: root, CALLS: calls, BEHAVIOR: behavior, LISTING: listing };
+    CLAUDE_CONFIG_DIR: root, DEV_BATCH_ACCOUNTS: JSON.stringify([root, profile]), DEV_SKILLS_CONFIG: '',
+    CALLS: calls, BEHAVIOR: behavior, LISTING: listing };
   const start = (...args) => spawn(process.execPath, [cli, ...args], { cwd: tmpdir(), env, stdio: ['ignore', 'pipe', 'inherit'] });
   const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: tmpdir(), env, encoding: 'utf8' });
   const getCalls = () => existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -156,6 +157,37 @@ test('scheduling an identified session reports the limitation before creating a 
   const result = f.run(...f.schedule(new Date(Date.now() + 750).toISOString(), '--session', sessionId));
   assert.equal(result.status, 2);
   assert.match(result.stderr, /existing-session dispatch is unsupported/i);
+  assert.equal(existsSync(join(f.root, 'state')), false);
+  assert.deepEqual(f.getCalls(), []);
+});
+
+test('a profile alias is resolved before scheduling and checked for login only at dispatch', (t) => {
+  for (const behavior of ['ok', 'logged-out']) {
+    const f = fixture(t, behavior);
+    writeFileSync(join(f.profile, 'dev-batch-usage.json'), JSON.stringify({
+      five_hour: { used_percentage: 100 }, seven_day: { used_percentage: 100 },
+    }));
+    const args = f.schedule(new Date(Date.now() + 800).toISOString(), '--name', 'alias-test');
+    args[args.indexOf('--profile') + 1] = 'A2';
+    const result = f.run(...args);
+    assert.equal(result.status, behavior === 'ok' ? 0 : 1, result.stderr);
+    const [waiting, receipt] = result.stdout.trim().split('\n').map(JSON.parse);
+    assert.equal(JSON.parse(readFileSync(join(waiting.job, 'job.json'), 'utf8')).profile, f.profile);
+    if (behavior === 'ok') assertFreshDispatch(f, receipt, 'alias-test', prompt);
+    else {
+      assert.equal(receipt.state, 'blocked');
+      assert.deepEqual(f.getCalls().map((c) => [c.args, c.profile]), [[['auth', 'status', '--json'], f.profile]]);
+    }
+  }
+});
+
+test('an unknown profile alias is refused before creating a job or calling Claude', (t) => {
+  const f = fixture(t);
+  const args = f.schedule(new Date(Date.now() + 1000).toISOString(), '--name', 'alias-test');
+  args[args.indexOf('--profile') + 1] = 'A9';
+  const result = f.run(...args);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /unknown account alias.*A9/i);
   assert.equal(existsSync(join(f.root, 'state')), false);
   assert.deepEqual(f.getCalls(), []);
 });
