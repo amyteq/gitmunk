@@ -22,7 +22,8 @@
 // add     Starts a coordinator in <alias> with the same `handover` only when the recorded coordinator is gone.
 // stop    Pauses the batch, stops its loop, turns off its Codex wake and stops an idle Claude background coordinator
 //         or archives an identified thread if the recorded agent is Codex. An unknown thread needs archiving by hand.
-//         When `stop` ends the recorded session or archives its thread, use `add` to start a coordinator and resume from it.
+//         Use `add` after stopping the recorded Claude session or archiving a Codex thread identifiable by its indexed name.
+//         Resume the batch from the new coordinator.
 // remove  Stops the batch as `stop` does, then moves its state to <state root>/dev-batch-removed/, where dev-batch no
 //         longer sees it. Moving it back restores the batch.
 import { spawnSync } from 'node:child_process';
@@ -47,6 +48,7 @@ const dirOf = (accounts, alias) => accounts.find((a) => a.alias === alias)?.dir 
 const closeUnidentified = 'close it yourself because no coordinator display record identifies the agent';
 const closeUnrecorded = 'coordinator session is not recorded: close it by hand';
 const archiveUnidentified = "The coordinator's Codex thread could not be identified and must be archived by hand.";
+const needsWakeBinding = Symbol('needsWakeBinding'); // Keep stop advice out of the JSON registry.
 
 function loopOf(pid, dir) { // the batch's loop, and the helper it runs
   try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return { pid, alive: false }; }
@@ -77,12 +79,13 @@ function codexThread(batch, sharedName) {
   const boundId = binding?.host === hostname() && inCheckout(batch.checkout, binding) ? binding.threadId : null;
   if (!ids.size && !boundId && batch.coordinator.agent !== 'codex') return null;
   // A local binding can stand alone, but it must agree with any indexed candidates for this name.
-  if (ids.size && (sharedName || ids.size > 1 || binding?.threadId) && !ids.has(boundId)) return { ambiguous: true };
+  const uniqueName = ids.size === 1 && !sharedName;
+  if (ids.size && (!uniqueName || binding?.threadId) && !ids.has(boundId)) return { ambiguous: true };
   const id = boundId || ids.values().next().value;
   if (typeof id !== 'string') return { unknown: true };
   let archived = false;
   try { archived = readdirSync(join(home, 'archived_sessions')).some((f) => f.includes(id)); } catch { /* none archived */ }
-  return { id, archived };
+  return { id, archived, [needsWakeBinding]: !uniqueName };
 }
 
 function collect() {
@@ -164,7 +167,7 @@ function show(b) {
     : c.session ? `session ${c.session.state ?? c.session.status}` : 'no background session';
   let where = !c.agent ? `unknown coordinator agent, ${session}`
     : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}`
-      : `claude ${c.name ?? 'unknown'}@${c.account ?? '?'}, ${session}`;
+      : `claude ${c.name ?? 'unknown'}@${c.account ?? c.accountDir ?? '?'}, ${session}`;
   if (c.thread) {
     const { ambiguous, id, archived } = c.thread;
     where += ambiguous ? ', ambiguous Codex thread' : id ? `, thread ${id}${archived ? ' (archived)' : ''}` : ', thread unknown';
@@ -216,7 +219,8 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   if (!to) return skip(b, `${target} is not in this batch's accounts (${b.accounts.map((a) => a.alias).join(', ')})`);
   const B = B0 ?? newestHelper(to.dir);
   if (!B) return skip(b, `no dev-skills is installed in ${to.dir}`);
-  console.log(`${apply ? 'handover' : 'plan'} ${b.batch}: ${c.agent ?? 'no'} coordinator ${c.name ?? 'unknown'}${c.account ? ` (${c.account})` : ''} -> ${target}`);
+  const account = c.agent === 'claude' ? ` (${c.account ?? c.accountDir ?? '?'})` : '';
+  console.log(`${apply ? 'handover' : 'plan'} ${b.batch}: ${c.agent ?? 'no'} coordinator ${c.name ?? 'unknown'}${account} -> ${target}`);
   if (b.paused === true) console.log('  the batch stays paused: resume it from the new coordinator with /dev-batch resume');
   if (c.thread && !c.thread.id) console.log(`  ${archiveUnidentified}`);
   if (!apply) return true;
@@ -259,6 +263,9 @@ function stopBatch(b, { helper: B0, apply }) {
   for (const [label, act] of steps) {
     if (!apply) console.log(`  ${label}`);
     else if (!report(label, act())) return false;
+  }
+  if (c.agent === 'codex' && c.thread?.[needsWakeBinding]) {
+    console.log('  Once wake is off, add cannot identify this thread. Run /dev-batch takeover in a new session to start a coordinator.');
   }
   return true;
 }

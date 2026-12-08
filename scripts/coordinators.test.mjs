@@ -23,7 +23,8 @@ function fixture({ retryErrors = [], sandbox = false, warning } = {}) {
   const helpers = {};
   for (const version of ['0.9.9', '0.10.0']) { // the newer version must win over the longer string
     helpers[version] = join(a2, 'plugins', 'cache', 'm', 'dev-skills', version, 'skills', 'dev-batch', 'scripts', 'batch.mjs');
-    write(helpers[version], `import { appendFileSync, existsSync, readFileSync, renameSync } from 'node:fs';
+    write(helpers[version], `import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 const calls = ${JSON.stringify(calls)};
 const count = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\\n').length : 0;
 appendFileSync(calls, JSON.stringify({ version: '${version}', args: process.argv.slice(2), caller: process.env.CLAUDE_CONFIG_DIR }) + '\\n');
@@ -31,6 +32,12 @@ const next = ${JSON.stringify(join(a1, 'next.json'))};
 if (existsSync(next)) renameSync(next, ${JSON.stringify(join(a1, 'agents.json'))});
 const error = ${JSON.stringify(retryErrors)}[count];
 if (error) { console.log(JSON.stringify({ error })); process.exit(1); }
+const [command, , batch, option] = process.argv.slice(2);
+if (command === 'wake-config' && option === '--off') rmSync(join(batch, 'wake-binding.json'), { force: true });
+if (command === 'pause') {
+  const settings = join(batch, 'settings.json');
+  writeFileSync(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings)), paused: true }));
+}
 console.log(JSON.stringify({ handedOver: 'A2', session: 'next-c2', warning: ${JSON.stringify(warning)} }));`);
   }
   write(join(home, 'bin', 'claude'), `#!/bin/sh
@@ -41,6 +48,8 @@ else echo "{\\"stop\\":\\"$2\\",\\"caller\\":\\"$CLAUDE_CONFIG_DIR\\"}" >> "${ca
 `);
   write(join(home, 'bin', 'codex'), `#!/bin/sh
 echo "{\\"codex\\":\\"$1 $2\\"}" >> "${calls}"
+mkdir -p "$HOME/.codex/archived_sessions"
+touch "$HOME/.codex/archived_sessions/rollout-$2.jsonl"
 `);
   chmodSync(join(home, 'bin', 'claude'), 0o755);
   chmodSync(join(home, 'bin', 'codex'), 0o755);
@@ -134,6 +143,7 @@ test('switch --from codex moves a Codex coordinator to a Claude account', () => 
   const f = fixture();
   const r = f.run('switch', 'A2', '--from', 'codex', '--apply');
   assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /codex coordinator x-d2c -> A2/);
   assert.deepEqual(f.called().map((c) => c.args[2]), [f.dir('d2')]);
   assert.match(r.stdout, /old Codex thread left open: codex archive t-1/);
   assert.doesNotMatch(r.stdout, /warning:|archived by hand/);
@@ -182,6 +192,7 @@ test('stop pauses, stops the loop with its own helper, turns off the wake and st
   assert.equal(active.loop.pid, loop.pid);
   assert.equal(active.loop.alive, true);
   assert.equal(active.paused, false);
+  f.write(join(f.dir('d2'), 'wake-binding.json'), { threadId: 't-1', cwd: f.checkout, host: hostname() });
   const r = f.run('stop', 'x-i1c', 'example-org/example-repo/d2', '--apply');
   assert.equal(r.status, 0, r.stderr);
   const step = (c) => (c.args ? [c.version, c.args[0], c.args[2].slice(-2), ...c.args.slice(3)].join(' ') : c.stop ? `stop ${c.stop}` : c.codex);
@@ -190,6 +201,13 @@ test('stop pauses, stops the loop with its own helper, turns off the wake and st
     '0.10.0 pause d2', '0.10.0 wake-config d2 --off', 'archive t-1',
   ]);
   assert.ok(existsSync(f.dir('i1')) && existsSync(f.dir('d2')));
+  assert.doesNotMatch(r.stdout, /add cannot identify/);
+  assert.deepEqual(listed(f, 'd2').thread, { id: 't-1', archived: true });
+  const add = f.run('add', 'x-d2c', 'A2', '--apply');
+  assert.equal(add.status, 0, add.stderr);
+  assert.match(add.stdout, /new coordinator next-c2 in A2/);
+  assert.doesNotMatch(add.stdout, /archive/);
+  assert.deepEqual(f.called().at(-1).args, ['handover', '--batch', f.dir('d2'), '--acct', 'A2']);
 });
 
 test('remove stops the batch and moves its state out of dev-batch\'s view', () => {
@@ -266,7 +284,7 @@ test('an unknown Claude account requires an explicit batch and leaves the previo
     assert.doesNotMatch(r.stdout, /stop x-i1c/);
   }
   const preview = f.run('switch', 'A2', '--batch', key, '--stop-old');
-  assert.match(preview.stdout, /plan .*claude coordinator unknown -> A2/);
+  assert.match(preview.stdout, /plan .*claude coordinator unknown \(\?\) -> A2/);
   assert.doesNotMatch(preview.stdout, /stop x-i1c|old coordinator still open: x-i1c/);
   assert.deepEqual(f.called(), []);
   for (const flags of [[], ['--stop-old']]) {
@@ -363,7 +381,7 @@ test('stop, switch --stop-old and add use CLI state, status and pid', () => {
   f.listing(f.a1, entries);
   const names = entries.map((x) => x.name);
   const stoppable = entries.filter((_, i) => cases[i][1]).map((x) => x.id);
-  for (const args of [['stop', ...names], ['switch', 'A2', '--stop-old', ...names.flatMap((n) => ['--batch', n])]]) {
+  for (const args of [['switch', 'A2', '--stop-old', ...names.flatMap((n) => ['--batch', n])], ['stop', ...names]]) {
     const offset = f.called().length;
     const r = f.run(...args, '--apply');
     assert.equal(r.status, 0, r.stderr);
@@ -513,7 +531,7 @@ test('switch resolves each alias in its own batch and uses the live account fold
   assert.equal(f.called().at(-1).caller, f.a2);
   assert.equal(listed(f, 'i6').session.account, null);
   assert.equal(listed(f, 'i6').account, null);
-  assert.match(f.run('switch', 'A2').stdout, /plan .*i6: claude coordinator x-i6c -> A2/);
+  assert.ok(f.run('switch', 'A2').stdout.includes(`plan ${batchKey('i6')}: claude coordinator x-i6c (${outside}) -> A2`));
   const excluded = f.run('switch', 'A2', '--from', 'A3', '--batch', batchKey('i6')).stdout;
   assert.ok(excluded.includes(`skip ${batchKey('i6')}: source filter excludes claude coordinator (account ${outside})`));
   assert.doesNotMatch(excluded, /plan /);
@@ -690,6 +708,7 @@ test('the display folder remains usable after it leaves every pool', () => {
   const c = listed(f, 'i8');
   assert.equal(c.account, null);
   assert.equal(c.session?.dir, dir);
+  assert.ok(f.run('list').stdout.includes(`claude x-i8c@${dir}, session blocked`));
   assert.match(f.run('add', 'x-i8c', 'A2').stdout, /still runs/);
   assert.equal(f.run('switch', 'A2', '--batch', 'x-i8c', '--apply').status, 0);
   assert.equal(f.called()[0].caller, dir);
@@ -716,6 +735,7 @@ test('a local wake binding identifies an unnamed Codex coordinator even without 
   const key = batchKey('d9');
   const threadId = '00000000-0000-4000-8000-000000000009';
   const binding = { threadId, cwd: f.checkout, host: hostname(), socket: join(f.home, 'wake.sock') };
+  rmSync(join(f.home, '.codex', 'session_index.jsonl'));
   f.batch('d9', { route: { alias: null, coordinator: 'x-d9c' }, display: unnamedCodex, files: { 'wake-binding.json': binding } });
   const list = f.run('list');
   assert.equal(list.status, 0, list.stderr);
@@ -726,16 +746,32 @@ test('a local wake binding identifies an unnamed Codex coordinator even without 
   const move = f.run('switch', 'A2', '--from', 'codex', '--batch', key, '--stop-old', '--apply');
   assert.ok(move.stdout.includes(`old Codex thread left open: codex archive ${threadId}`));
   assert.deepEqual(f.called().map((c) => c.args[0]), ['handover']);
+});
 
-  rmSync(join(f.home, '.codex', 'session_index.jsonl'));
-  assert.equal(f.run('stop', key, '--apply').status, 0);
-  assert.deepEqual(f.called().at(-1), { codex: `archive ${threadId}` });
-  f.write(join(f.home, '.codex', 'archived_sessions', `rollout-${threadId}.jsonl`), '');
-  assert.deepEqual(listed(f, 'd9').thread, { id: threadId, archived: true });
-  const add = f.run('add', key, 'A2', '--apply');
-  assert.match(add.stdout, /new coordinator next-c2 in A2/);
-  assert.doesNotMatch(add.stdout, /archive/);
-  assert.equal(f.called().at(-1).args[0], 'handover');
+test('stop and remove explain how to restart when disabling wake erases the only thread identity', () => {
+  for (const cmd of ['stop', 'remove']) {
+    const f = fixture();
+    const key = batchKey('d9');
+    const binding = { threadId: 'bound-only', cwd: f.checkout, host: hostname() };
+    f.batch('d9', { display: unnamedCodex, files: { 'wake-binding.json': binding } });
+    for (const flags of [[], ['--apply']]) {
+      const stop = f.run(cmd, key, ...flags);
+      assert.equal(stop.status, 0, stop.stderr);
+      assert.match(stop.stdout, /archive Codex thread bound-only/);
+      assert.match(stop.stdout, /add cannot identify this thread.*\/dev-batch takeover in a new session to start a coordinator/);
+    }
+    if (cmd === 'remove') renameSync(join(f.home, 'state', 'dev-batch-removed', key), f.dir('d9'));
+    assert.deepEqual(listed(f, 'd9').thread, { unknown: true });
+    const add = f.run('add', key, 'A2', '--apply');
+    assert.equal(add.status, 0, add.stderr);
+    assert.ok(add.stdout.includes(`skip ${key}: close the active coordinator by hand`));
+    assert.match(add.stdout, /must be archived by hand/);
+    assert.deepEqual(f.called().map((c) => c.args?.[0] ?? c.codex), ['pause', 'wake-config', 'archive bound-only']);
+    f.write(join(f.dir('d9'), 'wake-binding.json'), binding);
+    const archived = f.run('stop', key);
+    assert.doesNotMatch(archived.stdout, /archive Codex thread/);
+    assert.match(archived.stdout, /add cannot identify this thread/);
+  }
 });
 
 test('an unidentified Codex thread blocks add and requires hand archiving on stop, remove and handover', () => {
@@ -792,7 +828,9 @@ test('add skips a wake-bound thread when the display agent is null', () => {
   const add = f.run('add', key, 'A2', '--apply');
   assert.equal(add.status, 0, add.stderr);
   assert.ok(add.stdout.includes(advice), add.stdout);
-  assert.ok(f.run('stop', key).stdout.includes(advice));
+  const stop = f.run('stop', key).stdout;
+  assert.ok(stop.includes(advice));
+  assert.doesNotMatch(stop, /add cannot identify/);
   assert.ok(f.run('list').stdout.includes(`unknown coordinator agent, session not recorded, thread ${binding.threadId}`));
   f.write(join(f.home, '.codex', 'archived_sessions', `${binding.threadId}.jsonl`), '');
   assert.ok(f.run('list').stdout.includes(`thread ${binding.threadId} (archived)`));
@@ -819,6 +857,8 @@ test('duplicate Codex names need the local wake binding to choose a thread for t
     assert.match(r.stdout, /ambiguous Codex thread/);
     assert.deepEqual(f.called(), []);
   }
+  f.write(join(f.dir('d2'), 'wake-binding.json'), binding);
+  assert.match(f.run('stop', batchKey('d2')).stdout, /add cannot identify this thread/);
   f.write(index, first + second);
   f.write(join(f.dir(other), 'summary.json'), {});
   f.write(join(f.dir('d2'), 'wake-binding.json'), {});
@@ -836,7 +876,9 @@ test('duplicate Codex names need the local wake binding to choose a thread for t
   assert.match(f.run('remove', batchKey('d2')).stdout, /ambiguous Codex thread/);
   f.write(index, second + first);
   f.write(join(f.dir('d2'), 'wake-binding.json'), binding);
-  assert.equal(f.run('stop', batchKey('d2'), '--apply').status, 0);
+  const stop = f.run('stop', batchKey('d2'), '--apply');
+  assert.equal(stop.status, 0, stop.stderr);
+  assert.match(stop.stdout, /add cannot identify this thread/);
   assert.deepEqual(f.called().at(-1), { codex: 'archive t-1' });
 });
 
