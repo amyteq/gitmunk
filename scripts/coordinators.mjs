@@ -10,16 +10,16 @@
 // <batch> is a state directory, owner/repo/src as `list` prints it, or a unique coordinator name. Every command but `list`
 // only prints its plan unless --apply is given. --helper <batch.mjs> overrides the dev-batch helper that is run.
 //
-// list    Rebuilds <state root>/dev-batch/coordinators.json. The state root is XDG_STATE_HOME or ~/.local/state.
-//         coordinator-display.json identifies the agent. Name and account disagreements with coordinator.json or the
-//         live session appear under `conflicts`. A live Claude session of the recorded name in the batch's checkout
-//         decides the account. Similar names in that checkout are advisory candidates when the recorded session is gone.
+// list    Rebuilds <state root>/dev-batch/coordinators.json if dev-batch state exists. The root is XDG_STATE_HOME or ~/.local/state.
+//         coordinator-display.json supplies the agent, session name and Claude account folder. A live Claude session
+//         of that name in the checkout decides the account. Codex uses a local wake binding or a unique indexed name.
+//         coordinator.json supplies a batch selector and a stem for advisory candidates. Disagreements appear under `conflicts`.
 //         The ledger's Active coordinator line is copied into `ledger` for reference.
 // switch  Runs dev-batch's `handover` for each selected batch: it pauses launches, stops the loop and launches the new
 //         coordinator in <alias>, whose takeover restarts the loop. By default it moves the Claude coordinators of every
-//         other account; Codex coordinators move only with --from codex. Batches the owner paused are skipped.
+//         other known account. An unknown Claude account needs --batch. Codex needs --from codex. Owner pauses are skipped.
 //         --stop-old stops the old coordinator when it is an idle Claude background session.
-// add     Starts a coordinator in <alias> for a batch whose coordinator is gone, with the same `handover`.
+// add     Starts a coordinator in <alias> with the same `handover` only when the recorded coordinator is gone.
 // stop    Pauses the batch, stops its loop, turns off its Codex wake and stops an idle Claude background coordinator
 //         or archives an identified thread if the recorded agent is Codex. An unknown thread needs archiving by hand.
 //         `add` brings a coordinator back, and the owner resumes the batch from it.
@@ -45,6 +45,7 @@ const live = (s) => s != null && s.state !== 'stopped' && s.state !== 'failed' &
 const idle = (s) => live(s) && (s.kind ?? 'background') === 'background' && ['done', 'blocked', 'limited'].includes(s.state) && s.status !== 'busy';
 const dirOf = (accounts, alias) => accounts.find((a) => a.alias === alias)?.dir ?? null;
 const closeUnidentified = 'close it yourself because no coordinator display record identifies the agent';
+const closeUnrecorded = 'coordinator session is not recorded: close it by hand';
 const archiveUnidentified = "The coordinator's Codex thread could not be identified and must be archived by hand.";
 
 function loopOf(pid, dir) { // the batch's loop, and the helper it runs
@@ -62,7 +63,8 @@ function agents(dir) { // Claude background sessions of one account, including s
 }
 
 // shortcut: reads Codex's thread index, since no Codex command lists threads by name; switch when one does.
-function codexThread(name, batch, sharedName) {
+function codexThread(batch, sharedName) {
+  const name = batch.coordinator.agent === 'codex' ? batch.coordinator.name : null;
   const home = expand(env.CODEX_HOME) || join(HOME, '.codex');
   const ids = new Set();
   try {
@@ -93,17 +95,16 @@ function collect() {
     const accounts = (s.accounts ?? []).map((a) => ({ alias: a.alias, dir: resolve(expand(a.dir)) }));
     const agent = id.agent ?? null;
     const r = { name: known(route.coordinator), account: known(route.alias) };
-    const accountDir = agent === 'claude' ? (id.accountDir ? resolve(expand(id.accountDir)) : dirOf(accounts, r.account)) : null;
-    const account = accounts.find((a) => a.dir === accountDir)?.alias ?? null;
-    const d = { name: known(id.locator) ?? known(id.label), account: id.accountDir ? account : null };
+    const accountDir = agent === 'claude' && id.accountDir ? resolve(expand(id.accountDir)) : null;
+    const d = { name: known(id.locator) ?? known(id.label), account: accounts.find((a) => a.dir === accountDir)?.alias ?? null };
     let ledger = null;
     try { ledger = readFileSync(join(dir, 'ledger.last.md'), 'utf8').match(/^Active coordinator: (.*)$/m)?.[1] ?? null; } catch { /* not written yet */ }
     const lease = readJson(join(dir, 'lease.json'));
     batches.push({
       dir, batch: dir.slice(root.length + 1), checkout: s.cwd ?? null, paused: s.paused ?? false, accounts,
-      loop: lease?.pid ? loopOf(lease.pid, dir) : null,
+      loop: lease?.pid ? loopOf(lease.pid, dir) : null, route: r,
       coordinator: {
-        agent, name: d.name ?? r.name, account, accountDir, ledger,
+        agent, ...d, accountDir, ledger,
         conflicts: ['name', 'account'].filter((k) => r[k] && d[k] && r[k] !== d[k])
           .map((k) => `${k}: coordinator.json ${r[k]}, coordinator-display.json ${d[k]}`),
         session: null, thread: null,
@@ -120,24 +121,25 @@ function collect() {
   const listingError = cause ? `session listing unavailable: ${cause}` : undefined;
   for (const b of batches) {
     const { coordinator: c, checkout, accounts } = b;
-    if (c.agent !== 'claude') c.thread = codexThread(c.name, b, batches.some((other) => other !== b && other.coordinator.name === c.name));
+    if (c.agent !== 'claude') c.thread = codexThread(b, batches.some((other) => other !== b && other.coordinator.name === c.name));
     if (c.agent === 'codex') continue;
+    c.sessionNotRecorded = !c.agent || !c.name;
     if (listingError) { c.sessionUnknown = true; continue; }
-    if (!c.name) continue;
     const local = listings.flatMap(({ dir, entries }) => entries.filter((x) => inCheckout(checkout, x))
       .map((x) => ({ ...x, dir, account: accounts.find((a) => a.dir === dir)?.alias ?? null })));
-    const best = local.filter((x) => x.name === c.name).sort((p, q) => (live(q) - live(p))
+    const best = local.filter((x) => !c.sessionNotRecorded && x.name === c.name).sort((p, q) => (live(q) - live(p))
       || ((q.dir === c.accountDir) - (p.dir === c.accountDir)) || ((q.startedAt ?? 0) - (p.startedAt ?? 0)))[0];
     if (best) {
       const { dir, account, id, state, status, pid, kind } = best;
       c.session = { dir, account, id, state, status, pid, kind };
       if (live(best) && dir !== c.accountDir) {
-        c.conflicts.push(`account: recorded ${c.account ?? 'unknown'}, session runs in ${account ?? dir}`);
+        const recorded = c.account ?? c.accountDir ?? b.route.account;
+        if (recorded !== (account ?? dir)) c.conflicts.push(`account: recorded ${recorded ?? 'unknown'}, session runs in ${account ?? dir}`);
         c.account = account;
         c.accountDir = dir;
       }
     }
-    const stem = c.name.match(/^(.*-[id]\d+)[a-z]\d*$/)?.[1]; // <abbr>-<i|d><N> of a coordinator name such as xx-d34c2
+    const stem = (c.name ?? b.route.name)?.match(/^(.*-[id]\d+)[a-z]\d*$/)?.[1]; // <abbr>-<i|d><N> of a coordinator name
     if (stem && !live(best)) {
       c.candidates = local
         .filter((x) => live(x) && x.name !== c.name && x.name?.startsWith(stem) && /^[a-z]\d*$/.test(x.name.slice(stem.length))
@@ -158,8 +160,9 @@ function save(registry) {
 
 function show(b) {
   const c = b.coordinator;
-  const session = c.sessionUnknown ? 'session listing unavailable' : c.session ? `session ${c.session.state ?? c.session.status}` : 'no background session';
-  let where = !c.agent ? `unknown coordinator agent (${c.name ?? 'unknown'})`
+  const session = c.sessionNotRecorded ? 'session not recorded' : c.sessionUnknown ? 'session listing unavailable'
+    : c.session ? `session ${c.session.state ?? c.session.status}` : 'no background session';
+  let where = !c.agent ? `unknown coordinator agent, ${session}`
     : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}`
       : `claude ${c.name ?? 'unknown'}@${c.account ?? '?'}, ${session}`;
   if (c.thread) {
@@ -223,6 +226,7 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   if (r.error) { console.log(`  failed: ${r.error}`); return false; }
   console.log(`  new coordinator ${r.json?.session ?? '(see the ledger)'} in ${target}`);
   if (r.json?.warning) console.log(`  warning: ${r.json.warning}`);
+  if (c.sessionNotRecorded) console.log(`  the previous ${closeUnrecorded}`);
   if (c.thread?.id && !c.thread.archived) console.log(`  old Codex thread left open: codex archive ${c.thread.id}`);
   showCandidates(c);
   const s = c.session;
@@ -244,7 +248,8 @@ function stopBatch(b, { helper: B0, apply }) {
   if (live(s)) {
     if (idle(s)) steps.push([`stop ${c.name} (${s.account ?? s.dir}, ${s.state})`, () => stopIdle(b)]);
     else console.log(`  ${c.name} is ${s.status === 'busy' ? 'busy' : s.state ?? 'unknown'}: stop it later from its session (id ${s.id})`);
-  } else if (c.agent === 'claude') console.log(`  no background session runs ${c.name ?? 'the coordinator'}: close an interactive one yourself`);
+  } else if (c.sessionNotRecorded) console.log(`  the active ${closeUnrecorded}`);
+  else if (c.agent === 'claude') console.log(`  no background session runs ${c.name}: close an interactive one yourself`);
   if (c.thread?.id && !c.thread.archived) {
     if (c.agent === 'codex') steps.push([`archive Codex thread ${c.thread.id}`, () => cli('codex', ['archive', c.thread.id])]);
     else console.log(`  Codex thread ${c.thread.id} is still open: ${closeUnidentified}`);
@@ -276,7 +281,7 @@ function select(batches, names) {
   for (const name of names) {
     const path = resolve(expand(name));
     const exact = batches.find((b) => b.dir === path || b.batch === name);
-    const matches = exact ? [exact] : batches.filter((b) => b.coordinator.name === name);
+    const matches = exact ? [exact] : batches.filter((b) => (b.coordinator.name ?? b.route.name) === name);
     if (matches.length !== 1) {
       console.log(matches.length ? `ambiguous ${name}: ${matches.map((b) => b.batch).join(', ')}` : `no unfinished batch matches ${name}`);
       return null;
@@ -291,6 +296,7 @@ function manageBatch(b, cmd, opts, listingError) {
   const [target] = opts.words;
   if (cmd === 'switch') {
     const inAccount = (alias) => c.accountDir && c.accountDir === dirOf(b.accounts, alias);
+    if (c.agent === 'claude' && !c.accountDir && !opts.only.length) return skip(b, `Claude account unknown: use switch ${target} --batch ${b.batch} to select it`);
     const from = c.agent === 'codex' ? opts.from.includes('codex')
       : c.agent === 'claude' && (!opts.from.length || opts.from.some((alias) => alias !== 'codex' && inAccount(alias)));
     if (!from) {
@@ -309,6 +315,7 @@ function manageBatch(b, cmd, opts, listingError) {
     if (live(c.session)) return skip(b, `${c.name} still runs in ${c.session.account ?? c.session.dir}: ${advice}`);
     if (c.thread?.unknown) return skip(b, `${advice}. ${archiveUnidentified}`);
     if (c.thread && !c.thread.archived) return skip(b, `Codex thread ${c.thread.id} is still open: ${advice}`);
+    if (c.sessionNotRecorded) return skip(b, `active coordinator not recorded: ${advice}`);
     return handover(b, opts.words[1], { ...opts, stopOld: false });
   }
   console.log(`${opts.apply ? cmd : `plan ${cmd}`} ${b.batch}`);
@@ -354,7 +361,7 @@ const arity = { list: [0, 0], switch: [1, 1], add: [2, 2], stop: [1, Infinity], 
 if (!arity || opts.words.length < arity[0] || opts.words.length > arity[1]) fail();
 const registry = collect();
 if (!existsSync(root) && (cmd === 'list' || (cmd === 'switch' && !opts.only.length))) {
-  console.log(`no dev-batch state in ${root}`);
+  console.log(cmd === 'list' && opts.json ? JSON.stringify({ batches: [] }) : `no dev-batch state in ${root}`);
 } else if (cmd === 'list') {
   const file = save(registry);
   if (!opts.json && registry.listingError) console.log(registry.listingError);

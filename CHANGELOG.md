@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `scripts/coordinators.mjs` lists unfinished batches' Claude and Codex coordinators and conflicts in `dev-batch/coordinators.json`. `switch <alias>` moves Claude coordinators from other accounts if the target is in the pool. It skips owner-paused batches. Use `--from codex` for Codex. `add` starts a coordinator. `remove` stops the batch like `stop` and moves its state to `dev-batch-removed/`. Move it back into `dev-batch/` to restore the batch. Loop failover follows in #193.
+- `scripts/coordinators.mjs` lists unfinished batches' recorded coordinators and conflicts in `dev-batch/coordinators.json`. `switch <alias>` moves Claude coordinators from other known accounts if the target is in the pool. It skips owner-paused batches. Use `--batch <batch>` for an unknown Claude account and `--from codex` for Codex. `add` starts a coordinator when the recorded one is gone. `remove` stops the batch like `stop` and moves its state to `dev-batch-removed/`. Move it back into `dev-batch/` to restore the batch. Loop failover follows in #193.
 
 - `dev-skills` 0.10.22 chooses Claude accounts by usage for standalone PR reviews and batch handovers. A standalone role account list now needs dev-batch's status line (`/dev-batch setup`) for its subscription usage readings. Manual and scheduled launches accept an account alias or directory and check the login before launch. In dev-schedule, `--profile name` now selects an alias and `--profile ./name` selects the local directory (#185).
 
