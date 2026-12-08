@@ -46,7 +46,6 @@ const live = (s) => s != null && s.state !== 'stopped' && s.state !== 'failed' &
 const idle = (s) => live(s) && (s.kind ?? 'background') === 'background' && ['done', 'blocked', 'limited'].includes(s.state) && s.status !== 'busy';
 const dirOf = (accounts, alias) => accounts.find((a) => a.alias === alias)?.dir ?? null;
 const closeUnidentified = 'close it yourself because no coordinator display record identifies the agent';
-const closeUnrecorded = 'coordinator session is not recorded: close it by hand';
 const archiveUnidentified = "The coordinator's Codex thread could not be identified and must be archived by hand.";
 const needsWakeBinding = Symbol('needsWakeBinding'); // Keep stop advice out of the JSON registry.
 
@@ -127,6 +126,7 @@ function collect() {
     if (c.agent !== 'claude') c.thread = codexThread(b, batches.some((other) => other !== b && other.coordinator.name === c.name));
     if (c.agent === 'codex') continue;
     c.sessionNotRecorded = !c.agent || !c.name;
+    if (c.sessionNotRecorded) c.unverifiedSession = 'session is not recorded';
     if (listingError) { c.sessionUnknown = true; continue; }
     const local = listings.flatMap(({ dir, entries }) => entries.filter((x) => inCheckout(checkout, x))
       .map((x) => ({ ...x, dir, account: accounts.find((a) => a.dir === dir)?.alias ?? null })));
@@ -141,7 +141,7 @@ function collect() {
         c.account = account;
         c.accountDir = dir;
       }
-    }
+    } else if (c.agent === 'claude' && c.name && !c.accountDir) c.unverifiedSession = 'session may still be running in an unlisted account';
     const stem = (c.name ?? b.route.name)?.match(/^(.*-[id]\d+)[a-z]\d*$/)?.[1]; // <abbr>-<i|d><N> of a coordinator name
     if (stem && !live(best)) {
       c.candidates = local
@@ -164,7 +164,7 @@ function save(registry) {
 function show(b) {
   const c = b.coordinator;
   const session = c.sessionNotRecorded ? 'session not recorded' : c.sessionUnknown ? 'session listing unavailable'
-    : c.session ? `session ${c.session.state ?? c.session.status}` : 'no background session';
+    : c.session ? `session ${c.session.state ?? c.session.status}` : c.unverifiedSession ?? 'no background session';
   let where = !c.agent ? `unknown coordinator agent, ${session}`
     : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}`
       : `claude ${c.name ?? 'unknown'}@${c.account ?? c.accountDir ?? '?'}, ${session}`;
@@ -230,7 +230,7 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   if (r.error) { console.log(`  failed: ${r.error}`); return false; }
   console.log(`  new coordinator ${r.json?.session ?? '(see the ledger)'} in ${target}`);
   if (r.json?.warning) console.log(`  warning: ${r.json.warning}`);
-  if (c.sessionNotRecorded) console.log(`  the previous ${closeUnrecorded}`);
+  if (c.unverifiedSession) console.log(`  the previous coordinator ${c.unverifiedSession}: close it by hand`);
   if (c.thread?.id && !c.thread.archived) console.log(`  old Codex thread left open: codex archive ${c.thread.id}`);
   showCandidates(c);
   const s = c.session;
@@ -252,7 +252,7 @@ function stopBatch(b, { helper: B0, apply }) {
   if (live(s)) {
     if (idle(s)) steps.push([`stop ${c.name} (${s.account ?? s.dir}, ${s.state})`, () => stopIdle(b)]);
     else console.log(`  ${c.name} is ${s.status === 'busy' ? 'busy' : s.state ?? 'unknown'}: stop it later from its session (id ${s.id})`);
-  } else if (c.sessionNotRecorded) console.log(`  the active ${closeUnrecorded}`);
+  } else if (c.unverifiedSession) console.log(`  the active coordinator ${c.unverifiedSession}: close it by hand`);
   else if (c.agent === 'claude') console.log(`  no background session runs ${c.name}: close an interactive one yourself`);
   if (c.thread?.id && !c.thread.archived) {
     if (c.agent === 'codex') steps.push([`archive Codex thread ${c.thread.id}`, () => cli('codex', ['archive', c.thread.id])]);
@@ -325,7 +325,7 @@ function manageBatch(b, cmd, opts, listingError) {
     if (live(c.session)) return skip(b, `${c.name} still runs in ${c.session.account ?? c.session.dir}: ${advice}`);
     if (c.thread?.unknown) return skip(b, `${advice}. ${archiveUnidentified}`);
     if (c.thread && !c.thread.archived) return skip(b, `Codex thread ${c.thread.id} is still open: ${advice}`);
-    if (c.sessionNotRecorded) return skip(b, `active coordinator not recorded: ${advice}`);
+    if (c.unverifiedSession) return skip(b, `active coordinator ${c.unverifiedSession}: ${advice}`);
     return handover(b, opts.words[1], { ...opts, stopOld: false });
   }
   console.log(`${opts.apply ? cmd : `plan ${cmd}`} ${b.batch}`);

@@ -182,6 +182,32 @@ test('add and switch --from codex hand over to a one-account pool at ~/.claude',
   for (const { caller } of calls) assert.notEqual(currentAccountDir({ HOME: f.home, CLAUDE_CONFIG_DIR: caller }), target);
 });
 
+test('a named Claude session outside every listed account stays unknown', () => {
+  const f = fixture();
+  const label = 'x-i8c';
+  f.batch('i8', { display: { agent: 'claude', label, accountDir: null } });
+  const outside = join(f.home, 'unlisted');
+  f.listing(outside, [session(f, label, { kind: 'background', state: 'working', status: 'busy' })]);
+  const skipped = f.run('add', label, 'A2', '--apply');
+  assert.deepEqual(f.called(), [], 'add must leave the unlisted coordinator alone');
+  assert.equal(skipped.status, 0, skipped.stderr);
+  const uncertainty = 'session may still be running in an unlisted account';
+  const advice = `use switch A2 --batch ${batchKey('i8')} to preview a handover`;
+  assert.ok(skipped.stdout.includes(`skip ${batchKey('i8')}: active coordinator ${uncertainty}: ${advice}`), skipped.stdout);
+  assert.equal(listed(f, 'i8').unverifiedSession, uncertainty);
+  assert.ok(f.run('list').stdout.includes(`claude ${label}@?, ${uncertainty}`));
+  const close = `the active coordinator ${uncertainty}: close it by hand`;
+  assert.ok(f.run('stop', label).stdout.includes(close));
+  assert.ok(f.run('remove', label).stdout.includes(close));
+  const move = f.run('switch', 'A2', '--batch', label, '--stop-old', '--apply');
+  assert.equal(move.status, 0, move.stderr);
+  assert.ok(move.stdout.includes(`the previous coordinator ${uncertainty}: close it by hand`), move.stdout);
+  assert.deepEqual(f.called().map((call) => call.args), [['handover', '--batch', f.dir('i8'), '--acct', 'A2']]);
+  f.listing(outside, []);
+  f.listing(f.a1, [session(f, label, { state: 'stopped' })]);
+  assert.match(f.run('add', label, 'A2').stdout, /plan .*claude coordinator x-i8c/);
+});
+
 test('stop pauses, stops the loop with its own helper, turns off the wake and stops the coordinator', async (t) => {
   const f = fixture();
   const loop = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', f.helpers['0.9.9'], 'run', '--batch', f.dir('i1')]);
@@ -578,6 +604,7 @@ test('a worker preference alone identifies neither a Claude nor a Codex coordina
   const unassigned = listed(f, 'i8');
   assert.equal(unassigned.accountDir, null);
   assert.equal(unassigned.sessionNotRecorded, true);
+  assert.equal(unassigned.unverifiedSession, 'session is not recorded');
   assert.equal(unassigned.session, null);
   assert.equal(unassigned.thread, null);
 });
