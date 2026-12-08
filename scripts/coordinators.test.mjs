@@ -281,7 +281,7 @@ test('an unknown Claude account requires an explicit batch and leaves the previo
   assert.ok(f.run('switch', 'A2').stdout.includes(`skip ${key}: `));
 });
 
-test('bulk switch reports owner pauses and unknown Claude accounts only when the sources include Claude', () => {
+test('bulk switch respects Claude source filters and distinguishes owner and handover pauses', () => {
   const f = unnamedTakeover('limited');
   const key = batchKey('i1');
   const pausedKey = batchKey('i2');
@@ -295,6 +295,14 @@ test('bulk switch reports owner pauses and unknown Claude accounts only when the
     assert.deepEqual(lines, !sources.length || sources.includes('A1') ? [unknown, paused] : []);
   }
   assert.deepEqual(f.called(), []);
+
+  const handoverPause = { paused: 'handover' };
+  f.batch(key, { settings: handoverPause });
+  f.batch(pausedKey, { settings: handoverPause, display: { agent: 'claude', locator: 'x-i2c', accountDir: f.a1 } });
+  const retry = f.run('switch', 'A2', '--apply');
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.deepEqual(retry.stdout.split('\n').filter((line) => line.includes(key)), [unknown]);
+  assert.deepEqual(f.called().map((call) => call.args), [['handover', '--batch', f.dir(pausedKey), '--acct', 'A2']]);
 });
 
 test('a live predecessor in another account cannot override the display account', () => {
