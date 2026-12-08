@@ -858,7 +858,6 @@ test('the question determines the same requested set at reservation and standalo
       .map(text => [text, single, ['Q1']]),
     ...['- v1: stable', '- base64: compact', '- `v20` (recommended): LTS']
       .map(option => ['Which format?\n' + option, single, ['Q1']]),
-    ['S3: see https://example.org/schema?v=1\nWhich schema？', single, ['Q1']],
     ['- **S3**: durable\n' + labels, both, ['S3', 'F004', 'F005'], ['S3']],
     ...mixedLabels.map(text => [text, both, ['F004', 'F005']]),
     ...mixedLabels.map(text => [text, csv, ['F004', 'F005'], ['F005']]),
@@ -900,6 +899,7 @@ test('an unlabelled question beside an uppercase label waits on both routes', as
   for (const text of [
     'Which output format should the export use?\n**F005 · Encoding (UTF-8 recommended)**',
     'Which format?\n- **S3**: durable', 'S3 — uploads fail\nWhich store?',
+    'S3: see https://example.org/schema?v=1\nWhich schema？',
     'Which store?\nS3 — uploads fail…', 'Which format?\n- [ ] ⏭️ _F005_: Encoding',
   ]) {
     const source = pair.split('\n')[0] + '\n' + text;
