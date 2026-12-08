@@ -49,12 +49,19 @@ export function parseAccounts(value, env = process.env) {
   return accounts;
 }
 
-function configuredAccounts() {
+export function configuredAccounts() {
   const settings = readSettings();
   const file = settings['dev-batch']?.accounts ?? settings.accounts;
   const fromFile = file && parseAccounts(JSON.stringify(file));
   if (process.env.DEV_BATCH_ACCOUNTS) return parseAccounts(process.env.DEV_BATCH_ACCOUNTS);
   return fromFile ?? defaultAccounts(process.env);
+}
+
+export function resolveAccountDir(account) {
+  if (account.includes('/') || ['~', '.', '..'].includes(account)) return resolve(expandHome(account));
+  const entry = configuredAccounts().find((a) => a.alias === account);
+  if (!entry) throw new Error(`Unknown account alias: ${account}`);
+  return entry.dir;
 }
 
 export function readPrompt(file) {
@@ -70,6 +77,17 @@ function runClaude(cmd, args, options) {
 
 export function callClaude({ configDir, cwd, env = process.env, timeout, run = runClaude }, args) {
   return run('claude', args, { cwd, timeout, env: { ...env, CLAUDE_CONFIG_DIR: configDir } });
+}
+
+export function accountLogin(ctx) {
+  const result = callClaude(ctx, ['auth', 'status', '--json']);
+  if (result.code === 0 && !result.error) {
+    try {
+      const { loggedIn, apiProvider } = JSON.parse(result.stdout);
+      return { loggedIn: loggedIn === true, apiProvider: typeof apiProvider === 'string' ? apiProvider.trim() : null };
+    } catch { /* The CLI did not report a login. */ }
+  }
+  return { loggedIn: false, apiProvider: null };
 }
 
 export function listAgents(ctx) {
@@ -150,15 +168,14 @@ function manualLaunch({ name, account, cwd, model, effort, 'prompt-file': file }
     throw new Error('Use a canonical batch session name.');
   }
   if (!account || !cwd || !file) throw new Error('Provide --account, --cwd and --prompt-file.');
-  const explicit = account.includes('/') || account === '~' || account === '.' || account === '..';
-  const dir = explicit ? expandHome(account) : configuredAccounts().find((a) => a.alias === account)?.dir;
-  if (!dir) throw new Error(`Unknown account alias: ${account}`);
-  const ctx = { configDir: directory(dir), cwd: directory(cwd) };
+  const ctx = { configDir: directory(resolveAccountDir(account)), cwd: directory(cwd) };
   const settings = readSettings();
   const stage = settings['dev-batch'];
   const compaction = claudeCompaction((process.env.DEV_BATCH_AUTOCOMPACT || process.env.DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT)
     || (stage?.autocompact ?? stage?.[LIMIT] ?? settings[LIMIT]));
-  const result = launchReceipt(launchClaude(ctx, { name, model, effort, compaction, remoteControl: true, prompt: readPrompt(file) }));
+  const prompt = readPrompt(file);
+  if (!accountLogin(ctx).loggedIn) throw new Error(`${account} is not logged in.`);
+  const result = launchReceipt(launchClaude(ctx, { name, model, effort, compaction, remoteControl: true, prompt }));
   if (result.error) throw new Error(result.error);
   return JSON.stringify({ name, session: result.id });
 }

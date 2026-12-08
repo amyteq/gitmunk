@@ -62,7 +62,7 @@ With `DEV_SKILLS_CONFIG` unset, helpers read `${XDG_CONFIG_HOME:-~/.config}/gitm
 }
 ```
 
-Each key resolves independently. Invocation arguments take priority, followed by the skill's environment variable, its JSON section, a shared role or account pool, and the built-in default. All sections are optional. A role names its agent, model, effort, Codex profile or Claude account aliases. When a shared role names an agent, its model, effort and profile apply only while that agent is selected. Declare each referenced alias in the shared pool. The checker validates the file offline. Put provider URLs and key-variable names in the provider configuration, and keep credentials in their existing stores. The advisory `coordinator` role describes a preference. The active session and explicit `handover acct=…` select the coordinator.
+Each key resolves independently. Invocation arguments take priority, followed by the skill's environment variable, its JSON section, a shared role or account pool, and the built-in default. All sections are optional. A role names its agent, model, effort, Codex profile or Claude account aliases. When a shared role names an agent, its model, effort and profile apply only while that agent is selected. Declare each referenced alias in the shared pool. The checker validates the file offline. Put provider URLs and key-variable names in the provider configuration, and keep credentials in their existing stores. The advisory `coordinator` role describes a preference. A handover selects the next coordinator from the batch's accounts.
 
 For one release, these old spellings produce a deprecation warning and resolve to the corresponding new key. Using both spellings in one invocation, environment or JSON section is an error. When `config`, `pause` or `resume` writes a batch during that release, it saves both spellings so a loop started before the upgrade can read the updated settings.
 
@@ -82,13 +82,26 @@ For one release, these old spellings produce a deprecation warning and resolve t
 | `dev-merge` | Strings `rebuildable` and `scratch` hold comma-separated cleanup patterns. Review cleanup uses the same lists and protected paths. |
 | `dev-export` | Strings `out` and `labels`. Labels use the existing comma-separated mapping and also apply to local evaluation records. |
 | `dev-eval` | An account array for `accounts`. Email lookup checks `DEV_EVAL_ACCOUNTS`, `DEV_BATCH_ACCOUNTS`, `dev-eval.accounts`, `dev-batch.accounts`, then shared `accounts` before the current config directory. |
-| `dev-review-pr` | Integer `model_auto_compact_token_limit`. Boolean `run_dir_helper`, positive integer `rounds`, and strings `reviewer` and `fixer` with optional `_model`, `_effort` and `_profile` keys for each. The corresponding environment variables start with `DEV_REVIEW_PR_`. |
+| `dev-review-pr` | Integer percentage `usage_cap` (1–100, default 80, `DEV_REVIEW_PR_USAGE_CAP`). Integer `model_auto_compact_token_limit`. Boolean `run_dir_helper`, positive integer `rounds`, and strings `reviewer` and `fixer` with optional `_model`, `_effort` and `_profile` keys for each. The corresponding environment variables start with `DEV_REVIEW_PR_`. |
 | `dev-analyse-rp` | `mode` accepts `ft-sty` (default) or `free`. String `root` selects the parent directory for result packets. |
 | `dev-compact` | String `wrap` (`soft` or `keep`) and positive integer `threshold`. The invocation selects the target and the level of content removal. |
 | `dev-reply` | String `since` for the lookback, such as `"12h"` or `"5d"`. The invocation selects reply and copy destinations. |
 | `dev-track`, `dev-refine-story`, `dev-refine-issue` | No file keys. Tracking categories, destination threads, story and ticket identifiers, operations and write authority come from the invocation or the skill's existing context. |
 
 An account array contains directory strings or objects with a string `dir` and optional string `alias`. Store only preferences in this file. Keep credentials in their existing credential stores. The owner's invocation still supplies all authorization, including the batch merge clause. A batch records its resolved settings and sources at initialization. Use its authorized `config` command to change them.
+
+### Claude account selection
+
+| Launcher | How it selects the account |
+| --- | --- |
+| dev-batch Claude stage launches | Check login and cooling, then prefer the coordinator's eligible subscription, the lowest usage, unknown usage, and finally a free metered account. Review subscriptions need both windows below the general and review caps. |
+| `/dev-batch handover` | Choose another logged-in account by usage under the batch cap and cooling rules. |
+| `/dev-batch handover acct=…` | Check the named account's login. A subscription at or above the batch cap can take over with a warning. |
+| Standalone `/dev-review-pr` | Choose once for each Claude role with an account list. Prefer the current eligible subscription, then the lowest usage. Both subscription windows must be below `dev-review-pr.usage_cap`. A role without a list keeps the session's account, as does a batch review. |
+| `session.mjs launch --account` | Use the named alias or directory and check its login before launch. |
+| dev-schedule `--profile` | Resolve the named alias or directory at scheduling time. Check its first-party subscription login at dispatch. |
+
+Subscription usage comes from the status line installed by `/dev-batch setup`. A missing five-hour or seven-day reading makes a subscription ineligible for standalone review. Manual and scheduled launches look up aliases in `DEV_BATCH_ACCOUNTS`, then `dev-batch.accounts`, then shared `accounts`. With no pool configured, `A1` names the current config directory.
 
 ### Child compaction
 

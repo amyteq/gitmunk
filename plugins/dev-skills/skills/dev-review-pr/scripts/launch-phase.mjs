@@ -1,4 +1,6 @@
 import { LIMIT, claudeCompaction, claudeEnvironment, codexCompaction, integerLimit } from '../../../scripts/compaction.mjs';
+import { chooseAccount, isMetered, readSnapshot } from '../../../scripts/account-usage.mjs';
+import { accountLogin, currentAccountDir } from '../../../scripts/session.mjs';
 import { readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
 import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
@@ -683,6 +685,7 @@ async function runDir(args, file) {
 // ---- One input boundary: every flag is checked here and nothing downstream re-checks. ----
 
 class InputError extends Error {}
+class AccountUnavailable extends Error {}
 const fail = (message) => { throw new InputError(message); };
 const FLAGS = {
   run: ['provider', 'role', 'phase', 'run-id', 'round', 'attempt', 'worktree', 'expected-head', 'prompt', 'output', 'meta', 'record', 'report', 'timeout'],
@@ -697,6 +700,22 @@ const destination = (value, flag) => { const path = absolute(value, flag);
   try { accessSync(exists ? path : dirname(path), constants.W_OK); } catch { fail(`--${flag} must name a writable file in an existing directory`); }
   return value; };
 
+function reviewAccount(pool, role, usageCap, env) {
+  const now = Date.now();
+  const accounts = pool.map((a) => {
+    const auth = accountLogin({ configDir: a.dir, env, timeout: PROBE_SECONDS * 1000 });
+    return { ...a, loggedIn: auth.loggedIn, metered: isMetered(auth) };
+  });
+  const choice = chooseAccount({
+    accounts, snapshots: Object.fromEntries(pool.map((a) => [a.alias, readSnapshot(a.dir, now)])),
+    usageCap, reviewUsageCap: usageCap, coordinatorAlias: pool.find((a) => a.dir === currentAccountDir(env))?.alias, now,
+  });
+  if (choice.alias) return pool.find((a) => a.alias === choice.alias);
+  const reason = choice.detail ?? (accounts.some((a) => a.loggedIn)
+    ? `no logged-in account is below the ${usageCap}% usage cap` : 'none of the listed accounts are logged in');
+  throw new AccountUnavailable(`${role}: ${reason}`);
+}
+
 // Resolve the public positional arguments once, before choosing worktrees or launching a phase.
 function reviewSettings(argv, file, env) {
   const args = [...argv];
@@ -710,6 +729,8 @@ function reviewSettings(argv, file, env) {
     return variable || section[key] || shared[key] || fallback;
   }
   const rounds = positive(args[0] ?? value('rounds', 10), 'rounds');
+  const usageCap = positive(value('usage_cap', 80), 'usage_cap');
+  if (usageCap > 100) fail('usage_cap must be an integer from 1 to 100');
   function phase(role, position, fallback) {
     const provider = args[position] ?? value(role, fallback);
     if (!Object.hasOwn(ROUTES, provider)) fail(`${role} must be codex or claude`);
@@ -721,13 +742,13 @@ function reviewSettings(argv, file, env) {
     }
     checkRoute(route);
     const aliases = shared[`${role}_accounts`];
-    if (provider === 'claude' && aliases) {
+    if (env.DEV_REVIEW_PR_BATCH_PRESET === undefined && provider === 'claude' && aliases) {
       const pool = file.accounts.map((a, i) => typeof a === 'string' ? { alias: `A${i + 1}`, dir: a } : { alias: `A${i + 1}`, ...a });
-      route.accounts = pool.filter((a) => aliases.includes(a.alias));
+      route.account = reviewAccount(pool.filter((a) => aliases.includes(a.alias)), role, usageCap, env);
     }
     return route;
   }
-  return { pr: target === undefined ? null : Number(target), rounds,
+  return { pr: target === undefined ? null : Number(target), rounds, usage_cap: usageCap,
     reviewer: phase('reviewer', 1, 'codex'), fixer: phase('fixer', 2, 'claude') };
 }
 
@@ -815,6 +836,7 @@ async function main(argv) {
   } catch (error) {
     // A usage, read or write failure is a phase that did not run, never a pass.
     console.error(`launch-phase: ${error.message}`);
+    if (error instanceof AccountUnavailable) return 1;
     if (error instanceof InputError) {
       console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE]`);
       console.error('       node launch-phase.mjs attribute --record PATH --operation commit|push --sha SHA');

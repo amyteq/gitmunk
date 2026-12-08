@@ -9,7 +9,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { setTimeout } from 'node:timers/promises';
-import { callClaude, launchClaude, readPrompt } from '../../../scripts/session.mjs';
+import { callClaude, launchClaude, readPrompt, resolveAccountDir } from '../../../scripts/session.mjs';
 
 const WINDOW_MS = 60_000;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -57,7 +57,7 @@ function createJob(args) {
   const { due } = appointment(at);
   if (due <= Date.now()) throw new Error('The scheduled time must be in the future.');
   const worktree = directory(values.worktree);
-  const profile = directory(values.profile);
+  const profile = directory(resolveAccountDir(values.profile));
   const git = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: worktree, encoding: 'utf8' });
   if (git.status !== 0 || git.stdout !== worktree + '\n') throw new Error('Use the root of a Git worktree.');
   const prompt = readPrompt(values['prompt-file']);

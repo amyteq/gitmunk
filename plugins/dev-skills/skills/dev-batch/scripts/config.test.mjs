@@ -151,8 +151,8 @@ test('ask round: init without src asks for it first; given values are not asked;
   for (const sub of ['init', 'add', 'rm', 'config', 'handover', 'takeover', 'setup']) assert.ok(ask(sub).length <= 4);
 });
 
-test('ask round: status, pause, resume and clear ask nothing', () => {
-  for (const sub of ['status', 'pause', 'resume', 'clear']) assert.deepEqual(ask(sub), []);
+test('ask round: status, pause, resume, clear and handover ask nothing', () => {
+  for (const sub of ['status', 'pause', 'resume', 'clear', 'handover']) assert.deepEqual(ask(sub), []);
   assert.deepEqual(ask('config', { cap: '3' }), []);
   assert.equal(ask('config').length, 4);
   assert.equal(ask('config')[0].options[0].value, 'keep');
