@@ -78,6 +78,7 @@ for (const [input, batch, priority, expected] of [
   ['BNaN · P1', undefined, 1, '— · P1'],
   ['B3', 3, undefined, 'B3'],
   ['B3 · P1', 3, 1, 'B3 · P1'],
+  ['B12 · P1', 12, 1, 'B12 · P1'],
   ['3', 3, undefined, 'B3'],
 ]) {
   test(`Batch cell "${input}" round-trips as "${expected}"`, () => {
