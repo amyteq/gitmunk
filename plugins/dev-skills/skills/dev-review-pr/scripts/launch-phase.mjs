@@ -725,9 +725,12 @@ function reviewSettings(argv, file, env) {
 }
 
 function usageCap(file, env) {
-  const value = env.DEV_REVIEW_PR_CODEX_USAGE_CAP || file?.codex_usage_cap
-    || env.DEV_REVIEW_PR_USAGE_CAP || file?.usage_cap || 80;
-  if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100) fail('codex_usage_cap must be an integer from 1 to 100');
+  const codexCap = env.DEV_REVIEW_PR_CODEX_USAGE_CAP || file?.codex_usage_cap;
+  const value = codexCap || env.DEV_REVIEW_PR_USAGE_CAP || file?.usage_cap || 80;
+  if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100) {
+    const key = codexCap ? 'codex_usage_cap' : 'usage_cap';
+    fail(`${key} must be an integer from 1 to 100`);
+  }
   return Number(value);
 }
 

@@ -624,3 +624,19 @@ test('a review resolves profile lists on its settings surfaces and refuses inval
     }
   }
 });
+
+test('review settings name usage_cap when an inherited cap is invalid', t => {
+  const { env, exec } = workspace(t);
+  const args = [join(skills, 'dev-review-pr/scripts/launch-phase.mjs'), 'settings'];
+  for (const [document, extra] of [
+    [{ 'dev-review-pr': { usage_cap: 101 } }, {}],
+    [{}, { DEV_REVIEW_PR_USAGE_CAP: '101' }],
+    [{}, { DEV_REVIEW_PR_USAGE_CAP: '0' }],
+    [{}, { DEV_REVIEW_PR_USAGE_CAP: 'abc' }],
+  ]) {
+    writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify(document));
+    const result = exec(process.execPath, args, extra);
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, /\busage_cap\b/);
+  }
+});
