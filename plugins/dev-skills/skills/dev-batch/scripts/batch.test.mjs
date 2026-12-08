@@ -2623,6 +2623,12 @@ if (argv[0] === 'app-server') {
     let result = {}, error;
     const t = threads().find(t => t.id === p.threadId);
     if (method === 'initialize') result.userAgent = 'fixture';
+    else if (method === 'account/rateLimits/read') {
+      fs.appendFileSync(env.STUB_FIXTURE + '.reads', 'read\\n');
+      if (fixture().readingError === 'exit') process.exit(1);
+      if (fixture().readingError === 'timeout') return;
+      result = { rateLimits: fixture().reading };
+    }
     else if (method === 'thread/list') result = { data: threads().filter(t => t.archived === p.archived
       && p.includedThreadIds.includes(t.id) && p.sourceKinds.includes('exec')), nextCursor: null };
     else if (!t || fixture().failMethod === method) error = { code: -1, message: 'fixture refusal' };
@@ -2657,6 +2663,8 @@ const timer = setInterval(() => {
       if (run.status !== 0) process.exit(1);
       fs.writeFileSync(argv[argv.indexOf('-o') + 1], 'READY FOR PR\\nfeature.txt');
     }
+    if (world.limitMessage) console.log(JSON.stringify({ type: 'error', message: world.limitMessage }));
+    if (world.limitStderr) console.error(world.limitStderr);
     process.exitCode = world.exitCode ?? 0;
     clearInterval(timer);
   }
@@ -3640,4 +3648,79 @@ processTest('subscription implement sizing follows the selected child model afte
   const [{ argv }] = w.calls('codex', 'exec');
   for (const arg of ['model="small"', 'model_context_window=128000', 'model_auto_compact_token_limit=320000']) assert.ok(argv.includes(arg));
   assert.deepEqual(attempt.compaction, { requested: 320000, contextWindow: 128000, nativeLimit: 115200 });
+});
+
+function implementationRoutes(profile, percent) {
+  const w = codexWorld();
+  delete w.env.DEV_BATCH_IMPLEMENT_PROFILE;
+  w.env.DEV_BATCH_IMPL_PROFILE = profile;
+  w.env.DEV_BATCH_CODEX_USAGE_CAP = '70';
+  writeFileSync(join(w.env.CODEX_HOME, 'chatgpt.config.toml'), 'model="plan-model"\n');
+  writeFileSync(join(w.env.CODEX_HOME, 'azure.config.toml'), 'model="api-model"\nmodel_provider="test-provider"\n');
+  w.set(v => { v.reading = { primary: { usedPercent: percent, resetsAt: Math.floor(Date.now() / 1000) + 7200 } }; });
+  const init = w.initWith([T41]);
+  assert.equal(init.code, 0, init.text);
+  w.readCount = () => {
+    const file = w.env.STUB_FIXTURE + '.reads';
+    return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').length : 0;
+  };
+  return w;
+}
+
+for (const [command, percent, profile] of [['launch', 65, 'chatgpt'], ['tick', 75, 'azure']]) {
+  processTest(command + ' runs the selected implementation profile and records the same route', () => {
+    const w = implementationRoutes('chatgpt,azure', percent);
+    const args = command === 'launch' ? ['--task', '41', '--stage', 'implement'] : [];
+    const r = w.cli(command, ...args);
+    assert.equal(r.code, 0, r.text);
+    const [rec] = json(w.file('sessions.json'));
+    const journal = waitForAttempt(w, rec.id, 'sessionId');
+    w.set(v => { v.finish = [journal.sessionId]; });
+    waitForAttempt(w, rec.id, 'endedAt');
+    assert.deepEqual([rec.profile, journal.attempt.profile], [profile, profile]);
+    assert.equal(w.readCount(), 1);
+    assert.equal(lines(w.file('events.jsonl')).find(e => e.type === 'launch').detail.profile, profile);
+    const [call] = w.calls('codex', 'exec');
+    assert.ok(call.argv.includes('model="' + (profile === 'azure' ? 'api-model' : 'plan-model') + '"'));
+    const status = w.cli('status').out;
+    assert.match(status.codexUsage, command === 'launch' ? /none taken/ : /primary 75% at /);
+    assert.equal(w.readCount(), 1);
+  });
+}
+processTest('failed usage readings appear in status and the worker recognizes JSON and stderr limit diagnostics', () => {
+  for (const [field, message] of [['limitMessage', "You've hit your usage limit"], ['limitStderr', 'HTTP 429 Too Many Requests']]) {
+    const w = implementationRoutes('chatgpt,azure', 65);
+    w.set(v => { v.readingError = 'exit'; });
+    w.cli('tick');
+    const [first] = json(w.file('sessions.json'));
+    const start = waitForAttempt(w, first.id, 'sessionId');
+    assert.match(w.cli('status').out.codexUsage, /no reading \(app-server read failed\) at /);
+    w.set(v => { v.finish = [start.sessionId]; v.exitCode = 1; v[field] = message; });
+    const end = waitForAttempt(w, first.id, 'endedAt');
+    assert.equal(end.rateLimitSign, true);
+    const retry = w.cli('tick');
+    assert.equal(retry.code, 0, retry.text);
+    assert.equal(w.readCount(), 2);
+    const [old, next] = json(w.file('sessions.json'));
+    assert.deepEqual([old.limited, next.profile, next.attempt], [true, 'azure', 1]);
+    assert.equal(w.cli('status').out.codexCooling.chatgpt, Date.parse(end.endedAt) + 3600000);
+    const running = waitForAttempt(w, next.id, 'sessionId');
+    w.set(v => { v.finish.push(running.sessionId); });
+    waitForAttempt(w, next.id, 'endedAt');
+  }
+});
+processTest('a fixed subscription ignores a terminal limit message on both attempts', () => {
+  const w = implementationRoutes('chatgpt', 100);
+  w.cli('tick');
+  for (const attempt of [1, 2]) {
+    const rec = json(w.file('sessions.json')).at(-1);
+    assert.deepEqual([rec.attempt, rec.profile, rec.codex_usage], [attempt, 'chatgpt', undefined]);
+    const running = waitForAttempt(w, rec.id, 'sessionId');
+    w.set(v => { v.finish = [running.sessionId]; v.exitCode = 1; v.limitMessage = "You've hit your usage limit"; });
+    waitForAttempt(w, rec.id, 'endedAt');
+    w.cli('tick');
+  }
+  assert.equal(w.readCount(), 0);
+  assert.deepEqual(w.cli('status').out.codexCooling, {});
+  assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'stage-failed').length, 1);
 });

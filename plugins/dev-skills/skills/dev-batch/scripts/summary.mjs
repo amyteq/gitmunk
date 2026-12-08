@@ -12,6 +12,7 @@ const privateId = /^(?:[sr]k[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|ey
 const sensitive = /(?:^|[-_.])(?:api[-_]?key|credential|password|secret|token|thread[-_]?id|session[-_]?id)(?:$|[-_.])/i;
 export const publicName = (v, pattern = identifier) =>
   typeof v === 'string' && v !== UNKNOWN && pattern.test(v) && !privateId.test(v) && !sensitive.test(v) ? v : null;
+export const publicProfileNames = (names) => names.map(name => publicName(name) ?? UNKNOWN);
 
 // Only a routing field or a locally matched session label can use the coordinator naming convention.
 export function generatedLocator(value, source) {
@@ -44,10 +45,11 @@ export function stageSummary(s, identity = {}, refineOwner, metered = false) {
   const active = [provider, `session ${label ?? UNKNOWN}`];
   if (identity.agent !== 'codex') active.push(`Claude account ${publicAccount(identity, s.accounts) ?? UNKNOWN}${metered ? ' (metered)' : ''}`);
   const option = (v, pattern) => v == null ? 'CLI default' : publicName(v, pattern) ?? UNKNOWN;
+  const profile = (v) => Array.isArray(v) ? publicProfileNames(v).join(', ') : option(v);
   const options = ({ model, effort }) => [`model ${option(model, modelName)}`, `effort ${option(effort)}`];
   const role = (key, models) => [
     agentName(s[key]), ...options(models ?? { model: s[`${key}_model`], effort: s[`${key}_effort`] }),
-    ...(s[key] === 'codex' ? [`profile ${option(s[`${key}_profile`])}`] : []),
+    ...(s[key] === 'codex' ? [`profile ${profile(s[`${key}_profile`])}`] : []),
   ];
   const pool = (stage) => {
     const aliases = stageAccounts(s, stage, s.accounts).map((a) => publicName(a.alias) ?? UNKNOWN);
