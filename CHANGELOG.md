@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `scripts/coordinators.mjs` lists the `dev-batch` coordinators on a host, Claude sessions and Codex threads, in one `coordinators.json` rebuilt on each run, and reports where a batch's records disagree. `switch <alias>` hands every coordinator of another account over with `dev-batch`'s own `handover`, for example when an account reaches its limit; `add`, `stop` and `remove` start, stop or retire one batch's coordinator. It is an interim tool until the loop fails over by itself (#193).
+
 - `dev-skills` 0.10.21 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173). For an existing batch, first stop any verified local loop running the old version with `B stop --batch <dir>` and confirm it has exited. The old loop can erase decision receipts. Then run `/dev-batch takeover src=<source>` with the updated helper to obtain the coordinator selection required for decision checks.
 
 - `dev-skills` 0.10.20 updates the `dev-batch` ledger after PR delivery. When usage limits delay independent review, the row shows the wait and leaves Session empty until the reviewer starts (#172).
