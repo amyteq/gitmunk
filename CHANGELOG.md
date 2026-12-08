@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.23 accepts ordered Codex profiles for batch implementation and PR review and fix phases. With a list, `codex_usage_cap` controls when to fall back to a metered provider. Rate-limited profiles cool before the next attempt (#184).
+
 - `dev-skills` 0.10.23 keeps a task's linked PR and head when `dev-batch` rewrites a ledger. An unreadable PR cell now raises `ledger-unreadable-row` and keeps the previous copy's PR and head for that task (#197).
 
 - `dev-skills` 0.10.22 chooses Claude accounts by usage for standalone PR reviews and batch handovers. A standalone role account list now needs dev-batch's status line (`/dev-batch setup`) for its subscription usage readings. Manual and scheduled launches accept an account alias or directory and check the login before launch. In dev-schedule, `--profile name` now selects an alias and `--profile ./name` selects the local directory (#185).

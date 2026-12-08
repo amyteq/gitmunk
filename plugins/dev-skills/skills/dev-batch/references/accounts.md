@@ -27,7 +27,7 @@ Reading a snapshot: a window whose `resets_at` has passed counts as 0%. Otherwis
 
 ## Account choice
 
-A Codex implement attempt uses the batch cap and any named slots assigned to the issue. Its eligibility is independent of Claude account usage and login. The batch does not collect Codex usage.
+A Codex implement attempt uses the batch cap and any named slots assigned to the issue. Its eligibility is independent of Claude account usage and login.
 
 For Claude workers, the loop and explicit stage launches skip logged-out and unreadable accounts. Both choose an account in the following order.
 
@@ -46,7 +46,11 @@ With no `acct=`, `/dev-batch handover` applies the batch's `usage_cap` and cooli
 
 `B status` labels a metered account, for example `A3 metered`. The ledger places `metered` beside the coordinator alias.
 
-Codex usage is not read in v1. A review blocked by a Codex limit surfaces as a judgment event.
+## Codex profile choice
+
+An ordered list in `impl_profile` enables usage selection. All subscription profiles share the `CODEX_HOME` login. The batch reads its usage at most once per tick and only when needed. The first subscription outside cooldown is eligible if every window is below `codex_usage_cap` and the login reports no limit. It is also eligible when the reading fails. Otherwise the batch tries the first available metered profile, identified by an `env_key` on its effective provider. A single profile name keeps its fixed route.
+
+A nonzero exit with a usage-limit message, HTTP 429, or a limit reported by the subscription reading raises a `limit` event. The profile cools until the latest reset of the exceeded windows, or one hour from the exit when no reset is available. A metered profile cools for one hour. The next launch keeps its attempt number. If every profile is unavailable, the row shows the earliest free time and the loop raises one `accounts-at-cap` judgment for the wait. `B status` shows saved Codex windows or the read error, the observation time and profile cooldowns. An explicit launch consults saved cooling and takes its own reading.
 
 ## Usage limits
 

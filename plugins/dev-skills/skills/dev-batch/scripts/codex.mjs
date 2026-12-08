@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, isAbsolute, join, sep } from 'node:path';
 import { addIssueWorktree, issueWorktree } from '../../../scripts/worktree.mjs';
+import { LIMIT_DIAGNOSTIC, RATE_LIMIT, codexHome, profileRoutes, readCodexUsage, resolveCodex, selectProfile } from '../../../scripts/codex-profiles.mjs';
 import { fileURLToPath } from 'node:url';
 import { batchDirectories, batchStateRoot } from './config.mjs';
 import { isUuid } from './wake-server.mjs';
@@ -31,8 +32,28 @@ export function records(dir) {
   return restored.length ? [...rows, ...restored].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt)) : rows;
 }
 
-export function attempt(dir, repo, issue, profile) {
-  return { transport: 'codex', managedThread: true, repo, profile: profile ?? null, id: randomUUID(), account: null,
+export function chooseImplementation(settings, read, cooling, now) {
+  const profile = settings.impl_profile;
+  if (!Array.isArray(profile)) return { profile: profile ?? null };
+  const routes = profileRoutes(profile, codexHome(process.env), { batch: true });
+  const { usage, reason, ...choice } = selectProfile(routes, settings.codex_usage_cap, read, cooling, now);
+  return { ...choice, codex_usage: { ...usage, reason } };
+}
+
+// Shared by every row in one tick, including its terminal observations and retries.
+export function usageReader(dir, now) {
+  let reading;
+  return checkout => {
+    if (!reading) {
+      const env = hostEnvironment(dir, checkout);
+      reading = readCodexUsage(resolveCodex(env.PATH, env).exe, env, now);
+    }
+    return reading;
+  };
+}
+
+export function attempt(dir, repo, issue, selection) {
+  return { transport: 'codex', managedThread: true, repo, ...selection, id: randomUUID(), account: null,
     worktree: issueWorktree(dir, repo, issue) };
 }
 
@@ -64,7 +85,9 @@ export function launch(dir, checkout, rec, opts, facts) {
     rec.commentId = facts.task.commentId;
     rec.revision = facts.task.revision;
     const r = spawnSync('python3', ['-I', worker], { cwd: checkout, env, encoding: 'utf8',
-      input: JSON.stringify({ ...opts, node: process.execPath, taskBody: facts.taskBody, attempt: rec, journal: journal(dir, rec.id) }) });
+      input: JSON.stringify({ ...opts, node: process.execPath,
+        ...(rec.codex_usage && { limitPatterns: { event: RATE_LIMIT.source, stderr: LIMIT_DIAGNOSTIC.source } }),
+        taskBody: facts.taskBody, attempt: rec, journal: journal(dir, rec.id) }) });
     if (r.error) return { error: r.error.message };
     if (r.status !== 0) return { error: 'Codex launcher requires Linux and Python 3.11 or newer' };
     // A lost acknowledgement cannot establish that nothing started. Reconcile the recorded attempt on the next tick.
@@ -85,7 +108,8 @@ export function observe(dir, rec) {
       ...(data.named && { named: true }), ...(data.renameError && { renameError: data.renameError }),
       ...(data.stopRequested && { stopRequested: true }), ...(data.identityError && { identityError: data.identityError }),
       ...(sessionId && rec.sessionId && sessionId !== rec.sessionId && { identityError: 'ambiguous native thread IDs' }) };
-    if (endedAt) return { ...fields, exitCode, signal, endedAt, handoff: data.handoff === true, state: exitCode === 0 || signal ? 'stopped' : 'failed' };
+    if (endedAt) return { ...fields, exitCode, signal, endedAt, ...(data.rateLimitSign && { rateLimitSign: true }),
+      handoff: data.handoff === true, state: exitCode === 0 || signal ? 'stopped' : 'failed' };
     const verified = data.boot === readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
       && data.namespace === readlinkSync('/proc/self/ns/pid') && birth(pid) === data.birth
       && birth(data.supervisor) === data.supervisorBirth;
