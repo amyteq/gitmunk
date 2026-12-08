@@ -553,6 +553,13 @@ function withCells(text, n, edits) {
 }
 const withPrCell = (text, n, cell) => withCells(text, n, { 'PR · head': cell });
 
+function checkUnreadablePr(text, n, cell, options, expectedRows, renderedCell) {
+  const { ledger, problems } = parseLedger(withPrCell(text, n, cell), options);
+  assert.deepEqual(problems, [{ row: n, reason: `unreadable PR cell: ${cell}` }]);
+  assert.deepEqual(ledger.rows, expectedRows);
+  assert.equal(prCellOf(renderLedger(ledger), n), renderedCell);
+}
+
 test('#128 AC-1 case 1 renders the source PR with its head', () => {
   assert.equal(prCellOf(region128(), 1), SOURCE20);
 });
@@ -636,12 +643,15 @@ for (const [label, n, cell] of [
   ['rejects a link to another host', 2, LIB20.replace('github.com', 'ghe.example.test')],
 ]) {
   test(`#128 AC-3 ${label}`, () => {
-    const { ledger, problems } = parseLedger(withPrCell(region128(), n, cell));
-    assert.deepEqual(problems, []);
     const expected = example128().rows;
     Object.assign(expected[n - 1], { pr: null, head: null });
-    assert.deepEqual(ledger.rows, expected);
-    assert.equal(prCellOf(renderLedger(ledger), n), '—');
+    checkUnreadablePr(region128(), n, cell, {}, expected, '—');
+  });
+
+  test(`#197 AC-2 keeps the previous PR when #128 ${label}`, () => {
+    const text = region128();
+    const previous = parseLedger(text).ledger;
+    checkUnreadablePr(text, n, cell, { previous }, example128().rows, n === 1 ? SOURCE20 : LIB20_HEAD);
   });
 }
 
@@ -658,17 +668,78 @@ test('#128 AC-3 case 6 keeps links in Next and Notes separate from the PR cell',
   assert.equal(parseLedger(rendered).ledger.rows[1].raw.Notes, row.raw.Notes);
 });
 
-test('#128 AC-3 case 7 keeps v=1 numeric PR parsing', () => {
-  const v1 = renderLedger(example(), { eol: '\n' });
-  for (const [cell, pr, head] of [
-    [LIB20, null, null],
-    ['[example-org/example-repo#20](https://github.com/example-org/example-repo/issues/20)', null, null],
-    [SOURCE20, 20, 'abc1234'],
-  ]) {
-    const { ledger, problems } = parseLedger(withPrCell(v1, 2, cell), { repo: ER });
+// ---- #197: a PR cell belongs to the task, including in a v=1 ledger ----
+
+const source147 = '#147 · `c5fd623`';
+const link147 = `[#147](https://github.com/${ER}/pull/147)`;
+const foreign147 = '[#147](https://github.com/example-org/other/pull/147)';
+const v1Text = withPrCell(renderLedger(example()), 2, source147);
+const v2Text = region128();
+
+for (const [label, text, n, cell, pr, head, renderedCell] of [
+  ['v=1 pull link with head', v1Text, 2, link147 + ' · `c5fd623`', 147, 'c5fd623', source147],
+  ['v=1 issue link without head', v1Text, 2, `[#147](https://github.com/${ER}/issues/147)`, 147, null, '#147'],
+  ['v=1 mixed-case destination', v1Text, 2, '[#147](https://github.com/Example-Org/Example-Repo/pull/147) · `c5fd623`', 147, 'c5fd623', source147],
+  ['v=1 qualified label (#128 AC-3 case 7)', v1Text, 2, `[${ER}#147](https://github.com/${ER}/pull/147)`, 147, null, '#147'],
+  ['v=2 library pull link', v2Text, 2, `[#20](https://github.com/${EL}/pull/20) · \`abc1234\``, 20, 'abc1234', LIB20_HEAD],
+  ['v=2 source issue link', v2Text, 1, `[#20](https://github.com/${ER}/issues/20)`, 20, null, '#20'],
+  ['v=1 dash', v1Text, 2, '—', null, null, '—'],
+  ['v=1 empty cell', v1Text, 2, '', null, null, '—'],
+  ['v=1 bare number', v1Text, 2, '#147', 147, null, '#147'],
+  ['v=1 bare number with head', v1Text, 2, source147, 147, 'c5fd623', source147],
+]) {
+  test(`#197 readable PR cell: ${label}`, () => {
+    const { ledger, problems } = parseLedger(withPrCell(text, n, cell), { repo: ER });
     assert.deepEqual(problems, []);
-    const row = ledger.rows[1];
-    assert.deepEqual([row.pr, row.head], [pr, head], cell);
-    assert.equal(prCellOf(renderLedger(ledger), 2), cell === SOURCE20 ? SOURCE20 : '—');
+    const row = ledger.rows[n - 1];
+    assert.deepEqual([row.pr, row.head], [pr, head]);
+    const rendered = renderLedger(ledger);
+    assert.equal(prCellOf(rendered, n), renderedCell);
+    assert.equal(renderLedger(parseLedger(rendered, { repo: ER }).ledger), rendered);
+  });
+}
+
+for (const cell of [
+  foreign147,
+  `[#147](https://github.com/${ER}/pull/148)`,
+  `[${EL}#147](https://github.com/${ER}/pull/147)`,
+  'see #147',
+  LIB20, // #128 AC-3 case 7: a qualified library link on a v=1 source row
+]) {
+  test(`#197 AC-2 reports unreadable v=1 PR cell ${cell} with and without a previous copy`, () => {
+    const previous = parseLedger(v1Text, { repo: ER }).ledger;
+    const expected = example().rows;
+    Object.assign(expected[1], { pr: 147, head: 'c5fd623' });
+    checkUnreadablePr(v1Text, 2, cell, { repo: ER, previous }, expected, source147);
+    Object.assign(expected[1], { pr: null, head: null });
+    checkUnreadablePr(v1Text, 2, cell, { repo: ER }, expected, '—');
+  });
+}
+
+test('#197 AC-2 matches the previous PR by task when rows move and other cells change', () => {
+  const previous = parseLedger(v1Text, { repo: ER }).ledger;
+  const moved = structuredClone(previous);
+  const [first, second] = moved.rows;
+  moved.rows.splice(0, 2, { ...second, n: 1, next: 'new note' }, { ...first, n: 2 });
+  checkUnreadablePr(renderLedger(moved), 1, foreign147, { repo: ER, previous }, moved.rows, source147);
+});
+
+test('#197 AC-2 uses a dash when the previous copy lacks the PR or the task', () => {
+  const cleared = parseLedger(withPrCell(v1Text, 2, '—'), { repo: ER }).ledger;
+  const missing = { ...cleared, rows: cleared.rows.filter((r) => r.issue !== 42) };
+  for (const previous of [cleared, missing]) {
+    checkUnreadablePr(v1Text, 2, foreign147, { repo: ER, previous }, cleared.rows, '—');
   }
+});
+
+test('#197 AC-2 distinguishes the same issue number in two repositories', () => {
+  const text = withPrCell(v2Text, 1, '#99');
+  const previous = parseLedger(text).ledger;
+  checkUnreadablePr(text, 2, SOURCE20_LINK, { previous }, previous.rows, LIB20_HEAD);
+});
+
+test('#197 a v=1 PR link requires the source repository', () => {
+  const expected = example().rows;
+  Object.assign(expected[1], { pr: null, head: null });
+  checkUnreadablePr(v1Text, 2, link147, {}, expected, '—');
 });

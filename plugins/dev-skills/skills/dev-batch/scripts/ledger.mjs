@@ -67,7 +67,7 @@ const dash = (s) => (s === '—' || s === '' ? '' : s);
 export const rowKey = (r) => (r.repo ? `${r.repo}#${r.issue}` : r.issue);
 const REPO = '[\\w.-]+/[\\w.-]+';
 const QUALIFIED = new RegExp(`^(${REPO})#(\\d+)$`);
-const PR_LINK = new RegExp(`^\\[(${REPO})#(\\d+)\\]\\(https://github\\.com/(${REPO})/(?:issues|pull)/(\\d+)\\)(?:\\s*·\\s*\`([^\`]*)\`)?`);
+const PR_LINK = new RegExp(`^\\[(${REPO})?#(\\d+)\\]\\(https://github\\.com/(${REPO})/(?:issues|pull)/(\\d+)\\)(?:\\s*·\\s*\`([^\`]*)\`)?`);
 const LEGEND_ENTRY = new RegExp(`^([a-z0-9]{1,8}) (${REPO})( \\(source\\))?$`, 'i');
 // D3: `Repositories: er example-org/example-repo (source) · el example-org/example-lib` → [{ abbr, repo, source? }], or null.
 function parseRepos(line) {
@@ -98,19 +98,20 @@ export function refOf(text, repos) {
   return repo ? { repo, issue: target.number } : null;
 }
 
-// #128: a bare PR number belongs to the row, and both sides of a v=2 link must name that row's repository.
+// An empty cell clears the PR. Return null for an unreadable cell so the caller can recover it.
 function readPr(cell, repo) {
+  if (!dash(cell)) return { pr: null, head: null };
   const bare = /^#(\d+)(?:\s*·\s*`([^`]*)`)?/.exec(cell);
   if (bare) return { pr: Number(bare[1]), head: bare[2] ?? null };
   const link = repo && PR_LINK.exec(cell);
   if (link) {
-    const [, labelRepo, labelNumber, targetRepo, targetNumber, head] = link;
+    const [, labelRepo = repo, labelNumber, targetRepo, targetNumber, head] = link;
     const rowRepo = repo.toLowerCase();
     if (labelRepo.toLowerCase() === rowRepo && targetRepo.toLowerCase() === rowRepo && labelNumber === targetNumber) {
       return { pr: Number(labelNumber), head: head ?? null };
     }
   }
-  return { pr: null, head: null };
+  return null;
 }
 
 // #128: GitHub resolves a bare #N in the source repository, so link a PR in any other repository explicitly.
@@ -279,8 +280,14 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
         status = was?.status ?? null;
         held = was?.held === true;
       }
-      const { pr, head } = readPr(col('PR · head'), v2 ? id.repo : null);
-      const reviewProgress = pr && col('PR · head').match(/ · (round \d+\/(?:\d+|\?) · max reopens (?:\d+|unknown))$/)?.[1];
+      const prText = col('PR · head');
+      let prRef = readPr(prText, id.repo ?? repo);
+      const reviewProgress = prRef?.pr && prText.match(/ · (round \d+\/(?:\d+|\?) · max reopens (?:\d+|unknown))$/)?.[1];
+      if (!prRef) {
+        problems.push({ row: n, reason: `unreadable PR cell: ${prText}` });
+        prRef = previous?.rows.find((r) => rowKey(r) === rowKey(id));
+      }
+      const { pr = null, head = null } = prRef ?? {};
       const batchCell = col('Batch');
       const priorityToken = /\bP(\d)\b/g;
       const priority = priorityToken.exec(batchCell); // shown from the issue's label; the loop sets it again every tick
