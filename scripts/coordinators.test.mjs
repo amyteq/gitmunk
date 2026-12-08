@@ -271,6 +271,24 @@ test('remove stops the batch and moves its state out of dev-batch\'s view', () =
   assert.doesNotMatch(f.run('list').stdout, /example-org\/example-repo\/i6/);
 });
 
+for (const [command, stateDir] of [['stop', 'dev-batch'], ['remove', 'dev-batch-removed']]) {
+  test(`${command} replaces a handover pause with an owner pause`, () => {
+    const f = fixture();
+    const batch = batchKey('i6');
+    f.batch(batch, { settings: { paused: 'handover' } });
+    const plan = f.run(command, batch);
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.match(plan.stdout, /^  pause the batch$/m);
+    assert.deepEqual(f.called(), []);
+
+    const applied = f.run(command, batch, '--apply');
+    assert.equal(applied.status, 0, applied.stderr);
+    assert.deepEqual(f.called().map((call) => call.args), [['pause', '--batch', f.dir(batch)]]);
+    const settings = join(f.home, 'state', stateDir, batch, 'settings.json');
+    assert.equal(JSON.parse(readFileSync(settings, 'utf8')).paused, true);
+  });
+}
+
 const batchKey = (src) => `example-org/example-repo/${src}`;
 const listed = (f, src) => JSON.parse(f.run('list', '--json').stdout).batches.find((b) => b.batch === batchKey(src)).coordinator;
 const session = (f, name, fields) => ({ id: name, name, cwd: f.checkout, ...fields });
