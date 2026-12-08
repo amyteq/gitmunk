@@ -2345,6 +2345,17 @@ test('#128 AC-4 case 3 keeps qualified PR cells after losing the local ledger', 
   kept128(w);
 });
 
+test('#197 the first tick after takeover keeps a finished v=1 row\'s linked PR and head', () => {
+  const w = world({
+    rows: [row(1, 41, { status: 'merged' })],
+    render: (ledger) => withPrCell(renderLedger(ledger), 1, '[#147](https://github.com/example-org/example-repo/pull/147) · `c5fd623`'),
+  });
+  assert.equal(w.tick(T(10)).wrote, true);
+  for (const text of [w.body, readFileSync(join(w.dir, 'ledger.last.md'), 'utf8')]) {
+    assert.equal(prCellOf(text, 1), '#147 · `c5fd623`');
+  }
+});
+
 // ---- #56 AC5 (D12): the owner's extra columns ----
 
 const COLUMNS = ['#', 'Task', 'Owner', 'Deps', 'Batch', 'Status', 'PR · head', 'Session', 'Next', 'Notes'];
