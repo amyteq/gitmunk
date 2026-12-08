@@ -688,8 +688,8 @@ export function tick(ctx) {
       }
       if (selection.waitUntil !== undefined) {
         const detail = profileWait(publicProfileNames(s.impl_profile), s.codex_usage_cap, selection.waitUntil);
-        const status = d.row.status === 'implementing' || attempt > 1 ? 'implementing'
-          : d.row.status === 'refining' ? 'refining' : 'queued';
+        const status = d.row.status === 'refining' ? 'refining'
+          : d.row.status === 'implementing' || attempt > 1 ? 'implementing' : 'queued';
         Object.assign(d.next, { status, next: detail });
         if (!st.codexAtCap) ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
         st.codexAtCap = true;

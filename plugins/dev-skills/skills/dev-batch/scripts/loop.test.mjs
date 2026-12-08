@@ -3813,6 +3813,31 @@ test('a profile wait records refine completion once when implementation launches
   assert.deepEqual(w.events().filter(e => e.type === 'stage-done').map(e => [e.task, e.stage]), [[41, 'refine']]);
 });
 
+test('a re-refined task stays refining until implementation attempt 2 launches', () => {
+  const { w, run, records } = codexProfileWorld();
+  assert.deepEqual(run(T(9), codexReading(65), ['chatgpt']).launched, ['er-i41a']);
+  const [first] = records();
+  writeFileSync(join(w.dir, 'codex', first.id + '.json'), JSON.stringify({ id: first.id,
+    attempt: { ...first, commentId: 1, revision: 1 }, endedAt: new Date(T(9, 30)).toISOString(), exitCode: 0, handoff: true, named: true }));
+
+  w.issues[41].refined = false;
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  w.set('er-i41r', 'done');
+  const revised = issueNode(41, { refined: true });
+  revised.body = revised.body.replace('revision 1', 'revision 2');
+  for (const comment of revised.comments.nodes) comment.body = comment.body.replace('revision=1', 'revision=2');
+  w.targets[`${REPO}#41`] = revised;
+
+  const wait = run(T(11), codexReading(75), ['chatgpt']);
+  assert.deepEqual(wait.launched, []);
+  assert.equal(w.status()[41], 'refining');
+  assert.ok(!wait.events.some(e => e.type === 'stage-done'));
+
+  assert.deepEqual(run(T(13, 1), codexReading(65), ['chatgpt']).launched, ['er-i41a2']);
+  assert.deepEqual(records().filter(r => r.stage === 'implement').map(r => r.attempt), [1, 2]);
+  assert.deepEqual(w.events().filter(e => e.type === 'stage-done' && e.stage === 'refine').map(e => e.at), [new Date(T(13, 1)).toISOString()]);
+});
+
 for (const limited of [false, true]) {
   const cause = limited ? 'a rate-limited second attempt' : 'a failed first attempt';
   test(`a profile wait and pause preserve attempt 2 after ${cause}`, () => {
