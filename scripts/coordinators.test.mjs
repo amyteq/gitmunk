@@ -214,30 +214,47 @@ test('stop, switch --stop-old and add use CLI state, status and pid', () => {
 });
 
 test('unreadable accounts and a sandboxed failed listing keep session state unknown', () => {
+  const savedError = (f) => JSON.parse(readFileSync(join(f.home, 'state', 'dev-batch', 'coordinators.json'), 'utf8')).listingError;
   for (const [entries, code, sandbox] of [[[], 1, false], ['bad JSON', 0, false], [[{}], 0, false], [[], 0, true]]) {
     const f = fixture({ sandbox });
     if (sandbox) f.listing(f.a1, [session(f, 'x-i1c', { state: 'failed' })]);
-    f.listing(f.a2, entries, code);
+    const folders = [join(f.home, 'unreadable')];
+    if (code) folders.push(join(f.home, 'removed'));
+    f.batch('i9', { settings: { accounts: folders.map((dir, i) => ({ alias: `other${i}`, dir })) } });
+    f.listing(folders[0], entries, code);
+    const cause = sandbox ? 'Claude sandbox detected (run from a shell with access to the Claude daemon)' : folders.join(', ');
+    const message = `session listing unavailable: ${cause}`;
     const key = batchKey('i1');
-    const listing = f.run('list').stdout;
-    assert.match(listing, /session listing unavailable/);
-    assert.doesNotMatch(listing, /no background session/);
-    for (const args of [['add', key, 'A2'], ['stop', key], ['remove', key], ['switch', 'A2', '--batch', key, '--stop-old'],
+    const listing = f.run('list');
+    assert.equal(listing.status, 0, listing.stderr);
+    assert.ok(listing.stdout.split('\n').includes(message), listing.stdout);
+    assert.equal(JSON.parse(f.run('list', '--json').stdout).listingError, message);
+    assert.doesNotMatch(listing.stdout, /no background session/);
+    for (const args of [['add', key, 'A2'], ['stop', key], ['stop', batchKey('d2')], ['remove', key], ['switch', 'A2', '--batch', key, '--stop-old'],
       ['switch', 'A2'], ['switch', 'A2', '--from', 'codex'], ['switch', 'A1', '--batch', key]]) {
       const r = f.run(...args, '--apply');
       assert.deepEqual(f.called(), [], `${args.join(' ')} called a helper with an unavailable listing`);
       assert.equal(r.status, 1, r.stderr);
-      assert.match(r.stdout, /session listing unavailable: run from a shell with access to the Claude daemon/);
+      assert.ok(r.stdout.includes(`: failed: ${message}\n`), r.stdout);
       assert.ok(existsSync(f.dir('i1')));
     }
+    assert.ok(f.run('add', key, 'A2').stdout.includes(`${key}: failed: ${message}\n`));
     assert.match(f.run('switch', 'A2', '--batch', key).stdout, /plan .*i1:/);
     assert.match(f.run('switch', 'A2', '--from', 'codex').stdout, /plan .*d2: codex coordinator/);
+    assert.equal(savedError(f), message);
+    for (const folder of folders) f.listing(folder, []);
+    assert.equal(JSON.parse(f.run('list', '--json').stdout).listingError, sandbox ? message : undefined);
   }
   const sandbox = fixture({ sandbox: true });
   renameSync(join(sandbox.home, 'state'), join(sandbox.home, 'old-state'));
   sandbox.batch('i9', { settings: { accounts: [], paused: true } });
   assert.equal(sandbox.run('remove', batchKey('i9'), '--apply').status, 1);
   assert.ok(existsSync(sandbox.dir('i9')));
+  const moved = fixture();
+  assert.match(moved.run('list').stdout, /^example-org\/example-repo\//);
+  moved.write(join(moved.a1, 'next.json'), 'bad JSON');
+  assert.equal(moved.run('switch', 'A2', '--batch', batchKey('i1'), '--apply').status, 0);
+  assert.equal(savedError(moved), `session listing unavailable: ${moved.a1}`);
 });
 
 test('stop rechecks the same idle session after the helper runs', () => {

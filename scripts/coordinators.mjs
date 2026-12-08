@@ -43,7 +43,6 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 const live = (s) => s != null && s.state !== 'stopped' && s.state !== 'failed' && (s.state !== 'done' || !!s.pid);
 const idle = (s) => live(s) && (s.kind ?? 'background') === 'background' && ['done', 'blocked', 'limited'].includes(s.state) && s.status !== 'busy';
 const dirOf = (accounts, alias) => accounts.find((a) => a.alias === alias)?.dir ?? null;
-const listingError = { error: 'session listing unavailable: run from a shell with access to the Claude daemon' };
 const closeUnidentified = 'close it yourself because no coordinator display record identifies the agent';
 
 function loopOf(pid, dir) { // the batch's loop, and the helper it runs
@@ -114,12 +113,14 @@ function collect() {
   const folders = [...new Set(batches.flatMap((b) => [...b.accounts.map((a) => a.dir), b.coordinator.accountDir]).filter(Boolean))];
   // Claude's sandbox can report live sessions as failed when it cannot reach the daemon.
   const listings = env.SANDBOX_RUNTIME === '1' ? null : folders.map((dir) => ({ dir, entries: agents(dir) }));
-  const listingsUnavailable = !listings || listings.some((a) => !a.entries);
+  const cause = listings ? listings.filter((a) => !a.entries).map((a) => a.dir).join(', ')
+    : 'Claude sandbox detected (run from a shell with access to the Claude daemon)';
+  const listingError = cause ? `session listing unavailable: ${cause}` : undefined;
   for (const b of batches) {
     const { coordinator: c, checkout, accounts } = b;
     if (c.agent !== 'claude' && c.name) c.thread = codexThread(c.name, b, batches.some((other) => other !== b && other.coordinator.name === c.name));
     if (c.agent === 'codex') continue;
-    if (listingsUnavailable) { c.sessionUnknown = true; continue; }
+    if (listingError) { c.sessionUnknown = true; continue; }
     if (!c.name) continue;
     const local = listings.flatMap(({ dir, entries }) => entries.filter((x) => inCheckout(checkout, x))
       .map((x) => ({ ...x, dir, account: accounts.find((a) => a.dir === dir)?.alias ?? null })));
@@ -142,13 +143,13 @@ function collect() {
         .map(({ account, dir, name, id, state }) => ({ account, dir, name, id, state }));
     }
   }
-  return { batches, listingsUnavailable };
+  return { batches, listingError };
 }
 
-function save(batches) {
+function save(registry) {
   const file = join(root, 'coordinators.json');
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify({ generatedAt: new Date().toISOString(), batches }, null, 2)}\n`);
+  writeFileSync(tmp, `${JSON.stringify({ generatedAt: new Date().toISOString(), ...registry }, null, 2)}\n`);
   renameSync(tmp, file);
   return file;
 }
@@ -277,7 +278,7 @@ function select(batches, names) {
   return selected;
 }
 
-function manageBatch(b, cmd, opts) {
+function manageBatch(b, cmd, opts, listingError) {
   const c = b.coordinator;
   const [target] = opts.words;
   if (cmd === 'switch') {
@@ -291,7 +292,7 @@ function manageBatch(b, cmd, opts) {
     if (inAccount(target)) return skip(b, `already in ${target}`);
     if (b.paused && b.paused !== 'handover') return skip(b, 'paused by the owner');
   }
-  if (c.sessionUnknown && (cmd !== 'switch' || opts.stopOld)) return report(b.batch, listingError);
+  if (c.sessionUnknown && (cmd !== 'switch' || opts.stopOld)) return report(b.batch, { error: listingError });
   if (cmd === 'switch') return handover(b, target, opts);
   if (c.thread?.ambiguous) return report(b.batch, { error: 'ambiguous Codex thread: check the batch wake binding' });
   if (cmd === 'add') {
@@ -306,16 +307,17 @@ function manageBatch(b, cmd, opts) {
 }
 
 function manage(cmd, opts) {
-  const { batches, listingsUnavailable } = collect();
+  const initial = collect();
+  const { batches, listingError } = initial;
   const names = cmd === 'switch' ? opts.only : cmd === 'add' ? opts.words.slice(0, 1) : opts.words;
   const picked = names.length ? select(batches, names) : batches;
   if (!picked) return 1;
   let failed = false;
   for (const b of picked) {
-    const ok = opts.apply && listingsUnavailable ? report(b.batch, listingError) : manageBatch(b, cmd, opts);
+    const ok = opts.apply && listingError ? report(b.batch, { error: listingError }) : manageBatch(b, cmd, opts, listingError);
     if (!ok) failed = true;
   }
-  console.log(`registry: ${save(opts.apply ? collect().batches : batches)}`);
+  console.log(`registry: ${save(opts.apply ? collect() : initial)}`);
   return failed ? 1 : 0;
 }
 
@@ -346,8 +348,9 @@ if (!existsSync(root) && (cmd === 'list' || (cmd === 'switch' && !opts.only.leng
   console.log(`no dev-batch state in ${root}`); process.exit(0);
 }
 if (cmd === 'list') {
-  const { batches } = collect();
-  const file = save(batches);
+  const registry = collect();
+  const file = save(registry);
+  if (!opts.json && registry.listingError) console.log(registry.listingError);
   if (opts.json) console.log(readFileSync(file, 'utf8').trimEnd());
-  else { batches.forEach(show); console.log(`registry: ${file}`); }
+  else { registry.batches.forEach(show); console.log(`registry: ${file}`); }
 } else process.exitCode = manage(cmd, opts);
