@@ -8,7 +8,8 @@ import test, { after } from 'node:test';
 import { BOUNDED_SHELL, readToml, resolveCodex, toolchainDirs } from './launch-phase.mjs';
 
 const HELPER = fileURLToPath(new URL('./launch-phase.mjs', import.meta.url));
-const GIT = execFileSync('sh', ['-c', 'command -v git']).toString().trim();
+const noInput = { stdio: ['ignore', 'pipe', 'pipe'] };
+const GIT = execFileSync('sh', ['-c', 'command -v git'], noInput).toString().trim();
 // A git that hangs on one subcommand and hands every other call to the real binary, so a single
 // probe can expire while the rest of the launch sees what it normally would.
 const gitStub = (hang) => `#!/usr/bin/env node
@@ -23,11 +24,16 @@ const CLEAN_ENV = Object.fromEntries(Object.entries(process.env).filter(([name])
 // One stub serves as both CLIs. It logs its argv and credential environment, then behaves as
 // the STUB_* variables ask: the tests' only stand-in for the real providers.
 const STUB = `#!/usr/bin/env node
-const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, readFileSync, writeFileSync, writeSync } = require('node:fs');
 const { spawn, execFileSync } = require('node:child_process');
 const cli = require('node:path').basename(process.argv[1]);
 const argv = process.argv.slice(2);
 const env = process.env;
+if (env.STUB_READING !== undefined) {
+  // These short RPC replies and terminal errors must reach the launcher before process.exit().
+  console.log = line => writeSync(1, line + '\\n');
+  console.error = line => writeSync(2, line + '\\n');
+}
 // Like Codex, a phase loads config.toml, and starts each configured MCP server beside the CLI, unless user configuration is ignored.
 const mcp = cli === 'codex' && argv[0] === 'exec' && !argv.includes('--ignore-user-config')
   ? [...readFileSync(env.CODEX_HOME + '/config.toml', 'utf8').matchAll(/^\\[mcp_servers\\.([^\\]]+)\\]/gm)].map((match) => match[1]) : [];
@@ -41,6 +47,22 @@ appendFileSync(env.STUB_LOG, JSON.stringify({ cli, bin: process.argv[1], argv, m
 const after = (flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
 if (env.STUB_HANG && argv.includes(env.STUB_HANG)) { setTimeout(() => {}, 30000); return; }
 if (argv[0] === 'debug' && argv.slice(1).join(' ') === 'models --bundled') { console.log(env.STUB_CATALOG ?? '{"models":[]}'); process.exit(0); }
+if (argv[0] === 'app-server') {
+  const rl = require('node:readline').createInterface({ input: process.stdin });
+  let initialized = false;
+  rl.on('line', line => {
+    const { method, id } = JSON.parse(line);
+    if (method === 'initialize') console.log(JSON.stringify({ id, result: {} }));
+    else if (method === 'initialized') initialized = true;
+    else if (method === 'account/rateLimits/read' && initialized) {
+      if (env.STUB_READING === 'exit') process.exit(1);
+      if (env.STUB_READING === 'timeout') return;
+      const reading = env.STUB_NEXT && require('node:fs').existsSync(env.STUB_LOG + '.ended') ? env.STUB_NEXT : env.STUB_READING;
+      console.log(JSON.stringify({ id, result: { rateLimits: JSON.parse(reading) } }));
+    } else process.exit(2);
+  });
+  return;
+}
 if (argv[0] === 'sandbox') {
   if (env.STUB_SANDBOX_EXIT) { if (env.STUB_SANDBOX_ERR) console.error(env.STUB_SANDBOX_ERR); process.exit(Number(env.STUB_SANDBOX_EXIT)); }
   // Like Codex 0.169.0-0.171.0, the sandbox runs its own binary again inside bubblewrap, which sees only the mounts passed.
@@ -87,7 +109,7 @@ if (cli === 'codex') {
   else if (env.STUB_LAST_NODE === 'dir') require('node:fs').mkdirSync(after('-o'));
   else if (env.STUB_LAST_NODE) require('node:fs').symlinkSync(env.STUB_LAST_NODE, after('-o'));
   else if (env.STUB_LAST !== 'absent') writeFileSync(after('-o'), env.STUB_LAST ?? 'OK');
-  if (env.STUB_EXIT) process.exit(Number(env.STUB_EXIT));
+  if (env.STUB_EXIT) { writeFileSync(env.STUB_LOG + '.ended', '1'); process.exit(Number(env.STUB_EXIT)); }
 } else {
   function sandboxEnabled() {
     if (env.STUB_SANDBOX_FORCED !== undefined) return true;
@@ -159,7 +181,7 @@ function fixture({ gitHang } = {}) {
   writeFileSync(join(bin, 'bwrap'), '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; exec "$@"\n');
   chmodSync(join(bin, 'bwrap'), 0o755);
   if (gitHang) { writeFileSync(join(bin, 'git'), gitStub(gitHang)); chmodSync(join(bin, 'git'), 0o755); }
-  const gitIn = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@x', ...args]).toString().trim();
+  const gitIn = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@x', ...args], noInput).toString().trim();
   gitIn('init', '-q');
   writeFileSync(join(repo, 'file.txt'), 'base');
   gitIn('add', 'file.txt');
@@ -1615,4 +1637,108 @@ test('an unpinned base TOML ceiling follows the provider while its unverified wi
   assert.deepEqual(run.record.compaction, { requested: 368000, contextWindow: null, nativeLimit: null });
   assert.ok(run.exec.argv.includes('model_auto_compact_token_limit=368000'));
   assert.ok(!run.exec.argv.some(arg => arg.startsWith('model_context_window=')));
+});
+
+function profileFixture() {
+  const f = fixture();
+  writeFileSync(join(f.home, '.codex', 'config.toml'), [
+    '[profiles.chatgpt]', 'model = "plan-model"', '[profiles.azure]', 'model = "deployment-model"',
+    'model_provider = "custom"', '[profiles.azure2]', 'model = "other-deployment"', 'model_provider = "custom"',
+    '[model_providers.custom]', 'name = "Custom"', 'env_key = "EXAMPLE_KEY"', '',
+  ].join('\n'));
+  return f;
+}
+
+const reset = Math.floor(Date.now() / 1000) + 7200;
+const snapshot = (first, second = first) => JSON.stringify({ primary: { usedPercent: first, resetsAt: reset },
+  secondary: { usedPercent: second, resetsAt: reset }, rateLimitReachedType: null });
+function profilePhase(f, { reading, profile = 'chatgpt,azure', role = 'writer', attempt = '1', env = {}, flags = {} }) {
+  return launch(f, { role, env: { DEV_REVIEW_PR_CODEX_USAGE_CAP: '70', STUB_READING: reading ?? '{}', ...env },
+    flags: { profile, attempt, ...flags } });
+}
+
+test('the standalone Codex cap inherits the review usage cap until explicitly set', () => {
+  const f = profileFixture();
+  const file = join(f.root, 'settings.json');
+  const env = { DEV_SKILLS_CONFIG: file, DEV_REVIEW_PR_CODEX_USAGE_CAP: '' };
+  const run = overrides => {
+    const phase = profilePhase(f, { reading: snapshot(65), env: { ...env, ...overrides } });
+    assert.equal(phase.code, 0, phase.stderr || phase.recordText);
+    return phase.record.route;
+  };
+  writeFileSync(file, JSON.stringify({ 'dev-review-pr': { usage_cap: 60 } }));
+  assert.equal(run({ DEV_REVIEW_PR_USAGE_CAP: '70' }), 'profile:chatgpt');
+  assert.equal(run({}), 'profile:azure');
+  writeFileSync(file, JSON.stringify({ 'dev-review-pr': { usage_cap: 60, codex_usage_cap: 80 } }));
+  assert.equal(run({ DEV_REVIEW_PR_USAGE_CAP: '50' }), 'profile:chatgpt');
+});
+
+test('both Codex phase roles select the requested model and provider from the current reading', () => {
+  for (const [reading, name, role] of [[snapshot(65), 'chatgpt', 'writer'], [snapshot(75), 'azure', 'writer'],
+    [snapshot(70), 'azure', 'writer'], [snapshot(65, 70), 'azure', 'writer'], [snapshot(75), 'azure', 'reviewer']]) {
+    const run = profilePhase(profileFixture(), { reading, role });
+    assert.equal(run.code, 0, run.stderr + run.recordText);
+    assert.deepEqual(run.record.requested.profile, ['chatgpt', 'azure']);
+    assert.equal(run.record.route, 'profile:' + name);
+    assert.equal(run.record.codex_usage.windows.length, 2);
+    assert.ok(Date.parse(run.record.codex_usage.at));
+    assert.ok(hasPair(run.exec.argv, '-c', 'model="' + (name === 'chatgpt' ? 'plan-model' : 'deployment-model') + '"'));
+    if (name === 'azure') {
+      assert.ok(hasPair(run.exec.argv, '-c', 'model_provider="custom"'));
+      assert.ok(run.exec.argv.some(arg => arg.startsWith('model_providers.custom=') && arg.includes('EXAMPLE_KEY')));
+    }
+  }
+});
+
+test('a failed phase cools only the limited route and the next attempt reselects', () => {
+  const f = profileFixture();
+  const fail = message => ({ STUB_EVENTS: JSON.stringify([{ type: 'turn.failed', error: { message } }]), STUB_EXIT: '1' });
+  const first = profilePhase(f, { reading: snapshot(65), env: { ...fail("You've hit your usage limit"), STUB_NEXT: snapshot(100) } });
+  assert.equal(first.code, 1, first.stderr);
+  assert.equal(first.record.status, 'failed');
+  assert.deepEqual(first.record.rate_limit, { profile: 'chatgpt', until: new Date(reset * 1000).toISOString() });
+  assert.equal(profilePhase(f, { reading: snapshot(65), attempt: '2' }).record.route, 'profile:azure');
+  const retry = profilePhase(f, { reading: snapshot(75), role: 'reviewer', attempt: '1', env: fail('HTTP 429') });
+  assert.equal(retry.record.route, 'profile:azure');
+  assert.equal(retry.record.rate_limit.profile, 'azure');
+  assert.ok(Math.abs(Date.parse(retry.record.rate_limit.until) - Date.parse(retry.record.ended_at) - 3600000) < 2000);
+  writeFileSync(join(f.root, 'stub.log'), '');
+  const wait = profilePhase(f, { reading: snapshot(75), attempt: '3' });
+  assert.equal(wait.record.status, 'refused');
+  assert.match(wait.record.blockers.join(' '), /codex-usage:.*chatgpt, azure.*70%/);
+  assert.ok(wait.record.blockers.join(' ').includes(retry.record.rate_limit.until));
+  assert.deepEqual(wait.log.filter(x => x.argv[0] !== 'app-server'), []);
+  const other = profilePhase(profileFixture(), { reading: snapshot(65), env: fail('ordinary failure') });
+  assert.equal(other.record.rate_limit, undefined);
+});
+
+test('failed readings prefer a free subscription, and fixed and metered-only phases skip the reader', () => {
+  for (const reading of ['exit', 'timeout', '{}']) {
+    const f = profileFixture();
+    const go = () => profilePhase(f, { reading, flags: { timeout: '2' } });
+    const first = go();
+    assert.equal(first.record.route, 'profile:chatgpt');
+    assert.equal(first.record.codex_usage.reason, 'no-reading');
+    assert.ok(first.record.codex_usage.error);
+    writeFileSync(join(f.root, 'codex-cooling.json'), JSON.stringify({ chatgpt: reset * 1000 }));
+    assert.equal(go().record.route, 'profile:azure');
+  }
+  for (const role of ['writer', 'reviewer']) {
+    const run = profilePhase(profileFixture(), { reading: snapshot(100), profile: 'chatgpt', role });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(run.record.codex_usage, undefined);
+    assert.equal(run.record.rate_limit, undefined);
+    assert.ok(!run.log.some(x => x.argv[0] === 'app-server'));
+  }
+  const f = profileFixture();
+  for (const name of ['azure', 'azure2']) {
+    const run = profilePhase(f, { profile: 'azure,azure2' });
+    assert.equal(run.record.route, 'profile:' + name);
+    assert.ok(!run.log.some(x => x.argv[0] === 'app-server'));
+    writeFileSync(join(f.root, 'codex-cooling.json'), JSON.stringify({ azure: reset * 1000 }));
+  }
+  const wait = profilePhase(profileFixture(), { reading: snapshot(75), profile: '["chatgpt"]' });
+  assert.equal(wait.record.status, 'refused');
+  assert.ok(wait.record.blockers.join(' ').includes(new Date(reset * 1000).toISOString()));
+  assert.ok(wait.log.every(x => x.argv[0] === 'app-server'));
 });

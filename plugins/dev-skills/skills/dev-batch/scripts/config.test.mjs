@@ -300,3 +300,30 @@ test('the Claude stage accepts signed token counts and keeps auto distinct from 
     assert.equal(stageCompaction({ ...values, sources }, false).window, expected);
   }
 });
+
+
+test('ordered Codex roles keep singleton arrays and inherit the batch cap on reconfiguration', () => {
+  const list = ['chatgpt', 'azure'];
+  for (const role of ['impl', 'reviewer', 'fixer']) {
+    const key = role + '_profile';
+    const agent = { [role]: 'codex' };
+    for (const inputs of [
+      [{ ...agent, [key]: 'chatgpt,azure' }, {}],
+      [agent, { ['DEV_BATCH_' + key.toUpperCase()]: 'chatgpt,azure' }],
+      [agent, {}, { [key]: list }],
+      [{}, {}, {}, { ...agent, [key]: list }],
+    ]) assert.deepEqual(resolveSettings(...inputs).values[key], list);
+    assert.deepEqual(resolveSettings(agent, {}, { [key]: ['chatgpt'] }).values[key], ['chatgpt']);
+    for (const value of [[], 'chatgpt,', 'chatgpt,chatgpt', 'chatgpt,bad.name'])
+      assert.throws(() => resolveSettings({ ...agent, [key]: value }, {}), new RegExp(key));
+  }
+  const { values, sources } = resolveSettings({ usage_cap: '70', reviewer_profile: 'chatgpt,azure' }, {});
+  assert.equal(values.codex_usage_cap, 70);
+  assert.equal(resolveConfig({ ...values, sources }, { usage_cap: '65' }, {}, {}).values.codex_usage_cap, 65);
+  const env = reviewEnvironment(values, 'review');
+  assert.equal(env.DEV_REVIEW_PR_CODEX_USAGE_CAP, '70');
+  assert.equal(env.DEV_REVIEW_PR_REVIEWER_PROFILE, 'chatgpt,azure');
+  const singleton = resolveSettings({ fixer: 'codex' }, {}, { fixer_profile: ['chatgpt'] }).values;
+  assert.equal(reviewEnvironment(singleton, 'review').DEV_REVIEW_PR_FIXER_PROFILE, '["chatgpt"]');
+  for (const value of ['0', '101', '70.5']) assert.throws(() => resolveSettings({}, { DEV_BATCH_CODEX_USAGE_CAP: value }), /codex_usage_cap/);
+});

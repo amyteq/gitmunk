@@ -574,3 +574,53 @@ test('both shipped readers validate the root child compaction preset', (t) => {
     }
   }
 });
+
+test('JSON settings preserve ordered and singleton Codex profiles and validate each key', (t) => {
+  const { env } = workspace(t);
+  const load = (settings) => {
+    writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify(settings));
+    return readSettings(env);
+  };
+  for (const role of ['impl', 'reviewer', 'fixer']) {
+    const key = role + '_profile';
+    const surfaces = [(value) => ({ roles: { [role]: { agent: 'codex', profile: value } } }),
+      (value) => ({ 'dev-batch': { [key]: value } })];
+    if (role !== 'impl') surfaces.push((value) => ({ 'dev-review-pr': { [key]: value } }));
+    for (const document of surfaces) {
+      for (const value of [['chatgpt'], ['chatgpt', 'azure']]) assert.deepEqual(load(document(value)), document(value));
+      for (const bad of [[], [''], ['ok', 'ok'], ['bad.name'], [123], 'chatgpt,azure']) assert.throws(() => load(document(bad)), /profile/);
+    }
+  }
+  for (const skill of ['dev-batch', 'dev-review-pr']) {
+    for (const cap of [1, 70, 100]) load({ [skill]: { codex_usage_cap: cap } });
+    for (const cap of [0, 101, 70.5]) assert.throws(() => load({ [skill]: { codex_usage_cap: cap } }), /codex_usage_cap/);
+  }
+});
+
+test('a review resolves profile lists on its settings surfaces and refuses invalid environment values', t => {
+  const { env, exec, run } = workspace(t);
+  const helper = join(skills, 'dev-review-pr/scripts/launch-phase.mjs');
+  for (const role of ['reviewer', 'fixer']) {
+    const key = role + '_profile';
+    const variable = 'DEV_REVIEW_PR_' + key.toUpperCase();
+    const names = ['chatgpt', 'azure'];
+    for (const [document, extra] of [
+      [{ roles: { [role]: { agent: 'codex', profile: names } } }, {}],
+      [{ 'dev-review-pr': { [role]: 'codex', [key]: names, codex_usage_cap: 1 } }, {}],
+      [{ 'dev-review-pr': { [role]: 'codex' } }, { [variable]: 'chatgpt,azure', DEV_REVIEW_PR_CODEX_USAGE_CAP: '100' }],
+    ]) {
+      writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify(document));
+      assert.deepEqual(JSON.parse(run(process.execPath, [helper, 'settings'], extra))[role].profile, names);
+    }
+    for (const invalid of ['chatgpt,', 'chatgpt,chatgpt', 'chatgpt,bad.name', '[]']) {
+      const result = exec(process.execPath, [helper, 'settings'], { [variable]: invalid });
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, new RegExp(key));
+    }
+    for (const invalid of ['0', '101', '70.5']) {
+      const result = exec(process.execPath, [helper, 'settings'], { DEV_REVIEW_PR_CODEX_USAGE_CAP: invalid });
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, /codex_usage_cap/);
+    }
+  }
+});

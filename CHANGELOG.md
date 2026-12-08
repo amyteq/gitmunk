@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.23 accepts ordered Codex profiles for batch implementation and PR review and fix phases. With a list, `codex_usage_cap` controls when to fall back to a metered provider. Rate-limited profiles cool before the next attempt (#184).
+
 - `dev-skills` 0.10.22 chooses Claude accounts by usage for standalone PR reviews and batch handovers. A standalone role account list now needs dev-batch's status line (`/dev-batch setup`) for its subscription usage readings. Manual and scheduled launches accept an account alias or directory and check the login before launch. In dev-schedule, `--profile name` now selects an alias and `--profile ./name` selects the local directory (#185).
 
 - `dev-skills` 0.10.22 rejects declared account aliases and missing bare directory names in batch and evaluation account settings. The error names the entry and shows how to specify its alias and directory (#183). Before updating, replace affected strings with objects such as `{ "alias": "A1", "dir": "acct" }`. To select declared aliases for a batch role, remove the batch account override and use that role's `accounts` list.

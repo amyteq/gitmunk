@@ -1,4 +1,5 @@
 import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stageModels } from './config.mjs';
+import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-profiles.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
 // advances each row, stops and launches sessions, writes events and metrics, and splices the ledger back. `run`
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
@@ -217,6 +218,10 @@ export function tick(ctx) {
   const key = basename(dir);
   const at = (name) => join(dir, name);
   const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
+  st.codexCooling = activeCooling(st.codexCooling ?? {}, now);
+  const reader = ctx.readCodexUsage ?? codex.usageReader(dir, now);
+  let reading;
+  const usage = checkout => st.codexUsage = reading ??= reader(checkout);
   const out = { wrote: false, launched: [], stopped: [], events: [], complete: false };
   const queued = [];
   const logLines = [];
@@ -345,6 +350,21 @@ export function tick(ctx) {
     if (rec.transport === 'codex') {
       const was = rec.state;
       Object.assign(rec, codex.observe(dir, rec));
+      if (rec.endedAt && rec.exitCode > 0 && rec.codex_usage && !rec.limitChecked) {
+        const metered = rec.codex_usage.reason === 'metered';
+        const after = metered ? null : usage(home(repoOf(rec)));
+        const until = coolUntil(rec.rateLimitSign, metered, after, s.codex_usage_cap, Date.parse(rec.endedAt));
+        if (until !== null) {
+          rec.limited = true;
+          rec.coolUntil = until;
+          ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, detail: { profile: rec.profile, until: iso(until) } });
+        }
+        rec.limitChecked = true;
+      }
+      // The session index may have reached disk before loop.json on an interrupted tick.
+      if (rec.coolUntil > now && (!Object.hasOwn(st.codexCooling, rec.profile) || st.codexCooling[rec.profile] < rec.coolUntil)) {
+        st.codexCooling = { ...st.codexCooling, [rec.profile]: rec.coolUntil };
+      }
       if (ENDED.has(rec.state) && !rec.metrics) ended.push(rec);
       if (rec.state === 'unknown' && was !== 'unknown') ev({ type: 'session-unknown', ...tag(rec), stage: rec.stage,
         session: rec.name, detail: `${rec.name}: cannot verify the Codex attempt`, judgment: true });
@@ -658,6 +678,23 @@ export function tick(ctx) {
       continue;
     }
     if (stage === 'refine' && display.selection !== coordinatorDisplay(dir, s).selection) { keep(); continue; }
+    let selection;
+    if (onCodex) {
+      try { selection = codex.chooseImplementation(s, () => usage(home(repo)), st.codexCooling, now); }
+      catch (error) {
+        d.next = { ...d.next, status: 'blocked', next: error.message };
+        ev({ type: 'launch-refused', ...tag(d.row), stage, detail: error.message, judgment: true });
+        continue;
+      }
+      if (selection.waitUntil !== undefined) {
+        const detail = profileWait(s.impl_profile, s.codex_usage_cap, selection.waitUntil);
+        d.next = { ...d.next, status: 'waiting', next: detail };
+        if (!st.codexAtCap) ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
+        st.codexAtCap = true;
+        continue;
+      }
+      st.codexAtCap = false;
+    }
     if (!onCodex && stage === 'review') st.reviewAtCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
@@ -685,11 +722,11 @@ export function tick(ctx) {
       scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
       ...run, effort: opts.effort, autocompact: compaction.window ?? null, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
-    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
+    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, selection));
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded
     let launched;
-    try { launched = onCodex ? codex.launch(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), env: reviewEnvironment(s, stage), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
+    try { launched = onCodex ? (ctx.launchCodex ?? codex.launch)(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), env: reviewEnvironment(s, stage), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
     const route = onCodex ? 'codex' : choice.alias;
     if (launched.error) {
       records.splice(records.indexOf(rec), 1);
