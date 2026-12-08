@@ -10,21 +10,22 @@ export const hasInterview = (q, attempt) => attempt?.mode === 'interview' || att
   || (q && (interviewHeadings(q.body).length || linkedRows(q)));
 export const interviewHeadings = body => headings(body).filter(h => h.text.endsWith('(dev-interview)'));
 
-const label = /^(?:[\s#*+`-]|\d+[.)]|\[[ x]\]|[⏳❓⚠🔄✅]️?)*([A-Z]+\d+)(?=\s*[:：·]|\s*[.—–-](?:\s|$)|\*\*|`|$)/iu;
-const requestList = /^(?:((?:please )?(?:decide|confirm|resolve|choose) |(?:requested )?decisions?[: ]+)\s*)?([A-Z]+\d+(?:(?:,\s*(?:(?:and|or) )?| (?:and|or) |\s*[/&+]\s*)[A-Z]+\d+)*)[.?:]?$/i;
+const requestList = /^(?:((?:please )?(?:decide|confirm|resolve|choose) |(?:requested )?decisions?[: ]+)\s*)?([A-Z]+\d+(?:(?:,\s*(?:(?:and|or) )?| (?:and|or) |\s*[/&+]\s*)[A-Z]+\d+)*)[.?？:]?$/i;
 export function requestedIds(text) {
   const labels = [], questions = [];
   let listed;
   for (const line of unfenced(text).split('\n').slice(1)) {
     if (/^\s*(?:[>|]|Examples?\b)/i.test(line)) continue;
-    const list = line.trim().replaceAll('**', '').replaceAll('`', '').match(requestList);
-    const id = line.trim().match(label)?.[1];
-    if (list && (list[1] || /[ ,/&+]/.test(list[2]))) {
+    const content = line.trim().replace(/^(?:[\s#*+`-]|\d+[.)]|\[[ xX]\]|[⏳❓⚠🔄✅]️?)*/u, '');
+    const list = content.replaceAll('**', '').replaceAll('`', '').match(requestList);
+    if (list && /\b[A-Z]+\d+\b/.test(list[2]) && (list[1] || /[ ,/&+]/.test(list[2]))) {
       if (listed || !list[1] || /\bor\b|[/&+]/i.test(list[2])) return [];
       listed = list[2].match(/[A-Z]+\d+/gi);
     } else {
+      const asked = content.replace(/https?:\/\/[^\s<>)`]*[^\s<>)`?？]/gi, 'URL').split(/[?？]/).slice(0, -1);
+      const id = asked[0]?.match(/^([A-Z]+\d+)(?=\s*[:：·]|\s*[.—–-]\s|\*\*|`)/)?.[1];
       if (id) labels.push(id);
-      questions.push(...line.replace(/https?:\/\/[^\s<>)`]*[^\s<>)`?？]/gi, 'URL').split(/[?？]/).slice(id ? 1 : 0, -1));
+      questions.push(...asked.slice(id ? 1 : 0));
     }
   }
   if (listed && labels.length && listed.toSorted().join() !== labels.toSorted().join()) return [];

@@ -829,7 +829,7 @@ test('managed Q1 accepts context and options but never absorbs a second question
   }
 });
 
-test('the question determines the same requested set at reservation and standalone confirmation', () => {
+test('the question determines the same requested set at reservation and standalone confirmation', async t => {
   const link = '[schema](https://example.org/schema?v=1)';
   const labels = 'F004: Use S3 for ' + link + '?\nF005: Keep the v1 format?';
   const single = csv.replace('F004', 'Q1');
@@ -839,22 +839,51 @@ test('the question determines the same requested set at reservation and standalo
     ['S3 or local disk?', single, ['Q1']], ['S3-backed storage?', single, ['Q1']], ['v1.2 or v2.0?', single, ['Q1']],
     ['Use https://example.org/schema?v=1?', single, ['Q1']],
     ['Which format?\nSee https://example.org/schema?v=1', single, ['Q1']],
+    ...['v1 or v2?', 'IPv4 or IPv6?', 'Choose iOS17 or iOS18?', '`v1` or `v2` schema?', 'f004: Format?']
+      .map(text => [text, single, ['Q1']]),
+    ...['- v1: stable', '- base64: compact', '- **S3**: durable', '- `v20` (recommended): LTS']
+      .map(option => ['Which format?\n' + option, single, ['Q1']]),
+    ['S3 — uploads fail\nWhich store?', single, ['Q1']],
+    ['S3: see https://example.org/schema?v=1\nWhich schema？', single, ['Q1']],
+    ['- **S3**: durable\n' + labels, both, ['F004', 'F005']],
     [labels, both, ['F004', 'F005']],
     ['Confirm F004?', csv, ['F004']], ['S3?', single, ['Q1']],
+    ['### **[X] F004 · Format?**\n2) **⚠️ F005** Encoding?', both, ['F004', 'F005']],
     ['Decide F005 and F004.\n' + labels, both, ['F005', 'F004']],
     [labels + '\nRequested decisions: F004, F005', both, ['F004', 'F005']],
   ]) {
     for (const managed of [true, false]) {
-      const w = interview(pair.split('\n')[0] + '\n' + text);
-      if (managed) {
-        w.show();
-        assert.equal(w.act('interview', rows).status, 'reserved', text);
-      }
-      w.edit(rows);
-      const check = w.act();
-      assert.deepEqual(check.requested, ids, text);
-      assert.equal((managed ? check : w.act('confirm', null, check.fingerprint)).pickup, 'launch', text);
+      await t.test(`${managed ? 'managed' : 'standalone'}: ${text}`, () => {
+        const w = interview(pair.split('\n')[0] + '\n' + text);
+        if (managed) {
+          w.show();
+          assert.equal(w.act('interview', rows).status, 'reserved');
+        }
+        w.edit(rows);
+        const check = w.act();
+        assert.deepEqual(check.requested, ids);
+        if (!managed) assert.equal(check.confirmable, true);
+        const verified = managed ? check : w.act('confirm', null, check.fingerprint);
+        assert.deepEqual([verified.status, verified.pickup], ['verified', 'launch']);
+      });
     }
+  }
+});
+
+test('an uppercase label or explicit request requires its named answer even for a technical term', () => {
+  const q1 = csv.replace('F004', 'Q1');
+  for (const text of ['S3: Which bucket?', 'Confirm S3?', 'Confirm S3？']) {
+    const source = pair.split('\n')[0] + '\n' + text;
+    const managed = interview(source);
+    managed.show();
+    assert.equal(managed.act('interview', q1).status, 'rejected', text);
+    assert.equal(managed.act('interview', csv.replace('F004', 'S3')).status, 'reserved', text);
+    const standalone = interview(source);
+    standalone.edit(q1);
+    const check = standalone.act();
+    assert.deepEqual(check.requested, ['S3'], text);
+    assert.match(check.reason, /Unexpected decision Q1/);
+    assert.equal(standalone.act('confirm', null, check.fingerprint).pickup, undefined);
   }
 });
 
@@ -863,7 +892,8 @@ test('conflicting labels, duplicate IDs and ambiguous request lists stay waiting
     'Decide F004 and F005.\nF004: Format?\nF006: Encoding?',
     'Decide F004 and F005.\nF004: Format?', 'F004: Format?\nF004: Encoding?',
     'Decide F004 and F004.', 'Decide F004 and F005.\nConfirm F004 and F005.',
-    'f004: Format?', 'Confirm F004 and f005?', 'Confirm f004 and F005?', 'Choose F004 or F005?', 'F004 or F005?', 'F004 and F005?',
+    'Confirm F004 and f005?', 'Confirm f004 and F005?', 'Choose F004 or F005?', 'F004 or F005?', 'F004 and F005?',
+    'S3 or R2?', 'Choose S3 or R2?', 'Choose S3 or R2？', '- [ ] **Choose S3 or R2?**', '### Confirm iOS17 and S3?',
     'Choose a v1 format? Which S3 bucket?', 'F004: Format?\nUse base64?', 'F004: Format? F005: Encoding?', 'Choose F004/F005?',
   ]) {
     const w = interview(pair.split('\n')[0] + '\n' + text);
