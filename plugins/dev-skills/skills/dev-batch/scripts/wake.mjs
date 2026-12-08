@@ -205,6 +205,7 @@ async function wakeBatch(dir, clock, server) {
         if (typeof queuedSubmission?.id !== 'string' || !queuedSubmission.id || queuedSubmission.clientUserMessageId !== attempt.messageId) {
           return { status: 'uncertain' };
         }
+        if (limitedTurn) save(dir, bindingFile, { ...binding, limitedTurn: undefined });
         return record('submitted', { receipt: queuedSubmission.id });
       });
     } catch (err) {

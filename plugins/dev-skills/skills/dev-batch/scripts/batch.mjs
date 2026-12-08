@@ -107,6 +107,7 @@ function checkoutRoot() {
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : refuse('checkout-missing', { detail: "run this command inside a checkout of the batch's repository" });
 }
 const currentDir = () => currentAccountDir(env);
+const accountInDir = (accounts, dir) => accounts.find(a => resolve(a.dir) === dir);
 const cli = (account) => ({ configDir: account.dir });
 const usageText = (dir) => { const s = readSnapshot(dir, Date.now()); return s ? `5h ${s.five ?? '?'}% · 7d ${s.seven ?? '?'}%` : 'usage unknown'; };
 const loopCtx = (dir) => ({ dir, settings: settingsOf(dir), gh, now: Date.now(), host: HOST, pid: process.pid });
@@ -457,7 +458,7 @@ function init(flags) {
   if (existing.length) refuse('batch-exists', { detail: 'this source already has a batch: use takeover or add', candidates: existing.map(describe) });
   const login = ghJson(['api', 'user']).login;
   warnings.push(...joined.warnings);
-  const coordinator = values.accounts.find((a) => resolve(a.dir) === currentDir());
+  const coordinator = accountInDir(values.accounts, currentDir());
   const locator = coordinatorName({ abbr, src });
   const identity = invocationIdentity(flags, values.accounts, locator);
   const metered = new Set();
@@ -811,14 +812,14 @@ async function takeover(flags, words) {
       && (!flags['claude-account'] || identity.accountDir === old.identity.accountDir);
     if (handedOver) identity.accountDir = old.identity.accountDir;
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
-    const account = s.accounts.find(a => resolve(a.dir) === identity.accountDir);
     const next = { alias: route.alias, metered: route.metered, coordinator: route.coordinator ?? coordinatorName(s) };
     if (identity.agent === 'claude') {
+      const account = accountInDir(s.accounts, identity.accountDir ?? currentDir());
       next.coordinator = identity.locator ?? identity.label ?? next.coordinator;
       next.alias = account?.alias ?? null;
       next.metered = !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider);
     }
-    const summary = stageSummary(s, identity, refineOwner, !!account && next.metered);
+    const summary = stageSummary(s, identity, refineOwner, !!identity.accountDir && next.metered);
     const header = region => coordinatorHeader(region, next, summary);
     invalidateWake(dir); // Retire the old thread's drain authority before publishing the new identity.
     const { receipts, save } = decisionLedger(s);

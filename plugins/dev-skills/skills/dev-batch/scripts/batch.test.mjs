@@ -3655,6 +3655,24 @@ test('joined takeover publishes its account and session, preserves the lease and
   assert.equal(w.cli('stop').out.exited, true);
 });
 
+test('a same-account takeover keeps worker preference with failover off', async () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  assert.equal(json(w.file('settings.json')).coordinator_failover, 'off');
+  reviewSnapshot(w.accts[0].dir, 30, 30);
+  reviewSnapshot(w.accts[1].dir, 10, 10);
+  const take = w.cli('takeover', '--coordinator', 'claude', '--session-label', 'second');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  const [worker] = w.calls('claude', '--bg');
+  assert.deepEqual([worker.argv[worker.argv.indexOf('--name') + 1], worker.env.CLAUDE_CONFIG_DIR], ['er-i41r', w.accts[0].dir]);
+  assert.equal(json(w.file('coordinator.json')).alias, 'A1');
+  assert.equal(w.cli('status').out.account, 'A1');
+  assert.match(w.body(), /preferred-account=A1 -->/);
+  assert.equal(json(w.file('coordinator-display.json')).identity.accountDir, null);
+});
+
 test('an unverified takeover keeps its selection when the predecessor account is cooling', async () => {
   const w = world({ accounts: ['A1', 'A2'] });
   w.env.DEV_BATCH_COORDINATOR_FAILOVER = 'on';
@@ -3667,10 +3685,10 @@ test('an unverified takeover keeps its selection when the predecessor account is
   assert.equal(take.code, 0, take.text);
   await stopLoopOf(w, w.dir, take);
   assert.equal(w.calls('claude', '--bg').filter(c => c.argv.at(-1).startsWith('/dev-batch takeover ')).length, 0);
-  assert.deepEqual(json(w.file('coordinator.json')), { alias: null, coordinator: 'second', metered: false });
+  assert.deepEqual(json(w.file('coordinator.json')), { alias: 'A2', coordinator: 'second', metered: false });
   assert.equal(json(w.file('coordinator-display.json')).selection, take.out.selection);
   const [listed] = w.cli('coordinators').out.batches;
-  assert.deepEqual([listed.session, listed.account, listed.conflicts], ['second', null, []]);
+  assert.deepEqual([listed.session, listed.account, listed.conflicts], ['second', 'A2', []]);
 });
 
 test('coordinators reads unfinished batches outside a checkout and reports conflicts and unreadable records', () => {

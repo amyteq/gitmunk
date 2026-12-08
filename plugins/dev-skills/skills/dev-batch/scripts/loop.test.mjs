@@ -3941,20 +3941,24 @@ test('wake scan hands only a failed usage-limited wake to the loop, even after t
   }
 });
 
-test('Codex wakes resume after the cooldown when no Claude target is eligible', async () => {
-  const { w, threadId } = codexFailoverWorld('on');
-  for (const [i] of w.accts.entries()) w.usage(i, 90, 90, T(14));
-  let turn = { id: 'limited', status: 'failed', startedAt: T(10) / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } };
-  let submissions = 0;
+function scanWake(w, threadId, now, turn, onSubmit) {
   const server = (binding, action) => action((method, params) => {
     if (method === 'thread/read') return { thread: { id: threadId, cwd: w.root, status: { type: 'idle' } } };
     if (method === 'thread/turns/list') return { data: [turn] };
     if (method === 'thread/queue/list') return { data: [] };
     assert.equal(method, 'thread/queue/add');
-    submissions++;
+    onSubmit?.();
     return { queuedSubmission: { id: 'retry', clientUserMessageId: params.clientUserMessageId } };
   });
-  const scanAt = now => scan(join(w.root, 'state'), { clock: () => now, server });
+  return scan(join(w.root, 'state'), { clock: () => now, server });
+}
+
+test('Codex wakes resume after the cooldown when no Claude target is eligible', async () => {
+  const { w, threadId } = codexFailoverWorld('on');
+  for (const [i] of w.accts.entries()) w.usage(i, 90, 90, T(14));
+  let turn = { id: 'limited', status: 'failed', startedAt: T(10) / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } };
+  let submissions = 0;
+  const scanAt = now => scanWake(w, threadId, now, turn, () => submissions++);
   queueJudgment(w.dir, { type: 'stall' }, T(10));
   await scanAt(T(10, 1));
   w.tick(T(10, 1));
@@ -3963,9 +3967,27 @@ test('Codex wakes resume after the cooldown when no Claude target is eligible', 
   assert.equal(submissions, 0);
   assert.equal((await scanAt(T(10, 5))).batches[0].status, 'submitted');
   assert.equal(submissions, 1);
-  assert.equal(w.get('wake-binding.json').limitedTurn, 'limited');
+  assert.equal(w.get('wake-binding.json').limitedTurn, undefined);
   turn = { id: 'recovered', status: 'completed', startedAt: T(10, 5) / 1000 };
   await scanAt(T(10, 6));
   assert.equal(w.get('wake-binding.json').limitedTurn, undefined);
   assert.equal(w.handoffs().length, 0);
+});
+
+test('a submitted wake supersedes the failed turn before the next loop tick', async () => {
+  const { w, threadId } = codexFailoverWorld('on');
+  const limited = { id: 'limited', status: 'failed', startedAt: T(10) / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } };
+  queueJudgment(w.dir, { type: 'stall' }, T(10));
+  assert.equal((await scanWake(w, threadId, T(10, 1), limited)).batches[0].status, 'usage-limited');
+  assert.equal(w.get('wake-binding.json').limitedTurn, 'limited');
+  assert.equal((await scanWake(w, threadId, T(10, 5), limited)).batches[0].status, 'submitted');
+  w.tick(T(10, 6));
+  assert.equal(w.handoffs().length, 0);
+  assert.equal(w.get('coordinator-display.json').identity.agent, 'codex');
+
+  const newer = { ...limited, id: 'limited-again', startedAt: T(10, 5) / 1000 };
+  assert.equal((await scanWake(w, threadId, T(10, 7), newer)).batches[0].status, 'usage-limited');
+  assert.equal(w.get('wake-binding.json').limitedTurn, 'limited-again');
+  w.tick(T(10, 7));
+  assert.equal(w.handoffs().length, 1);
 });
