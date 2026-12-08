@@ -624,6 +624,23 @@ test('no write when nothing changed', () => {
   assert.equal(w.events().filter((e) => e.type === 'ledger-write').length, 1); // I10: one event per write of the region
 });
 
+for (const [labels, expected] of [[[], '—'], [['P1'], '— · P1']]) {
+  test(`the first write after takeover and a later status change keep Batch "${expected}"`, () => {
+    const w = world({
+      rows: [row(1, 41, { status: 'hold' }), row(2, 42)],
+      render: (ledger) => renderLedger(ledger).replace('| B1 | ⏸️ |', '| — | ⏸️ |'),
+    });
+    w.issues[41] = { labels };
+    assert.equal(w.tick(T(10)).wrote, true);
+    assert.equal(cellsOf(rowLine(w.body, 1))[3], expected);
+
+    w.issues[42] = { closed: 'COMPLETED', pr: { number: 50, merged: true } };
+    assert.equal(w.tick(T(11)).wrote, true);
+    assert.equal(w.status()[42], 'merged');
+    assert.equal(cellsOf(rowLine(w.body, 1))[3], expected);
+  });
+}
+
 test('concurrent body edit survives (Review Focus 2)', () => {
   const w = world({ rows: [row(1, 41)] });
   w.onRead = (n) => { if (n === 2) w.body = w.body.replace('Outro text.', 'Outro text.\nAn owner line added mid-tick.'); };
