@@ -403,6 +403,38 @@ test('invalid Codex profile files refuse before any CLI starts even with a valid
   }
 });
 
+for (const [key, value, prefix, reason] of [
+  ['model_provider', '""', 'codex-provider', 'is not a provider name'],
+  ['model_verbosity', '[1]', 'codex-config', 'cannot be passed on as a literal value'],
+  ['model_reasoning_effort', '""', 'codex-config', 'is not an effort name'],
+]) test(`a Codex profile refusal names the source of ${key}`, () => {
+  const setting = `${key} = ${value}\n`;
+  for (const [base, profileFile, source] of [
+    ['', setting, 'work.config.toml'],
+    [setting, 'model = "file-model"\n', 'config.toml'],
+    ['[profiles.work]\n' + setting, null, 'config.toml'],
+  ]) {
+    const f = fixture();
+    const home = join(f.home, '.codex');
+    writeFileSync(join(home, 'config.toml'), 'model = "base"\n' + base);
+    if (profileFile !== null) writeFileSync(join(home, 'work.config.toml'), profileFile);
+    const run = launch(f, { flags: { profile: 'work' } });
+    assert.deepEqual([run.code, run.record.status, run.log], [1, 'refused', []], run.recordText);
+    assert.deepEqual(run.record.blockers, [`${prefix}: ${key} in ${join(home, source)} ${reason}`]);
+  }
+});
+
+test('a Codex profile refusal groups non-literal settings by source file', () => {
+  const f = fixture();
+  const config = join(f.home, '.codex', 'config.toml');
+  const file = join(f.home, '.codex', 'work.config.toml');
+  writeFileSync(config, 'model_verbosity = [1]\nmodel_extra = "base"\nmodel_provider = "custom"\n[model_providers.custom]\nname = [2]\n');
+  writeFileSync(file, 'model_extra = [3]\n');
+  const run = launch(f, { flags: { profile: 'work' } });
+  assert.deepEqual([run.code, run.record.status, run.log], [1, 'refused', []], run.recordText);
+  assert.deepEqual(run.record.blockers, [`codex-config: model_verbosity, model_providers.custom in ${config} and model_extra in ${file} cannot be passed on as a literal value`]);
+});
+
 test('a Codex configuration that cannot be honoured safely refuses before any CLI starts', () => {
   const missingProfile = /^codex-profile: .*\/\.codex\/absent\.config\.toml.*\[profiles\.absent\] in .*\/\.codex\/config\.toml/;
   for (const [config, flags, blocker] of [

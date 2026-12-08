@@ -222,7 +222,7 @@ function isProfileFile(path) {
   try { return statSync(path).isFile(); }
   catch (error) {
     if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return false;
-    throw error;
+    throw error; // Match the worker's Path.is_file() by refusing table fallback on other stat errors.
   }
 }
 
@@ -234,11 +234,12 @@ function codexSettings(home, request) {
   catch (error) { return unreadableConfig(path, error); }
   const name = request.profile ?? config.profile;
   let profile = {};
+  let profileFile;
   if (name !== undefined) {
     const file = typeof name === 'string' && PROFILE_NAME.test(name) ? join(home, `${name}.config.toml`) : null;
     try {
-      profile = file && isProfileFile(file)
-        ? readToml(readFileSync(file, 'utf8')) : config.profiles?.[name];
+      profileFile = file && isProfileFile(file) ? file : null;
+      profile = profileFile ? readToml(readFileSync(profileFile, 'utf8')) : config.profiles?.[name];
     } catch (error) { return unreadableConfig(file ?? path, error); }
     if (!isTable(profile)) {
       const key = typeof name === 'string' && /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
@@ -256,8 +257,9 @@ function codexSettings(home, request) {
   if (request.model) delete settings.model;
   if (request.effort) delete settings.model_reasoning_effort;
   const named = (value) => typeof value === 'string' && value !== '';
+  const source = (key) => profileFile && Object.hasOwn(profile, key) ? profileFile : path;
   const provider = settings.model_provider;
-  if (provider !== undefined && !named(provider)) return { blocker: `codex-provider: model_provider in ${path} is not a provider name` };
+  if (provider !== undefined && !named(provider)) return { blocker: `codex-provider: model_provider in ${source('model_provider')} is not a provider name` };
   const definition = typeof provider === 'string' ? config.model_providers?.[provider] : undefined;
   if (definition !== undefined) {
     const unsafe = isTable(definition) ? Object.keys(definition).filter((key) => !PROVIDER_SETTINGS.has(key)) : ['its definition'];
@@ -266,12 +268,14 @@ function codexSettings(home, request) {
     settings[`model_providers.${provider}`] = definition;
   }
   const unreadable = Object.keys(settings).filter((key) => !plain(settings[key]));
-  if (unreadable.length) return { blocker: `codex-config: ${unreadable.join(', ')} in ${path} cannot be passed on as a literal value` };
+  const locations = Array.from(new Set(unreadable.map(source)), (file) =>
+    `${unreadable.filter((key) => source(key) === file).join(', ')} in ${file}`);
+  if (unreadable.length) return { blocker: `codex-config: ${locations.join(' and ')} cannot be passed on as a literal value` };
   // Under --json the CLI reports no model, provider or effort, so the phase records the values passed here.
   const model = request.model ?? settings.model;
   const effort = request.effort ?? settings.model_reasoning_effort;
   if (!named(model)) return { blocker: `codex-model: no model is pinned; pass --model, or set model in ${path} or the selected profile` };
-  if (effort !== undefined && !named(effort)) return { blocker: `codex-config: model_reasoning_effort in ${path} is not an effort name` };
+  if (effort !== undefined && !named(effort)) return { blocker: `codex-config: model_reasoning_effort in ${source('model_reasoning_effort')} is not an effort name` };
   const sizing = { base: config, profile, model, provider, stage: request.limit, preset: request.preset,
     customProvider: definition !== undefined || !!process.env.OPENAI_BASE_URL || !!settings.model_catalog_json };
   const credentialNames = [definition?.env_key, ...Object.values(definition?.env_http_headers ?? {})];
