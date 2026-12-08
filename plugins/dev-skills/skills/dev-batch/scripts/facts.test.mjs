@@ -839,6 +839,13 @@ test('the question determines the same requested set at reservation and standalo
     '### F004 · Which format?\n### F005 · Encoding',
     '- F004: Which format?\n    ### F005 · Encoding',
     '- [ ] **⏳ F004** Export format\n- [ ] **⏳ F005** Which encoding?',
+    ...[
+      '⛔ F005: Encoding', '- [ ] **⏭️ F005** Encoding',
+      '**F005.** Encoding', '**F005 —** Encoding', '**F005 -** Encoding', '**F005 –** Encoding',
+      '`F005.` Encoding', '`F005 —` Encoding', '`F005 -` Encoding', '`F005 –` Encoding',
+      '- *F005*: Encoding', '- *F005* Encoding', '- _F005_: Encoding', '- _F005_ Encoding',
+      '- _F005_', '**F005.**', '`F005 —`',
+    ].map(label => '- F004: Which format?\n' + label),
   ];
   const single = csv.replace('F004', 'Q1');
   const both = csv + '\n' + utf;
@@ -849,9 +856,8 @@ test('the question determines the same requested set at reservation and standalo
     ['Which format?\nSee https://example.org/schema?v=1', single, ['Q1']],
     ...['v1 or v2?', 'IPv4 or IPv6?', 'Choose iOS17 or iOS18?', '`v1` or `v2` schema?', 'f004: Format?']
       .map(text => [text, single, ['Q1']]),
-    ...['- v1: stable', '- base64: compact', '- **S3**: durable', '- `v20` (recommended): LTS']
+    ...['- v1: stable', '- base64: compact', '- `v20` (recommended): LTS']
       .map(option => ['Which format?\n' + option, single, ['Q1']]),
-    ['S3 — uploads fail\nWhich store?', single, ['Q1']],
     ['S3: see https://example.org/schema?v=1\nWhich schema？', single, ['Q1']],
     ['- **S3**: durable\n' + labels, both, ['S3', 'F004', 'F005'], ['S3']],
     ...mixedLabels.map(text => [text, both, ['F004', 'F005']]),
@@ -886,6 +892,29 @@ test('the question determines the same requested set at reservation and standalo
         assert.deepEqual(check.requested, ids);
       });
     }
+  }
+});
+
+test('an unlabelled question beside an uppercase label waits on both routes', async t => {
+  const q1 = csv.replace('F004', 'Q1');
+  for (const text of [
+    'Which output format should the export use?\n**F005 · Encoding (UTF-8 recommended)**',
+    'Which format?\n- **S3**: durable', 'S3 — uploads fail\nWhich store?',
+    'Which store?\nS3 — uploads fail…', 'Which format?\n- [ ] ⏭️ _F005_: Encoding',
+  ]) {
+    const source = pair.split('\n')[0] + '\n' + text;
+    await t.test('managed: ' + text, () => {
+      const w = interview(source);
+      w.show();
+      assert.equal(w.act('interview', q1).status, 'rejected');
+    });
+    await t.test('standalone: ' + text, () => {
+      const w = interview(source);
+      w.edit(q1);
+      const check = w.act();
+      assert.deepEqual([check.requested, check.reason], [[], 'Ambiguous requested decision IDs']);
+      assert.deepEqual([check.pickup, w.act('confirm', null, check.fingerprint).pickup], [undefined, undefined]);
+    });
   }
 });
 

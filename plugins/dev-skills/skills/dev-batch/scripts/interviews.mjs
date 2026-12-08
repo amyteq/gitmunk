@@ -17,14 +17,14 @@ export function requestedIds(text) {
   let listed, hasLabelledQuestion = false;
   for (const line of unfenced(text).split('\n').slice(1)) {
     if (/^\s*(?:[>|]|Examples?\b)/i.test(line)) continue;
-    const content = line.trim().replace(/^(?:[\s#*+`-]|\d+[.)]|\[[ xX]\]|[⏳❓⚠🔄✅]️?)*/u, '');
+    const content = line.trim().replace(/^(?:[\s#*+_`-]|\d+[.)]|\[[ xX]\]|\p{Extended_Pictographic}\uFE0F?)*/u, '');
     const list = content.replaceAll('**', '').replaceAll('`', '').match(requestList);
     if (list && /\b[A-Z]+\d+\b/.test(list[2]) && (list[1] || /[ ,/&+]/.test(list[2]))) {
       if (listed || !list[1] || /\bor\b|[/&+]/i.test(list[2])) return [];
       listed = list[2].match(/[A-Z]+\d+/gi);
     } else {
       const asked = content.replace(/https?:\/\/[^\s<>)`]*[^\s<>)`?？]/gi, 'URL').split(/[?？]/).slice(0, -1);
-      const id = content.match(/^([A-Z]+\d+)(?=\s*[:：·]|\s*[.—–-]\s|\*\*|`)/)?.[1];
+      const id = content.match(/^([A-Z]+\d+)(?=[*_`]*\s*(?:[:：·]|[.—–-][*_`]*(?:\s|$))|[*_`]+(?:\s|$)|\*\*|`)/)?.[1];
       if (id) labels.push(id);
       if (id && asked.length) hasLabelledQuestion = true;
       questions.push(...asked.slice(id ? 1 : 0));
@@ -35,7 +35,7 @@ export function requestedIds(text) {
   if (ids.length) return !questions.length && new Set(ids).size === ids.length && ids.every(id => id === id.toUpperCase()) ? ids : [];
   const choices = /^\s*\S+ or \S+\s*$/i;
   if (questions.length === 2 && !choices.test(questions[0]) && choices.test(questions[1])) questions.pop();
-  return questions.length === 1 && questions[0].trim() ? ['Q1'] : [];
+  return !labels.length && questions.length === 1 && questions[0].trim() ? ['Q1'] : [];
 }
 
 const cells = line => /^\|.*\|$/.test(line) ? line.slice(1, -1).split(/(?<!\\)\|/).map(x => x.trim()) : [];
