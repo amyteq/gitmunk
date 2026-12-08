@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -235,6 +236,26 @@ test('stop pauses, stops the loop with its own helper, turns off the wake and st
   assert.match(add.stdout, /new coordinator next-c2 in A2/);
   assert.doesNotMatch(add.stdout, /archive/);
   assert.deepEqual(f.called().at(-1).args, ['handover', '--batch', f.dir('d2'), '--acct', 'A2']);
+});
+
+test('list and stop treat an exited or reused lease PID as a stopped loop', async (t) => {
+  const f = fixture();
+  const batch = batchKey('i1');
+  const exited = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  assert.equal(exited.status, 0);
+  const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore' });
+  t.after(() => unrelated.kill());
+  await once(unrelated, 'spawn');
+
+  for (const pid of [exited.pid, unrelated.pid]) {
+    f.write(join(f.dir('i1'), 'lease.json'), { pid });
+    const { batches } = JSON.parse(f.run('list', '--json').stdout);
+    assert.equal(batches.find((b) => b.batch === batch).loop.alive, false, `lease PID ${pid}`);
+    assert.match(f.run('list').stdout, new RegExp(`^${batch}  .*  loop stopped$`, 'm'));
+    const plan = f.run('stop', batch);
+    assert.equal(plan.status, 0, plan.stderr);
+    assert.doesNotMatch(plan.stdout, /stop loop/);
+  }
 });
 
 test('remove stops the batch and moves its state out of dev-batch\'s view', () => {
