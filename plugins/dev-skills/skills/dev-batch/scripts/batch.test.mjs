@@ -1136,14 +1136,16 @@ test('automatic handover leaves the batch running when alternatives are capped, 
 });
 
 test('explicit handover warns on a capped reading and accepts a low or unknown reading quietly', () => {
-  for (const seven of [85, 20, null]) {
+  for (const [five, seven, expectWarning] of [
+    [85, 10, true], [10, 85, true], [10, 20, false], [null, null, false],
+  ]) {
     const w = world({ accounts: ['A1', 'A2'] });
     w.init();
-    if (seven !== null) reviewSnapshot(w.accts[1].dir, 10, seven);
+    if (five !== null) reviewSnapshot(w.accts[1].dir, five, seven);
     const r = w.cli('handover', '--acct', 'A2');
     assert.equal(r.code, 0, r.text);
     assert.equal(r.out.handedOver, 'A2');
-    if (seven === 85) assert.match(r.out.warning, /A2.*85%.*80%/);
+    if (expectWarning) assert.match(r.out.warning, /A2.*85%.*80%/);
     else assert.equal(r.out.warning, undefined);
   }
 });

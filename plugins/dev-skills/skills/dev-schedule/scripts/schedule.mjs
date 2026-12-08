@@ -194,7 +194,7 @@ try {
       process.exitCode = result.state === 'submitted' ? 0 : 1;
     }
   } else {
-    throw new Error('Usage: schedule --at TIME --worktree DIR --profile DIR --prompt-file FILE --name NAME | wait JOB | status JOB');
+    throw new Error('Usage: schedule --at TIME --worktree DIR --profile ALIAS|DIR --prompt-file FILE --name NAME | wait JOB | status JOB');
   }
 } catch (error) {
   console.error(error.message);
