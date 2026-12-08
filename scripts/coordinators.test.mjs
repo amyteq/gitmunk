@@ -510,6 +510,75 @@ test('irrecoverable helper errors fail each command and preserve the batch state
   }
 });
 
+const unnamedCodex = { agent: 'codex', label: null, accountDir: null };
+
+test('a local wake binding identifies an unnamed Codex coordinator even without a thread index', () => {
+  const f = fixture();
+  const key = batchKey('d9');
+  const threadId = '00000000-0000-4000-8000-000000000009';
+  const binding = { threadId, cwd: f.checkout, host: hostname(), socket: join(f.home, 'wake.sock') };
+  f.batch('d9', { route: { alias: null, coordinator: 'x-d9c' }, display: unnamedCodex, files: { 'wake-binding.json': binding } });
+  const list = f.run('list');
+  assert.equal(list.status, 0, list.stderr);
+  assert.ok(list.stdout.includes(`codex x-d9c, thread ${threadId}`), list.stdout);
+  assert.ok(f.run('add', key, 'A2', '--apply').stdout.includes(`Codex thread ${threadId} is still open: use switch A2 --from codex --batch ${key}`));
+  assert.ok(f.run('stop', key).stdout.includes(`archive Codex thread ${threadId}`));
+  assert.deepEqual(f.called(), []);
+  const move = f.run('switch', 'A2', '--from', 'codex', '--batch', key, '--stop-old', '--apply');
+  assert.ok(move.stdout.includes(`old Codex thread left open: codex archive ${threadId}`));
+  assert.deepEqual(f.called().map((c) => c.args[0]), ['handover']);
+
+  rmSync(join(f.home, '.codex', 'session_index.jsonl'));
+  assert.equal(f.run('stop', key, '--apply').status, 0);
+  assert.deepEqual(f.called().at(-1), { codex: `archive ${threadId}` });
+  f.write(join(f.home, '.codex', 'archived_sessions', `rollout-${threadId}.jsonl`), '');
+  assert.deepEqual(listed(f, 'd9').thread, { id: threadId, archived: true });
+  const add = f.run('add', key, 'A2', '--apply');
+  assert.match(add.stdout, /new coordinator next-c2 in A2/);
+  assert.doesNotMatch(add.stdout, /archive/);
+  assert.equal(f.called().at(-1).args[0], 'handover');
+});
+
+test('an unidentified Codex thread blocks add and requires hand archiving on stop, remove and handover', () => {
+  const f = fixture();
+  const key = batchKey('d9');
+  f.batch('d9', { route: { alias: null, coordinator: 'x-d9c' }, display: unnamedCodex });
+  const list = f.run('list');
+  assert.equal(list.status, 0, list.stderr);
+  assert.match(list.stdout, /codex x-d9c, thread unknown/);
+  const manual = /coordinator's Codex thread could not be identified and must be archived by hand/;
+  const add = f.run('add', key, 'A2', '--apply');
+  assert.ok(add.stdout.includes(`skip ${key}: `));
+  assert.ok(add.stdout.includes(`use switch A2 --from codex --batch ${key} to preview a handover`));
+  assert.match(add.stdout, manual);
+  const move = ['switch', 'A2', '--from', 'codex', '--batch', key, '--stop-old'];
+  for (const args of [['stop', key], ['remove', key], move, [...move, '--apply'], ['remove', key, '--apply']]) {
+    const r = f.run(...args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, manual);
+    assert.doesNotMatch(r.stdout, /archive Codex thread|codex archive/);
+  }
+  assert.deepEqual(f.called().map((c) => c.args[0]), ['handover', 'pause']);
+});
+
+test('binding-only identification requires a Codex coordinator, thread ID, local host and checkout', () => {
+  const f = fixture();
+  const binding = { threadId: 'bound-thread', cwd: join(f.checkout, 'worktree'), host: hostname() };
+  f.write(join(f.home, '.codex', 'session_index.jsonl'), '{"id":"unrelated","thread_name":null}\n');
+  // A missing locator cannot match an index row with a null name.
+  for (const [src, fields] of [
+    ['d9', {}], ['d10', { host: 'example.invalid' }], ['d11', { cwd: f.checkout + '-other' }], ['d12', { threadId: [] }],
+  ]) f.batch(src, { display: unnamedCodex, files: { 'wake-binding.json': { ...binding, ...fields } } });
+  f.batch('d13', { route: { coordinator: 'x-d13c' }, files: { 'wake-binding.json': binding } });
+  const list = f.run('list', '--json');
+  assert.equal(list.status, 0, list.stderr);
+  const { batches } = JSON.parse(list.stdout);
+  const thread = (src) => batches.find((b) => b.batch === batchKey(src)).coordinator.thread;
+  assert.deepEqual(thread('d9'), { id: 'bound-thread', archived: false });
+  for (const src of ['d10', 'd11', 'd12']) assert.deepEqual(thread(src), { unknown: true });
+  assert.equal(thread('d13'), null);
+});
+
 test('duplicate Codex names need the local wake binding to choose a thread for this batch', () => {
   const f = fixture();
   const other = 'example-org/other-repo/d2';
@@ -538,7 +607,7 @@ test('duplicate Codex names need the local wake binding to choose a thread for t
   f.write(index, first);
   f.write(join(f.dir('d2'), 'wake-binding.json'), { ...binding, threadId: 'unlisted' });
   assert.match(f.run('remove', batchKey('d2')).stdout, /ambiguous Codex thread/);
-  f.write(index, first + second);
+  f.write(index, second + first);
   f.write(join(f.dir('d2'), 'wake-binding.json'), binding);
   assert.equal(f.run('stop', batchKey('d2'), '--apply').status, 0);
   assert.deepEqual(f.called().at(-1), { codex: 'archive t-1' });

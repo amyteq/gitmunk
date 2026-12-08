@@ -20,9 +20,9 @@
 //         other account; Codex coordinators move only with --from codex. Batches the owner paused are skipped.
 //         --stop-old stops the old coordinator when it is an idle Claude background session.
 // add     Starts a coordinator in <alias> for a batch whose coordinator is gone, with the same `handover`.
-// stop    Pauses the batch, stops its loop, turns off its Codex wake and stops its coordinator: a Claude background
-//         session listed as idle, or a Codex thread, which is archived. `add` brings a coordinator back, and the
-//         owner resumes the batch from it.
+// stop    Pauses the batch, stops its loop, turns off its Codex wake and stops an idle Claude background coordinator
+//         or archives its identified Codex thread. An unknown thread needs archiving by hand. `add` brings a coordinator
+//         back, and the owner resumes the batch from it.
 // remove  Stops the batch as `stop` does, then moves its state to <state root>/dev-batch-removed/, where dev-batch no
 //         longer sees it. Moving it back restores the batch.
 import { spawnSync } from 'node:child_process';
@@ -45,6 +45,7 @@ const live = (s) => s != null && s.state !== 'stopped' && s.state !== 'failed' &
 const idle = (s) => live(s) && (s.kind ?? 'background') === 'background' && ['done', 'blocked', 'limited'].includes(s.state) && s.status !== 'busy';
 const dirOf = (accounts, alias) => accounts.find((a) => a.alias === alias)?.dir ?? null;
 const closeUnidentified = 'close it yourself because no coordinator display record identifies the agent';
+const archiveUnidentified = "The coordinator's Codex thread could not be identified and must be archived by hand.";
 
 function loopOf(pid, dir) { // the batch's loop, and the helper it runs
   try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return { pid, alive: false }; }
@@ -67,16 +68,16 @@ function codexThread(name, batch, sharedName) {
   try {
     for (const line of readFileSync(join(home, 'session_index.jsonl'), 'utf8').split('\n')) {
       const e = readJsonText(line);
-      if (e?.thread_name === name && e.id) ids.add(e.id);
+      if (name && e?.thread_name === name && e.id) ids.add(e.id);
     }
-  } catch { return null; }
-  if (!ids.size) return null;
-  let [id] = ids;
+  } catch { /* an unnamed coordinator can still have a wake binding */ }
+  if (!ids.size && batch.coordinator.agent !== 'codex') return null;
   const binding = readJson(join(batch.dir, 'wake-binding.json'));
-  if (sharedName || ids.size > 1 || binding?.threadId) {
-    if (binding?.host !== hostname() || !inCheckout(batch.checkout, binding) || !ids.has(binding.threadId)) return { ambiguous: true };
-    id = binding.threadId;
-  }
+  const boundId = binding?.host === hostname() && inCheckout(batch.checkout, binding) ? binding.threadId : null;
+  // A local binding can stand alone, but it must agree with any indexed candidates for this name.
+  if (ids.size && (sharedName || ids.size > 1 || binding?.threadId) && !ids.has(boundId)) return { ambiguous: true };
+  const id = boundId || ids.values().next().value;
+  if (typeof id !== 'string') return { unknown: true };
   let archived = false;
   try { archived = readdirSync(join(home, 'archived_sessions')).some((f) => f.includes(id)); } catch { /* none archived */ }
   return { id, archived };
@@ -119,7 +120,7 @@ function collect() {
   const listingError = cause ? `session listing unavailable: ${cause}` : undefined;
   for (const b of batches) {
     const { coordinator: c, checkout, accounts } = b;
-    if (c.agent !== 'claude' && c.name) c.thread = codexThread(c.name, b, batches.some((other) => other !== b && other.coordinator.name === c.name));
+    if (c.agent !== 'claude') c.thread = codexThread(c.name, b, batches.some((other) => other !== b && other.coordinator.name === c.name));
     if (c.agent === 'codex') continue;
     if (listingError) { c.sessionUnknown = true; continue; }
     if (!c.name) continue;
@@ -159,7 +160,7 @@ function show(b) {
   const c = b.coordinator;
   const session = c.sessionUnknown ? 'session listing unavailable' : c.session ? `session ${c.session.state ?? c.session.status}` : 'no background session';
   const where = !c.agent ? `unknown coordinator agent (${c.name ?? 'unknown'})`
-    : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}, ${c.thread?.ambiguous ? 'ambiguous Codex thread' : c.thread ? `thread ${c.thread.id}${c.thread.archived ? ' (archived)' : ''}` : 'thread not found'}`
+    : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}, ${c.thread?.ambiguous ? 'ambiguous Codex thread' : c.thread?.id ? `thread ${c.thread.id}${c.thread.archived ? ' (archived)' : ''}` : 'thread unknown'}`
       : `claude ${c.name ?? 'unknown'}@${c.account ?? '?'}, ${session}`;
   const loop = b.loop ? (b.loop.alive ? `loop ${b.loop.pid}` : 'loop stopped') : 'no loop';
   console.log(`${b.batch}  ${where}  ${loop}${b.paused ? `  paused(${b.paused})` : ''}`);
@@ -210,6 +211,7 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   if (!B) return skip(b, `no dev-skills is installed in ${to.dir}`);
   console.log(`${apply ? 'handover' : 'plan'} ${b.batch}: ${c.agent ?? 'no'} coordinator ${c.name ?? 'unknown'}${c.account ? ` (${c.account})` : ''} -> ${target}`);
   if (b.paused === true) console.log('  the batch stays paused: resume it from the new coordinator with /dev-batch resume');
+  if (c.thread?.unknown) console.log(`  ${archiveUnidentified}`);
   if (!apply) return true;
   // Handover only compares the caller path. Login, listings and launch use the pool's account directories.
   const caller = c.accountDir && c.accountDir !== to.dir ? c.accountDir : b.accounts.find((a) => a.dir !== to.dir)?.dir;
@@ -238,10 +240,10 @@ function stopBatch(b, { helper: B0, apply }) {
     if (idle(s)) steps.push([`stop ${c.name} (${s.account ?? s.dir}, ${s.state})`, () => stopIdle(b)]);
     else console.log(`  ${c.name} is ${s.status === 'busy' ? 'busy' : s.state ?? 'unknown'}: stop it later from its session (id ${s.id})`);
   } else if (c.agent === 'claude') console.log(`  no background session runs ${c.name ?? 'the coordinator'}: close an interactive one yourself`);
-  if (c.thread && !c.thread.archived) {
+  if (c.thread?.id && !c.thread.archived) {
     if (c.agent === 'codex') steps.push([`archive Codex thread ${c.thread.id}`, () => cli('codex', ['archive', c.thread.id])]);
     else console.log(`  Codex thread ${c.thread.id} is still open: ${closeUnidentified}`);
-  }
+  } else if (c.thread?.unknown) console.log(`  ${archiveUnidentified}`);
   showCandidates(c);
   if (!steps.length) console.log('  nothing to stop');
   for (const [label, act] of steps) {
@@ -300,6 +302,7 @@ function manageBatch(b, cmd, opts, listingError) {
     const source = c.agent === 'codex' ? ' --from codex' : '';
     const advice = ['claude', 'codex'].includes(c.agent) ? `use switch ${opts.words[1]}${source} --batch ${b.batch} to preview a handover` : closeUnidentified;
     if (live(c.session)) return skip(b, `${c.name} still runs in ${c.session.account ?? c.session.dir}: ${advice}`);
+    if (c.thread?.unknown) return skip(b, `${advice}. ${archiveUnidentified}`);
     if (c.thread && !c.thread.archived) return skip(b, `Codex thread ${c.thread.id} is still open: ${advice}`);
     return handover(b, opts.words[1], { ...opts, stopOld: false });
   }
