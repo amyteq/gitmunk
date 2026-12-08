@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { LIMIT, claudeCompaction, claudeEnvironment } from './compaction.mjs';
-import { expandHome, readSettings } from './settings.mjs';
+import { accountDirectoryError, expandHome, readSettings } from './settings.mjs';
 
 const SUFFIX = { refine: (n) => `i${n}r`, implement: (n) => `i${n}a`, review: (_, m) => `pr${m}`, merge: (_, m) => `pr${m}m` };
 export const attemptName = (base, attempt) => attempt > 1 ? base + attempt : base;
@@ -32,12 +32,17 @@ export const currentAccountDir = (env) => resolve(expandHome(env.CLAUDE_CONFIG_D
 export const defaultAccounts = (env) => [{ alias: 'A1', dir: currentAccountDir(env) }];
 
 // The batch accepts a JSON array of directories or { alias, dir } objects, or a comma-separated list.
-export function parseAccounts(value, env = process.env) {
+// Environment overrides supply the shared pool's aliases to check strings before resolving them.
+export function parseAccounts(value, env = process.env, declared, skill) {
   let items;
   if (value.trim().startsWith('[')) {
     try { items = JSON.parse(value); } catch { throw new Error(`accounts is not valid JSON: ${value}`); }
   } else items = value.split(',').map((dir) => dir.trim());
   if (!Array.isArray(items) || items.length === 0) throw new Error('accounts needs at least one config directory');
+  if (declared) {
+    const problem = accountDirectoryError(items, declared, process.cwd(), skill);
+    if (problem) throw new Error(problem);
+  }
   const accounts = items.map((item, i) => {
     const entry = typeof item === 'string' ? { dir: item } : item;
     if (typeof entry?.dir !== 'string' || !entry.dir || (entry.alias !== undefined && (typeof entry.alias !== 'string' || !entry.alias)))
