@@ -10,37 +10,32 @@ export const hasInterview = (q, attempt) => attempt?.mode === 'interview' || att
   || (q && (interviewHeadings(q.body).length || linkedRows(q)));
 export const interviewHeadings = body => headings(body).filter(h => h.text.endsWith('(dev-interview)'));
 
-const label = /^(?:#{1,6} |[-*+] |\d+[.)] )?(?:\[[ x]\] |[⏳❓⚠🔄✅]️? )?(?:\*\*|`)?([A-Z]+\d+)\b/u;
-export function requestedIds(text, managed) {
-  const ids = [];
-  const questions = [];
-  const lines = unfenced(text).split('\n').slice(1);
-  for (const line of lines) {
+const label = /^(?:[\s#*+`-]|\d+[.)]|\[[ x]\]|[⏳❓⚠🔄✅]️?)*([A-Z]+\d+)(?=\s*[:：·]|\s*[.—–-](?:\s|$)|\*\*|`|$)/iu;
+const requestList = /^(?:((?:please )?(?:decide|confirm|resolve|choose) |(?:requested )?decisions?[: ]+)\s*)?([A-Z]+\d+(?:(?:,\s*(?:(?:and|or) )?| (?:and|or) |\s*[/&+]\s*)[A-Z]+\d+)*)[.?:]?$/i;
+export function requestedIds(text) {
+  const labels = [], questions = [];
+  let listed;
+  for (const line of unfenced(text).split('\n').slice(1)) {
     if (/^\s*(?:[>|]|Examples?\b)/i.test(line)) continue;
-    const matches = line.match(/\b[A-Z]+\d+\b/gi);
-    if (matches?.some(id => id !== id.toUpperCase())) return [];
-    if (!matches) {
-      questions.push(...line.split(/[?？]/).slice(0, -1));
-      continue;
+    const list = line.trim().replaceAll('**', '').replaceAll('`', '').match(requestList);
+    const id = line.trim().match(label)?.[1];
+    if (list && (list[1] || /[ ,/&+]/.test(list[2]))) {
+      if (listed || !list[1] || /\bor\b|[/&+]/i.test(list[2])) return [];
+      listed = list[2].match(/[A-Z]+\d+/gi);
+    } else {
+      if (id) labels.push(id);
+      questions.push(...line.replace(/https?:\/\/[^\s<>)`]*[^\s<>)`?？]/gi, 'URL').split(/[?？]/).slice(id ? 1 : 0, -1));
     }
-    const plain = line.trim().replaceAll('**', '').replaceAll('`', '');
-    if (matches.length === 1 && label.test(plain)) ids.push(matches[0]);
-    else if (/^(?:(?:please )?(?:decide|confirm|resolve|choose)|(?:requested )?decisions?[: ]+)\s*[A-Z]+\d+(?:(?:,\s*(?:and )?| and )[A-Z]+\d+)+[.?:]?$/i.test(plain)) ids.push(...matches);
-    else return [];
   }
-  // Older managed interviews used Q1 for an otherwise unlabelled single question.
-  if (ids.length && questions.length) return [];
+  if (listed && labels.length && listed.toSorted().join() !== labels.toSorted().join()) return [];
+  const ids = listed ?? labels;
+  if (ids.length) return !questions.length && new Set(ids).size === ids.length && ids.every(id => id === id.toUpperCase()) ? ids : [];
   const choices = /^\s*\S+ or \S+\s*$/i;
   if (questions.length === 2 && !choices.test(questions[0]) && choices.test(questions[1])) questions.pop();
-  if (managed && questions.length === 1 && questions[0].trim()) return ['Q1'];
-  return new Set(ids).size === ids.length ? ids : [];
+  return questions.length === 1 && questions[0].trim() ? ['Q1'] : [];
 }
 
-// Only status marks on labelled question lines can change during a guarded interview edit.
-export function questionKey(text) {
-  return digest(text.trimEnd().split('\n').map(line => label.test(line.trim())
-    ? line.replace(/\[[ x]\]|[⏳❓⚠🔄✅]️?/u, 'STATUS') : line).join('\n'));
-}
+export const questionKey = text => digest(text.trimEnd().replace(/[⏳❓⚠🔄✅]️?/gu, '✅').replaceAll('[ ]', '[x]'));
 
 const cells = line => /^\|.*\|$/.test(line) ? line.slice(1, -1).split(/(?<!\\)\|/).map(x => x.trim()) : [];
 function utcStamp(value) {
@@ -49,7 +44,7 @@ function utcStamp(value) {
   return Number.isFinite(Date.parse(iso)) && new Date(iso).toISOString() === iso;
 }
 
-function parseRows(lines, planned) {
+export function parseRows(lines, planned) {
   const rows = [];
   for (const line of lines) {
     const values = cells(line);
@@ -57,12 +52,10 @@ function parseRows(lines, planned) {
     if (values.length !== 5 || values.some(x => !x) || !/^[A-Z]+\d+$/.test(id)
       || (planned ? !line.startsWith('| {{now}} |') : !utcStamp(date))) return null;
     rows.push({ id, hash: digest(line.replace(/^\| [^|]+ \|/, '| {{now}} |')),
-      partial: /[:：]|^[*_]*(?:partial\b|部分|待定|—$|-$|TBD\b|pending\b)/i.test(answer) });
+      partial: /^[*_]*(?:[\p{L}\p{M}]+(?:[ -][\p{L}\p{M}]+){0,2}[*_]*\s*[:：](?!\/\/)|partial\b|部分|待定|—$|-$|TBD\b|pending\b)/iu.test(answer) });
   }
   return rows;
 }
-
-export const plannedRows = body => parseRows(body.split('\n'), true);
 
 export function interview(q, login) {
   const { body, attempt, replies } = q;
@@ -71,7 +64,7 @@ export function interview(q, login) {
   const [heading] = sections;
   const range = heading && sectionRange(body, heading.text);
   const text = range?.ok ? body.split('\n').slice(0, heading.line).join('\n').trimEnd() + body.slice(range.end) : body;
-  const requested = requestedIds(text, managed);
+  const requested = requestedIds(text);
   const fingerprint = digest(JSON.stringify([editKey(q), q.editedAt, q.editor, replies]));
   const evidence = { url: q.url, requested, recorded: [], missing: [...requested], fingerprint };
   const wait = reason => ({ ...evidence, status: 'reconcile', reason });
@@ -79,8 +72,7 @@ export function interview(q, login) {
   const fallback = !heading && replies.length === 1 && linkedRows(q) && (!managed || reply.author === login);
   if (reply && !fallback) return { ...wait('Check conflicting reply evidence'), replies: replies.map(r => r.url) };
   if (!requested.length) return wait('Ambiguous requested decision IDs');
-  if (attempt?.question ? questionKey(text) !== attempt.question : attempt?.source && digest(text) !== attempt.source)
-    return wait('Question text changed');
+  if ((managed || attempt?.question) && questionKey(text) !== attempt.question) return wait('Question text changed');
   let rows;
   if (fallback) {
     rows = parseRows(unfenced(reply.body).split('\n').filter(line => /^\| \d{4}-/.test(line)), false);
@@ -100,11 +92,8 @@ export function interview(q, login) {
     if (!partial) completed.add(id);
   }
   evidence.missing = requested.filter(id => !completed.has(id));
-  if (managed) {
-    const reserved = attempt.records ?? [attempt.record];
-    if (reserved.length !== rows.length || !reserved.every((hash, i) => rows[i].hash === hash))
-      return wait('Recorded rows do not match the reservation');
-  }
+  if (managed && (attempt.records?.length !== rows.length || rows.some((r, i) => r.hash !== attempt.records[i])))
+    return wait('Recorded rows do not match the reservation');
   if (attempt?.mode === 'reply') return wait('Conflicting reply reservation');
   const attributed = q.editor === login && Date.parse(q.editedAt) >= Date.parse(q.at);
   const verified = attempt?.confirmed === evidence.fingerprint || (managed && (fallback || attributed));

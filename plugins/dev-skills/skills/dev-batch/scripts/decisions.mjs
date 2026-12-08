@@ -1,7 +1,7 @@
 // The host acknowledges display separately from queue delivery. Both answer routes share one ledger reservation.
 import { looksLikeReviewPayload, publicationFindings } from '../../../scripts/check-publication.mjs';
 import { createComment, sourceUrl, unmarked } from './facts.mjs';
-import { digest, editKey, hasInterview, interview, interviewHeadings, plannedRows, questionKey, requestedIds } from './interviews.mjs';
+import { digest, editKey, hasInterview, interview, interviewHeadings, parseRows, questionKey, requestedIds } from './interviews.mjs';
 
 export { digest };
 export const recheckName = url => `recheck-${digest(url.toLowerCase())}`;
@@ -26,15 +26,14 @@ function verifyReply(q, attempt, login) {
   return { status: 'verified', url: reply.url, pickup: 'owner-reply' };
 }
 
-function reserveInterview(q, body, allowed) {
-  const rows = publishable(body) && plannedRows(body);
+function reserveInterview({ attempt, reserve, url }, body, allowed) {
+  const rows = publishable(body) && parseRows(body.split('\n'), true);
   if (!rows?.length || new Set(rows.map(r => r.id)).size !== rows.length) return { status: 'rejected' };
-  if (rows.some(r => !allowed.includes(r.id))) return q.attempt.record ? reconcile : { status: 'rejected' };
-  const { attempt } = q;
-  const prior = attempt.records ?? (attempt.record ? [attempt.record] : []);
+  if (rows.some(r => !allowed.includes(r.id))) return attempt.record ? reconcile : { status: 'rejected' };
+  const prior = attempt.records ?? [];
   if (rows.some(r => prior.includes(r.hash))) return reconcile;
-  q.reserve({ ...attempt, mode: 'interview', record: digest(body), records: [...prior, ...rows.map(r => r.hash)] });
-  return { status: 'reserved', url: q.url };
+  reserve({ ...attempt, mode: 'interview', record: digest(body), records: [...prior, ...rows.map(r => r.hash)] });
+  return { status: 'reserved', url };
 }
 
 export function decision({ repo, parent, login, gh, fresh, action, fingerprint, input }) {
@@ -77,7 +76,7 @@ export function decision({ repo, parent, login, gh, fresh, action, fingerprint, 
     return { status: attempt?.mode ? 'shown' : 'prompt', url, body: q.body, fingerprint: source };
   }
   if (!attempt?.mode || action === 'shown') return reconcile;
-  if (action === 'interview') return reserveInterview(q, body, requestedIds(q.body, true));
+  if (action === 'interview') return reserveInterview(q, body, requestedIds(q.body));
   if (!publishable(body)) return { status: 'rejected' };
   const write = { ...attempt, mode: action, source, record: digest(body) };
   q.reserve(write);

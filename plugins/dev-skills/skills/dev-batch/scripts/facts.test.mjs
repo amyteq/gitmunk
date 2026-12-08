@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { questionKey } from './interviews.mjs';
 import { decision, digest } from './decisions.mjs';
 import { advance } from './advance.mjs';
 import { createComment, discussionCommentNode, factsQuery, factsQueryByRepo, fetchFacts, fetchFactsByRepo, issueFacts, priorityOf, readSource, sourceKind, sourceUrl, writeSource, GithubUnavailable } from './facts.mjs';
@@ -780,20 +781,14 @@ test('a managed edit without editor metadata needs confirmation before the next 
   assert.equal(w.act('interview', utf).status, 'reserved');
 });
 
-test('a pre-upgrade single-row receipt still verifies Q1 but cannot cover a pair', () => {
-  for (const [body, row, expected] of [
-    ['<!-- dev-batch:owner issue=41 -->\nWhich format?', csv.replace('F004', 'Q1'), 'verified'],
-    ['<!-- dev-batch:owner issue=41 -->\nWhich format?\nA. CSV\nB. JSON', csv.replace('F004', 'Q1'), 'verified'],
-    ['<!-- dev-batch:owner issue=41 -->\nExport is blocked.\nWhich format?', csv.replace('F004', 'Q1'), 'verified'],
-    ['<!-- dev-batch:owner issue=41 -->\nWhich format?\nThe default is CSV.', csv.replace('F004', 'Q1'), 'verified'],
-    [pair, csv, 'reconcile'],
-  ]) {
-    const attempt = { mode: 'interview', source: digest(body), record: digest(row) };
-    const q = { body: body + table + stamped(row), url: comment(body).url, at: comment(body).createdAt,
-      editedAt: '2026-01-03T01:00:00Z', editor: LOGIN, replies: [], attempt, reserve: value => Object.assign(attempt, value) };
+test('a managed receipt without the current question key or row hashes stays waiting', () => {
+  const body = pair + table + stamped(csv);
+  for (const fields of [{ records: [digest(csv)] }, { question: questionKey(pair) }]) {
+    const attempt = { mode: 'interview', source: digest(pair), record: digest(csv), ...fields };
+    const q = { body, url: comment(pair).url, at: comment(pair).createdAt, replies: [], attempt };
     const check = decision({ action: 'check', login: LOGIN, fresh: () => q });
-    assert.equal(check.status, expected);
-    if (expected === 'reconcile') assert.deepEqual(check.missing, ['F005']);
+    assert.match(check.reason, fields.question ? /reservation/ : /Question text changed/);
+    assert.equal(check.pickup, undefined);
   }
 });
 
@@ -834,8 +829,86 @@ test('managed Q1 accepts context and options but never absorbs a second question
   }
 });
 
+test('the question determines the same requested set at reservation and standalone confirmation', () => {
+  const link = '[schema](https://example.org/schema?v=1)';
+  const labels = 'F004: Use S3 for ' + link + '?\nF005: Keep the v1 format?';
+  const single = csv.replace('F004', 'Q1');
+  const both = csv + '\n' + utf;
+  for (const [text, rows, ids] of [
+    ...['v1', 'base64', 'S3', 'P1', 'ISO8601', link].map(term => ['Ship ' + term + '?', single, ['Q1']]),
+    ['S3 or local disk?', single, ['Q1']], ['S3-backed storage?', single, ['Q1']], ['v1.2 or v2.0?', single, ['Q1']],
+    ['Use https://example.org/schema?v=1?', single, ['Q1']],
+    ['Which format?\nSee https://example.org/schema?v=1', single, ['Q1']],
+    [labels, both, ['F004', 'F005']],
+    ['Confirm F004?', csv, ['F004']], ['S3?', single, ['Q1']],
+    ['Decide F005 and F004.\n' + labels, both, ['F005', 'F004']],
+    [labels + '\nRequested decisions: F004, F005', both, ['F004', 'F005']],
+  ]) {
+    for (const managed of [true, false]) {
+      const w = interview(pair.split('\n')[0] + '\n' + text);
+      if (managed) {
+        w.show();
+        assert.equal(w.act('interview', rows).status, 'reserved', text);
+      }
+      w.edit(rows);
+      const check = w.act();
+      assert.deepEqual(check.requested, ids, text);
+      assert.equal((managed ? check : w.act('confirm', null, check.fingerprint)).pickup, 'launch', text);
+    }
+  }
+});
+
+test('conflicting labels, duplicate IDs and ambiguous request lists stay waiting on both paths', () => {
+  for (const text of [
+    'Decide F004 and F005.\nF004: Format?\nF006: Encoding?',
+    'Decide F004 and F005.\nF004: Format?', 'F004: Format?\nF004: Encoding?',
+    'Decide F004 and F004.', 'Decide F004 and F005.\nConfirm F004 and F005.',
+    'f004: Format?', 'Confirm F004 and f005?', 'Confirm f004 and F005?', 'Choose F004 or F005?', 'F004 or F005?', 'F004 and F005?',
+    'Choose a v1 format? Which S3 bucket?', 'F004: Format?\nUse base64?', 'F004: Format? F005: Encoding?', 'Choose F004/F005?',
+  ]) {
+    const w = interview(pair.split('\n')[0] + '\n' + text);
+    w.show();
+    for (const id of ['Q1', 'F004']) assert.equal(w.act('interview', csv.replace('F004', id)).status, 'rejected', text);
+    w.edit(csv);
+    const check = w.act();
+    assert.deepEqual(check.requested, [], text);
+    assert.match(check.reason, /Ambiguous/, text);
+    assert.equal(w.act('confirm', null, check.fingerprint).pickup, undefined);
+  }
+});
+
+test('interview mark flips preserve unlabelled and formatted questions while wording changes still wait', () => {
+  for (const [mark, done] of [['⏳', '✅'], ['❓', '✅'], ['⚠️', '✅'], ['🔄', '✅'], ['- [ ]', '- [x]']]) {
+    for (const [text, rows] of [
+      [mark + ' Which format?', csv.replace('F004', 'Q1')],
+      ['**' + mark + ' F004 · Format?**\n- **⏳ F005** Encoding?', csv + '\n' + utf],
+      ['`' + mark + ' F004` Format?\n- `⏳ F005` Encoding?', csv + '\n' + utf],
+    ]) {
+      const source = pair.split('\n')[0] + '\n' + text;
+      const w = interview(source);
+      w.show();
+      assert.equal(w.act('interview', rows).status, 'reserved', text);
+      const completed = source.replaceAll(mark, done).replaceAll('⏳', '✅');
+      w.edit(rows, completed);
+      assert.equal(w.act().pickup, 'launch', text);
+      w.edit(rows, completed.replace(/format/i, 'font'));
+      assert.match(w.act().reason, /Question text changed/);
+    }
+  }
+});
+
+test('complete decisions containing a time, URL or ratio can be confirmed', () => {
+  for (const answer of ['09:00 UTC', 'https://example.org/schema?v=1', 'Use 3:1 compression', 'Run at 09:00 UTC']) {
+    const w = interview();
+    w.edit(csv.replace('Use CSV', answer) + '\n' + utf);
+    const check = w.act();
+    assert.deepEqual(check.missing, [], answer);
+    assert.equal(w.act('confirm', null, check.fingerprint).pickup, 'launch', answer);
+  }
+});
+
 test('a localized partial cannot complete a managed round even with matching attribution and receipts', () => {
-  for (const answer of ['Parcial: usar UTF-8', '**Respuesta parcial:** usar UTF-8', '一部：UTF-8']) {
+  for (const answer of ['Parcial: usar UTF-8', '**Respuesta parcial:** usar UTF-8', '一部：UTF-8', '**Partiel** : UTF-8']) {
     const w = interview();
     const rows = csv + '\n' + utf.replace('Use UTF-8', answer);
     w.show();
@@ -905,7 +978,7 @@ test('REST readback keeps the observation but cannot inherit GraphQL edit attrib
   const rows = csv + '\n' + utf;
   const q = comment(pair + table + stamped(rows), { editor: { login: LOGIN }, lastEditedAt: '2026-01-03T01:00:00Z' });
   const raw = build(n => { n.comments.nodes.push(q); });
-  let attempt = { mode: 'interview', source: digest(pair), records: [digest(csv), digest(utf)] };
+  let attempt = { mode: 'interview', question: questionKey(pair), records: [digest(csv), digest(utf)] };
   const fresh = () => ({ ...facts(raw).ownerQuestion, attempt, reserve: value => { attempt = value; } });
   const check = () => decision({ fresh, login: LOGIN, action: 'check' });
   assert.equal(check().status, 'verified');

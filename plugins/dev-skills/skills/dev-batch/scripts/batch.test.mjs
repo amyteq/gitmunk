@@ -117,6 +117,11 @@ const cfg = env.CLAUDE_CONFIG_DIR;
 if (argv[0] === 'auth') process.stdout.write(JSON.stringify({ loggedIn: !w.loggedOut.includes(cfg), apiProvider: w.providers?.[cfg] }));
 else if (argv[0] === 'agents') process.stdout.write(JSON.stringify(w.agents[cfg] ?? []));
 else if (argv[0] === 'stop' && w.stopFails) process.exit(1);
+else if (argv[0] === 'stop' && w.afterStop) {
+  w.agents[cfg].find(agent => agent.id === argv[1]).state = w.afterStop;
+  w.agents[cfg] = w.agents[cfg].filter(agent => agent.state !== 'gone');
+  fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(w));
+}
 else if (argv[0] === '--bg') {
   if (w.launchFails) process.exit(1);
   if (w.noReceipt) process.exit(0);
@@ -3607,9 +3612,15 @@ processTest('subscription implement sizing follows the selected child model afte
   assert.deepEqual(attempt.compaction, { requested: 320000, contextWindow: 128000, nativeLimit: 115200 });
 });
 
-function reviewInterview() {
+function reviewInterview(askingStage = 'review') {
   const node = json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41;
+  if (askingStage === 'merge') {
+    const [pr] = node.closedByPullRequestsReferences.nodes;
+    const commit = `https://github.com/${REPO}/commit/`;
+    pr.comments.nodes.push(decisionComment(9, `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](${commit}${pr.headRefOid})\nBase: [y](${commit}${'b'.repeat(40)})\nVerdict: approval-eligible`));
+  }
   const w = decisionBatch('native', node);
+  if (askingStage === 'merge') w.set(v => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(/(\| #42 Import \| #41 \| B2 \| )[^|]+( \|)/, '$1⏸️$2'); });
   const q = decisionComment(10, '<!-- dev-batch:owner issue=41 -->\nF004: Format?\nF005: Encoding?');
   w.comments(q);
   w.tick();
@@ -3617,7 +3628,7 @@ function reviewInterview() {
   const launches = () => w.calls('claude', '--bg').length;
   assert.equal(launches(), 1);
   w.set(v => { v.agents[w.accts[0].dir] = []; });
-  const pick = (selection = w.selection, stage = 'review') =>
+  const pick = (selection = w.selection, stage = askingStage) =>
     w.cli('launch', '--task', '41', '--stage', stage, '--comment', '10', '--selection', selection).out;
   q.body += '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-01-02 10:10 UTC | F004 | CSV | — | — |\n| 2026-01-02 10:10 UTC | F005 | UTF-8 | — | — |';
   w.comments(q);
@@ -3630,6 +3641,65 @@ function reviewInterview() {
   assert.equal(w.decision('confirm', '--fingerprint', check.fingerprint).status, 'verified');
   return { w, pick, q, launches };
 }
+
+test('merge lock contention leaves the pickup available and a refused claim drops only a fresh lock', () => {
+  const { w, pick, launches } = reviewInterview('merge');
+  const lock = join(dirname(w.dir), 'merge.lock');
+  const receipts = w.ledger().decisions;
+  saveJson(lock, { key: 'i99', issue: 7 });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(pick().error, 'merge-lock-held');
+    assert.equal(w.ledger().decisions, receipts);
+  }
+  rmSync(lock);
+  assert.equal(pick('former').error, 'inactive-coordinator');
+  assert.equal(existsSync(lock), false);
+  saveJson(lock, { key: 'i40', issue: 41 });
+  assert.equal(pick('former').error, 'inactive-coordinator');
+  assert.equal(json(lock).key, 'i40');
+  assert.equal(launches(), 1);
+  assert.ok(pick().launched);
+  assert.equal(json(w.file('sessions.json')).at(-1).stage, 'merge');
+  assert.equal(launches(), 2);
+});
+
+test('repeated limited-session stop failures leave the review pickup available', () => {
+  const { w, pick, launches } = reviewInterview();
+  const file = w.file('sessions.json');
+  const [old] = json(file);
+  const receipts = w.ledger().decisions;
+  const limited = { ...old, state: 'limited', endedAt: null };
+  saveJson(file, [limited]);
+  const stops = w.calls('claude', 'stop').length;
+  const listing = (state, id = old.id) => w.set(v => { v.agents[w.accts[0].dir] = [{ ...old, state, id, cwd: w.checkout }]; });
+  listing('working');
+  assert.equal(pick().error, 'session-working');
+  listing('blocked', 'another-worker');
+  assert.equal(pick().error, 'session-working');
+  listing('blocked');
+  saveJson(file, [limited, { ...old, name: 'unobserved-worker', state: 'unknown' }]);
+  assert.equal(pick().error, 'decision-deferred');
+  saveJson(file, [limited]);
+  assert.equal(pick('former').error, 'inactive-coordinator');
+  assert.equal(w.calls('claude', 'stop').length, stops);
+  w.set(v => { v.stopFails = true; });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(pick().error, 'stop-failed');
+    assert.equal(w.ledger().decisions, receipts);
+  }
+  assert.equal(w.calls('claude', 'stop').length, stops + 2);
+  assert.equal(launches(), 1);
+  w.set(v => { v.stopFails = false; v.afterStop = 'working'; });
+  assert.equal(pick().error, 'session-working');
+  assert.equal(w.ledger().decisions, receipts);
+  assert.equal(json(file)[0].state, 'stopped');
+  saveJson(file, [limited]);
+  listing('blocked');
+  w.set(v => { v.afterStop = 'gone'; });
+  assert.ok(pick().launched);
+  assert.equal(json(join(w.root, 'world.json.launch'))[0].state, 'stopped');
+  assert.equal(launches(), 2);
+});
 
 function preventSpawn(w, pick) {
   const bin = join(w.root, 'bin');

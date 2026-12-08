@@ -226,7 +226,12 @@ export function tick(ctx) {
   // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
   const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
   const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
-  const finish = () => { flush(); writeJson(at('loop.json'), st); return out; };
+  let pickupError;
+  const finish = () => {
+    flush(); writeJson(at('loop.json'), st);
+    if (pickupError) throw pickupError;
+    return out;
+  };
   // Review Focus 5: one event per failed tick, the third in a row a judgment; nothing decided this tick is kept.
   const githubDown = (error) => {
     queued.length = 0;
@@ -672,7 +677,8 @@ export function tick(ctx) {
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
     if (coordinatorRefines) {
-      if (ctx.refine === keyOf(d.row)) ctx.claimPickup?.();
+      try { if (ctx.refine === keyOf(d.row)) ctx.claimPickup?.(); }
+      catch (error) { pickupError = error; keep(); continue; }
       Object.assign(d.next, { status: 'refining', session: null, next: checkpoint(iso(now)) });
       const command = `${display.identity?.agent === 'codex' ? '$' : '/'}dev-refine-issue ${issue}`;
       const detail = { command, selection: display.selection, ...refineBaseline(d.facts), slots };

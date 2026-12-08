@@ -258,6 +258,26 @@ test('a claimed coordinator refinement stalls once, frees capacity and accepts a
   assert.deepEqual(w.status(), { 41: 'refining', 42: 'blocked' });
 });
 
+test('a refused refinement pickup preserves the other row’s stop, metrics and event across ticks', () => {
+  const q = question41();
+  const next = `[decision on #41](${q.url})`;
+  const w = world({ rows: [row(1, 41, { status: 'owner', next }), row(2, 42, { status: 'removed' })] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { comments: [q] };
+  w.agent('er-i42r', { stage: 'refine', issue: 42, state: 'done' });
+  const error = new Error('decision-deferred');
+  for (const minute of [1, 2]) {
+    const ctx = { ...w.ctx(T(11, minute)), refine: 41, claimPickup: () => { throw error; } };
+    assert.throws(() => tick(ctx), e => e === error);
+  }
+  const [stopped] = w.sessions();
+  assert.deepEqual([stopped.state, stopped.metrics, lines(join(w.dir, 'metrics.jsonl')).length], ['stopped', true, 1]);
+  assert.equal(w.events().filter(e => e.type === 'stop' && e.task === 42).length, 1);
+  assert.deepEqual([w.status()[41], w.ledger().rows[0].next], ['owner', next]);
+  assert.ok(!w.loop().refineWaits?.[REPO + '#41']);
+  assert.ok(!w.events().some(e => e.type === 'coordinator-refine'));
+});
+
 test('takeover releases a stale assignment while its new dependency waits', async () => {
   const w = world({ rows: [row(1, 41), row(2, 42)], cap: 1 });
   const display = join(w.dir, 'coordinator-display.json');
