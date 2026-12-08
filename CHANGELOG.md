@@ -4,6 +4,8 @@
 
 - `dev-skills` 0.10.22 alerts the `dev-batch` coordinator when an interview edits a pending question. Pickup checks every requested decision and reserves the asking stage once (#180). Stop the old loop and run takeover with the updated helper before resuming an existing batch.
 
+- `dev-skills` 0.10.22 chooses Claude accounts by usage for standalone PR reviews and batch handovers. A standalone role account list now needs dev-batch's status line (`/dev-batch setup`) for its subscription usage readings. Manual and scheduled launches accept an account alias or directory and check the login before launch. In dev-schedule, `--profile name` now selects an alias and `--profile ./name` selects the local directory (#185).
+
 - `dev-skills` 0.10.22 rejects declared account aliases and missing bare directory names in batch and evaluation account settings. The error names the entry and shows how to specify its alias and directory (#183). Before updating, replace affected strings with objects such as `{ "alias": "A1", "dir": "acct" }`. To select declared aliases for a batch role, remove the batch account override and use that role's `accounts` list.
 
 - `dev-skills` 0.10.22 keeps `—` in the `dev-batch` ledger for rows without a batch layer and repairs existing `BNaN` cells on rewrite. Rows with a priority label keep their ` · P<n>` suffix, and the helper dispatches rows without a layer after all rows with a layer of the same priority (#188). `dev-review-pr` reviewers and fixers resolve named Codex profiles from `$CODEX_HOME/NAME.config.toml` first, then from `[profiles.NAME]` in `config.toml`, matching batch implementation (#182).

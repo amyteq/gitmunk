@@ -46,7 +46,7 @@ Every sub-command takes `extra="…"`: free-text rules for this batch. Keep them
 | `pause`, `resume` | `B pause`, `B resume`: stop or restart new launches; running sessions go on |
 | `config key=value… checkout=` | `B config key=value… [--checkout <owner/repo>=<dir>]…`. With no keys, print what `B config` shows (each setting and its source, and the batch's other repositories), then ask. Pass the `model_effort` answer as one word (`model_effort=opus high`); `keep` changes nothing. The loop applies a change within 15 s |
 | `clear` | `B clear`: stops this batch's idle sessions whose stage is finished and returns `{ stopped }`, a count only |
-| `handover acct=`, `takeover src= force=yes` | [Handover and takeover](#handover-and-takeover) |
+| `handover [acct=…]`, `takeover src= force=yes` | [Handover and takeover](#handover-and-takeover) |
 | `setup acct= apply=yes` | `B setup [--acct all\|this\|<alias>]… [--apply] [key=value…]`: per account, the usage status line, the chosen `DEV_BATCH_*` values and `cleanupPeriodDays` 365 ([accounts.md](references/accounts.md#setup)). Show the changes; write with `--apply` only after the round |
 
 Your own calls: `B start` and `B stop [--force]` for the loop, `B wait` for events, `B tick` for one tick now, and `B launch --task <N> --stage refine|implement|review|merge` to relaunch a stage (`--task` as for `rm`). `launch` retires the stage's earlier session records and uses a fresh name. An unverified Codex attempt blocks a relaunch.
@@ -206,7 +206,7 @@ During any batch pause, including handover, the loop marks a pending Codex PR ha
 
 **Handover** moves the coordinator to another Claude account; in Codex too the target is a Claude account.
 
-1. `B handover --batch <dir> --acct <alias or config directory>`. An empty, unknown, logged-out or current account exits `1` with a `warning` and changes nothing. Otherwise it pauses launches, stops the loop and launches `<abbr>-<i|d><N>c<k>` in that account with `/dev-batch takeover src=<url>` and Remote Control. The confirmed launch records the new active coordinator above the table. Worker sessions keep running in their own accounts.
+1. `B handover --batch <dir> [--acct <alias or config directory>]`. With no target, the helper chooses another logged-in account by usage under the batch cap and cooling rules. If none qualifies, it exits 1 with a warning before pausing the loop or updating the ledger. An explicit target must be configured, logged in, and different from the current account. An empty target also exits 1. Report the warning returned on success when the named subscription has reached the cap. A successful handover pauses launches, stops the loop and launches `<abbr>-<i|d><N>c<k>` in that account with `/dev-batch takeover src=<url>` and Remote Control. The confirmed launch records the new active coordinator above the table. Worker sessions keep running in their own accounts.
 2. On `loop-busy`, run `handover` again; the target's `takeover` starts the loop.
 3. Stop your armed `wait` (in Claude Code, stop the background command) and arm none again. Report the new coordinator's name.
 4. On `launch-failed`, the batch is paused and its loop stopped: run `B takeover` here to continue in this session, and report.
