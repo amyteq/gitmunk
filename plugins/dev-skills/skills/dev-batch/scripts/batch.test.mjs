@@ -1076,6 +1076,23 @@ test('stop keeps the lease and says loop-busy while the loop is still in a tick'
   assert.deepEqual([w.cli('takeover').code, w.cli('takeover').out.error], [1, 'lease-held']); // no second loop meanwhile
 });
 
+test('a command waiting on a live lease lock times out and names the lock', () => {
+  const w = world();
+  assert.equal(w.init().code, 0);
+  const lock = w.file('lease.lock');
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'pid'), String(process.pid));
+  const fastClock = 'let now = 0; Object.defineProperty(performance, "now", { value: () => now += 60_000 });';
+  for (const command of ['pause', 'takeover']) {
+    const r = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(fastClock), BATCH, command, '--batch', w.dir],
+      { cwd: w.root, env: w.env, encoding: 'utf8', timeout: 5000 });
+    assert.equal(r.status, 1, r.error?.message ?? r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), { error: 'lease-lock-busy', lock });
+  }
+  assert.equal(json(w.file('settings.json')).paused, false);
+  assert.equal(readFileSync(join(lock, 'pid'), 'utf8'), String(process.pid));
+});
+
 test('handover to the current or a logged-out account warns and changes nothing', () => {
   const w = world({ accounts: ['A1', 'A2', 'A3'] });
   w.init();
@@ -1112,6 +1129,22 @@ test('automatic handover records the lowest-usage eligible alternative', () => {
   assert.equal(r.out.handedOver, 'A3');
   assert.equal(json(w.file('coordinator.json')).alias, 'A3');
   assert.deepEqual(w.calls('claude', '--bg').map((c) => c.env.CLAUDE_CONFIG_DIR), [w.accts[2].dir]);
+});
+
+test('manual handover records the metered fallback and skips occupied successor names across the pool', () => {
+  const w = world({ accounts: ['A1', 'A2', 'A3'] });
+  assert.equal(w.init('40', '--coordinator', 'claude', '--claude-account', 'A1').code, 0);
+  saveJson(w.file('coordinator.json'), { alias: 'A1', coordinator: 'er-i40c4', metered: false });
+  reviewSnapshot(w.accts[1].dir, 85, 10);
+  w.set(v => {
+    v.providers = { [w.accts[2].dir]: 'metered' };
+    for (const [i, account] of w.accts.entries()) v.agents[account.dir] = [{ name: 'er-i40c' + (i + 5) }];
+  });
+  const r = w.cli('handover', '--batch', w.dir);
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual([r.out.handedOver, r.out.session], ['A3', 'er-i40c8']);
+  assert.deepEqual(json(w.file('coordinator.json')), { alias: 'A3', coordinator: 'er-i40c8', metered: true });
+  assert.equal(w.ledger().log.at(-1).event, 'handover: A1 → A3, coordinator er-i40c8');
 });
 
 test('automatic handover leaves the batch running when alternatives are capped, cooling or logged out', () => {
@@ -3723,4 +3756,272 @@ processTest('a fixed subscription ignores a terminal limit message on both attem
   assert.equal(w.readCount(), 0);
   assert.deepEqual(w.cli('status').out.codexCooling, {});
   assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'stage-failed').length, 1);
+});
+
+test('config persists coordinator_failover and refuses invalid values without changing settings', () => {
+  const w = world();
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'dev-skills.json');
+  saveJson(w.env.DEV_SKILLS_CONFIG, { 'dev-batch': { coordinator_failover: 'on' } });
+  assert.equal(w.init().code, 0);
+  assert.equal(json(w.file('settings.json')).coordinator_failover, 'on');
+  w.env.DEV_BATCH_COORDINATOR_FAILOVER = 'off';
+  assert.equal(w.init('50').code, 0);
+  assert.equal(json(join(dirname(w.dir), 'i50', 'settings.json')).coordinator_failover, 'off');
+  for (const value of ['off', 'on']) {
+    const result = w.cli('config', '--batch', w.dir, 'coordinator_failover=' + value);
+    assert.equal(result.code, 0, result.text);
+    assert.equal(json(w.file('settings.json')).coordinator_failover, value);
+  }
+  const saved = json(w.file('settings.json'));
+  assert.equal(w.cli('config', '--batch', w.dir, 'coordinator_failover=yes').code, 2);
+  assert.deepEqual(json(w.file('settings.json')), saved);
+});
+
+test('joined takeover publishes its account and session, preserves the lease and fences the old wait', async (t) => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const init = w.init('40', '--coordinator', 'claude', '--claude-account', 'A1', '--session-label', 'first');
+  assert.equal(init.code, 0, init.text);
+  assert.equal(w.cli('pause').code, 0);
+  const start = w.cli('start');
+  t.after(() => { try { process.kill(start.out.pid); } catch {} });
+  for (let i = 0; i < 100 && !existsSync(w.file('loop.json')); i++) await sleep(100);
+  const initial = json(w.file('lease.json'));
+  w.env.CLAUDE_CONFIG_DIR = w.accts[1].dir;
+  for (const [name, pause, args] of [['second', true, ['--claude-account', 'A2']], ['er-i40c2', 'handover', []]]) {
+    if (!args.length) {
+      saveJson(w.file('settings.json'), { ...json(w.file('settings.json')), paused: pause });
+      saveJson(w.file('coordinator.json'), { alias: 'A2', coordinator: name, metered: false });
+      saveJson(w.file('coordinator-display.json'), { handedOver: true, identity: { agent: 'claude', locator: name, accountDir: w.accts[1].dir } });
+    }
+    const take = w.cli('takeover', '--batch', w.dir, '--coordinator', 'claude', '--session-label', name, ...args);
+    assert.equal(take.code, 0, take.text);
+    assert.deepEqual(take.out.loop, { started: false, pid: initial.pid });
+    const route = json(w.file('coordinator.json'));
+    const { identity } = json(w.file('coordinator-display.json'));
+    assert.deepEqual([route.alias, route.coordinator, identity.accountDir, identity.locator ?? identity.label],
+      ['A2', name, w.accts[1].dir, name]);
+    assert.deepEqual(json(w.file('lease.json')), { ...initial, alias: 'A2', coordinator: name });
+    assert.equal(json(w.file('settings.json')).paused, pause === true);
+    queueJudgment(w.dir, { type: 'stall' });
+    const drain = selection => w.cli('wait', '--batch', w.dir, '--timeout', '0', '--selection', selection);
+    const stale = drain(init.out.selection);
+    assert.deepEqual([stale.code, stale.out.error], [1, 'inactive-coordinator']);
+    assert.ok(drain(take.out.selection).out.events.some(e => e.type === 'stall'));
+    const list = w.cli('coordinators');
+    assert.deepEqual(list.out.batches[0].conflicts, [], list.text);
+    assert.match(activeSummary(w.body()), new RegExp('Active coordinator: Claude · session ' + name + ' · Claude account A2'));
+    if (!args.length) {
+      const retry = w.cli('takeover', '--batch', w.dir, '--coordinator', 'claude', '--session-label', name);
+      assert.equal(retry.code, 0, retry.text);
+      assert.equal(json(w.file('coordinator-display.json')).identity.accountDir, w.accts[1].dir);
+    }
+  }
+  assert.equal(w.cli('stop').out.exited, true);
+});
+
+test('takeover joins the running loop from a different plugin cache and Node executable', async (t) => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const init = w.init('40', '--coordinator', 'claude', '--claude-account', 'A1', '--session-label', 'first');
+  assert.equal(init.code, 0, init.text);
+  assert.equal(w.cli('pause').code, 0);
+  const start = w.cli('start');
+  assert.equal(start.code, 0, start.text);
+  t.after(() => { try { process.kill(start.out.pid); } catch { /* already stopped */ } });
+  for (let i = 0; i < 100 && !existsSync(w.file('loop.json')); i++) await sleep(100);
+  const lease = json(w.file('lease.json'));
+
+  const cache = join(w.accts[1].dir, 'dev-skills');
+  const node = join(w.root, 'node');
+  t.after(() => rmSync(w.root, { recursive: true, force: true }));
+  fs.cpSync(new URL('../../../', import.meta.url), cache, { recursive: true });
+  fs.copyFileSync(process.execPath, node);
+  const helper = join(cache, 'skills/dev-batch/scripts/batch.mjs');
+  const take = spawnSync(node, [helper, 'takeover', '--batch', w.dir, '--coordinator', 'claude', '--session-label', 'second', '--claude-account', 'A2'],
+    { cwd: w.root, env: { ...w.env, CLAUDE_CONFIG_DIR: w.accts[1].dir }, encoding: 'utf8' });
+  assert.equal(take.status, 0, take.stdout + take.stderr);
+  assert.deepEqual(JSON.parse(take.stdout).loop, { started: false, pid: start.out.pid });
+  assert.deepEqual(json(w.file('coordinator.json')), { alias: 'A2', coordinator: 'second', metered: false });
+  assert.deepEqual(json(w.file('coordinator-display.json')).identity, { agent: 'claude', label: 'second', accountDir: w.accts[1].dir });
+  assert.deepEqual(json(w.file('lease.json')), { ...lease, alias: 'A2', coordinator: 'second' });
+  assert.equal(w.cli('stop').out.exited, true);
+});
+
+test('takeover and stop reject a reused PID with extra text after the batch directory', () => {
+  const w = world();
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  saveJson(w.file('loop-generation.json'), 'n1');
+  for (const args of [[w.dir + '0'], [w.dir, 'x']]) {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'run', '--batch', ...args], { stdio: 'ignore' });
+    try {
+      saveJson(w.file('lease.json'), { pid: child.pid, host: hostname(), nonce: 'n1' });
+      const take = w.cli('takeover', '--batch', w.dir);
+      assert.deepEqual([take.code, take.out?.error], [1, 'lease-held'], take.text);
+      const stop = w.cli('stop', '--batch', w.dir);
+      assert.deepEqual([stop.code, stop.out?.stopped], [0, false], stop.text);
+      assert.equal(existsSync(w.file('lease.json')), false);
+      assert.ok(child.kill(0));
+    } finally { child.kill(); }
+  }
+});
+
+test('a same-account takeover keeps worker preference with failover off', async () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  assert.equal(json(w.file('settings.json')).coordinator_failover, 'off');
+  reviewSnapshot(w.accts[0].dir, 30, 30);
+  reviewSnapshot(w.accts[1].dir, 10, 10);
+  const take = w.cli('takeover', '--coordinator', 'claude', '--session-label', 'second');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  const [worker] = w.calls('claude', '--bg');
+  assert.deepEqual([worker.argv[worker.argv.indexOf('--name') + 1], worker.env.CLAUDE_CONFIG_DIR], ['er-i41r', w.accts[0].dir]);
+  assert.equal(json(w.file('coordinator.json')).alias, 'A1');
+  assert.equal(w.cli('status').out.account, 'A1');
+  assert.match(w.body(), /preferred-account=A1 -->/);
+  assert.equal(json(w.file('coordinator-display.json')).identity.accountDir, null);
+});
+
+test('an unverified takeover keeps its selection when the predecessor account is cooling', async () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  w.env.DEV_BATCH_COORDINATOR_FAILOVER = 'on';
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  saveJson(w.file('loop.json'), { cooling: { A1: Date.now() + 3_600_000 } });
+  reviewSnapshot(w.accts[1].dir, 20, 20);
+  w.env.CLAUDE_CONFIG_DIR = w.accts[1].dir;
+  const take = w.cli('takeover', '--coordinator', 'claude', '--session-label', 'second');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  assert.equal(w.calls('claude', '--bg').filter(c => c.argv.at(-1).startsWith('/dev-batch takeover ')).length, 0);
+  assert.deepEqual(json(w.file('coordinator.json')), { alias: 'A2', coordinator: 'second', metered: false });
+  assert.equal(json(w.file('coordinator-display.json')).selection, take.out.selection);
+  const [listed] = w.cli('coordinators').out.batches;
+  assert.deepEqual([listed.session, listed.account, listed.conflicts], ['second', 'A2', []]);
+});
+
+test('coordinators distinguishes the initial batch locator from the session label', () => {
+  const w = world();
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  const listed = () => w.cli('coordinators').out.batches[0];
+  const batch = listed();
+  assert.equal(batch.session, 'first');
+  assert.deepEqual(batch.conflicts, []);
+
+  const config = w.cli('config', 'abbr=zz');
+  assert.equal(config.code, 0, config.text);
+  assert.deepEqual(listed().conflicts, []);
+
+  const display = json(w.file('coordinator-display.json'));
+  display.identity.label = 'other';
+  saveJson(w.file('coordinator-display.json'), display);
+  saveJson(w.file('lease.json'), { coordinator: 'er-i40c2', alias: 'A1' });
+  const conflicts = listed().conflicts;
+  assert.deepEqual(conflicts.find(c => c.field === 'session')?.values,
+    { 'coordinator-display.json': 'other', 'ledger.last.md (Active coordinator)': 'first' });
+  assert.deepEqual(conflicts.find(c => c.field === 'locator')?.values,
+    { 'coordinator.json': 'er-i40c', 'lease.json': 'er-i40c2', 'ledger.last.md': 'er-i40c' });
+});
+
+test('coordinators reports a successor route that disagrees with the displayed session', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  const handover = w.cli('handover', '--acct', 'A2');
+  assert.equal(handover.code, 0, handover.text);
+  // An older joined takeover could update the display alone.
+  saveJson(w.file('coordinator-display.json'), { identity: { agent: 'claude', label: 'third', accountDir: w.accts[1].dir } });
+  const tick = w.cli('tick', '--batch', w.dir);
+  assert.equal(tick.code, 0, tick.text);
+  const [batch] = w.cli('coordinators').out.batches;
+  assert.deepEqual(batch.conflicts.find(c => c.field === 'session')?.values, {
+    'coordinator.json': 'er-i40c2', 'ledger.last.md': 'er-i40c2',
+    'coordinator-display.json': 'third', 'ledger.last.md (Active coordinator)': 'third',
+  });
+});
+
+test('coordinators lists both batches when one comment has no usable parent', () => {
+  const w = world();
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  const other = w.init('50');
+  assert.equal(other.code, 0, other.text);
+  const settings = json(w.file('settings.json'));
+  settings.src = { kind: 'comment', id: 5, parent: { kind: 'comment', id: 6 } };
+  saveJson(w.file('settings.json'), settings);
+  const list = w.cli('coordinators');
+  assert.equal(list.code, 0, list.text);
+  assert.deepEqual(list.out.batches.map(b => b.dir), [w.dir, other.out.dir]);
+  const conflict = list.out.batches[0].conflicts.find(c => c.field === 'session');
+  assert.equal(conflict?.values['coordinator.json'], 'er-i40c');
+  assert.equal(conflict?.values['coordinator-display.json'], 'first');
+});
+
+test('coordinators reads unfinished batches outside a checkout and reports conflicts and unreadable records', () => {
+  const w = world();
+  stubBin(join(w.root, 'bin'), 'codex');
+  // Construct host records directly so the listing has no login, checkout or CLI dependency.
+  const root = dirname(w.dir);
+  const source = { kind: 'issue', number: 40 };
+  const threadId = '00000000-0000-4000-8000-000000000001';
+  const files = [];
+  for (const [i, agent, status] of [[40, 'claude', 'queued'], [41, 'codex', 'owner'], [42, 'claude', 'merged'], [43, 'claude', 'removed']]) {
+    const dir = join(root, 'i' + i);
+    mkdirSync(dir, { recursive: true });
+    const file = (name, contents) => { const p = join(dir, name); writeFileSync(p, contents); files.push(p); };
+    file('settings.json', JSON.stringify({ repo: REPO, src: { ...source, number: i }, accounts: w.accts, paused: i === 41 }));
+    file('coordinator.json', JSON.stringify({ alias: 'A1', coordinator: 'route' }));
+    file('coordinator-display.json', JSON.stringify({ identity: { agent, label: 'shown', accountDir: w.accts[0].dir } }));
+    if (agent === 'claude') file('lease.json', JSON.stringify({ host: hostname(), pid: process.pid, coordinator: 'leased', alias: 'A2' }));
+    if (agent === 'codex') file('wake-binding.json', JSON.stringify({ threadId, host: hostname() }));
+    file('ledger.last.md', renderLedger({ header: { coordinator: 'ledger', alias: 'A3', loop: 'running', cap: 1, merge: 'off' },
+      ...(i === 40 && { summary: ['Active coordinator: Claude · session header-name · Claude account A4'] }),
+      rows: [{ n: 1, issue: 10, title: 'Task', batch: 1, status, deps: [] }], log: [] }));
+  }
+  writeFileSync(join(root, 'i41', 'coordinator.json'), '{');
+  const snapshot = () => [readdir(root), ...files.map(p => [p, statSync(p).mtimeMs, readFileSync(p, 'utf8')])];
+  function readdir(dir) { return fs.readdirSync(dir, { recursive: true }).sort(); }
+  const before = snapshot();
+  const result = w.cli('coordinators');
+  assert.equal(result.code, 0, result.text);
+  const [claude, codex] = result.out.batches;
+  assert.equal(result.out.batches.length, 2);
+  assert.deepEqual([claude.dir, claude.repo, claude.source, claude.agent, claude.session, claude.account, claude.loop, claude.paused],
+    [w.dir, REPO, 'https://github.com/' + REPO + '/issues/40', 'claude', 'shown', 'A1', { state: 'running', pid: process.pid }, false]);
+  for (const record of ['coordinator.json', 'coordinator-display.json', 'lease.json', 'ledger.last.md']) {
+    assert.ok(claude.conflicts.some(c => Object.hasOwn(c.values, record)));
+  }
+  assert.deepEqual(claude.conflicts.find(c => c.field === 'account').values,
+    { 'coordinator.json': 'A1', 'coordinator-display.json': 'A1', 'lease.json': 'A2', 'ledger.last.md': 'A3', 'ledger.last.md (Active coordinator)': 'A4' });
+  assert.equal(claude.conflicts.find(c => c.field === 'session').values['ledger.last.md (Active coordinator)'], 'header-name');
+  assert.deepEqual([codex.agent, codex.threadId, codex.loop, codex.paused, codex.unreadable],
+    ['codex', threadId, { state: 'stopped' }, true, ['coordinator.json']]);
+  const output = w.cli('coordinators', '--text');
+  assert.equal(output.code, 0, output.text);
+  assert.equal(output.text.trimEnd().split('\n').filter(line => !line.startsWith('  ')).length, 2);
+  assert.equal(output.text.trimEnd().split('\n').filter(line => line.startsWith('  ')).length, claude.conflicts.length + codex.conflicts.length);
+  for (const value of [w.dir, REPO, claude.source, threadId, 'shown', 'A1', String(process.pid), 'running', 'stopped', 'paused', 'coordinator.json']) {
+    assert.ok(output.text.includes(value), value);
+  }
+  assert.deepEqual(snapshot(), before);
+  for (const name of ['claude', 'codex', 'git', 'gh']) assert.deepEqual(w.calls(name), []);
+  const moved = join(w.root, 'previous-account-dir');
+  saveJson(w.file('coordinator-display.json'), { identity: { agent: 'claude', label: 'shown', accountDir: moved } });
+  const [stale] = w.cli('coordinators').out.batches;
+  assert.equal(stale.conflicts.find(c => c.field === 'account').values['coordinator-display.json'], moved);
+});
+
+test('manual handover leaves the old listed Claude coordinator running with failover enabled', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  w.env.DEV_BATCH_COORDINATOR_FAILOVER = 'on';
+  const initialized = w.init('40', '--coordinator', 'claude', '--session-label', 'er-i40c', '--claude-account', 'A1');
+  assert.equal(initialized.code, 0, initialized.text);
+  w.set(v => { v.agents[w.accts[0].dir] = [{ name: 'er-i40c', id: 'c0000001', state: 'done', cwd: w.checkout }]; });
+  const transferred = w.cli('handover', '--batch', w.dir, '--acct', 'A2');
+  assert.equal(transferred.code, 0, transferred.text);
+  assert.equal(w.cli('resume', '--batch', w.dir).code, 0);
+  assert.equal(w.cli('tick', '--batch', w.dir).code, 0);
+  assert.ok(!w.calls('claude', 'stop').some(c => c.argv[1] === 'c0000001'));
 });

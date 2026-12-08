@@ -50,6 +50,7 @@ export const SETTINGS = [
   { key: 'first_party_provider', env: 'DEV_BATCH_FIRST_PARTY_PROVIDER', default: FIRST_PARTY_PROVIDER, parse: text('first_party_provider') },
   { key: 'cap', env: 'DEV_BATCH_CAP', default: 4, parse: int('cap', 1) },
   { key: 'usage_cap', env: 'DEV_BATCH_USAGE_CAP', default: 80, parse: int('usage_cap', 1, 100) },
+  { key: 'coordinator_failover', env: 'DEV_BATCH_COORDINATOR_FAILOVER', default: 'off', parse: oneOf('coordinator_failover', 'off', 'on') },
   ...reviewSettings,
   { key: 'accounts', env: 'DEV_BATCH_ACCOUNTS', default: defaultAccounts, parse: parseAccounts },
   { key: 'merge', env: 'DEV_BATCH_MERGE', default: 'auto', parse: oneOf('merge', 'auto', 'off') },
@@ -90,6 +91,10 @@ export function savedSettings(stored) {
     return result;
   }
   const values = { impl: 'claude', ...migrate(stored), sources: migrate(stored.sources ?? {}) };
+  if (stored.coordinator_failover === undefined) {
+    values.coordinator_failover = 'off';
+    values.sources.coordinator_failover = 'default';
+  }
   if (values[LIMIT] == null) {
     values[LIMIT] = DEFAULT_LIMIT;
     values.sources[LIMIT] = 'default';

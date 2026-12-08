@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.23 adds opt-in `dev-batch` coordinator failover on usage limits, synchronizes takeover records, and lets each coordinator guard its event waits with its selection. `B coordinators` lists unfinished batches on the host (#193).
+
 - `dev-skills` 0.10.23 accepts ordered Codex profiles for batch implementation and PR review and fix phases. With a list, `codex_usage_cap` controls when to fall back to a metered provider. Rate-limited profiles cool before the next attempt (#184).
 
 - `dev-skills` 0.10.23 keeps a task's linked PR and head when `dev-batch` rewrites a ledger. An unreadable PR cell now raises `ledger-unreadable-row` and keeps the previous copy's PR and head for that task (#197).
