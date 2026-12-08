@@ -3,7 +3,7 @@
 // ../references/method.md). A local source goes through dev-export's own extractor; a /dev-export zip is read in memory.
 // For dev-batch with a local source it adds a per-stage view of every batch in the dev-batch state root, with
 // read-only `gh api` facts. It prints one JSON result and writes no file. Usage: eval.mjs <arguments file>
-import { expandHome, readSettings, settingsPath } from '../../../scripts/settings.mjs';
+import { declaredAliases, expandHome, readSettings, settingsPath } from '../../../scripts/settings.mjs';
 import { currentAccountDir, defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -99,9 +99,11 @@ function resolveSource(source, env, run, file) {
   if (source.split('@').length === 2) {
     const name = ['DEV_EVAL_ACCOUNTS', 'DEV_BATCH_ACCOUNTS'].find((k) => env[k]);
     const fileAccounts = file['dev-eval']?.accounts ?? file['dev-batch']?.accounts ?? file.accounts;
-    const raw = name ? env[name] : JSON.stringify(fileAccounts);
     let accounts;
-    try { accounts = raw ? parseAccounts(raw, env) : defaultAccounts(env); } catch (e) { throw usage(`${name ?? settingsPath(env)}: ${e.message}`); }
+    try {
+      if (name) accounts = parseAccounts(env[name], env, declaredAliases(file.accounts), 'dev-eval');
+      else accounts = fileAccounts ? parseAccounts(JSON.stringify(fileAccounts), env) : defaultAccounts(env);
+    } catch (e) { throw usage(`${name ?? settingsPath(env)}: ${e.message}`); }
     const hits = accounts.filter(({ dir }) => {
       let r;
       try { r = run('claude', ['auth', 'status', '--json'], { env: { ...env, CLAUDE_CONFIG_DIR: dir } }); } catch { return false; }

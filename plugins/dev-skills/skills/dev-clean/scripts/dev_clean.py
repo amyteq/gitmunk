@@ -843,6 +843,22 @@ def read_settings_document(path, env):
     if not isinstance(settings, dict):
         raise ValueError(f"{path}: expected a JSON object")
 
+    def check_account_directories(location, items):
+        base = os.path.dirname(path)
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            alias = item in declared
+            if not alias and ("/" in item or item.startswith("~") or os.path.isdir(os.path.join(base, item))):
+                continue
+            entry = json.dumps(item, ensure_ascii=False)
+            hint = f'Use {{ "alias": {entry}, "dir": "<config dir>" }} to name an account'
+            if alias:
+                if location == "dev-batch.accounts":
+                    hint += ", or select this alias in a role's accounts list"
+                raise ValueError(f"{path}: {location}: {entry} is a declared account alias. {hint}")
+            raise ValueError(f"{path}: {location}: no directory named {entry} in {base}. {hint}")
+
     def check_fields(location, fields, rules):
         if not isinstance(fields, dict):
             raise ValueError(f"{path}: {location} must be an object")
@@ -856,6 +872,8 @@ def read_settings_document(path, env):
                     raise ValueError(f"{path}: {location}: specify only one of {key} and {new}")
                 print(f"{path}: {location}.{key} is deprecated for one release. Use {new}.", file=sys.stderr)
                 rule = rules[new]
+            if rule.get("type") == "accounts" and isinstance(value, list):
+                check_account_directories(f"{location}.{key}", value)
             if not valid_setting(rule, value):
                 raise ValueError(f"{path}: {location}.{key}: expected {rule.get('type') or rule.get('enum') or rule['pattern']}")
 

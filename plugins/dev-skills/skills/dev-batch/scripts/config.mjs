@@ -1,5 +1,5 @@
 // Settings, invocation parsing, state paths and the ask round of /dev-batch (spec §6, §8).
-import { aliasesFor, normalizeAliases, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
+import { aliasesFor, declaredAliases, normalizeAliases, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
 import { DEFAULT_LIMIT, LIMIT, claudeCompaction, integerLimit } from '../../../scripts/compaction.mjs';
 import { homedir } from 'node:os';
 import { readdirSync } from 'node:fs';
@@ -215,7 +215,9 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
       : fileValue !== undefined ? [undefined, fileSource] : [undefined, 'default'];
     try {
       if (source === 'file' || source === 'shared') values[key] = fileValue;
-      else if (raw !== undefined) values[key] = parse(String(raw), env);
+      else if (source === 'environment' && key === 'accounts') {
+        values[key] = parseAccounts(raw, env, declaredAliases(shared.accounts), 'dev-batch');
+      } else if (raw !== undefined) values[key] = parse(String(raw), env);
       else values[key] = typeof dflt === 'function' ? dflt(env, values) : dflt;
     } catch (error) {
       fail(source === 'environment' ? `${name}: ${error.message}` : error.message);
@@ -253,7 +255,9 @@ export function resolveConfig(saved, args, env, file, shared = {}) {
       }
     }
   }
-  const resolved = resolveSettings({ ...stored, ...args }, env, file, shared);
+  // An existing batch keeps its saved account pool unless this edit supplies accounts.
+  const configEnv = { ...env, DEV_BATCH_ACCOUNTS: undefined };
+  const resolved = resolveSettings({ ...stored, ...args }, configEnv, file, shared);
   resolved.values.roleAccounts = saved.roleAccounts ?? {};
   for (const { key } of SETTINGS) {
     if (changed.includes(key)) continue;
