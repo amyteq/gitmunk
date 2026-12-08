@@ -281,10 +281,13 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
       }
       const { pr, head } = readPr(col('PR · head'), v2 ? id.repo : null);
       const reviewProgress = pr && col('PR · head').match(/ · (round \d+\/(?:\d+|\?) · max reopens (?:\d+|unknown))$/)?.[1];
-      const priority = /\bP(\d)\b/.exec(col('Batch')); // shown from the issue's label; the loop sets it again every tick
+      const batchCell = col('Batch');
+      const priorityToken = /\bP(\d)\b/g;
+      const priority = priorityToken.exec(batchCell); // shown from the issue's label; the loop sets it again every tick
+      const layer = /\d+/.exec(batchCell.replace(priorityToken, ' '));
       ledger.rows.push({
         n, ...id, title, deps, ...(held && { held: true }),
-        batch: Number(/\d+/.exec(col('Batch'))?.[0]), status, pr, head, ...(reviewProgress && { reviewProgress }),
+        ...(layer && { batch: Number(layer[0]) }), status, pr, head, ...(reviewProgress && { reviewProgress }),
         session: dash(col('Session')) || null, ...readNote(dash(h.strict ? col('Next') : c.slice(h.at.Next).join(' | '))), ...(priority && { priority: Number(priority[1]) }),
         ...(h.extras.length && { extra: Object.fromEntries(h.extras.map((x) => [x, col(x)])), raw: Object.fromEntries(h.extras.map((x) => [x, raw[h.at[x]]])) }),
       });
@@ -327,7 +330,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const source = v2 ? ledger.repos.find((x) => x.source)?.repo : null;
   const columns = ledger.columns ?? FIXED; // D12: the owner's extra columns in their place; a row without a cell shows `—`
   const fixed = (r) => ({ '#': r.n, Task: `${v2 ? rowKey(r) : `#${r.issue}`} ${escapeCell(r.title)}`, Deps: r.deps.map((d) => (v2 ? d : `#${d}`)).join(', ') || '—',
-    Batch: `B${r.batch}${r.priority == null ? '' : ` · P${r.priority}`}`,
+    Batch: `${Number.isFinite(r.batch) ? `B${r.batch}` : '—'}${r.priority == null ? '' : ` · P${r.priority}`}`,
     Status: r.held && ['reviewing', 'owner', 'merging'].includes(r.status) ? `${STATUS[r.status]} ⏸️` : STATUS[r.status],
     'PR · head': prCell(r, source),
     Session: r.session ?? '—', Next: escapeCell([holdNote(r), r.next].filter(Boolean).join(' · ')) || '—' });

@@ -34,6 +34,36 @@ test('order: issue priority first, unlabelled ranks as P2, then Batch and row', 
   assert.deepEqual(dispatchOrder(rows).map((r) => r.n), [2, 4, 1, 5, 6, 3]);
 });
 
+const [b1, b2, b3, b10] = [1, 2, 3, 10].map((batch) => ({ batch }));
+
+test('order: numbered layers precede missing layers across ledger orders', () => {
+  const x = { issue: 41 };
+  const y = { issue: 42 };
+  const orders = [
+    [b10, x, b1, b3, y, b2],
+    [y, b2, x, b10, b3, b1],
+    [b3, x, b1, y, b10, b2],
+  ];
+  assert.deepEqual(orders.map(dispatchOrder), [
+    [b1, b2, b3, b10, x, y],
+    [b1, b2, b3, b10, y, x],
+    [b1, b2, b3, b10, x, y],
+  ]);
+});
+
+test('order: a missing layer at P1 follows B5 at P1 and precedes unlabelled B1', () => {
+  const missing = { priority: 1 };
+  const b5 = { batch: 5, priority: 1 };
+  assert.deepEqual(dispatchOrder([b1, missing, b5]), [b5, missing, b1]);
+});
+
+test('order: absent, undefined, null and NaN layers tie after numbered layers', () => {
+  const missing = [{}, { batch: undefined }, { batch: null }, { batch: NaN }];
+  for (const tail of [missing, [...missing].reverse()]) {
+    assert.deepEqual(dispatchOrder([b10, ...tail, b1, b3, b2]), [b1, b2, b3, b10, ...tail]);
+  }
+});
+
 test('dispatchable: a dep outside the batch is met, a merged row is met, an unmerged row is not', () => {
   const rows = [row(1, 41, { status: 'merged' }), row(2, 42, { status: 'reviewing' }), row(3, 43, { deps: [99] }), row(4, 44, { deps: [41] }), row(5, 45, { deps: [42] })];
   const by = new Map(rows.map((r) => [r.issue, r]));

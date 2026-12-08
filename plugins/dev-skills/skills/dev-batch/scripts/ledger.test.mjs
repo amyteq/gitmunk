@@ -70,6 +70,28 @@ test('a labelled priority shows in the Batch cell and reads back; none shows not
   assert.equal('priority' in ledger.rows[1], false);
 });
 
+for (const [input, batch, priority, expected] of [
+  ['—', undefined, undefined, '—'],
+  ['', undefined, undefined, '—'],
+  ['— · P1', undefined, 1, '— · P1'],
+  ['BNaN', undefined, undefined, '—'],
+  ['BNaN · P1', undefined, 1, '— · P1'],
+  ['B3', 3, undefined, 'B3'],
+  ['B3 · P1', 3, 1, 'B3 · P1'],
+  ['B12 · P1', 12, 1, 'B12 · P1'],
+  ['3', 3, undefined, 'B3'],
+]) {
+  test(`Batch cell "${input}" round-trips as "${expected}"`, () => {
+    const source = withCells(renderLedger(example()), 1, { Batch: input });
+    const { ledger } = parseLedger(source);
+    const rewritten = renderLedger(ledger);
+    assert.equal(cellsOf(rowLine(rewritten, 1))[3], expected);
+    assert.equal(ledger.rows[0].batch, batch);
+    assert.equal(ledger.rows[0].priority, priority);
+    assert.equal(renderLedger(parseLedger(rewritten).ledger), rewritten);
+  });
+}
+
 test('splice keeps every byte outside the region', () => {
   const region = (eol) => renderLedger(example(), { eol });
   const body = 'intro\r\n\r\ntail text  \r\n';

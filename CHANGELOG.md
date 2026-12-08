@@ -4,6 +4,8 @@
 
 - `dev-skills` 0.10.22 rejects declared account aliases and missing bare directory names in batch and evaluation account settings. The error names the entry and shows how to specify its alias and directory (#183). Before updating, replace affected strings with objects such as `{ "alias": "A1", "dir": "acct" }`. To select declared aliases for a batch role, remove the batch account override and use that role's `accounts` list.
 
+- `dev-skills` 0.10.22 keeps `—` in the `dev-batch` ledger for rows without a batch layer and repairs existing `BNaN` cells on rewrite. Rows with a priority label keep their ` · P<n>` suffix, and the helper dispatches rows without a layer after all rows with a layer of the same priority (#188).
+
 - `dev-skills` 0.10.21 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173). For an existing batch, first stop any verified local loop running the old version with `B stop --batch <dir>` and confirm it has exited. The old loop can erase decision receipts. Then run `/dev-batch takeover src=<source>` with the updated helper to obtain the coordinator selection required for decision checks.
 
 - `dev-skills` 0.10.20 updates the `dev-batch` ledger after PR delivery. When usage limits delay independent review, the row shows the wait and leaves Session empty until the reviewer starts (#172).
