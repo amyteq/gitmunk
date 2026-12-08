@@ -711,9 +711,11 @@ function reviewAccount(pool, role, usageCap, env) {
     usageCap, reviewUsageCap: usageCap, coordinatorAlias: pool.find((a) => a.dir === currentAccountDir(env))?.alias, now,
   });
   if (choice.alias) return pool.find((a) => a.alias === choice.alias);
-  const reason = choice.detail ?? (accounts.some((a) => a.loggedIn)
-    ? `no logged-in account is below the ${usageCap}% usage cap` : 'none of the listed accounts are logged in');
-  throw new AccountUnavailable(`${role}: ${reason}`);
+  const reasons = accounts.filter((a) => !a.loggedIn).map((a) => `${a.alias} is not logged in`);
+  if (accounts.some((a) => a.loggedIn)) {
+    reasons.unshift(choice.detail ?? `no logged-in account is below the ${usageCap}% usage cap`);
+  }
+  throw new AccountUnavailable(`${role}: ${reasons.join('. ')}`);
 }
 
 // Resolve the public positional arguments once, before choosing worktrees or launching a phase.

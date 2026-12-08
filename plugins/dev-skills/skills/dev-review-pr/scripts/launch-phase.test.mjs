@@ -1324,7 +1324,7 @@ test('standalone review settings choose and pin a Claude account for each listed
     assert.deepEqual(chosen(80, { DEV_REVIEW_PR_USAGE_CAP: '90' }), a1);
     usage(a1.dir, 95, 10);
     for (const [seven, env, reason] of [
-      [40, { STUB_LOGGED_OUT: a2.dir }, /cap|logged/i],
+      [40, { STUB_LOGGED_OUT: a2.dir }, /A2 is not logged in/],
       [undefined, {}, /seven.day|both.*windows/i],
       [90, {}, /cap|90%/i],
     ]) {

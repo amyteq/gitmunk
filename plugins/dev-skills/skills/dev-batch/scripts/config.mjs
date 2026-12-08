@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { FIRST_PARTY_PROVIDER } from '../../../scripts/account-usage.mjs';
 import { defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
 
-export { FIRST_PARTY_PROVIDER };
 export class InputError extends Error {}
 const fail = (message) => { throw new InputError(message); };
 

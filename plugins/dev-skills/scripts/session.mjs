@@ -49,7 +49,7 @@ export function parseAccounts(value, env = process.env) {
   return accounts;
 }
 
-export function configuredAccounts() {
+function configuredAccounts() {
   const settings = readSettings();
   const file = settings['dev-batch']?.accounts ?? settings.accounts;
   const fromFile = file && parseAccounts(JSON.stringify(file));
