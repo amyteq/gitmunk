@@ -22,7 +22,7 @@
 // add     Starts a coordinator in <alias> with the same `handover` only when the recorded coordinator is gone.
 // stop    Pauses the batch, stops its loop, turns off its Codex wake and stops an idle Claude background coordinator
 //         or archives an identified thread if the recorded agent is Codex. An unknown thread needs archiving by hand.
-//         `add` brings a coordinator back, and the owner resumes the batch from it.
+//         When `stop` ends the recorded session or archives its thread, use `add` to start a coordinator and resume from it.
 // remove  Stops the batch as `stop` does, then moves its state to <state root>/dev-batch-removed/, where dev-batch no
 //         longer sees it. Moving it back restores the batch.
 import { spawnSync } from 'node:child_process';
@@ -296,9 +296,12 @@ function manageBatch(b, cmd, opts, listingError) {
   const [target] = opts.words;
   if (cmd === 'switch') {
     const inAccount = (alias) => c.accountDir && c.accountDir === dirOf(b.accounts, alias);
-    if (c.agent === 'claude' && !c.accountDir && !opts.only.length) return skip(b, `Claude account unknown: use switch ${target} --batch ${b.batch} to select it`);
+    const claudeSources = opts.from.filter((alias) => alias !== 'codex');
+    if (c.agent === 'claude' && !c.accountDir && !opts.only.length && (!opts.from.length || claudeSources.length)) {
+      return skip(b, `Claude account unknown: use switch ${target} --batch ${b.batch} to select it`);
+    }
     const from = c.agent === 'codex' ? opts.from.includes('codex')
-      : c.agent === 'claude' && (!opts.from.length || opts.from.some((alias) => alias !== 'codex' && inAccount(alias)));
+      : c.agent === 'claude' && (!opts.from.length || claudeSources.some(inAccount));
     if (!from) {
       if (opts.only.length) skip(b, `source filter excludes ${c.agent ?? 'unknown'} coordinator (account ${c.account ?? c.accountDir ?? 'unknown'})`);
       return true;
@@ -311,7 +314,8 @@ function manageBatch(b, cmd, opts, listingError) {
   if (c.thread?.ambiguous) return report(b.batch, { error: 'ambiguous Codex thread: check the batch wake binding' });
   if (cmd === 'add') {
     const source = c.agent === 'codex' ? ' --from codex' : '';
-    const advice = ['claude', 'codex'].includes(c.agent) ? `use switch ${opts.words[1]}${source} --batch ${b.batch} to preview a handover` : closeUnidentified;
+    const advice = b.paused === true ? `close the active coordinator by hand, then run /dev-batch takeover in a new session for account ${opts.words[1]}`
+      : ['claude', 'codex'].includes(c.agent) ? `use switch ${opts.words[1]}${source} --batch ${b.batch} to preview a handover` : closeUnidentified;
     if (live(c.session)) return skip(b, `${c.name} still runs in ${c.session.account ?? c.session.dir}: ${advice}`);
     if (c.thread?.unknown) return skip(b, `${advice}. ${archiveUnidentified}`);
     if (c.thread && !c.thread.archived) return skip(b, `Codex thread ${c.thread.id} is still open: ${advice}`);
@@ -319,7 +323,8 @@ function manageBatch(b, cmd, opts, listingError) {
     return handover(b, opts.words[1], { ...opts, stopOld: false });
   }
   console.log(`${opts.apply ? cmd : `plan ${cmd}`} ${b.batch}`);
-  return cmd === 'stop' ? stopBatch(b, opts) : removeBatch(b, opts);
+  if (cmd === 'remove') return removeBatch(b, opts);
+  return cmd === 'stop' && stopBatch(b, opts);
 }
 
 function manage(cmd, opts, initial) {
@@ -357,7 +362,7 @@ while (args.length) {
   else if (!a.startsWith('--')) opts.words.push(a);
   else fail();
 }
-const arity = { list: [0, 0], switch: [1, 1], add: [2, 2], stop: [1, Infinity], remove: [1, Infinity] }[cmd];
+const arity = { __proto__: null, list: [0, 0], switch: [1, 1], add: [2, 2], stop: [1, Infinity], remove: [1, Infinity] }[cmd];
 if (!arity || opts.words.length < arity[0] || opts.words.length > arity[1]) fail();
 const registry = collect();
 if (!existsSync(root) && (cmd === 'list' || (cmd === 'switch' && !opts.only.length))) {

@@ -82,6 +82,11 @@ test('list writes one registry entry per unfinished batch and names every disagr
   const r = f.run('list', '--json');
   assert.equal(r.status, 0, r.stderr);
   const { batches } = JSON.parse(readFileSync(join(f.home, 'state', 'dev-batch', 'coordinators.json'), 'utf8'));
+  assert.deepEqual(JSON.parse(r.stdout).batches, batches);
+  const paused = batches.find((b) => b.batch === batchKey('i3'));
+  assert.equal(paused.loop, null);
+  assert.equal(paused.paused, true);
+  assert.match(f.run('list').stdout, /^example-org\/example-repo\/i3  .*  no loop  paused\(true\)$/m);
   const by = Object.fromEntries(batches.map((b) => [b.batch, b.coordinator]));
   assert.deepEqual(Object.keys(by).sort(), ['example-org/example-repo/d2', 'example-org/example-repo/i1', 'example-org/example-repo/i3', 'example-org/example-repo/i5', 'example-org/example-repo/i6', 'example-org/example-repo/i7']);
   assert.deepEqual(by['example-org/example-repo/i1'].session, { account: 'A1', dir: f.a1, id: 's1', state: 'blocked' });
@@ -172,6 +177,11 @@ test('stop pauses, stops the loop with its own helper, turns off the wake and st
   t.after(() => loop.kill());
   await new Promise((done) => loop.once('spawn', done));
   writeFileSync(join(f.dir('i1'), 'lease.json'), JSON.stringify({ pid: loop.pid }));
+  assert.match(f.run('list').stdout, new RegExp(`^${batchKey('i1')}  .*  loop ${loop.pid}$`, 'm'));
+  const active = JSON.parse(f.run('list', '--json').stdout).batches.find((b) => b.batch === batchKey('i1'));
+  assert.equal(active.loop.pid, loop.pid);
+  assert.equal(active.loop.alive, true);
+  assert.equal(active.paused, false);
   const r = f.run('stop', 'x-i1c', 'example-org/example-repo/d2', '--apply');
   assert.equal(r.status, 0, r.stderr);
   const step = (c) => (c.args ? [c.version, c.args[0], c.args[2].slice(-2), ...c.args.slice(3)].join(' ') : c.stop ? `stop ${c.stop}` : c.codex);
@@ -179,6 +189,7 @@ test('stop pauses, stops the loop with its own helper, turns off the wake and st
     '0.9.9 pause i1', '0.9.9 stop i1', 'stop s1',
     '0.10.0 pause d2', '0.10.0 wake-config d2 --off', 'archive t-1',
   ]);
+  assert.ok(existsSync(f.dir('i1')) && existsSync(f.dir('d2')));
 });
 
 test('remove stops the batch and moves its state out of dev-batch\'s view', () => {
@@ -225,6 +236,19 @@ test('add refuses an unnamed takeover even when the previous coordinator stopped
   assert.match(f.run('list').stdout, /claude unknown@\?, session not recorded/);
 });
 
+test('add gives manual takeover advice for an unnamed owner-paused coordinator', () => {
+  const f = unnamedTakeover('stopped');
+  const key = batchKey('i1');
+  f.batch('i1', { settings: { paused: true } });
+  const add = f.run('add', key, 'A2', '--apply');
+  assert.equal(add.status, 0, add.stderr);
+  assert.match(add.stdout, /close the active coordinator by hand, then run \/dev-batch takeover in a new session for account A2/);
+  assert.doesNotMatch(add.stdout, /\bswitch\b/);
+  f.batch('i1', { settings: { paused: 'handover' } });
+  assert.ok(f.run('add', key, 'A2', '--apply').stdout.includes(`use switch A2 --batch ${key} to preview a handover`));
+  assert.deepEqual(f.called(), []);
+});
+
 test('an unknown Claude account requires an explicit batch and leaves the previous session alone', () => {
   const f = unnamedTakeover('limited');
   const key = batchKey('i1');
@@ -255,6 +279,18 @@ test('an unknown Claude account requires an explicit batch and leaves the previo
   }
   f.batch('i1', { display: { agent: 'claude', label: 'new-session', accountDir: null } });
   assert.ok(f.run('switch', 'A2').stdout.includes(`skip ${key}: `));
+});
+
+test('bulk switch reports an unknown Claude account only when the sources include Claude', () => {
+  const f = unnamedTakeover('limited');
+  const key = batchKey('i1');
+  for (const sources of [['codex'], ['codex', 'codex'], ['A1'], ['codex', 'A1']]) {
+    const r = f.run('switch', 'A2', ...sources.flatMap((source) => ['--from', source]), '--apply');
+    assert.equal(r.status, 0, r.stderr);
+    if (sources.includes('A1')) assert.ok(r.stdout.includes(`skip ${key}: Claude account unknown`), r.stdout);
+    else assert.ok(!r.stdout.includes(key), r.stdout);
+  }
+  assert.deepEqual(f.called(), []);
 });
 
 test('a live predecessor in another account cannot override the display account', () => {
@@ -567,6 +603,21 @@ test('candidate suggestions keep worktree coordinators and exclude issue workers
   assert.doesNotMatch(r.stdout, /claude stop/);
   assert.match(f.run('stop', 'x-i7c').stdout, /maybe the old coordinator: x-i7d/);
   assert.deepEqual(f.called().map((x) => x.args[0]), ['handover']);
+});
+
+test('prototype command names fail with usage before discovery or removal', () => {
+  const f = fixture();
+  f.write(join(f.home, 'bin', 'claude'), `#!/bin/sh\necho '{"cli":"claude"}' >> "$HOME/calls.log"\nexit 1\n`);
+  for (const cmd of ['toString', 'constructor', '__proto__']) {
+    const r = f.run(cmd, '--apply');
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /^usage: coordinators\.mjs/m);
+    assert.equal(r.stdout, '');
+    assert.deepEqual(f.called(), []);
+    assert.ok(existsSync(join(f.dir('i1'), 'settings.json')));
+    assert.ok(!existsSync(join(f.home, 'state', 'dev-batch-removed')));
+    assert.ok(!existsSync(join(f.home, 'state', 'dev-batch', 'coordinators.json')));
+  }
 });
 
 test('empty state accepts list and bulk switch and reports every explicit selector missing', () => {
