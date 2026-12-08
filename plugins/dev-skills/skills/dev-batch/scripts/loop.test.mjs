@@ -3798,6 +3798,31 @@ test('no eligible profile waits without an attempt and raises one judgment acros
   }
 });
 
+for (const limited of [false, true]) {
+  const cause = limited ? 'a rate-limited second attempt' : 'a failed first attempt';
+  test(`a profile wait and pause preserve attempt 2 after ${cause}`, () => {
+    const { w, run, records } = codexProfileWorld();
+    const tick = (now, usage) => run(now, usage, ['chatgpt']);
+    tick(T(9), codexReading(65));
+    if (limited) tick(T(10), codexReading(65));
+    const usage = limited ? { ...codexReading(100), rateLimitReachedType: 'weekly' } : codexReading(75);
+    assert.deepEqual(tick(T(11), usage).launched, []);
+    assert.ok(w.ledger().rows[0].next.includes(new Date(T(13)).toISOString()));
+
+    const settings = join(w.dir, 'settings.json');
+    const original = readFileSync(settings);
+    writeFileSync(settings, JSON.stringify({ ...JSON.parse(original), paused: true }));
+    assert.deepEqual(tick(T(13), codexReading(65)).launched, []);
+    writeFileSync(settings, original);
+
+    tick(T(13, 1), codexReading(65));
+    assert.deepEqual(records().map(r => r.attempt), limited ? [1, 2, 2] : [1, 2]);
+    const end = tick(T(13, 2), codexReading(65));
+    assert.deepEqual(end.launched, []);
+    assert.equal(end.events.filter(e => e.type === 'stage-failed').length, 1);
+  });
+}
+
 test('fixed and metered-only routes skip the reader, and an ordinary failure spends an attempt', () => {
   for (const list of ['chatgpt', ['azure'], ['chatgpt', 'azure']]) {
     const { run, calls, records, state } = codexProfileWorld();
