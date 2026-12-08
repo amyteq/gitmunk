@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,7 @@ const fixture = fileURLToPath(new URL('./settings.json', import.meta.url));
 const repo = 'example-org/example-repo';
 const batch = join(skills, 'dev-batch/scripts/batch.mjs');
 const cleaner = join(skills, 'dev-clean/scripts/dev_clean.py');
+const checker = join(skills, '../scripts/check-settings.mjs');
 
 function workspace(t) {
   const dir = mkdtempSync(join(tmpdir(), 'settings-'));
@@ -20,7 +21,16 @@ function workspace(t) {
   mkdirSync(dirname(config));
   copyFileSync(fixture, config);
   const env = { HOME: dir, PATH: process.env.PATH, DEV_SKILLS_CONFIG: config };
-  const exec = (cmd, args, extra = {}, cwd = dir) => spawnSync(cmd, args, { cwd, env: { ...env, ...extra }, encoding: 'utf8' });
+  // Capture the two CLI streams on hosts that restrict child-process socket pairs.
+  const stdout = join(dir, 'stdout'), stderr = join(dir, 'stderr');
+  const exec = (cmd, args, extra = {}, cwd = dir) => {
+    const out = openSync(stdout, 'w'), err = openSync(stderr, 'w');
+    try {
+      const result = spawnSync(cmd, args, { cwd, env: { ...env, ...extra }, stdio: ['ignore', out, err] });
+      if (result.error) throw result.error;
+      return { status: result.status, stdout: readFileSync(stdout, 'utf8'), stderr: readFileSync(stderr, 'utf8') };
+    } finally { closeSync(out); closeSync(err); }
+  };
   const run = (cmd, args, extra, cwd) => {
     const result = exec(cmd, args, extra, cwd);
     assert.equal(result.status, 0, result.stderr + result.stdout);
@@ -139,8 +149,8 @@ test('both readers reject the whole document before touching state or calling ex
     ['{"dev-batch":{"cap":1/**/2}}', /invalid JSON/], ['{"dev-clean":{"docker":tr/**/ue}}', /invalid JSON/],
     ['{/* comment */"dev-clean":{"typo":1}}', /unknown/],
     ['{"accounts":["~","./"]}', /: accounts: expected distinct/],
-    ['{"dev-batch":{"accounts":["one","./one"]}}', /dev-batch\.accounts: expected distinct/],
-    ['{"dev-eval":{"accounts":["one",{"dir":"./one"}]}}', /dev-eval\.accounts: expected distinct/],
+    ['{"dev-batch":{"accounts":["one/","./one"]}}', /dev-batch\.accounts: expected distinct/],
+    ['{"dev-eval":{"accounts":["one/",{"dir":"./one"}]}}', /dev-eval\.accounts: expected distinct/],
     ['{"unknown":{}}', /unknown/], ['{"lang":"de"}', /lang/],
     ['{"dev-reply":{"sinc":"2d"}}', /dev-reply\.sinc/], ['{"dev-batch":{"cap":{}}}', /dev-batch\.cap/],
     ['{"dev-batch":{"authorization":"yes"}}', /dev-batch\.authorization/],
@@ -326,11 +336,21 @@ test('JavaScript and standalone Python discover, override and disable the same f
   }
 });
 
+function assertAccountError(message, location, entry) {
+  assert.ok(message.includes(location), message);
+  assert.ok(message.includes(JSON.stringify(entry)), message);
+  assert.match(message, /\{[^}]*"alias"[^}]*"dir"[^}]*\}/);
+}
+
 test('the offline checker and installed cleaner validate roles, pool entries and references', (t) => {
   const { dir, exec, run } = workspace(t);
   const python = run('python3', ['-I', '-c', 'import sys; print(sys.executable)']);
-  const path = join(dir, 'example.json');
-  const checker = fileURLToPath(new URL('../scripts/check-settings.mjs', import.meta.url));
+  const beside = join(dir, 'cfg');
+  const cwd = join(dir, 'caller');
+  mkdirSync(join(cwd, 'A9'), { recursive: true }); // File settings look beside the document, even when the caller has this directory.
+  mkdirSync(join(beside, 'A1'));
+  writeFileSync(join(beside, 'A9'), '');
+  const declared = [{ alias: 'A1', dir: '/abs/a1' }];
   const cases = [
     [{ accounts: pool, roles }, true],
     [{ roles: { writer: {} } }], [{ roles: { impl: { typo: 'x' } } }],
@@ -343,13 +363,108 @@ test('the offline checker and installed cleaner validate roles, pool entries and
     [{ accounts: [pool[0], { ...pool[1], dir: pool[0].dir }] }],
     [{ accounts: pool, roles: { reviewer: { accounts: ['Unknown'] } } }],
     [{ accounts: pool, roles: { reviewer: { agent: 'codex', accounts: ['Beta'] } } }],
+    ...['dev-batch', 'dev-eval'].flatMap((skill) => [
+      [{ accounts: declared, [skill]: { accounts: ['A1'] } }, false, skill, 'A1'],
+      [{ accounts: declared, [skill]: { accounts: ['A1'] } }, false, skill, 'A1', beside],
+      [{ accounts: ['pool-dir'], [skill]: { accounts: ['A1'] } }, false, skill, 'A1', beside],
+      [{ accounts: [{ alias: 'rel/dir', dir: 'pool-dir' }], [skill]: { accounts: ['rel/dir'] } }, false, skill, 'rel/dir'],
+      [{ [skill]: { accounts: ['A9'] } }, false, skill, 'A9'],
+      [{ [skill]: { accounts: ['A9'] } }, false, skill, 'A9', beside],
+    ]),
   ];
-  for (const [document, ok] of cases) {
+  for (const [document, ok, skill, entry, folder = dir] of cases) {
+    const path = join(folder, 'example.json');
     writeFileSync(path, JSON.stringify(document));
     for (const [cmd, args] of [[process.execPath, [checker]], [python, [...parseClean, cleaner]]]) {
-      const r = exec(cmd, args, { DEV_SKILLS_CONFIG: path, PATH: dir });
+      const r = exec(cmd, args, { DEV_SKILLS_CONFIG: path, PATH: dir }, cwd);
       assert.equal(r.status, ok ? 0 : 2, JSON.stringify(document) + r.stderr);
+      if (entry) assertAccountError(r.stderr, `${path}: ${skill}.accounts`, entry);
     }
+  }
+});
+
+// Capture the directory supplied to Claude without consulting any real account.
+function emailLookup(dir) {
+  const args = join(dir, 'eval-args');
+  const stub = join(dir, 'claude');
+  writeFileSync(args, 'dev-reply reader@example.invalid');
+  writeFileSync(stub, '#!/bin/sh\nprintf "%s\\n" "$CLAUDE_CONFIG_DIR" >> "$CALLS"\necho \'{"email":"reader@example.invalid"}\'\n');
+  chmodSync(stub, 0o755);
+  return [join(skills, 'dev-eval/scripts/eval.mjs'), args];
+}
+
+test('batch and email lookup reject alias-like environment entries before account lookup', (t) => {
+  const { dir, env, exec } = workspace(t);
+  const accounts = [{ alias: 'A1', dir: '/abs/a1' }, { alias: 'rel/dir', dir: 'pool-dir' }];
+  writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify({ accounts }));
+  mkdirSync(join(dir, 'A1')); // A declared alias wins over a directory in the working directory.
+  mkdirSync(join(dirname(env.DEV_SKILLS_CONFIG), 'A9')); // Only the working directory counts here.
+  const lookup = emailLookup(dir);
+  const calls = join(dir, 'calls');
+  for (const [name, args] of [
+    ['DEV_BATCH_ACCOUNTS', [batch, 'ask', 'init']], ['DEV_EVAL_ACCOUNTS', lookup], ['DEV_BATCH_ACCOUNTS', lookup],
+  ]) {
+    for (const [raw, entry] of [['A1', 'A1'], ['A9', 'A9'], ['["A9"]', 'A9'], ['rel/dir', 'rel/dir']]) {
+      const result = exec(process.execPath, args, { [name]: raw, PATH: dir, CALLS: calls });
+      assert.equal(result.status, 2, result.stdout + result.stderr);
+      const message = args === lookup ? result.stderr : JSON.parse(result.stdout).detail;
+      assertAccountError(message, name, entry);
+      assert.equal(message.includes("role's accounts list"), args[0] === batch && accounts.some((a) => a.alias === entry), message);
+      assert.equal(existsSync(calls), false);
+    }
+  }
+});
+
+test('skill account lists and environment overrides resolve directory strings and objects from their own base', (t) => {
+  const { dir, env, run } = workspace(t);
+  const folder = dirname(env.DEV_SKILLS_CONFIG);
+  const cwd = join(dir, 'work');
+  mkdirSync(cwd);
+  for (const base of [folder, cwd]) {
+    mkdirSync(join(base, 'acct'));
+    symlinkSync('acct', join(base, 'linked'));
+  }
+  const lookup = emailLookup(dir);
+  const calls = join(dir, 'calls');
+  const absolute = join(dir, 'absolute');
+  for (const [entry, fromFile, fromEnv] of [
+    [absolute, absolute, absolute], ['~', dir, dir], ['~/acct', join(dir, 'acct'), join(dir, 'acct')],
+    ...['rel/dir', './acct', 'acct', 'linked'].map((p) => [p, join(folder, p), join(cwd, p)]),
+    [{ alias: 'A1', dir: 'a1' }, join(folder, 'a1'), join(cwd, 'a1')],
+  ]) {
+    const section = { accounts: [entry] };
+    writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify({ 'dev-batch': section, 'dev-eval': section }));
+    run(process.execPath, [checker]);
+    run('python3', [...parseClean, cleaner]);
+    const settings = readSettings(env);
+    for (const skill of ['dev-batch', 'dev-eval']) {
+      assert.deepEqual(settings[skill].accounts, [typeof entry === 'string' ? fromFile : { ...entry, dir: fromFile }]);
+    }
+    const raw = typeof entry === 'string' ? entry : JSON.stringify([entry]);
+    const ask = JSON.parse(run(process.execPath, [batch, 'ask', 'init'], { DEV_BATCH_ACCOUNTS: raw }, cwd));
+    assert.deepEqual(ask.settings.accounts, [{ alias: 'A1', dir: fromEnv }]);
+    writeFileSync(calls, '');
+    run(process.execPath, lookup, { DEV_EVAL_ACCOUNTS: raw, PATH: dir, CALLS: calls }, cwd);
+    assert.equal(readFileSync(calls, 'utf8').trimEnd(), fromEnv);
+  }
+});
+
+test('both readers quote non-ASCII account entries and suggest a role list only for declared aliases', (t) => {
+  const { env, exec } = workspace(t);
+  const path = env.DEV_SKILLS_CONFIG;
+  const accounts = [{ alias: 'Ä1', dir: 'acct' }];
+  for (const [skill, entry, roleHint] of [
+    ['dev-batch', 'Ä1', true], ['dev-batch', 'é', false],
+    ['dev-eval', 'Ä1', false], ['dev-eval', 'é', false],
+  ]) {
+    writeFileSync(path, JSON.stringify({ accounts, [skill]: { accounts: [entry] } }));
+    const js = exec(process.execPath, [checker]);
+    const py = exec('python3', [...parseClean, cleaner]);
+    assert.equal(js.status, 2, js.stderr);
+    assert.equal(py.status, 2, py.stderr);
+    assertAccountError(js.stderr, `${path}: ${skill}.accounts`, entry);
+    assert.equal(js.stderr.includes("role's accounts list"), roleHint, js.stderr);
+    assert.ok(py.stderr.endsWith(js.stderr), py.stderr);
   }
 });
 
