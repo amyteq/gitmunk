@@ -29,12 +29,13 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { batchDirectories, batchStateRoot } from '../plugins/dev-skills/skills/dev-batch/scripts/config.mjs';
 import { inCheckout } from '../plugins/dev-skills/skills/dev-batch/scripts/sessions.mjs';
 
 const env = process.env;
 const HOME = env.HOME || homedir();
 const expand = (p) => (p === '~' || p?.startsWith('~/') ? join(HOME, p.slice(1)) : p);
-const root = join(env.XDG_STATE_HOME || join(HOME, '.local', 'state'), 'dev-batch');
+const root = batchStateRoot(env);
 const readJson = (file, fallback = null) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return fallback; } };
 const readJsonText = (text) => { try { return JSON.parse(text); } catch { return null; } };
 const dirs = (dir) => { try { return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => join(dir, e.name)); } catch { return []; } };
@@ -83,7 +84,7 @@ function codexThread(name, batch, sharedName) {
 
 function collect() {
   const batches = [];
-  for (const dir of dirs(root).flatMap(dirs).flatMap(dirs)) {
+  for (const dir of batchDirectories(root)) {
     const s = readJson(join(dir, 'settings.json'));
     if (!s || existsSync(join(dir, 'summary.json'))) continue;
     const route = readJson(join(dir, 'coordinator.json'), {});
@@ -210,9 +211,9 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   console.log(`${apply ? 'handover' : 'plan'} ${b.batch}: ${c.agent ?? 'no'} coordinator ${c.name ?? 'unknown'}${c.account ? ` (${c.account})` : ''} -> ${target}`);
   if (b.paused === true) console.log('  the batch stays paused: resume it from the new coordinator with /dev-batch resume');
   if (!apply) return true;
-  // handover refuses when the caller's own account is the target, so call it from the old or another account.
+  // Handover only compares the caller path. Login, listings and launch use the pool's account directories.
   const caller = c.accountDir && c.accountDir !== to.dir ? c.accountDir : b.accounts.find((a) => a.dir !== to.dir)?.dir;
-  const r = helper(B, b, ['handover', '--acct', target], caller ?? join(HOME, '.claude'));
+  const r = helper(B, b, ['handover', '--acct', target], caller ?? join(to.dir, 'plugins'));
   if (r.error) { console.log(`  failed: ${r.error}`); return false; }
   console.log(`  new coordinator ${r.json?.session ?? '(see the ledger)'} in ${target}`);
   if (c.thread?.id && !c.thread.archived) console.log(`  old Codex thread left open: codex archive ${c.thread.id}`);
@@ -306,8 +307,7 @@ function manageBatch(b, cmd, opts, listingError) {
   return cmd === 'stop' ? stopBatch(b, opts) : removeBatch(b, opts);
 }
 
-function manage(cmd, opts) {
-  const initial = collect();
+function manage(cmd, opts, initial) {
   const { batches, listingError } = initial;
   const names = cmd === 'switch' ? opts.only : cmd === 'add' ? opts.words.slice(0, 1) : opts.words;
   const picked = names.length ? select(batches, names) : batches;
@@ -344,13 +344,12 @@ while (args.length) {
 }
 const arity = { list: [0, 0], switch: [1, 1], add: [2, 2], stop: [1, Infinity], remove: [1, Infinity] }[cmd];
 if (!arity || opts.words.length < arity[0] || opts.words.length > arity[1]) fail();
+const registry = collect();
 if (!existsSync(root) && (cmd === 'list' || (cmd === 'switch' && !opts.only.length))) {
-  console.log(`no dev-batch state in ${root}`); process.exit(0);
-}
-if (cmd === 'list') {
-  const registry = collect();
+  console.log(`no dev-batch state in ${root}`);
+} else if (cmd === 'list') {
   const file = save(registry);
   if (!opts.json && registry.listingError) console.log(registry.listingError);
   if (opts.json) console.log(readFileSync(file, 'utf8').trimEnd());
   else { registry.batches.forEach(show); console.log(`registry: ${file}`); }
-} else process.exitCode = manage(cmd, opts);
+} else process.exitCode = manage(cmd, opts, registry);

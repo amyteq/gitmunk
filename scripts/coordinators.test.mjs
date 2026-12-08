@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { currentAccountDir } from '../plugins/dev-skills/scripts/session.mjs';
 
 const script = new URL('./coordinators.mjs', import.meta.url).pathname;
 
@@ -138,6 +139,23 @@ test('add starts a coordinator only for a batch whose coordinator is gone', () =
   assert.match(r.stdout, /the batch stays paused/);
   assert.deepEqual(f.called(), [{ version: '0.10.0', args: ['handover', '--batch', f.dir('i3'), '--acct', 'A2'], caller: f.a1 }]);
   assert.equal(f.run('add', 'example-org/example-repo/nope', 'A2', '--apply').status, 1);
+});
+
+test('add and switch --from codex hand over to a one-account pool at ~/.claude', () => {
+  const f = fixture();
+  const target = join(f.home, '.claude');
+  f.listing(target, []);
+  renameSync(join(f.a2, 'plugins'), join(target, 'plugins'));
+  const settings = { accounts: [{ alias: 'A1', dir: target }] };
+  f.batch('i5', { settings: { ...settings, paused: true }, display: { agent: 'claude', locator: 'x-i5c', accountDir: target } });
+  f.batch('d2', { settings });
+  const add = f.run('add', 'x-i5c', 'A1', '--apply');
+  const move = f.run('switch', 'A1', '--from', 'codex', '--apply');
+  assert.equal(add.status, 0, add.stderr);
+  assert.equal(move.status, 0, move.stderr);
+  const calls = f.called();
+  assert.deepEqual(calls.map((c) => c.args), ['i5', 'd2'].map((src) => ['handover', '--batch', f.dir(src), '--acct', 'A1']));
+  for (const { caller } of calls) assert.notEqual(currentAccountDir({ HOME: f.home, CLAUDE_CONFIG_DIR: caller }), target);
 });
 
 test('stop pauses, stops the loop with its own helper, turns off the wake and stops the coordinator', async (t) => {
@@ -442,6 +460,30 @@ test('empty state accepts list and bulk switch and reports every explicit select
     assert.match(r.stdout, /no unfinished batch matches missing/);
   }
   assert.deepEqual(f.called(), []);
+});
+
+test('denied batch discovery preserves the registry and prevents a partial switch', {
+  skip: process.platform === 'win32' || process.getuid() === 0, // These users can still read a mode-000 directory.
+}, () => {
+  const f = fixture();
+  const state = join(f.home, 'state');
+  const owner = join(state, 'dev-batch', 'unreadable-owner');
+  mkdirSync(owner);
+  const registry = join(state, 'dev-batch', 'coordinators.json');
+  assert.equal(f.run('list').status, 0);
+  const saved = readFileSync(registry, 'utf8');
+  for (const dir of [owner, state]) {
+    chmodSync(dir, 0);
+    try {
+      for (const args of [['list'], ['switch', 'A2', '--apply']]) {
+        const r = f.run(...args);
+        assert.equal(r.status, 1, r.stdout);
+        assert.match(r.stderr, /EACCES/);
+      }
+    } finally { chmodSync(dir, 0o700); }
+    assert.equal(readFileSync(registry, 'utf8'), saved);
+    assert.deepEqual(f.called(), []);
+  }
 });
 
 test('the display folder remains usable after it leaves every pool', () => {

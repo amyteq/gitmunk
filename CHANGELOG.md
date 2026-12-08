@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `scripts/coordinators.mjs` lists the Claude and Codex coordinators of unfinished `dev-batch` batches in `coordinators.json` and reports disagreements. `switch <alias>` hands over Claude coordinators in other accounts when the target is in the batch's pool. It skips owner-paused batches and selects Codex coordinators only with `--from codex`. `add`, `stop` and `remove` start, stop or retire one batch's coordinator. It is an interim tool until the loop fails over by itself (#193).
+- `scripts/coordinators.mjs` lists unfinished batches' Claude and Codex coordinators and conflicts in `dev-batch/coordinators.json`. `switch <alias>` moves Claude coordinators from other accounts if the target is in the pool. It skips owner-paused batches. Use `--from codex` for Codex. `add` starts a coordinator. `remove` stops the batch like `stop` and moves its state to `dev-batch-removed/`. Move it back into `dev-batch/` to restore the batch. Loop failover follows in #193.
 
 - `dev-skills` 0.10.22 rejects declared account aliases and missing bare directory names in batch and evaluation account settings. The error names the entry and shows how to specify its alias and directory (#183). Before updating, replace affected strings with objects such as `{ "alias": "A1", "dir": "acct" }`. To select declared aliases for a batch role, remove the batch account override and use that role's `accounts` list.
 
