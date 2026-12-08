@@ -56,17 +56,21 @@ def classify(meter, model, sku):
     return context, {"cdinp": "cached", "inp": "input", "opt": "output"}[hit.group(2)]
 
 
-def retail_prices(region, model, sku, cache={}):
-    """USD per 1M tokens: {'short': {...}, 'long': {...}}, or None when no meter matches."""
+def retail_prices(region, model, sku, cache={}, note=print):
+    """USD per 1M tokens: {'short': {...}, 'long': {...}}, or None when prices are unavailable."""
     token = re.sub(r"^gpt-", "", model, flags=re.I).split("-")[0]
     if (region, token) not in cache:
         query = f"serviceName eq 'Foundry Models' and armRegionName eq '{region}' and contains(meterName, '{token}')"
         url, items = f"{PRICES_URL}?{urllib.parse.urlencode({'$filter': query})}", []
-        while url:
-            with urllib.request.urlopen(url, timeout=30) as response:
-                page = json.load(response)
-            items += page.get("Items", [])
-            url = page.get("NextPageLink")
+        try:
+            while url:
+                with urllib.request.urlopen(url, timeout=30) as response:
+                    page = json.load(response)
+                items += page.get("Items", [])
+                url = page.get("NextPageLink")
+        except (OSError, ValueError) as error:
+            note(f"Retail Prices API lookup for {token} in {region} failed: {error}")
+            items = []  # Discard incomplete pages and skip this lookup for the rest of this report.
         cache[(region, token)] = items
     found = defaultdict(dict)
     for item in cache[(region, token)]:
@@ -172,6 +176,7 @@ def main():
     accounts, sub = select_accounts(args)
     print(f"Azure OpenAI usage {start:%Y-%m-%d %H:%M} - {end:%Y-%m-%d %H:%M} UTC, {len(accounts)} account(s)\n")
     summary, daily, notes, totals = [], [], set(), defaultdict(float)
+    price_cache, cost_suffix = {}, ""
     for account in accounts:
         deployments = {d["name"]: d for d in az("cognitiveservices", "account", "deployment", "list", *sub,
                                                 "-g", account["resourceGroup"], "-n", account["name"])}
@@ -191,8 +196,9 @@ def main():
             if model in overrides:
                 prices = {"short": overrides[model], "long": overrides[model]}
             else:
-                prices = retail_prices(account["location"], model, sku)
+                prices = retail_prices(account["location"], model, sku, price_cache, notes.add)
                 if not prices:
+                    cost_suffix = " (partial)"
                     notes.add(f"{model} ({sku}, {account['location']}): no retail price found; pass --price {model}=IN,CACHED,OUT")
             usage = defaultdict(float)
             for day, values in per_deployment.get(name, []):
@@ -219,7 +225,7 @@ def main():
         print("No usage in this period.")
         return
     summary.append(["TOTAL", "", fmt(totals["requests"]), fmt(totals["input"]), fmt(totals["cached"]), fmt(totals["output"]),
-                    f"{totals['est']:.2f}", f"{totals['high']:.2f}"])
+                    f"{totals['est']:.2f}{cost_suffix}", f"{totals['high']:.2f}{cost_suffix}"])
     table(summary, ["account/deployment", "model sku", "requests", "input", "cached", "output", "est USD", "long USD"])
     if daily:
         print()
@@ -229,6 +235,9 @@ def main():
 
 
 def self_test():
+    from io import BytesIO
+    from unittest.mock import patch
+
     model, sku = "gpt-6.2-astra", "GlobalStandard"
     assert classify("6.2-astra ShCo Inp Std Gl 1M Tokens", model, sku) == ("short", "input")
     assert classify("6.2-astra LoCo Cd Inp Std Gl 1M Tokens", model, sku) == ("long", "cached")
@@ -241,10 +250,32 @@ def self_test():
     assert abs(cost(usage, {"input": 8, "cached": 0.4, "output": 40}) - (1.6 + 0.32 + 4.0)) < 1e-9
     day = settle({"requests": 2, "input": 1000, "cached": 0, "rate": 50, "output": 10})
     assert day["cached"] == 500 and day["source"] == "rate"
-    rows = parse_metrics({"value": [{"name": {"value": "InputTokens"}, "timeseries": [
+    metrics = {"value": [{"name": {"value": "InputTokens"}, "timeseries": [
         {"metadatavalues": [{"name": {"value": "modeldeploymentname"}, "value": "d1"}],
-         "data": [{"timeStamp": "2026-12-01T00:00:00Z", "total": 5.0}]}]}]})
+         "data": [{"timeStamp": "2026-12-01T00:00:00Z", "total": 5.0}]}]}]}
+    rows = parse_metrics(metrics)
     assert rows[("d1", "2026-12-01")]["input"] == 5.0
+    meters = [{"meterName": f"6.2-astra {kind} Std Gl", "type": "Consumption", "unitOfMeasure": "1M", "retailPrice": 1}
+              for kind in ("Inp", "Cd Inp", "Opt")]
+    for bad_page, detail in ((OSError("offline"), "offline"), (BytesIO(b"!"), "Expecting value")):
+        cache, notes = {}, set()
+        first = BytesIO(json.dumps({"Items": meters, "NextPageLink": "page-2"}).encode())
+        with patch.object(urllib.request, "urlopen", side_effect=[first, bad_page, BytesIO(b"{}")]) as fetch:
+            assert retail_prices("region", model, sku, cache, notes.add) is None
+            assert any("Retail Prices API" in note and detail in note for note in notes)
+            assert retail_prices("region", model, sku, cache, notes.add) is None and fetch.call_count == 2
+    account = {"name": "example", "resourceGroup": "group", "location": "region", "id": "account"}
+    deployments = [{"name": "lookup", "properties": {"model": {"name": model}}, "sku": {"name": sku}}, {"name": "d1"}]
+    retry = BytesIO(json.dumps({"Items": meters}).encode())
+    with patch.object(sys, "argv", ["usage", "--price", "d1=2000,1,1", "-m", "lookup", "-m", "d1"]), \
+            patch(f"{__name__}.select_accounts", return_value=([account], [])), \
+            patch(f"{__name__}.az", side_effect=[deployments, metrics] * 2), patch(f"{__name__}.table") as render, \
+            patch.object(urllib.request, "urlopen", side_effect=[OSError("offline"), retry]), patch("builtins.print") as output:
+        for price, total in (("n/a", "0.01 (partial)"), ("0.00", "0.01")):
+            main()
+            assert render.call_args.args[0][0][-2:] == [price, price]
+            assert render.call_args.args[0][-1][-2:] == [total, total]
+        assert any("offline" in str(call) for call in output.call_args_list)
     print("self-test OK")
 
 

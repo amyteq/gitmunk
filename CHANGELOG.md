@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.22 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Run `npm ci` in the installed plugin after updating (#186).
+- `dev-skills` 0.10.22 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Claude Code installs the locked package automatically. After updating in Codex, rerun the `npm ci --prefix` step in the [Codex install guide](docs/install.md#codex) (#186).
 
 - `dev-skills` 0.10.21 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173). For an existing batch, first stop any verified local loop running the old version with `B stop --batch <dir>` and confirm it has exited. The old loop can erase decision receipts. Then run `/dev-batch takeover src=<source>` with the updated helper to obtain the coordinator selection required for decision checks.
 

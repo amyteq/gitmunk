@@ -4,7 +4,7 @@
 - Claude: the active account (CLAUDE_CONFIG_DIR), its login and dev-skills version, and every account
   in the settings file's pool.
 - Codex: CLI version, login, dev-skills version and npm dependencies, and each Codex profile the
-  settings' roles use: where it is defined, its provider and API-key variable, and which launchers accept it.
+  settings' roles use: where it is defined, its provider and whether its API-key variable is set.
 - The dev-skills settings file (DEV_SKILLS_CONFIG or ~/.config/gitmunk/dev-skills.json), checked by the
   installed plugin's own reader for both agents.
 - Optionally one small Azure call per API-key profile, after `Run a quick azure test [Y/n]?`.
@@ -22,9 +22,11 @@ import time
 import tomllib
 from pathlib import Path
 
-HOME = Path.home()
 PROBLEMS, WARNINGS = [], []
 OK, BAD, WARN = "✅", "⛔", "⚠️ "
+# shortcut: re-sync these keys when PROVIDER_SETTINGS in launch-phase.mjs changes.
+PROVIDER_SETTINGS = {"name", "base_url", "env_key", "env_key_instructions", "wire_api", "query_params", "env_http_headers",
+                     "requires_openai_auth", "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms"}
 
 
 def run(cmd, env=None, timeout=60):
@@ -51,7 +53,7 @@ def expand(path):
 
 def settings_path():
     raw = os.environ.get("DEV_SKILLS_CONFIG")
-    if raw:
+    if raw is not None:
         return expand(raw), "DEV_SKILLS_CONFIG"
     base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
     return expand(f"{base}/gitmunk/dev-skills.json"), "default"
@@ -59,6 +61,8 @@ def settings_path():
 
 def read_settings(plugin_dir, path):
     """The plugin's own reader: (settings, error). Older plugins that cannot read the file report it."""
+    if path is None:
+        return {}, None
     reader = Path(plugin_dir) / "scripts" / "settings.mjs"
     if not reader.is_file():
         return None, f"no settings reader in {plugin_dir}"
@@ -116,12 +120,15 @@ def toml_value(value):
 
 
 def codex_profiles(settings):
-    """{role: profile or None} for the roles that run in Codex (dev-batch's section beats the shared roles)."""
+    """{role: profile or None} for configured Codex roles (dev-batch's section beats the shared roles)."""
     roles, batch = settings.get("roles", {}), settings.get("dev-batch", {})
     used = {}
+    configured = roles.keys() | {key.partition("_")[0] for key in batch}
     for role in ("coordinator", "impl", "fixer", "reviewer"):
+        if role not in configured:
+            continue
         spec = roles.get(role, {})
-        agent = batch.get(role, spec.get("agent"))
+        agent = batch.get(role, spec.get("agent", "codex" if role == "reviewer" else "claude"))
         profile = batch.get(f"{role}_profile", spec.get("profile"))
         if agent == "codex":
             used[role] = None if profile in (None, "none") else profile
@@ -129,7 +136,7 @@ def codex_profiles(settings):
 
 
 def check_profile(name, base, codex_home, launcher_reads_files):
-    """Print where profile `name` lives and what it routes to; return (provider, settings) for the test."""
+    """Check the profile location, provider definition and key variable. Return route details for the test."""
     table = base.get("profiles", {}).get(name)
     file = codex_home / f"{name}.config.toml"
     layer = tomllib.loads(file.read_text()) if file.is_file() else None
@@ -166,7 +173,17 @@ def check_profile(name, base, codex_home, launcher_reads_files):
 
 
 def azure_test(profile):
-    """One `codex exec` with only the profile's route settings, as the dev-skills launchers pass them."""
+    """Try the pinned model with the selected provider and low reasoning effort."""
+    if not isinstance(profile["model"], str) or not profile["model"]:
+        problem(f"{profile['name']}: no model is pinned for the Azure test")
+        return
+    unsupported = profile["definition"].keys() - PROVIDER_SETTINGS
+    if unsupported:
+        problem(f"{profile['name']}: unsupported Azure test provider settings: {', '.join(sorted(unsupported))}")
+        return
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", profile["provider"]):
+        problem(f"{profile['name']}: invalid provider name for the Azure test")
+        return
     cmd = ["codex", "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json",
            "-c", f"model={toml_value(profile['model'])}", "-c", f"model_provider={toml_value(profile['provider'])}",
            "-c", f"model_providers.{profile['provider']}={toml_value(profile['definition'])}",
@@ -199,8 +216,8 @@ def main():
         return self_test()
 
     path, source = settings_path()
-    print(f"dev-skills settings: {path} ({source})")
-    if not path.exists():
+    print(f"dev-skills settings: {path or 'discovery disabled'} ({source})")
+    if path is not None and not path.exists():
         warn("the file does not exist: every skill uses its defaults")
 
     # Claude
@@ -213,8 +230,8 @@ def main():
     claude_settings = active_dir / "settings.json"
     if claude_settings.is_file():
         pinned = json.loads(claude_settings.read_text()).get("env", {}).get("DEV_SKILLS_CONFIG")
-        if pinned and expand(pinned) != path:
-            warn(f"{claude_settings} env.DEV_SKILLS_CONFIG={pinned} overrides this shell's value inside Claude sessions")
+        if pinned is not None and expand(pinned) != path:
+            warn(f"{claude_settings} env.DEV_SKILLS_CONFIG={pinned!r} overrides this shell's value inside Claude sessions")
     named = lambda pool: [(a.get("alias", f"A{i + 1}"), expand(a["dir"])) if isinstance(a, dict) else (f"A{i + 1}", expand(a))
                           for i, a in enumerate(pool or [])]
     declared = named((settings or {}).get("accounts"))
@@ -268,7 +285,7 @@ def main():
             if profile:
                 profiles.append(profile)
     else:
-        print("    no role runs in Codex")
+        print("    no Codex role is configured")
 
     # Azure test
     keyed = [pr for pr in profiles if pr["key"] and os.environ.get(pr["key"]) and pr["definition"]]
@@ -286,11 +303,52 @@ def main():
 
 
 def self_test():
+    from unittest.mock import patch
+
     assert toml_value({"name": "A (b)", "query_params": {"api-version": "preview", "a.b": 1}, "b": True}) == \
         '{name = "A (b)", query_params = {api-version = "preview", "a.b" = 1}, b = true}'
     assert codex_profiles({"roles": {"impl": {"agent": "codex", "profile": "azure"}, "reviewer": {"agent": "claude"}},
                            "dev-batch": {"fixer": "codex", "fixer_profile": "chatgpt"}}) == {"impl": "azure", "fixer": "chatgpt"}
     assert codex_profiles({"roles": {"impl": {"agent": "codex"}}, "dev-batch": {"impl": "claude"}}) == {}
+    assert codex_profiles({"roles": {"reviewer": {"profile": "azure"}}}) == {"reviewer": "azure"}
+    assert codex_profiles({"dev-batch": {"reviewer_profile": "azure"}}) == {"reviewer": "azure"}
+    assert codex_profiles({"roles": {"impl": {"profile": "azure"}, "fixer": {"profile": "azure"}}}) == {}
+    assert codex_profiles({"roles": {"reviewer": {"profile": "azure"}}, "dev-batch": {"reviewer": "claude"}}) == {}
+
+    profile = {"name": "example", "provider": "azure", "model": "test-model", "definition": {"env_key": "TEST_KEY"}}
+    with patch(f"{__name__}.run", return_value=(0, "", "")) as launch, patch(f"{__name__}.problem") as issue:
+        for model in (None, "", 42):
+            azure_test({**profile, "model": model})
+            issue.assert_called_with("example: no model is pinned for the Azure test")
+        azure_test({**profile, "definition": {"http_headers": {"test": "literal"}}})
+        issue.assert_called_with("example: unsupported Azure test provider settings: http_headers")
+        azure_test({**profile, "provider": "example.invalid"})
+        issue.assert_called_with("example: invalid provider name for the Azure test")
+        launch.assert_not_called()
+        azure_test(profile)
+        assert 'model_providers.azure={env_key = "TEST_KEY"}' in launch.call_args.args[0]
+
+    with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {
+            "DEV_SKILLS_CONFIG": "", "CODEX_HOME": scratch, "CLAUDE_CONFIG_DIR": scratch}, clear=True), \
+            patch(f"{__name__}.run", return_value=(0, "", "")), patch(f"{__name__}.problem"), \
+            patch(f"{__name__}.warn") as warning, patch("builtins.print") as output, patch.object(sys, "argv", ["check", "-n"]):
+        path, source = settings_path()
+        assert (path, source) == (None, "DEV_SKILLS_CONFIG") and read_settings(scratch, path) == ({}, None)
+        local = Path(scratch) / "settings.json"
+        local.write_text('{"env": {"DEV_SKILLS_CONFIG": ""}}')
+        main()
+        output.assert_any_call("dev-skills settings: discovery disabled (DEV_SKILLS_CONFIG)")
+        warning.assert_not_called()
+        del os.environ["DEV_SKILLS_CONFIG"]
+        os.environ["XDG_CONFIG_HOME"] = scratch
+        assert settings_path() == (Path(scratch) / "gitmunk" / "dev-skills.json", "default")
+        selected = Path(scratch) / "missing.json"
+        os.environ["DEV_SKILLS_CONFIG"] = str(selected)
+        assert settings_path() == (selected, "DEV_SKILLS_CONFIG")
+        assert read_settings(scratch, selected) == (None, f"no settings reader in {scratch}")
+        main()
+        warning.assert_any_call("the file does not exist: every skill uses its defaults")
+        warning.assert_any_call(f"{local} env.DEV_SKILLS_CONFIG='' overrides this shell's value inside Claude sessions")
     print("self-test OK")
     return 0
 
