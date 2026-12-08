@@ -43,6 +43,8 @@ const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 
 const live = (s) => s != null && s.state !== 'stopped' && s.state !== 'failed' && (s.state !== 'done' || !!s.pid);
 const idle = (s) => live(s) && (s.kind ?? 'background') === 'background' && ['done', 'blocked', 'limited'].includes(s.state) && s.status !== 'busy';
 const dirOf = (accounts, alias) => accounts.find((a) => a.alias === alias)?.dir ?? null;
+const listingError = { error: 'session listing unavailable: run from a shell with access to the Claude daemon' };
+const closeUnidentified = 'close it yourself because no coordinator display record identifies the agent';
 
 function loopOf(pid, dir) { // the batch's loop, and the helper it runs
   try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return { pid, alive: false }; }
@@ -53,8 +55,6 @@ function loopOf(pid, dir) { // the batch's loop, and the helper it runs
 }
 
 function agents(dir) { // Claude background sessions of one account, including stopped ones
-  // Claude's sandbox can report live sessions as failed when it cannot reach the daemon.
-  if (env.SANDBOX_RUNTIME === '1') return null;
   const r = spawnSync('claude', ['agents', '--json', '--all'], { env: { ...env, CLAUDE_CONFIG_DIR: dir }, encoding: 'utf8', timeout: 30000 });
   const list = readJsonText(r.stdout);
   return r.status === 0 && Array.isArray(list) && list.every((x) => typeof x?.id === 'string') ? list : null;
@@ -112,12 +112,14 @@ function collect() {
   // A coordinator may run outside its batch's pool, so look in every account any batch knows. A live session wins over
   // the records; when none runs under the recorded name, live sessions named like it in the checkout become candidates.
   const folders = [...new Set(batches.flatMap((b) => [...b.accounts.map((a) => a.dir), b.coordinator.accountDir]).filter(Boolean))];
-  const listings = folders.map((dir) => ({ dir, entries: agents(dir) }));
+  // Claude's sandbox can report live sessions as failed when it cannot reach the daemon.
+  const listings = env.SANDBOX_RUNTIME === '1' ? null : folders.map((dir) => ({ dir, entries: agents(dir) }));
+  const listingsUnavailable = !listings || listings.some((a) => !a.entries);
   for (const b of batches) {
     const { coordinator: c, checkout, accounts } = b;
     if (c.agent !== 'claude' && c.name) c.thread = codexThread(c.name, b, batches.some((other) => other !== b && other.coordinator.name === c.name));
     if (c.agent === 'codex') continue;
-    if (listings.some((a) => !a.entries)) { c.sessionUnknown = true; continue; }
+    if (listingsUnavailable) { c.sessionUnknown = true; continue; }
     if (!c.name) continue;
     const local = listings.flatMap(({ dir, entries }) => entries.filter((x) => inCheckout(checkout, x))
       .map((x) => ({ ...x, dir, account: accounts.find((a) => a.dir === dir)?.alias ?? null })));
@@ -140,7 +142,7 @@ function collect() {
         .map(({ account, dir, name, id, state }) => ({ account, dir, name, id, state }));
     }
   }
-  return batches;
+  return { batches, listingsUnavailable };
 }
 
 function save(batches) {
@@ -234,7 +236,10 @@ function stopBatch(b, { helper: B0, apply }) {
     if (idle(s)) steps.push([`stop ${c.name} (${s.account ?? s.dir}, ${s.state})`, () => stopIdle(b)]);
     else console.log(`  ${c.name} is ${s.status === 'busy' ? 'busy' : s.state ?? 'unknown'}: stop it later from its session (id ${s.id})`);
   } else if (c.agent === 'claude') console.log(`  no background session runs ${c.name ?? 'the coordinator'}: close an interactive one yourself`);
-  if (c.agent === 'codex' && c.thread && !c.thread.archived) steps.push([`archive Codex thread ${c.thread.id}`, () => cli('codex', ['archive', c.thread.id])]);
+  if (c.thread && !c.thread.archived) {
+    if (c.agent === 'codex') steps.push([`archive Codex thread ${c.thread.id}`, () => cli('codex', ['archive', c.thread.id])]);
+    else console.log(`  Codex thread ${c.thread.id} is still open: ${closeUnidentified}`);
+  }
   showCandidates(c);
   if (!steps.length) console.log('  nothing to stop');
   for (const [label, act] of steps) {
@@ -279,18 +284,21 @@ function manageBatch(b, cmd, opts) {
     const inAccount = (alias) => c.accountDir && c.accountDir === dirOf(b.accounts, alias);
     const from = c.agent === 'codex' ? opts.from.includes('codex')
       : c.agent === 'claude' && (!opts.from.length || opts.from.some((alias) => alias !== 'codex' && inAccount(alias)));
-    if (!from) return true;
+    if (!from) {
+      if (opts.only.length) skip(b, `source filter excludes ${c.agent ?? 'unknown'} coordinator (account ${c.account ?? c.accountDir ?? 'unknown'})`);
+      return true;
+    }
     if (inAccount(target)) return skip(b, `already in ${target}`);
     if (b.paused && b.paused !== 'handover') return skip(b, 'paused by the owner');
   }
-  if (c.sessionUnknown && (cmd !== 'switch' || opts.stopOld)) {
-    return report(b.batch, { error: 'session listing unavailable: run from a shell with access to the Claude daemon' });
-  }
+  if (c.sessionUnknown && (cmd !== 'switch' || opts.stopOld)) return report(b.batch, listingError);
   if (cmd === 'switch') return handover(b, target, opts);
   if (c.thread?.ambiguous) return report(b.batch, { error: 'ambiguous Codex thread: check the batch wake binding' });
   if (cmd === 'add') {
-    if (live(c.session)) return skip(b, `${c.name} still runs in ${c.session.account ?? c.session.dir}: use switch`);
-    if (c.thread && !c.thread.archived) return skip(b, `Codex thread ${c.thread.id} is still open: use switch --from codex`);
+    const source = c.agent === 'codex' ? ' --from codex' : '';
+    const advice = ['claude', 'codex'].includes(c.agent) ? `use switch ${opts.words[1]}${source} --batch ${b.batch} to preview a handover` : closeUnidentified;
+    if (live(c.session)) return skip(b, `${c.name} still runs in ${c.session.account ?? c.session.dir}: ${advice}`);
+    if (c.thread && !c.thread.archived) return skip(b, `Codex thread ${c.thread.id} is still open: ${advice}`);
     return handover(b, opts.words[1], { ...opts, stopOld: false });
   }
   console.log(`${opts.apply ? cmd : `plan ${cmd}`} ${b.batch}`);
@@ -298,13 +306,16 @@ function manageBatch(b, cmd, opts) {
 }
 
 function manage(cmd, opts) {
-  const batches = collect();
+  const { batches, listingsUnavailable } = collect();
   const names = cmd === 'switch' ? opts.only : cmd === 'add' ? opts.words.slice(0, 1) : opts.words;
   const picked = names.length ? select(batches, names) : batches;
   if (!picked) return 1;
   let failed = false;
-  for (const b of picked) if (!manageBatch(b, cmd, opts)) failed = true;
-  console.log(`registry: ${save(opts.apply ? collect() : batches)}`);
+  for (const b of picked) {
+    const ok = opts.apply && listingsUnavailable ? report(b.batch, listingError) : manageBatch(b, cmd, opts);
+    if (!ok) failed = true;
+  }
+  console.log(`registry: ${save(opts.apply ? collect().batches : batches)}`);
   return failed ? 1 : 0;
 }
 
@@ -335,7 +346,7 @@ if (!existsSync(root) && (cmd === 'list' || (cmd === 'switch' && !opts.only.leng
   console.log(`no dev-batch state in ${root}`); process.exit(0);
 }
 if (cmd === 'list') {
-  const batches = collect();
+  const { batches } = collect();
   const file = save(batches);
   if (opts.json) console.log(readFileSync(file, 'utf8').trimEnd());
   else { batches.forEach(show); console.log(`registry: ${file}`); }

@@ -131,7 +131,8 @@ test('switch --from codex moves a Codex coordinator to a Claude account', () => 
 
 test('add starts a coordinator only for a batch whose coordinator is gone', () => {
   const f = fixture();
-  assert.match(f.run('add', 'x-i1c', 'A2', '--apply').stdout, /skip example-org\/example-repo\/i1: x-i1c still runs in A1: use switch/);
+  assert.ok(f.run('add', 'x-i1c', 'A2', '--apply').stdout.includes(`skip ${batchKey('i1')}: x-i1c still runs in A1: use switch A2 --batch ${batchKey('i1')} to preview`));
+  assert.ok(f.run('add', 'x-d2c', 'A2', '--apply').stdout.includes(`Codex thread t-1 is still open: use switch A2 --from codex --batch ${batchKey('d2')} to preview`));
   const r = f.run('add', 'example-org/example-repo/i3', 'A2', '--apply');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /the batch stays paused/);
@@ -221,15 +222,22 @@ test('unreadable accounts and a sandboxed failed listing keep session state unkn
     const listing = f.run('list').stdout;
     assert.match(listing, /session listing unavailable/);
     assert.doesNotMatch(listing, /no background session/);
-    for (const args of [['add', key, 'A2'], ['stop', key], ['remove', key], ['switch', 'A2', '--batch', key, '--stop-old']]) {
+    for (const args of [['add', key, 'A2'], ['stop', key], ['remove', key], ['switch', 'A2', '--batch', key, '--stop-old'],
+      ['switch', 'A2'], ['switch', 'A2', '--from', 'codex'], ['switch', 'A1', '--batch', key]]) {
       const r = f.run(...args, '--apply');
+      assert.deepEqual(f.called(), [], `${args.join(' ')} called a helper with an unavailable listing`);
       assert.equal(r.status, 1, r.stderr);
-      assert.match(r.stdout, /session listing unavailable/);
-      assert.deepEqual(f.called(), []);
+      assert.match(r.stdout, /session listing unavailable: run from a shell with access to the Claude daemon/);
       assert.ok(existsSync(f.dir('i1')));
     }
     assert.match(f.run('switch', 'A2', '--batch', key).stdout, /plan .*i1:/);
+    assert.match(f.run('switch', 'A2', '--from', 'codex').stdout, /plan .*d2: codex coordinator/);
   }
+  const sandbox = fixture({ sandbox: true });
+  renameSync(join(sandbox.home, 'state'), join(sandbox.home, 'old-state'));
+  sandbox.batch('i9', { settings: { accounts: [], paused: true } });
+  assert.equal(sandbox.run('remove', batchKey('i9'), '--apply').status, 1);
+  assert.ok(existsSync(sandbox.dir('i9')));
 });
 
 test('stop rechecks the same idle session after the helper runs', () => {
@@ -319,7 +327,9 @@ test('switch resolves each alias in its own batch and uses the live account fold
   assert.equal(f.called().at(-1).caller, f.a2);
   assert.equal(listed(f, 'i6').session.account, null);
   assert.equal(listed(f, 'i6').account, null);
-  assert.doesNotMatch(f.run('switch', 'A2', '--from', 'A3', '--batch', batchKey('i6')).stdout, /plan /);
+  const excluded = f.run('switch', 'A2', '--from', 'A3', '--batch', batchKey('i6')).stdout;
+  assert.ok(excluded.includes(`skip ${batchKey('i6')}: source filter excludes claude coordinator (account ${outside})`));
+  assert.doesNotMatch(excluded, /plan /);
   assert.equal(f.run('switch', 'A2', '--batch', batchKey('i6'), '--apply').status, 0);
   assert.equal(f.called().at(-1).caller, outside);
   assert.equal(f.run('stop', batchKey('i6'), '--apply').status, 0);
@@ -334,12 +344,18 @@ test('a worker preference alone identifies neither a Claude nor a Codex coordina
   assert.doesNotMatch(f.run('switch', 'A2').stdout, /plan .*i8:/);
   assert.doesNotMatch(f.run('switch', 'A2', '--from', 'A1', '--batch', batchKey('i8')).stdout, /plan /);
   f.listing(f.a1, [session(f, 'x-i8c', { state: 'blocked' })]);
-  assert.match(f.run('add', batchKey('i8'), 'A2').stdout, /still runs/);
+  assert.match(f.run('add', batchKey('i8'), 'A2', '--apply').stdout, /x-i8c still runs in A1: close it yourself because no coordinator display record identifies the agent/);
   f.listing(f.a1, []);
   f.write(join(f.home, '.codex', 'session_index.jsonl'), '{"id":"other-thread","thread_name":"x-i8c"}\n');
-  assert.match(f.run('add', batchKey('i8'), 'A2').stdout, /still open/);
+  const skipped = f.run('switch', 'A2', '--from', 'codex', '--batch', batchKey('i8'), '--apply');
+  assert.ok(skipped.stdout.includes(`skip ${batchKey('i8')}: source filter excludes unknown coordinator (account unknown)`));
+  for (const args of [['add', batchKey('i8'), 'A2', '--apply'], ['stop', batchKey('i8')], ['remove', batchKey('i8')]]) {
+    assert.match(f.run(...args).stdout, /Codex thread other-thread is still open: close it yourself because no coordinator display record identifies the agent/);
+  }
+  assert.deepEqual(f.called(), []);
   assert.doesNotMatch(f.run('stop', batchKey('i8')).stdout, /archive Codex/);
   f.write(join(f.home, '.codex', 'archived_sessions', 'other-thread.jsonl'), '');
+  assert.doesNotMatch(f.run('stop', batchKey('i8')).stdout, /other-thread/);
   assert.match(f.run('add', batchKey('i8'), 'A2').stdout, /plan .* -> A2/);
 });
 
@@ -363,10 +379,13 @@ test('switch intersects --batch and --from and requires an existing batch', () =
   for (const from of [[], ['--from', 'A1']]) {
     const r = f.run('switch', 'A2', '--batch', batchKey('d2'), ...from, '--apply');
     assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.split('\n').filter((line) => line.startsWith('skip ')), [`skip ${batchKey('d2')}: source filter excludes codex coordinator (account unknown)`]);
     assert.deepEqual(f.called(), []);
   }
   for (const args of [['--from', 'A2', '--batch', batchKey('i1')], ['--from', 'codex', '--batch', batchKey('i1')]]) {
-    assert.equal(f.run('switch', 'A2', ...args, '--apply').status, 0);
+    const r = f.run('switch', 'A2', ...args, '--apply');
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.includes(`skip ${batchKey('i1')}: source filter excludes claude coordinator (account A1)`));
     assert.deepEqual(f.called(), []);
   }
   const missing = f.run('switch', 'A2', '--batch', batchKey('i1'), '--batch', 'missing', '--apply');
