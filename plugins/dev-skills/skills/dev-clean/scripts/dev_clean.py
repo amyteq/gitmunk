@@ -853,8 +853,9 @@ def read_settings_document(path, env):
             entry = json.dumps(item, ensure_ascii=False)
             hint = f'Use {{ "alias": {entry}, "dir": "<config dir>" }} to name an account'
             if alias:
-                raise ValueError(f"{path}: {location}: {entry} is a declared account alias. {hint}, "
-                                 "or select this alias in a role's accounts list")
+                if location == "dev-batch.accounts":
+                    hint += ", or select this alias in a role's accounts list"
+                raise ValueError(f"{path}: {location}: {entry} is a declared account alias. {hint}")
             raise ValueError(f"{path}: {location}: no directory named {entry} in {base}. {hint}")
 
     def check_fields(location, fields, rules):

@@ -101,7 +101,7 @@ function resolveSource(source, env, run, file) {
     const fileAccounts = file['dev-eval']?.accounts ?? file['dev-batch']?.accounts ?? file.accounts;
     let accounts;
     try {
-      if (name) accounts = parseAccounts(env[name], env, declaredAliases(file.accounts));
+      if (name) accounts = parseAccounts(env[name], env, declaredAliases(file.accounts), 'dev-eval');
       else accounts = fileAccounts ? parseAccounts(JSON.stringify(fileAccounts), env) : defaultAccounts(env);
     } catch (e) { throw usage(`${name ?? settingsPath(env)}: ${e.message}`); }
     const hits = accounts.filter(({ dir }) => {

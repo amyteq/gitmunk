@@ -33,14 +33,14 @@ export const defaultAccounts = (env) => [{ alias: 'A1', dir: currentAccountDir(e
 
 // The batch accepts a JSON array of directories or { alias, dir } objects, or a comma-separated list.
 // Environment overrides supply the shared pool's aliases to check strings before resolving them.
-export function parseAccounts(value, env = process.env, declared) {
+export function parseAccounts(value, env = process.env, declared, skill) {
   let items;
   if (value.trim().startsWith('[')) {
     try { items = JSON.parse(value); } catch { throw new Error(`accounts is not valid JSON: ${value}`); }
   } else items = value.split(',').map((dir) => dir.trim());
   if (!Array.isArray(items) || items.length === 0) throw new Error('accounts needs at least one config directory');
   if (declared) {
-    const problem = accountDirectoryError(items, declared, process.cwd());
+    const problem = accountDirectoryError(items, declared, process.cwd(), skill);
     if (problem) throw new Error(problem);
   }
   const accounts = items.map((item, i) => {

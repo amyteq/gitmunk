@@ -395,7 +395,8 @@ function emailLookup(dir) {
 
 test('batch and email lookup reject alias-like environment entries before account lookup', (t) => {
   const { dir, env, exec } = workspace(t);
-  writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify({ accounts: [{ alias: 'A1', dir: '/abs/a1' }, { alias: 'rel/dir', dir: 'pool-dir' }] }));
+  const accounts = [{ alias: 'A1', dir: '/abs/a1' }, { alias: 'rel/dir', dir: 'pool-dir' }];
+  writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify({ accounts }));
   mkdirSync(join(dir, 'A1')); // A declared alias wins over a directory in the working directory.
   mkdirSync(join(dirname(env.DEV_SKILLS_CONFIG), 'A9')); // Only the working directory counts here.
   const lookup = emailLookup(dir);
@@ -406,7 +407,9 @@ test('batch and email lookup reject alias-like environment entries before accoun
     for (const [raw, entry] of [['A1', 'A1'], ['A9', 'A9'], ['["A9"]', 'A9'], ['rel/dir', 'rel/dir']]) {
       const result = exec(process.execPath, args, { [name]: raw, PATH: dir, CALLS: calls });
       assert.equal(result.status, 2, result.stdout + result.stderr);
-      assertAccountError(args === lookup ? result.stderr : JSON.parse(result.stdout).detail, name, entry);
+      const message = args === lookup ? result.stderr : JSON.parse(result.stdout).detail;
+      assertAccountError(message, name, entry);
+      assert.equal(message.includes("role's accounts list"), args[0] === batch && accounts.some((a) => a.alias === entry), message);
       assert.equal(existsSync(calls), false);
     }
   }
@@ -450,14 +453,17 @@ test('both readers quote non-ASCII account entries and suggest a role list only 
   const { env, exec } = workspace(t);
   const path = env.DEV_SKILLS_CONFIG;
   const accounts = [{ alias: 'Ä1', dir: 'acct' }];
-  for (const entry of ['Ä1', 'é']) {
-    writeFileSync(path, JSON.stringify({ accounts, 'dev-batch': { accounts: [entry] } }));
+  for (const [skill, entry, roleHint] of [
+    ['dev-batch', 'Ä1', true], ['dev-batch', 'é', false],
+    ['dev-eval', 'Ä1', false], ['dev-eval', 'é', false],
+  ]) {
+    writeFileSync(path, JSON.stringify({ accounts, [skill]: { accounts: [entry] } }));
     const js = exec(process.execPath, [checker]);
     const py = exec('python3', [...parseClean, cleaner]);
     assert.equal(js.status, 2, js.stderr);
     assert.equal(py.status, 2, py.stderr);
-    assertAccountError(js.stderr, `${path}: dev-batch.accounts`, entry);
-    assert.equal(js.stderr.includes("role's accounts list"), entry === 'Ä1', js.stderr);
+    assertAccountError(js.stderr, `${path}: ${skill}.accounts`, entry);
+    assert.equal(js.stderr.includes("role's accounts list"), roleHint, js.stderr);
     assert.ok(py.stderr.endsWith(js.stderr), py.stderr);
   }
 });

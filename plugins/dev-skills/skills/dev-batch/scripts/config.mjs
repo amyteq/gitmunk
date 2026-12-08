@@ -216,8 +216,9 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
       : fileValue !== undefined ? [undefined, fileSource] : [undefined, 'default'];
     try {
       if (source === 'file' || source === 'shared') values[key] = fileValue;
-      else if (source === 'environment' && key === 'accounts') values[key] = parseAccounts(raw, env, declaredAliases(shared.accounts));
-      else if (raw !== undefined) values[key] = parse(String(raw), env);
+      else if (source === 'environment' && key === 'accounts') {
+        values[key] = parseAccounts(raw, env, declaredAliases(shared.accounts), 'dev-batch');
+      } else if (raw !== undefined) values[key] = parse(String(raw), env);
       else values[key] = typeof dflt === 'function' ? dflt(env, values) : dflt;
     } catch (error) {
       fail(source === 'environment' ? `${name}: ${error.message}` : error.message);

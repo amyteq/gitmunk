@@ -84,14 +84,17 @@ function isDirectory(path) {
   try { return statSync(path).isDirectory(); } catch { return false; }
 }
 
-export function accountDirectoryError(items, declared, base) {
+export function accountDirectoryError(items, declared, base, skill) {
   for (const item of items) {
     if (typeof item !== 'string') continue;
     const alias = declared.has(item);
     if (!alias && (item.includes('/') || item.startsWith('~') || isDirectory(resolve(base, item)))) continue;
     const entry = JSON.stringify(item);
     const hint = `Use { "alias": ${entry}, "dir": "<config dir>" } to name an account`;
-    if (alias) return `${entry} is a declared account alias. ${hint}, or select this alias in a role's accounts list`;
+    if (alias) {
+      const roleHint = skill === 'dev-batch' ? ", or select this alias in a role's accounts list" : '';
+      return `${entry} is a declared account alias. ${hint}${roleHint}`;
+    }
     return `no directory named ${entry} in ${base}. ${hint}`;
   }
 }
@@ -151,7 +154,7 @@ export function readSettings(env = process.env) {
       if (!Object.hasOwn(rules, key)) fail(`unknown setting ${location}.${key}`);
       const rule = rules[key];
       if (rule.type === 'accounts' && Array.isArray(value)) {
-        const problem = accountDirectoryError(value, declared, dirname(path));
+        const problem = accountDirectoryError(value, declared, dirname(path), location);
         if (problem) fail(`${location}.${key}: ${problem}`);
       }
       if (!valid(rule, value)) fail(`${location}.${key}: expected ${rule.type ?? rule.enum?.join(' or ') ?? rule.pattern}`);
