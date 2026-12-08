@@ -4,6 +4,8 @@
 
 - `scripts/coordinators.mjs` lists the Claude and Codex coordinators of unfinished `dev-batch` batches in `coordinators.json` and reports disagreements. `switch <alias>` hands over Claude coordinators in other accounts when the target is in the batch's pool. It skips owner-paused batches and selects Codex coordinators only with `--from codex`. `add`, `stop` and `remove` start, stop or retire one batch's coordinator. It is an interim tool until the loop fails over by itself (#193).
 
+- `dev-skills` 0.10.22 rejects declared account aliases and missing bare directory names in batch and evaluation account settings. The error names the entry and shows how to specify its alias and directory (#183). Before updating, replace affected strings with objects such as `{ "alias": "A1", "dir": "acct" }`. To select declared aliases for a batch role, remove the batch account override and use that role's `accounts` list.
+
 - `dev-skills` 0.10.22 keeps `—` in the `dev-batch` ledger for rows without a batch layer and repairs existing `BNaN` cells on rewrite. Rows with a priority label keep their ` · P<n>` suffix, and the helper dispatches rows without a layer after all rows with a layer of the same priority (#188).
 
 - `dev-skills` 0.10.21 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173). For an existing batch, first stop any verified local loop running the old version with `B stop --batch <dir>` and confirm it has exited. The old loop can erase decision receipts. Then run `/dev-batch takeover src=<source>` with the updated helper to obtain the coordinator selection required for decision checks.

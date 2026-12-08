@@ -103,6 +103,14 @@ test('accounts accept a JSON array or a comma list and default to CLAUDE_CONFIG_
   assert.throws(() => accounts({ accounts: '/a,/a' }, {}), InputError);
 });
 
+test('config keeps the stored account pool when an unused environment override names an alias', () => {
+  const pool = [{ alias: 'work', dir: '/accounts/work' }];
+  const { values, sources } = resolveSettings({}, {}, { accounts: pool });
+  const resolved = resolveConfig({ ...values, sources }, { cap: '2' }, { DEV_BATCH_ACCOUNTS: 'work' }, {}, { accounts: pool });
+  assert.deepEqual(resolved.values.accounts, pool);
+  assert.equal(resolved.sources.accounts, 'file');
+});
+
 test('invalid values are refused', () => {
   for (const bad of [{ cap: '0' }, { usage_cap: '101' }, { merge: 'maybe' }, { autocompact: '50k' }, { mcp: '../x.txt' }, { rounds: 'x' }, { reviewer: 'gpt' }])
     assert.throws(() => resolveSettings(bad, {}), InputError, JSON.stringify(bad));
