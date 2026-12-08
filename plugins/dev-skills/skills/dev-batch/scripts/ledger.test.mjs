@@ -675,6 +675,7 @@ const link147 = `[#147](https://github.com/${ER}/pull/147)`;
 const foreign147 = '[#147](https://github.com/example-org/other/pull/147)';
 const v1Text = withPrCell(renderLedger(example()), 2, source147);
 const v2Text = region128();
+const escapedHeadWithProgress = ' · `a\\|b` · round 2/10 · max reopens 1';
 
 for (const [label, text, n, cell, pr, head, renderedCell] of [
   ['v=1 pull link with head', v1Text, 2, link147 + ' · `c5fd623`', 147, 'c5fd623', source147],
@@ -687,6 +688,8 @@ for (const [label, text, n, cell, pr, head, renderedCell] of [
   ['v=1 empty cell', v1Text, 2, '', null, null, '—'],
   ['v=1 bare number', v1Text, 2, '#147', 147, null, '#147'],
   ['v=1 bare number with head', v1Text, 2, source147, 147, 'c5fd623', source147],
+  ['v=1 bare number with an escaped pipe in the head', v1Text, 2, '#147' + escapedHeadWithProgress, 147, 'a|b', '#147' + escapedHeadWithProgress],
+  ['v=2 library link with an escaped pipe in the head', v2Text, 2, LIB20 + escapedHeadWithProgress, 20, 'a|b', LIB20 + escapedHeadWithProgress],
 ]) {
   test(`#197 readable PR cell: ${label}`, () => {
     const { ledger, problems } = parseLedger(withPrCell(text, n, cell), { repo: ER });
@@ -696,6 +699,28 @@ for (const [label, text, n, cell, pr, head, renderedCell] of [
     const rendered = renderLedger(ledger);
     assert.equal(prCellOf(rendered, n), renderedCell);
     assert.equal(renderLedger(parseLedger(rendered, { repo: ER }).ledger), rendered);
+  });
+}
+
+for (const [form, cellFor] of [
+  ['bare', (digits) => `#${digits}`],
+  ['linked', (digits) => `[#${digits}](https://github.com/${ER}/pull/${digits})`],
+]) {
+  test(`#197 ${form} PR number preserves safe integers and reports overflow`, () => {
+    const options = { repo: ER };
+    const previous = parseLedger(v1Text, options).ledger;
+    const cleared = parseLedger(withPrCell(v1Text, 2, '—'), options).ledger;
+    for (const pr of [0, Number.MAX_SAFE_INTEGER]) {
+      const { ledger, problems } = parseLedger(withPrCell(v1Text, 2, cellFor(pr)), options);
+      assert.deepEqual(problems, []);
+      assert.equal(ledger.rows[1].pr, pr);
+      assert.equal(prCellOf(renderLedger(ledger), 2), `#${pr}`);
+    }
+    for (const digits of ['9007199254740992', '1000000000000000000000']) {
+      const cell = cellFor(digits);
+      checkUnreadablePr(v1Text, 2, cell, { ...options, previous }, previous.rows, source147);
+      checkUnreadablePr(v1Text, 2, cell, options, cleared.rows, '—');
+    }
   });
 }
 

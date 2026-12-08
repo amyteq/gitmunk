@@ -98,17 +98,23 @@ export function refOf(text, repos) {
   return repo ? { repo, issue: target.number } : null;
 }
 
-// An empty cell clears the PR. Return null for an unreadable cell so the caller can recover it.
+function numberedPr(digits, head = null) {
+  const pr = Number(digits);
+  return Number.isSafeInteger(pr) ? { pr, head } : null;
+}
+
+// A bare number names a PR in the row's repository. A link's target and any repository in its label must match that repository (#128).
+// Return null for an unreadable cell so parseLedger can report it and recover the previous PR and head (#197).
 function readPr(cell, repo) {
   if (!dash(cell)) return { pr: null, head: null };
   const bare = /^#(\d+)(?:\s*·\s*`([^`]*)`)?/.exec(cell);
-  if (bare) return { pr: Number(bare[1]), head: bare[2] ?? null };
+  if (bare) return numberedPr(bare[1], bare[2]);
   const link = repo && PR_LINK.exec(cell);
   if (link) {
     const [, labelRepo = repo, labelNumber, targetRepo, targetNumber, head] = link;
     const rowRepo = repo.toLowerCase();
     if (labelRepo.toLowerCase() === rowRepo && targetRepo.toLowerCase() === rowRepo && labelNumber === targetNumber) {
-      return { pr: Number(labelNumber), head: head ?? null };
+      return numberedPr(labelNumber, head);
     }
   }
   return null;
@@ -339,7 +345,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const fixed = (r) => ({ '#': r.n, Task: `${v2 ? rowKey(r) : `#${r.issue}`} ${escapeCell(r.title)}`, Deps: r.deps.map((d) => (v2 ? d : `#${d}`)).join(', ') || '—',
     Batch: `${Number.isFinite(r.batch) ? `B${r.batch}` : '—'}${r.priority == null ? '' : ` · P${r.priority}`}`,
     Status: r.held && ['reviewing', 'owner', 'merging'].includes(r.status) ? `${STATUS[r.status]} ⏸️` : STATUS[r.status],
-    'PR · head': prCell(r, source),
+    'PR · head': escapeCell(prCell(r, source)),
     Session: r.session ?? '—', Next: escapeCell([holdNote(r), r.next].filter(Boolean).join(' · ')) || '—' });
   // An extra cell keeps the bytes it was read with (D12), unless its value has changed since.
   const extra = (r, x) => { const v = r.extra?.[x] ?? '—'; const raw = r.raw?.[x]; return raw != null && cellText(raw) === v ? raw : ` ${escapeCell(v)} `; };
