@@ -3772,6 +3772,26 @@ test('an unverified takeover keeps its selection when the predecessor account is
   assert.deepEqual([listed.session, listed.account, listed.conflicts], ['second', 'A2', []]);
 });
 
+test('coordinators distinguishes the initial batch locator from the session label', () => {
+  const w = world();
+  const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
+  assert.equal(init.code, 0, init.text);
+  const listed = () => w.cli('coordinators').out.batches[0];
+  const batch = listed();
+  assert.equal(batch.session, 'first');
+  assert.deepEqual(batch.conflicts, []);
+
+  const display = json(w.file('coordinator-display.json'));
+  display.identity.label = 'other';
+  saveJson(w.file('coordinator-display.json'), display);
+  saveJson(w.file('lease.json'), { coordinator: 'er-i40c2', alias: 'A1' });
+  const conflicts = listed().conflicts;
+  assert.deepEqual(conflicts.find(c => c.field === 'session')?.values,
+    { 'coordinator-display.json': 'other', 'ledger.last.md (Active coordinator)': 'first' });
+  assert.deepEqual(conflicts.find(c => c.field === 'locator')?.values,
+    { 'coordinator.json': 'er-i40c', 'lease.json': 'er-i40c2', 'ledger.last.md': 'er-i40c' });
+});
+
 test('coordinators reads unfinished batches outside a checkout and reports conflicts and unreadable records', () => {
   const w = world();
   stubBin(join(w.root, 'bin'), 'codex');

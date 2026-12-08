@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { coordinatorName } from '../../../scripts/session.mjs';
 import { batchDirectories } from './config.mjs';
 import { pidAlive } from './events.mjs';
 import { sourceUrl } from './facts.mjs';
@@ -46,18 +47,19 @@ function inspect(dir) {
   const summary = value => value && value !== 'unknown' ? value : null;
   const names = { 'coordinator.json': route?.coordinator, 'lease.json': lease?.coordinator, 'ledger.last.md': last?.header.coordinator };
   const aliases = { 'coordinator.json': route?.alias, 'lease.json': lease?.alias, 'ledger.last.md': last?.header.alias };
+  const displayNames = { 'coordinator-display.json': session, 'ledger.last.md (Active coordinator)': summary(active?.[2]) };
+  // Init keeps the batch locator for routing even when the session has its own label.
+  const source = settings?.src?.kind === 'comment' ? settings.src.parent : settings?.src;
+  const initialLocator = source && settings.abbr && coordinatorName({ abbr: settings.abbr, src: source });
+  const routeName = route?.coordinator ?? last?.header.coordinator ?? lease?.coordinator;
+  const separateNames = agent !== 'claude' || (identity?.label && initialLocator && routeName === initialLocator);
+  if (separateNames) compare('session', displayNames);
+  else Object.assign(names, displayNames);
   if (agent === 'claude') {
-    names['coordinator-display.json'] = session;
     aliases['coordinator-display.json'] = alias ?? (settings && identity?.accountDir);
-    if (active) {
-      names['ledger.last.md (Active coordinator)'] = summary(active[2]);
-      aliases['ledger.last.md (Active coordinator)'] = summary(active[3]);
-    }
-  } else {
-    // A Codex thread can have a display label independent of the batch's Claude routing locator.
-    compare('session', { 'coordinator-display.json': session, 'ledger.last.md (Active coordinator)': summary(active?.[2]) });
+    if (active) aliases['ledger.last.md (Active coordinator)'] = summary(active[3]);
   }
-  compare(agent === 'claude' ? 'session' : 'locator', names);
+  compare(separateNames ? 'locator' : 'session', names);
   compare(agent === 'claude' ? 'account' : 'preferred account', aliases);
   if (active) compare('agent', { 'coordinator-display.json': agent, 'ledger.last.md': summary(active[1].toLowerCase()) });
   const running = lease && !lease.holder && lease.host === hostname() && Number.isInteger(lease.pid) && lease.pid > 0 && pidAlive(lease.pid);
