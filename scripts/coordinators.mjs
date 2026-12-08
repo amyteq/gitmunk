@@ -222,7 +222,7 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   const account = c.agent === 'claude' ? ` (${c.account ?? c.accountDir ?? '?'})` : '';
   console.log(`${apply ? 'handover' : 'plan'} ${b.batch}: ${c.agent ?? 'no'} coordinator ${c.name ?? 'unknown'}${account} -> ${target}`);
   if (b.paused === true) console.log('  the batch stays paused: resume it from the new coordinator with /dev-batch resume');
-  if (c.thread && !c.thread.id) console.log(`  ${archiveUnidentified}`);
+  if (c.thread) console.log(c.thread.id ? `  source Codex thread: ${c.thread.id}` : `  ${archiveUnidentified}`);
   if (!apply) return true;
   // Handover only compares the caller path. Login, listings and launch use the pool's account directories.
   const caller = c.accountDir && c.accountDir !== to.dir ? c.accountDir : b.accounts.find((a) => a.dir !== to.dir)?.dir;

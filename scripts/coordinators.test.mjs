@@ -31,8 +31,9 @@ appendFileSync(calls, JSON.stringify({ version: '${version}', args: process.argv
 const next = ${JSON.stringify(join(a1, 'next.json'))};
 if (existsSync(next)) renameSync(next, ${JSON.stringify(join(a1, 'agents.json'))});
 const error = ${JSON.stringify(retryErrors)}[count];
-if (error) { console.log(JSON.stringify({ error })); process.exit(1); }
 const [command, , batch, option] = process.argv.slice(2);
+if (command === 'handover' && error === 'launch-failed') rmSync(join(batch, 'wake-binding.json'), { force: true });
+if (error) { console.log(JSON.stringify({ error })); process.exit(1); }
 if (command === 'wake-config' && option === '--off') rmSync(join(batch, 'wake-binding.json'), { force: true });
 if (command === 'pause') {
   const settings = join(batch, 'settings.json');
@@ -717,7 +718,7 @@ test('the display folder remains usable after it leaves every pool', () => {
   assert.deepEqual(listed(f, 'i8').conflicts, [`account: recorded ${dir}, session runs in A1`]);
 });
 
-test('irrecoverable helper errors fail each command and preserve the batch state', () => {
+test('irrecoverable helper errors fail each command and report the source thread if handover invalidates wake', () => {
   for (const args of [['add', batchKey('i7'), 'A2'], ['switch', 'A2', '--batch', batchKey('i1')], ['stop', batchKey('i1')], ['remove', batchKey('i1')]]) {
     const f = fixture({ retryErrors: ['unavailable'] });
     const r = f.run(...args, '--apply');
@@ -726,6 +727,19 @@ test('irrecoverable helper errors fail each command and preserve the batch state
     assert.equal(f.called().length, 1);
     assert.ok(existsSync(f.dir('i1')));
   }
+  const f = fixture({ retryErrors: ['launch-failed'] });
+  const binding = { threadId: 'only-in-wake', host: hostname(), cwd: f.checkout };
+  f.batch('d9', { display: { agent: 'codex' }, files: { 'wake-binding.json': binding } });
+  const args = ['switch', 'A2', '--from', 'codex', '--batch', batchKey('d9'), '--stop-old'];
+  const source = `source Codex thread: ${binding.threadId}`;
+  const plan = f.run(...args);
+  const failed = f.run(...args, '--apply');
+  assert.equal(failed.status, 1, failed.stdout);
+  assert.match(failed.stdout, /failed: .*launch-failed/);
+  assert.equal(existsSync(join(f.dir('d9'), 'wake-binding.json')), false);
+  assert.ok(failed.stdout.includes(source), failed.stdout);
+  assert.ok(plan.stdout.includes(source), plan.stdout);
+  assert.deepEqual(f.called().map((call) => call.args), [['handover', '--batch', f.dir('d9'), '--acct', 'A2']]);
 });
 
 const unnamedCodex = { agent: 'codex', label: null, accountDir: null };
