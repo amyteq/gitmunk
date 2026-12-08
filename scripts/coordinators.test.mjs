@@ -281,14 +281,18 @@ test('an unknown Claude account requires an explicit batch and leaves the previo
   assert.ok(f.run('switch', 'A2').stdout.includes(`skip ${key}: `));
 });
 
-test('bulk switch reports an unknown Claude account only when the sources include Claude', () => {
+test('bulk switch reports owner pauses and unknown Claude accounts only when the sources include Claude', () => {
   const f = unnamedTakeover('limited');
   const key = batchKey('i1');
-  for (const sources of [['codex'], ['codex', 'codex'], ['A1'], ['codex', 'A1']]) {
+  const pausedKey = batchKey('i2');
+  f.batch(pausedKey, { settings: { paused: true }, display: { agent: 'claude' } });
+  const unknown = `skip ${key}: Claude account unknown: use switch A2 --batch ${key} to select it`;
+  const paused = `skip ${pausedKey}: paused by the owner`;
+  for (const sources of [[], ['codex'], ['codex', 'codex'], ['A1'], ['codex', 'A1']]) {
     const r = f.run('switch', 'A2', ...sources.flatMap((source) => ['--from', source]), '--apply');
     assert.equal(r.status, 0, r.stderr);
-    if (sources.includes('A1')) assert.ok(r.stdout.includes(`skip ${key}: Claude account unknown`), r.stdout);
-    else assert.ok(!r.stdout.includes(key), r.stdout);
+    const lines = r.stdout.split('\n').filter((line) => line.includes(key) || line.includes(pausedKey)).sort();
+    assert.deepEqual(lines, !sources.length || sources.includes('A1') ? [unknown, paused] : []);
   }
   assert.deepEqual(f.called(), []);
 });

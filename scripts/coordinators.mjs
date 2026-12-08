@@ -297,17 +297,16 @@ function manageBatch(b, cmd, opts, listingError) {
   if (cmd === 'switch') {
     const inAccount = (alias) => c.accountDir && c.accountDir === dirOf(b.accounts, alias);
     const claudeSources = opts.from.filter((alias) => alias !== 'codex');
-    if (c.agent === 'claude' && !c.accountDir && !opts.only.length && (!opts.from.length || claudeSources.length)) {
-      return skip(b, `Claude account unknown: use switch ${target} --batch ${b.batch} to select it`);
-    }
+    const unknownBulkSource = c.agent === 'claude' && !c.accountDir && !opts.only.length && (!opts.from.length || claudeSources.length);
     const from = c.agent === 'codex' ? opts.from.includes('codex')
       : c.agent === 'claude' && (!opts.from.length || claudeSources.some(inAccount));
-    if (!from) {
+    if (!from && !unknownBulkSource) {
       if (opts.only.length) skip(b, `source filter excludes ${c.agent ?? 'unknown'} coordinator (account ${c.account ?? c.accountDir ?? 'unknown'})`);
       return true;
     }
     if (inAccount(target)) return skip(b, `already in ${target}`);
     if (b.paused && b.paused !== 'handover') return skip(b, 'paused by the owner');
+    if (unknownBulkSource) return skip(b, `Claude account unknown: use switch ${target} --batch ${b.batch} to select it`);
   }
   if (c.sessionUnknown && (cmd !== 'switch' || opts.stopOld)) return report(b.batch, { error: listingError });
   if (cmd === 'switch') return handover(b, target, opts);
