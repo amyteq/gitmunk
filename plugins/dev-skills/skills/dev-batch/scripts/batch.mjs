@@ -198,7 +198,7 @@ const busyCommand = (lease) => (aliveHere(lease) && lease.holder === 'cli' ? ref
 // The lease's pid is still this batch's loop. A pid can be recycled after a restart: nothing else is ever signalled.
 const localCommand = (lease) => aliveHere(lease) && lease.holder !== 'cli'
   ? (spawnSync('ps', ['-ww', '-p', String(lease.pid), '-o', 'args='], { encoding: 'utf8' }).stdout ?? '').trimEnd() : '';
-const loopHere = (lease, dir) => localCommand(lease).includes(` run --batch ${dir}`);
+const loopHere = (lease, dir) => localCommand(lease).endsWith(` run --batch ${dir}`);
 
 function startLoop(dir) {
   const fd = openSync(join(dir, 'loop.log'), 'a');

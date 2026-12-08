@@ -3846,6 +3846,25 @@ test('takeover joins the running loop from a different plugin cache and Node exe
   assert.equal(w.cli('stop').out.exited, true);
 });
 
+test('takeover and stop reject a reused PID with extra text after the batch directory', () => {
+  const w = world();
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  saveJson(w.file('loop-generation.json'), 'n1');
+  for (const args of [[w.dir + '0'], [w.dir, 'x']]) {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'run', '--batch', ...args], { stdio: 'ignore' });
+    try {
+      saveJson(w.file('lease.json'), { pid: child.pid, host: hostname(), nonce: 'n1' });
+      const take = w.cli('takeover', '--batch', w.dir);
+      assert.deepEqual([take.code, take.out?.error], [1, 'lease-held'], take.text);
+      const stop = w.cli('stop', '--batch', w.dir);
+      assert.deepEqual([stop.code, stop.out?.stopped], [0, false], stop.text);
+      assert.equal(existsSync(w.file('lease.json')), false);
+      assert.ok(child.kill(0));
+    } finally { child.kill(); }
+  }
+});
+
 test('a same-account takeover keeps worker preference with failover off', async () => {
   const w = world({ accounts: ['A1', 'A2'] });
   const init = w.init('40', '--coordinator', 'claude', '--session-label', 'first', '--claude-account', 'A1');
