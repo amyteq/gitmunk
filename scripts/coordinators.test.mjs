@@ -8,7 +8,7 @@ import { currentAccountDir } from '../plugins/dev-skills/scripts/session.mjs';
 
 const script = new URL('./coordinators.mjs', import.meta.url).pathname;
 
-function fixture({ retryErrors = [], sandbox = false } = {}) {
+function fixture({ retryErrors = [], sandbox = false, warning } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'coordinators-'));
   after(() => rmSync(home, { recursive: true, force: true }));
   const a1 = join(home, 'a1');
@@ -31,7 +31,7 @@ const next = ${JSON.stringify(join(a1, 'next.json'))};
 if (existsSync(next)) renameSync(next, ${JSON.stringify(join(a1, 'agents.json'))});
 const error = ${JSON.stringify(retryErrors)}[count];
 if (error) { console.log(JSON.stringify({ error })); process.exit(1); }
-console.log(JSON.stringify({ handedOver: 'A2', session: 'next-c2' }));`);
+console.log(JSON.stringify({ handedOver: 'A2', session: 'next-c2', warning: ${JSON.stringify(warning)} }));`);
   }
   write(join(home, 'bin', 'claude'), `#!/bin/sh
 if [ "$1" = agents ]; then
@@ -112,7 +112,8 @@ test('switch without --apply only plans Claude coordinators of other accounts', 
 });
 
 test('switch --apply hands over from the old account with the newest helper and stops the idle old session', () => {
-  const f = fixture();
+  const warning = 'A2 usage (5h 95%, 7d 40%) reached the 80% cap';
+  const f = fixture({ warning });
   const r = f.run('switch', 'A2', '--batch', 'example-org/example-repo/i1', '--stop-old', '--apply');
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(f.called(), [
@@ -120,6 +121,8 @@ test('switch --apply hands over from the old account with the newest helper and 
     { stop: 's1', caller: f.a1 },
   ]);
   assert.match(r.stdout, /new coordinator next-c2 in A2/);
+  assert.ok(r.stdout.includes(`warning: ${warning}`), r.stdout);
+  assert.doesNotMatch(r.stdout, /archived by hand/);
 });
 
 test('switch --from codex moves a Codex coordinator to a Claude account', () => {
@@ -128,6 +131,11 @@ test('switch --from codex moves a Codex coordinator to a Claude account', () => 
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(f.called().map((c) => c.args[2]), [f.dir('d2')]);
   assert.match(r.stdout, /old Codex thread left open: codex archive t-1/);
+  assert.doesNotMatch(r.stdout, /warning:|archived by hand/);
+  f.write(f.helpers['0.10.0'], '');
+  const empty = f.run('switch', 'A2', '--from', 'codex', '--apply');
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.match(empty.stdout, /new coordinator \(see the ledger\) in A2/);
 });
 
 test('add starts a coordinator only for a batch whose coordinator is gone', () => {
@@ -561,7 +569,7 @@ test('an unidentified Codex thread blocks add and requires hand archiving on sto
   assert.deepEqual(f.called().map((c) => c.args[0]), ['handover', 'pause']);
 });
 
-test('binding-only identification requires a Codex coordinator, thread ID, local host and checkout', () => {
+test('binding-only identification requires a thread ID, local host and checkout', () => {
   const f = fixture();
   const binding = { threadId: 'bound-thread', cwd: join(f.checkout, 'worktree'), host: hostname() };
   f.write(join(f.home, '.codex', 'session_index.jsonl'), '{"id":"unrelated","thread_name":null}\n');
@@ -576,7 +584,29 @@ test('binding-only identification requires a Codex coordinator, thread ID, local
   const thread = (src) => batches.find((b) => b.batch === batchKey(src)).coordinator.thread;
   assert.deepEqual(thread('d9'), { id: 'bound-thread', archived: false });
   for (const src of ['d10', 'd11', 'd12']) assert.deepEqual(thread(src), { unknown: true });
-  assert.equal(thread('d13'), null);
+  assert.deepEqual(thread('d13'), { id: 'bound-thread', archived: false });
+});
+
+test('add skips a wake-bound thread when the display agent is null', () => {
+  const f = fixture();
+  const key = batchKey('d14');
+  const binding = { threadId: '00000000-0000-4000-8000-000000000014', cwd: f.checkout, host: hostname() };
+  f.batch('d14', { route: { coordinator: 'x-d14c' }, display: { agent: null, label: null, accountDir: null } });
+  assert.equal(listed(f, 'd14').thread, null);
+  const file = join(f.dir('d14'), 'wake-binding.json');
+  f.write(file, { ...binding, host: 'example.invalid' });
+  assert.equal(listed(f, 'd14').thread, null);
+  f.write(file, binding);
+  const advice = `Codex thread ${binding.threadId} is still open: close it yourself`;
+  const add = f.run('add', key, 'A2', '--apply');
+  assert.equal(add.status, 0, add.stderr);
+  assert.ok(add.stdout.includes(advice), add.stdout);
+  assert.ok(f.run('stop', key).stdout.includes(advice));
+  assert.ok(f.run('list').stdout.includes(`unknown coordinator agent (x-d14c), thread ${binding.threadId}`));
+  f.write(join(f.home, '.codex', 'archived_sessions', `${binding.threadId}.jsonl`), '');
+  assert.ok(f.run('list').stdout.includes(`thread ${binding.threadId} (archived)`));
+  assert.match(f.run('add', key, 'A2').stdout, /plan .* -> A2/);
+  assert.deepEqual(f.called(), []);
 });
 
 test('duplicate Codex names need the local wake binding to choose a thread for this batch', () => {
@@ -600,9 +630,13 @@ test('duplicate Codex names need the local wake binding to choose a thread for t
   f.write(join(f.dir(other), 'summary.json'), {});
   f.write(join(f.dir('d2'), 'wake-binding.json'), {});
   assert.match(f.run('list').stdout, /ambiguous Codex thread/);
-  const move = f.run('switch', 'A2', '--from', 'codex', '--apply');
-  assert.equal(move.status, 0);
-  assert.doesNotMatch(move.stdout, /codex archive/);
+  for (const flags of [[], ['--apply']]) {
+    const move = f.run('switch', 'A2', '--from', 'codex', '--stop-old', ...flags);
+    assert.equal(move.status, 0, move.stderr);
+    assert.match(move.stdout, /The coordinator's Codex thread could not be identified and must be archived by hand\./);
+    assert.doesNotMatch(move.stdout, /codex archive/);
+  }
+  assert.deepEqual(f.called().map((call) => call.args?.[0]), ['handover']);
   assert.match(f.run('add', batchKey('d2'), 'A2').stdout, /ambiguous Codex thread/);
   f.write(index, first);
   f.write(join(f.dir('d2'), 'wake-binding.json'), { ...binding, threadId: 'unlisted' });

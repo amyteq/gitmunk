@@ -21,8 +21,8 @@
 //         --stop-old stops the old coordinator when it is an idle Claude background session.
 // add     Starts a coordinator in <alias> for a batch whose coordinator is gone, with the same `handover`.
 // stop    Pauses the batch, stops its loop, turns off its Codex wake and stops an idle Claude background coordinator
-//         or archives its identified Codex thread. An unknown thread needs archiving by hand. `add` brings a coordinator
-//         back, and the owner resumes the batch from it.
+//         or archives an identified thread if the recorded agent is Codex. An unknown thread needs archiving by hand.
+//         `add` brings a coordinator back, and the owner resumes the batch from it.
 // remove  Stops the batch as `stop` does, then moves its state to <state root>/dev-batch-removed/, where dev-batch no
 //         longer sees it. Moving it back restores the batch.
 import { spawnSync } from 'node:child_process';
@@ -71,9 +71,9 @@ function codexThread(name, batch, sharedName) {
       if (name && e?.thread_name === name && e.id) ids.add(e.id);
     }
   } catch { /* an unnamed coordinator can still have a wake binding */ }
-  if (!ids.size && batch.coordinator.agent !== 'codex') return null;
   const binding = readJson(join(batch.dir, 'wake-binding.json'));
   const boundId = binding?.host === hostname() && inCheckout(batch.checkout, binding) ? binding.threadId : null;
+  if (!ids.size && !boundId && batch.coordinator.agent !== 'codex') return null;
   // A local binding can stand alone, but it must agree with any indexed candidates for this name.
   if (ids.size && (sharedName || ids.size > 1 || binding?.threadId) && !ids.has(boundId)) return { ambiguous: true };
   const id = boundId || ids.values().next().value;
@@ -159,9 +159,13 @@ function save(registry) {
 function show(b) {
   const c = b.coordinator;
   const session = c.sessionUnknown ? 'session listing unavailable' : c.session ? `session ${c.session.state ?? c.session.status}` : 'no background session';
-  const where = !c.agent ? `unknown coordinator agent (${c.name ?? 'unknown'})`
-    : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}, ${c.thread?.ambiguous ? 'ambiguous Codex thread' : c.thread?.id ? `thread ${c.thread.id}${c.thread.archived ? ' (archived)' : ''}` : 'thread unknown'}`
+  let where = !c.agent ? `unknown coordinator agent (${c.name ?? 'unknown'})`
+    : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}`
       : `claude ${c.name ?? 'unknown'}@${c.account ?? '?'}, ${session}`;
+  if (c.thread) {
+    const { ambiguous, id, archived } = c.thread;
+    where += ambiguous ? ', ambiguous Codex thread' : id ? `, thread ${id}${archived ? ' (archived)' : ''}` : ', thread unknown';
+  }
   const loop = b.loop ? (b.loop.alive ? `loop ${b.loop.pid}` : 'loop stopped') : 'no loop';
   console.log(`${b.batch}  ${where}  ${loop}${b.paused ? `  paused(${b.paused})` : ''}`);
   for (const x of c.conflicts) console.log(`  ! ${x}`);
@@ -211,13 +215,14 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   if (!B) return skip(b, `no dev-skills is installed in ${to.dir}`);
   console.log(`${apply ? 'handover' : 'plan'} ${b.batch}: ${c.agent ?? 'no'} coordinator ${c.name ?? 'unknown'}${c.account ? ` (${c.account})` : ''} -> ${target}`);
   if (b.paused === true) console.log('  the batch stays paused: resume it from the new coordinator with /dev-batch resume');
-  if (c.thread?.unknown) console.log(`  ${archiveUnidentified}`);
+  if (c.thread && !c.thread.id) console.log(`  ${archiveUnidentified}`);
   if (!apply) return true;
   // Handover only compares the caller path. Login, listings and launch use the pool's account directories.
   const caller = c.accountDir && c.accountDir !== to.dir ? c.accountDir : b.accounts.find((a) => a.dir !== to.dir)?.dir;
   const r = helper(B, b, ['handover', '--acct', target], caller ?? join(to.dir, 'plugins'));
   if (r.error) { console.log(`  failed: ${r.error}`); return false; }
   console.log(`  new coordinator ${r.json?.session ?? '(see the ledger)'} in ${target}`);
+  if (r.json?.warning) console.log(`  warning: ${r.json.warning}`);
   if (c.thread?.id && !c.thread.archived) console.log(`  old Codex thread left open: codex archive ${c.thread.id}`);
   showCandidates(c);
   const s = c.session;
