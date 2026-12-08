@@ -214,19 +214,41 @@ export function readToml(text) {
 // outside the sandbox. It inherits only the model settings, the selected provider's definition and where the login is
 // stored, passed explicitly. A profile or provider that sets anything else cannot be honoured safely, so the phase refuses.
 const MODEL_SETTING = /^model(?:_(?!providers$)[a-z_]+)?$/;
+const PROFILE_NAME = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}|[A-Za-z0-9_-]{1,64})$/;
 // A provider's literal `http_headers` or bearer token would put a credential on the command line, so neither is passed.
 const PROVIDER_SETTINGS = new Set(['name', 'base_url', 'env_key', 'env_key_instructions', 'wire_api', 'query_params', 'env_http_headers',
   'requires_openai_auth', 'request_max_retries', 'stream_max_retries', 'stream_idle_timeout_ms']);
 const plain = (value) => ['string', 'number', 'boolean'].includes(typeof value) || (isTable(value) && Object.values(value).every(plain));
 
+function isProfileFile(path) {
+  try { return statSync(path).isFile(); }
+  catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return false;
+    throw error; // Treat other stat errors like an unreadable profile file and refuse table fallback.
+  }
+}
+
 function codexSettings(home, request) {
   const path = join(home, 'config.toml');
+  const unreadableConfig = (file, error) => ({ blocker: `codex-config: ${file} cannot be read (${error.message}), so its model settings cannot be honoured` });
   let config;
-  try { config = existsSync(path) ? readToml(readFileSync(path, 'utf8')) : {}; } catch (error) {
-    return { blocker: `codex-config: ${path} cannot be read (${error.message}), so its model settings cannot be honoured` }; }
+  try { config = existsSync(path) ? readToml(readFileSync(path, 'utf8')) : {}; }
+  catch (error) { return unreadableConfig(path, error); }
   const name = request.profile ?? config.profile;
-  const profile = name === undefined ? {} : config.profiles?.[name];
-  if (!isTable(profile)) return { blocker: `codex-profile: ${JSON.stringify(name)} is not a profile in ${path}` };
+  let profile = {};
+  let profileFile;
+  if (name !== undefined) {
+    const file = typeof name === 'string' && PROFILE_NAME.test(name) ? join(home, `${name}.config.toml`) : null;
+    try {
+      profileFile = file && isProfileFile(file) ? file : null;
+      profile = profileFile ? readToml(readFileSync(profileFile, 'utf8')) : config.profiles?.[name];
+    } catch (error) { return unreadableConfig(file ?? path, error); }
+    if (!isTable(profile)) {
+      const key = typeof name === 'string' && /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
+      const fileStatus = file ? `no profile at ${file}` : 'invalid name for NAME.config.toml';
+      return { blocker: `codex-profile: ${fileStatus} and no [profiles.${key}] in ${path}` };
+    }
+  }
   const extra = Object.keys(profile).filter((key) => !MODEL_SETTING.test(key));
   if (extra.length) return { blocker: `codex-profile: ${name} also sets ${extra.join(', ')}; a role session honours only model settings` };
   const settings = { ...Object.fromEntries(Object.entries(config).filter(([key]) => MODEL_SETTING.test(key) || key === 'cli_auth_credentials_store')),
@@ -237,8 +259,9 @@ function codexSettings(home, request) {
   if (request.model) delete settings.model;
   if (request.effort) delete settings.model_reasoning_effort;
   const named = (value) => typeof value === 'string' && value !== '';
+  const source = (key) => profileFile && Object.hasOwn(profile, key) ? profileFile : path;
   const provider = settings.model_provider;
-  if (provider !== undefined && !named(provider)) return { blocker: `codex-provider: model_provider in ${path} is not a provider name` };
+  if (provider !== undefined && !named(provider)) return { blocker: `codex-provider: model_provider in ${source('model_provider')} is not a provider name` };
   const definition = typeof provider === 'string' ? config.model_providers?.[provider] : undefined;
   if (definition !== undefined) {
     const unsafe = isTable(definition) ? Object.keys(definition).filter((key) => !PROVIDER_SETTINGS.has(key)) : ['its definition'];
@@ -247,12 +270,14 @@ function codexSettings(home, request) {
     settings[`model_providers.${provider}`] = definition;
   }
   const unreadable = Object.keys(settings).filter((key) => !plain(settings[key]));
-  if (unreadable.length) return { blocker: `codex-config: ${unreadable.join(', ')} in ${path} cannot be passed on as a literal value` };
+  const locations = Array.from(new Set(unreadable.map(source)), (file) =>
+    `${unreadable.filter((key) => source(key) === file).join(', ')} in ${file}`);
+  if (unreadable.length) return { blocker: `codex-config: ${locations.join(' and ')} cannot be passed on as a literal value` };
   // Under --json the CLI reports no model, provider or effort, so the phase records the values passed here.
   const model = request.model ?? settings.model;
   const effort = request.effort ?? settings.model_reasoning_effort;
   if (!named(model)) return { blocker: `codex-model: no model is pinned; pass --model, or set model in ${path} or the selected profile` };
-  if (effort !== undefined && !named(effort)) return { blocker: `codex-config: model_reasoning_effort in ${path} is not an effort name` };
+  if (effort !== undefined && !named(effort)) return { blocker: `codex-config: model_reasoning_effort in ${source('model_reasoning_effort')} is not an effort name` };
   const sizing = { base: config, profile, model, provider, stage: request.limit, preset: request.preset,
     customProvider: definition !== undefined || !!process.env.OPENAI_BASE_URL || !!settings.model_catalog_json };
   const credentialNames = [definition?.env_key, ...Object.values(definition?.env_http_headers ?? {})];
@@ -757,7 +782,7 @@ function reviewSettings(argv, file, env) {
 function checkRoute(given) {
   if (given.model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/.test(given.model)) fail('--model must be one installed CLI model identifier');
   if (given.effort !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(given.effort)) fail('--effort must be one installed CLI effort value');
-  if (given.profile !== undefined && (given.provider !== 'codex' || !/^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}|[A-Za-z0-9_-]{1,64})$/.test(given.profile))) fail('--profile names one existing Codex configuration profile');
+  if (given.profile !== undefined && (given.provider !== 'codex' || !PROFILE_NAME.test(given.profile))) fail('--profile names one existing Codex configuration profile');
 }
 
 function readInput(argv) {
