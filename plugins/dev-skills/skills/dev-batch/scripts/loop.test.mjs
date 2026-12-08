@@ -3695,7 +3695,229 @@ test('#74 AC-3 releasing a PR label preserves the batch pause, authorization and
   assert.deepEqual(w.tick(T(14)).launched, ['er-pr50m']);
 });
 
-<<<<<<< HEAD
+function codexProfileWorld(count = 1) {
+  const w = world({ rows: Array.from({ length: count }, (_, i) => row(i + 1, i + 41)) });
+  for (let i = 0; i < count; i++) w.issues[41 + i] = { refined: true };
+  const home = join(w.root, '.codex');
+  mkdirSync(home);
+  writeFileSync(join(home, 'config.toml'), [
+    '[profiles.chatgpt]', 'model="plan"', '[profiles.azure]', 'model_provider="deployment"',
+    '[profiles.azure2]', 'model_provider="deployment"', '[model_providers.deployment]', 'env_key="EXAMPLE_KEY"',
+  ].join('\n'));
+  let calls = 0;
+  const run = (now, usage, names = ['chatgpt', 'azure']) => {
+    const ctx = w.ctx(now);
+    Object.assign(ctx.settings, { impl: 'codex', impl_profile: names, codex_usage_cap: 70 });
+    const previous = process.env.CODEX_HOME;
+    try {
+      process.env.CODEX_HOME = home;
+      return tick({ ...ctx, readCodexUsage: () => { calls++; return { at: new Date(now).toISOString(), ...usage }; },
+        launchCodex: (dir, checkout, rec) => {
+          mkdirSync(join(dir, 'codex'), { recursive: true });
+          writeFileSync(join(dir, 'codex', rec.id + '.json'), JSON.stringify({ id: rec.id, attempt: rec, endedAt: new Date(now).toISOString(), exitCode: 1 }));
+          return { id: rec.id };
+        } });
+    } finally { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; }
+  };
+  return { w, run, calls: () => calls, records: () => JSON.parse(readFileSync(join(w.dir, 'sessions.json'))),
+    state: () => JSON.parse(readFileSync(join(w.dir, 'loop.json'))) };
+}
+const codexReading = (percent, at = T(13)) => ({ windows: [{ name: 'primary', usedPercent: percent, resetsAt: at / 1000 }] });
+
+test('a missing implementation profile keeps its path in the local refusal', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), codexReading(65), ['chatgpt', 'missing']);
+  const refusal = w.pending().find(event => event.type === 'launch-refused');
+  assert.ok(refusal.detail.includes(join(w.root, '.codex', 'missing.config.toml')));
+  const [row] = w.ledger().rows;
+  assert.equal(row.status, 'blocked');
+  assert.ok(!w.body.includes(w.root), 'the published ledger contains the profile path');
+  assert.match(row.next, /impl_profile/);
+});
+
+test('a profile wait hides private names in both Next and Log', () => {
+  const { w, run } = codexProfileWorld();
+  const privateName = 'sk-example-profile';
+  writeFileSync(join(w.root, '.codex', privateName + '.config.toml'), 'model="plan"');
+  run(T(10), codexReading(75), ['chatgpt', privateName]);
+  const { rows, log } = w.ledger();
+  assert.match(rows[0].next, /Codex profiles chatgpt, unknown at cap 70%/);
+  assert.ok(log.some(entry => entry.event === rows[0].next));
+  assert.ok(!w.body.includes(privateName));
+});
+
+test('the stage summary renders each public profile in list order', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), codexReading(65), ['azure', 'sk-example-profile', 'chatgpt']);
+  const implement = w.ledger().summary.find(line => line.startsWith('- Implement:'));
+  assert.match(implement, /profile azure, unknown, chatgpt$/);
+});
+
+test('two implementation launches share a reading and record the route in session, journal and launch event', () => {
+  for (const [usage, profile, reason] of [[codexReading(65), 'chatgpt', 'under-cap'], [codexReading(75), 'azure', 'metered'],
+    [codexReading(70), 'azure', 'metered'], ...['timeout', 'app-server read failed', 'malformed answer'].map(error => [{ error }, 'chatgpt', 'no-reading'])]) {
+    const { w, run, calls, records, state } = codexProfileWorld(2);
+    const result = run(T(10), usage);
+    assert.equal(result.launched.length, 2, JSON.stringify(result.events));
+    assert.equal(calls(), 1);
+    assert.equal(state().codexUsage.at, new Date(T(10)).toISOString());
+    for (const rec of records()) {
+      assert.equal(rec.profile, profile);
+      assert.equal(rec.codex_usage.reason, reason);
+      assert.equal(JSON.parse(readFileSync(join(w.dir, 'codex', rec.id + '.json'))).attempt.profile, profile);
+      assert.equal(result.events.find(e => e.type === 'launch' && e.session === rec.name).detail.profile, profile);
+    }
+    assert.equal(w.launches().length, 0);
+  }
+});
+
+test('a limit end and retry share a reading, retain the attempt and expire cooling', () => {
+  for (const [usage, sign, until] of [[codexReading(100), true, T(13)], [{ error: 'exit' }, true, T(11)],
+    [{ ...codexReading(100), rateLimitReachedType: 'weekly' }, false, T(13)]]) {
+    const { w, run, calls, records, state } = codexProfileWorld();
+    run(T(10), codexReading(65));
+    const [rec] = records();
+    const file = join(w.dir, 'codex', rec.id + '.json');
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), rateLimitSign: sign }));
+    const retry = run(T(10, 1), usage);
+    assert.equal(calls(), 2);
+    assert.equal(state().codexCooling.chatgpt, until);
+    assert.deepEqual(records().map(r => [r.profile, r.attempt]), [['chatgpt', 1], ['azure', 1]]);
+    const limit = retry.events.filter(e => e.type === 'limit');
+    assert.equal(limit.length, 1);
+    assert.deepEqual(limit[0].detail, { profile: 'chatgpt', until: new Date(until).toISOString() });
+    assert.ok(!retry.events.some(e => e.type === 'stage-failed'));
+    run(until + 1, codexReading(65));
+    assert.equal(state().codexCooling.chatgpt, undefined);
+    assert.equal(records().at(-1).profile, 'chatgpt');
+  }
+});
+
+test('no eligible profile waits without an attempt and raises one judgment across repeated ticks', () => {
+  for (const list of [['chatgpt', 'azure'], ['chatgpt']]) {
+    const { w, run, records, state, calls } = codexProfileWorld();
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ codexCooling: { azure: T(12) } }));
+    const wait = run(T(10), codexReading(75), list);
+    const until = list.length === 2 ? T(12) : T(13);
+    assert.equal(wait.events.filter(e => e.type === 'accounts-at-cap').length, 1);
+    assert.ok(w.body.includes(new Date(until).toISOString()));
+    assert.deepEqual(records(), []);
+    assert.ok(!run(T(11), codexReading(75), list).events.some(e => e.type === 'accounts-at-cap'));
+    run(until + 1, codexReading(list.length === 2 ? 75 : 65), list);
+    assert.deepEqual(records().map(r => [r.profile, r.attempt]), [[list.at(-1), 1]]);
+    assert.equal(state().codexCooling.azure, undefined);
+    assert.equal(calls(), 3);
+    assert.deepEqual(w.launches(), []);
+  }
+});
+
+test('a profile wait records refine completion once when implementation launches', () => {
+  const { w, run } = codexProfileWorld();
+  w.issues[41].refined = false;
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  w.set('er-i41r', 'done');
+  w.issues[41].refined = true;
+
+  const wait = run(T(11), codexReading(75), ['chatgpt']);
+  assert.deepEqual(wait.launched, []);
+  assert.ok(!wait.events.some(e => e.type === 'stage-done'));
+
+  assert.deepEqual(run(T(13), codexReading(65), ['chatgpt']).launched, ['er-i41a']);
+  assert.deepEqual(w.events().filter(e => e.type === 'stage-done').map(e => [e.task, e.stage]), [[41, 'refine']]);
+});
+
+test('a re-refined task stays refining until implementation attempt 2 launches', () => {
+  const { w, run, records } = codexProfileWorld();
+  assert.deepEqual(run(T(9), codexReading(65), ['chatgpt']).launched, ['er-i41a']);
+  const [first] = records();
+  writeFileSync(join(w.dir, 'codex', first.id + '.json'), JSON.stringify({ id: first.id,
+    attempt: { ...first, commentId: 1, revision: 1 }, endedAt: new Date(T(9, 30)).toISOString(), exitCode: 0, handoff: true, named: true }));
+
+  w.issues[41].refined = false;
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  w.set('er-i41r', 'done');
+  const revised = issueNode(41, { refined: true });
+  revised.body = revised.body.replace('revision 1', 'revision 2');
+  for (const comment of revised.comments.nodes) comment.body = comment.body.replace('revision=1', 'revision=2');
+  w.targets[`${REPO}#41`] = revised;
+
+  const wait = run(T(11), codexReading(75), ['chatgpt']);
+  assert.deepEqual(wait.launched, []);
+  assert.equal(w.status()[41], 'refining');
+  assert.ok(!wait.events.some(e => e.type === 'stage-done'));
+
+  assert.deepEqual(run(T(13, 1), codexReading(65), ['chatgpt']).launched, ['er-i41a2']);
+  assert.deepEqual(records().filter(r => r.stage === 'implement').map(r => r.attempt), [1, 2]);
+  assert.deepEqual(w.events().filter(e => e.type === 'stage-done' && e.stage === 'refine').map(e => e.at), [new Date(T(13, 1)).toISOString()]);
+});
+
+for (const limited of [false, true]) {
+  const cause = limited ? 'a rate-limited second attempt' : 'a failed first attempt';
+  test(`a profile wait and pause preserve attempt 2 after ${cause}`, () => {
+    const { w, run, records } = codexProfileWorld();
+    const tick = (now, usage) => run(now, usage, ['chatgpt']);
+    tick(T(9), codexReading(65));
+    if (limited) tick(T(10), codexReading(65));
+    const usage = limited ? { ...codexReading(100), rateLimitReachedType: 'weekly' } : codexReading(75);
+    assert.deepEqual(tick(T(11), usage).launched, []);
+    assert.ok(w.ledger().rows[0].next.includes(new Date(T(13)).toISOString()));
+
+    const settings = join(w.dir, 'settings.json');
+    const original = readFileSync(settings);
+    writeFileSync(settings, JSON.stringify({ ...JSON.parse(original), paused: true }));
+    assert.deepEqual(tick(T(13), codexReading(65)).launched, []);
+    writeFileSync(settings, original);
+
+    tick(T(13, 1), codexReading(65));
+    assert.deepEqual(records().map(r => r.attempt), limited ? [1, 2, 2] : [1, 2]);
+    const end = tick(T(13, 2), codexReading(65));
+    assert.deepEqual(end.launched, []);
+    assert.equal(end.events.filter(e => e.type === 'stage-failed').length, 1);
+  });
+}
+
+test('fixed and metered-only routes skip the reader, and an ordinary failure spends an attempt', () => {
+  for (const list of ['chatgpt', ['azure'], ['chatgpt', 'azure']]) {
+    const { run, calls, records, state } = codexProfileWorld();
+    run(T(10), codexReading(65), list);
+    run(T(11), codexReading(65), list);
+    const failed = run(T(12), codexReading(65), list);
+    assert.equal(failed.events.filter(e => e.type === 'stage-failed').length, 1);
+    assert.deepEqual(records().map(r => r.attempt), [1, 2]);
+    assert.deepEqual(state().codexCooling, {});
+    const previous = calls();
+    const last = state().codexUsage;
+    run(T(13), {}, list);
+    assert.equal(calls(), previous);
+    assert.deepEqual(state().codexUsage, last);
+    if (!Array.isArray(list) || list.length === 1) assert.equal(previous, 0);
+  }
+});
+
+test('a metered-only implementation list advances past a cooling profile without reading the login', () => {
+  const { w, run, calls, records } = codexProfileWorld();
+  const list = ['azure', 'azure2'];
+  run(T(10), {}, list);
+  const [rec] = records();
+  const file = join(w.dir, 'codex', rec.id + '.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), rateLimitSign: true }));
+  run(T(10, 1), {}, list);
+  assert.deepEqual(records().map(r => [r.profile, r.attempt]), [['azure', 1], ['azure2', 1]]);
+  assert.equal(calls(), 0);
+});
+
+test('a malformed saved cooldown stops dispatch before the loop can discard it', () => {
+  const { w, run, calls, records } = codexProfileWorld();
+  const file = join(w.dir, 'loop.json');
+  const cooling = { azure: 'later' };
+  writeFileSync(join(w.dir, 'sessions.json'), '[]');
+  writeFileSync(file, JSON.stringify({ codexCooling: cooling }));
+  assert.throws(() => run(T(10), codexReading(75)), /cooling/);
+  assert.deepEqual(JSON.parse(readFileSync(file)).codexCooling, cooling);
+  assert.deepEqual(records(), []);
+  assert.equal(calls(), 0);
+});
+
 function failoverWorld({ setting = 'on', rows = [], paused = false } = {}) {
   const w = world({ rows, accounts: ['A1', 'A2', 'A3'] });
   w.put = (file, value) => writeFileSync(join(w.dir, file), JSON.stringify(value));
@@ -4022,227 +4244,4 @@ test('a submitted wake supersedes the failed turn before the next loop tick', as
   assert.equal(w.get('wake-binding.json').limitedTurn, 'limited-again');
   w.tick(T(10, 7));
   assert.equal(w.handoffs().length, 1);
-=======
-function codexProfileWorld(count = 1) {
-  const w = world({ rows: Array.from({ length: count }, (_, i) => row(i + 1, i + 41)) });
-  for (let i = 0; i < count; i++) w.issues[41 + i] = { refined: true };
-  const home = join(w.root, '.codex');
-  mkdirSync(home);
-  writeFileSync(join(home, 'config.toml'), [
-    '[profiles.chatgpt]', 'model="plan"', '[profiles.azure]', 'model_provider="deployment"',
-    '[profiles.azure2]', 'model_provider="deployment"', '[model_providers.deployment]', 'env_key="EXAMPLE_KEY"',
-  ].join('\n'));
-  let calls = 0;
-  const run = (now, usage, names = ['chatgpt', 'azure']) => {
-    const ctx = w.ctx(now);
-    Object.assign(ctx.settings, { impl: 'codex', impl_profile: names, codex_usage_cap: 70 });
-    const previous = process.env.CODEX_HOME;
-    try {
-      process.env.CODEX_HOME = home;
-      return tick({ ...ctx, readCodexUsage: () => { calls++; return { at: new Date(now).toISOString(), ...usage }; },
-        launchCodex: (dir, checkout, rec) => {
-          mkdirSync(join(dir, 'codex'), { recursive: true });
-          writeFileSync(join(dir, 'codex', rec.id + '.json'), JSON.stringify({ id: rec.id, attempt: rec, endedAt: new Date(now).toISOString(), exitCode: 1 }));
-          return { id: rec.id };
-        } });
-    } finally { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; }
-  };
-  return { w, run, calls: () => calls, records: () => JSON.parse(readFileSync(join(w.dir, 'sessions.json'))),
-    state: () => JSON.parse(readFileSync(join(w.dir, 'loop.json'))) };
-}
-const codexReading = (percent, at = T(13)) => ({ windows: [{ name: 'primary', usedPercent: percent, resetsAt: at / 1000 }] });
-
-test('a missing implementation profile keeps its path in the local refusal', () => {
-  const { w, run } = codexProfileWorld();
-  run(T(10), codexReading(65), ['chatgpt', 'missing']);
-  const refusal = w.pending().find(event => event.type === 'launch-refused');
-  assert.ok(refusal.detail.includes(join(w.root, '.codex', 'missing.config.toml')));
-  const [row] = w.ledger().rows;
-  assert.equal(row.status, 'blocked');
-  assert.ok(!w.body.includes(w.root), 'the published ledger contains the profile path');
-  assert.match(row.next, /impl_profile/);
-});
-
-test('a profile wait hides private names in both Next and Log', () => {
-  const { w, run } = codexProfileWorld();
-  const privateName = 'sk-example-profile';
-  writeFileSync(join(w.root, '.codex', privateName + '.config.toml'), 'model="plan"');
-  run(T(10), codexReading(75), ['chatgpt', privateName]);
-  const { rows, log } = w.ledger();
-  assert.match(rows[0].next, /Codex profiles chatgpt, unknown at cap 70%/);
-  assert.ok(log.some(entry => entry.event === rows[0].next));
-  assert.ok(!w.body.includes(privateName));
-});
-
-test('the stage summary renders each public profile in list order', () => {
-  const { w, run } = codexProfileWorld();
-  run(T(10), codexReading(65), ['azure', 'sk-example-profile', 'chatgpt']);
-  const implement = w.ledger().summary.find(line => line.startsWith('- Implement:'));
-  assert.match(implement, /profile azure, unknown, chatgpt$/);
-});
-
-test('two implementation launches share a reading and record the route in session, journal and launch event', () => {
-  for (const [usage, profile, reason] of [[codexReading(65), 'chatgpt', 'under-cap'], [codexReading(75), 'azure', 'metered'],
-    [codexReading(70), 'azure', 'metered'], ...['timeout', 'app-server read failed', 'malformed answer'].map(error => [{ error }, 'chatgpt', 'no-reading'])]) {
-    const { w, run, calls, records, state } = codexProfileWorld(2);
-    const result = run(T(10), usage);
-    assert.equal(result.launched.length, 2, JSON.stringify(result.events));
-    assert.equal(calls(), 1);
-    assert.equal(state().codexUsage.at, new Date(T(10)).toISOString());
-    for (const rec of records()) {
-      assert.equal(rec.profile, profile);
-      assert.equal(rec.codex_usage.reason, reason);
-      assert.equal(JSON.parse(readFileSync(join(w.dir, 'codex', rec.id + '.json'))).attempt.profile, profile);
-      assert.equal(result.events.find(e => e.type === 'launch' && e.session === rec.name).detail.profile, profile);
-    }
-    assert.equal(w.launches().length, 0);
-  }
-});
-
-test('a limit end and retry share a reading, retain the attempt and expire cooling', () => {
-  for (const [usage, sign, until] of [[codexReading(100), true, T(13)], [{ error: 'exit' }, true, T(11)],
-    [{ ...codexReading(100), rateLimitReachedType: 'weekly' }, false, T(13)]]) {
-    const { w, run, calls, records, state } = codexProfileWorld();
-    run(T(10), codexReading(65));
-    const [rec] = records();
-    const file = join(w.dir, 'codex', rec.id + '.json');
-    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), rateLimitSign: sign }));
-    const retry = run(T(10, 1), usage);
-    assert.equal(calls(), 2);
-    assert.equal(state().codexCooling.chatgpt, until);
-    assert.deepEqual(records().map(r => [r.profile, r.attempt]), [['chatgpt', 1], ['azure', 1]]);
-    const limit = retry.events.filter(e => e.type === 'limit');
-    assert.equal(limit.length, 1);
-    assert.deepEqual(limit[0].detail, { profile: 'chatgpt', until: new Date(until).toISOString() });
-    assert.ok(!retry.events.some(e => e.type === 'stage-failed'));
-    run(until + 1, codexReading(65));
-    assert.equal(state().codexCooling.chatgpt, undefined);
-    assert.equal(records().at(-1).profile, 'chatgpt');
-  }
-});
-
-test('no eligible profile waits without an attempt and raises one judgment across repeated ticks', () => {
-  for (const list of [['chatgpt', 'azure'], ['chatgpt']]) {
-    const { w, run, records, state, calls } = codexProfileWorld();
-    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ codexCooling: { azure: T(12) } }));
-    const wait = run(T(10), codexReading(75), list);
-    const until = list.length === 2 ? T(12) : T(13);
-    assert.equal(wait.events.filter(e => e.type === 'accounts-at-cap').length, 1);
-    assert.ok(w.body.includes(new Date(until).toISOString()));
-    assert.deepEqual(records(), []);
-    assert.ok(!run(T(11), codexReading(75), list).events.some(e => e.type === 'accounts-at-cap'));
-    run(until + 1, codexReading(list.length === 2 ? 75 : 65), list);
-    assert.deepEqual(records().map(r => [r.profile, r.attempt]), [[list.at(-1), 1]]);
-    assert.equal(state().codexCooling.azure, undefined);
-    assert.equal(calls(), 3);
-    assert.deepEqual(w.launches(), []);
-  }
-});
-
-test('a profile wait records refine completion once when implementation launches', () => {
-  const { w, run } = codexProfileWorld();
-  w.issues[41].refined = false;
-  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
-  w.set('er-i41r', 'done');
-  w.issues[41].refined = true;
-
-  const wait = run(T(11), codexReading(75), ['chatgpt']);
-  assert.deepEqual(wait.launched, []);
-  assert.ok(!wait.events.some(e => e.type === 'stage-done'));
-
-  assert.deepEqual(run(T(13), codexReading(65), ['chatgpt']).launched, ['er-i41a']);
-  assert.deepEqual(w.events().filter(e => e.type === 'stage-done').map(e => [e.task, e.stage]), [[41, 'refine']]);
-});
-
-test('a re-refined task stays refining until implementation attempt 2 launches', () => {
-  const { w, run, records } = codexProfileWorld();
-  assert.deepEqual(run(T(9), codexReading(65), ['chatgpt']).launched, ['er-i41a']);
-  const [first] = records();
-  writeFileSync(join(w.dir, 'codex', first.id + '.json'), JSON.stringify({ id: first.id,
-    attempt: { ...first, commentId: 1, revision: 1 }, endedAt: new Date(T(9, 30)).toISOString(), exitCode: 0, handoff: true, named: true }));
-
-  w.issues[41].refined = false;
-  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
-  w.set('er-i41r', 'done');
-  const revised = issueNode(41, { refined: true });
-  revised.body = revised.body.replace('revision 1', 'revision 2');
-  for (const comment of revised.comments.nodes) comment.body = comment.body.replace('revision=1', 'revision=2');
-  w.targets[`${REPO}#41`] = revised;
-
-  const wait = run(T(11), codexReading(75), ['chatgpt']);
-  assert.deepEqual(wait.launched, []);
-  assert.equal(w.status()[41], 'refining');
-  assert.ok(!wait.events.some(e => e.type === 'stage-done'));
-
-  assert.deepEqual(run(T(13, 1), codexReading(65), ['chatgpt']).launched, ['er-i41a2']);
-  assert.deepEqual(records().filter(r => r.stage === 'implement').map(r => r.attempt), [1, 2]);
-  assert.deepEqual(w.events().filter(e => e.type === 'stage-done' && e.stage === 'refine').map(e => e.at), [new Date(T(13, 1)).toISOString()]);
-});
-
-for (const limited of [false, true]) {
-  const cause = limited ? 'a rate-limited second attempt' : 'a failed first attempt';
-  test(`a profile wait and pause preserve attempt 2 after ${cause}`, () => {
-    const { w, run, records } = codexProfileWorld();
-    const tick = (now, usage) => run(now, usage, ['chatgpt']);
-    tick(T(9), codexReading(65));
-    if (limited) tick(T(10), codexReading(65));
-    const usage = limited ? { ...codexReading(100), rateLimitReachedType: 'weekly' } : codexReading(75);
-    assert.deepEqual(tick(T(11), usage).launched, []);
-    assert.ok(w.ledger().rows[0].next.includes(new Date(T(13)).toISOString()));
-
-    const settings = join(w.dir, 'settings.json');
-    const original = readFileSync(settings);
-    writeFileSync(settings, JSON.stringify({ ...JSON.parse(original), paused: true }));
-    assert.deepEqual(tick(T(13), codexReading(65)).launched, []);
-    writeFileSync(settings, original);
-
-    tick(T(13, 1), codexReading(65));
-    assert.deepEqual(records().map(r => r.attempt), limited ? [1, 2, 2] : [1, 2]);
-    const end = tick(T(13, 2), codexReading(65));
-    assert.deepEqual(end.launched, []);
-    assert.equal(end.events.filter(e => e.type === 'stage-failed').length, 1);
-  });
-}
-
-test('fixed and metered-only routes skip the reader, and an ordinary failure spends an attempt', () => {
-  for (const list of ['chatgpt', ['azure'], ['chatgpt', 'azure']]) {
-    const { run, calls, records, state } = codexProfileWorld();
-    run(T(10), codexReading(65), list);
-    run(T(11), codexReading(65), list);
-    const failed = run(T(12), codexReading(65), list);
-    assert.equal(failed.events.filter(e => e.type === 'stage-failed').length, 1);
-    assert.deepEqual(records().map(r => r.attempt), [1, 2]);
-    assert.deepEqual(state().codexCooling, {});
-    const previous = calls();
-    const last = state().codexUsage;
-    run(T(13), {}, list);
-    assert.equal(calls(), previous);
-    assert.deepEqual(state().codexUsage, last);
-    if (!Array.isArray(list) || list.length === 1) assert.equal(previous, 0);
-  }
-});
-
-test('a metered-only implementation list advances past a cooling profile without reading the login', () => {
-  const { w, run, calls, records } = codexProfileWorld();
-  const list = ['azure', 'azure2'];
-  run(T(10), {}, list);
-  const [rec] = records();
-  const file = join(w.dir, 'codex', rec.id + '.json');
-  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), rateLimitSign: true }));
-  run(T(10, 1), {}, list);
-  assert.deepEqual(records().map(r => [r.profile, r.attempt]), [['azure', 1], ['azure2', 1]]);
-  assert.equal(calls(), 0);
-});
-
-test('a malformed saved cooldown stops dispatch before the loop can discard it', () => {
-  const { w, run, calls, records } = codexProfileWorld();
-  const file = join(w.dir, 'loop.json');
-  const cooling = { azure: 'later' };
-  writeFileSync(join(w.dir, 'sessions.json'), '[]');
-  writeFileSync(file, JSON.stringify({ codexCooling: cooling }));
-  assert.throws(() => run(T(10), codexReading(75)), /cooling/);
-  assert.deepEqual(JSON.parse(readFileSync(file)).codexCooling, cooling);
-  assert.deepEqual(records(), []);
-  assert.equal(calls(), 0);
->>>>>>> a3a7db9a3819d68ad0d4917047739e1b3b1516fc
 });

@@ -3683,7 +3683,81 @@ processTest('subscription implement sizing follows the selected child model afte
   assert.deepEqual(attempt.compaction, { requested: 320000, contextWindow: 128000, nativeLimit: 115200 });
 });
 
-<<<<<<< HEAD
+function implementationRoutes(profile, percent) {
+  const w = codexWorld();
+  delete w.env.DEV_BATCH_IMPLEMENT_PROFILE;
+  w.env.DEV_BATCH_IMPL_PROFILE = profile;
+  w.env.DEV_BATCH_CODEX_USAGE_CAP = '70';
+  writeFileSync(join(w.env.CODEX_HOME, 'chatgpt.config.toml'), 'model="plan-model"\n');
+  writeFileSync(join(w.env.CODEX_HOME, 'azure.config.toml'), 'model="api-model"\nmodel_provider="test-provider"\n');
+  w.set(v => { v.reading = { primary: { usedPercent: percent, resetsAt: Math.floor(Date.now() / 1000) + 7200 } }; });
+  const init = w.initWith([T41]);
+  assert.equal(init.code, 0, init.text);
+  w.readCount = () => {
+    const file = w.env.STUB_FIXTURE + '.reads';
+    return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').length : 0;
+  };
+  return w;
+}
+
+for (const [command, percent, profile] of [['launch', 65, 'chatgpt'], ['tick', 75, 'azure']]) {
+  processTest(command + ' runs the selected implementation profile and records the same route', () => {
+    const w = implementationRoutes('chatgpt,azure', percent);
+    const args = command === 'launch' ? ['--task', '41', '--stage', 'implement'] : [];
+    const r = w.cli(command, ...args);
+    assert.equal(r.code, 0, r.text);
+    const [rec] = json(w.file('sessions.json'));
+    const journal = waitForAttempt(w, rec.id, 'sessionId');
+    w.set(v => { v.finish = [journal.sessionId]; });
+    waitForAttempt(w, rec.id, 'endedAt');
+    assert.deepEqual([rec.profile, journal.attempt.profile], [profile, profile]);
+    assert.equal(w.readCount(), 1);
+    assert.equal(lines(w.file('events.jsonl')).find(e => e.type === 'launch').detail.profile, profile);
+    const [call] = w.calls('codex', 'exec');
+    assert.ok(call.argv.includes('model="' + (profile === 'azure' ? 'api-model' : 'plan-model') + '"'));
+    const status = w.cli('status').out;
+    assert.match(status.codexUsage, command === 'launch' ? /none taken/ : /primary 75% at /);
+    assert.equal(w.readCount(), 1);
+  });
+}
+processTest('failed usage readings appear in status and the worker recognizes JSON and stderr limit diagnostics', () => {
+  for (const [field, message] of [['limitMessage', "You've hit your usage limit"], ['limitStderr', 'HTTP 429 Too Many Requests']]) {
+    const w = implementationRoutes('chatgpt,azure', 65);
+    w.set(v => { v.readingError = 'exit'; });
+    w.cli('tick');
+    const [first] = json(w.file('sessions.json'));
+    const start = waitForAttempt(w, first.id, 'sessionId');
+    assert.match(w.cli('status').out.codexUsage, /no reading \(app-server read failed\) at /);
+    w.set(v => { v.finish = [start.sessionId]; v.exitCode = 1; v[field] = message; });
+    const end = waitForAttempt(w, first.id, 'endedAt');
+    assert.equal(end.rateLimitSign, true);
+    const retry = w.cli('tick');
+    assert.equal(retry.code, 0, retry.text);
+    assert.equal(w.readCount(), 2);
+    const [old, next] = json(w.file('sessions.json'));
+    assert.deepEqual([old.limited, next.profile, next.attempt], [true, 'azure', 1]);
+    assert.equal(w.cli('status').out.codexCooling.chatgpt, Date.parse(end.endedAt) + 3600000);
+    const running = waitForAttempt(w, next.id, 'sessionId');
+    w.set(v => { v.finish.push(running.sessionId); });
+    waitForAttempt(w, next.id, 'endedAt');
+  }
+});
+processTest('a fixed subscription ignores a terminal limit message on both attempts', () => {
+  const w = implementationRoutes('chatgpt', 100);
+  w.cli('tick');
+  for (const attempt of [1, 2]) {
+    const rec = json(w.file('sessions.json')).at(-1);
+    assert.deepEqual([rec.attempt, rec.profile, rec.codex_usage], [attempt, 'chatgpt', undefined]);
+    const running = waitForAttempt(w, rec.id, 'sessionId');
+    w.set(v => { v.finish = [running.sessionId]; v.exitCode = 1; v.limitMessage = "You've hit your usage limit"; });
+    waitForAttempt(w, rec.id, 'endedAt');
+    w.cli('tick');
+  }
+  assert.equal(w.readCount(), 0);
+  assert.deepEqual(w.cli('status').out.codexCooling, {});
+  assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'stage-failed').length, 1);
+});
+
 test('config persists coordinator_failover and refuses invalid values without changing settings', () => {
   const w = world();
   w.env.DEV_SKILLS_CONFIG = join(w.root, 'dev-skills.json');
@@ -3742,6 +3816,33 @@ test('joined takeover publishes its account and session, preserves the lease and
       assert.equal(json(w.file('coordinator-display.json')).identity.accountDir, w.accts[1].dir);
     }
   }
+  assert.equal(w.cli('stop').out.exited, true);
+});
+
+test('takeover joins the running loop from a different plugin cache and Node executable', async (t) => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const init = w.init('40', '--coordinator', 'claude', '--claude-account', 'A1', '--session-label', 'first');
+  assert.equal(init.code, 0, init.text);
+  assert.equal(w.cli('pause').code, 0);
+  const start = w.cli('start');
+  assert.equal(start.code, 0, start.text);
+  t.after(() => { try { process.kill(start.out.pid); } catch { /* already stopped */ } });
+  for (let i = 0; i < 100 && !existsSync(w.file('loop.json')); i++) await sleep(100);
+  const lease = json(w.file('lease.json'));
+
+  const cache = join(w.accts[1].dir, 'dev-skills');
+  const node = join(w.root, 'node');
+  t.after(() => rmSync(w.root, { recursive: true, force: true }));
+  fs.cpSync(new URL('../../../', import.meta.url), cache, { recursive: true });
+  fs.copyFileSync(process.execPath, node);
+  const helper = join(cache, 'skills/dev-batch/scripts/batch.mjs');
+  const take = spawnSync(node, [helper, 'takeover', '--batch', w.dir, '--coordinator', 'claude', '--session-label', 'second', '--claude-account', 'A2'],
+    { cwd: w.root, env: { ...w.env, CLAUDE_CONFIG_DIR: w.accts[1].dir }, encoding: 'utf8' });
+  assert.equal(take.status, 0, take.stdout + take.stderr);
+  assert.deepEqual(JSON.parse(take.stdout).loop, { started: false, pid: start.out.pid });
+  assert.deepEqual(json(w.file('coordinator.json')), { alias: 'A2', coordinator: 'second', metered: false });
+  assert.deepEqual(json(w.file('coordinator-display.json')).identity, { agent: 'claude', label: 'second', accountDir: w.accts[1].dir });
+  assert.deepEqual(json(w.file('lease.json')), { ...lease, alias: 'A2', coordinator: 'second' });
   assert.equal(w.cli('stop').out.exited, true);
 });
 
@@ -3904,79 +4005,4 @@ test('manual handover leaves the old listed Claude coordinator running with fail
   assert.equal(w.cli('resume', '--batch', w.dir).code, 0);
   assert.equal(w.cli('tick', '--batch', w.dir).code, 0);
   assert.ok(!w.calls('claude', 'stop').some(c => c.argv[1] === 'c0000001'));
-=======
-function implementationRoutes(profile, percent) {
-  const w = codexWorld();
-  delete w.env.DEV_BATCH_IMPLEMENT_PROFILE;
-  w.env.DEV_BATCH_IMPL_PROFILE = profile;
-  w.env.DEV_BATCH_CODEX_USAGE_CAP = '70';
-  writeFileSync(join(w.env.CODEX_HOME, 'chatgpt.config.toml'), 'model="plan-model"\n');
-  writeFileSync(join(w.env.CODEX_HOME, 'azure.config.toml'), 'model="api-model"\nmodel_provider="test-provider"\n');
-  w.set(v => { v.reading = { primary: { usedPercent: percent, resetsAt: Math.floor(Date.now() / 1000) + 7200 } }; });
-  const init = w.initWith([T41]);
-  assert.equal(init.code, 0, init.text);
-  w.readCount = () => {
-    const file = w.env.STUB_FIXTURE + '.reads';
-    return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').length : 0;
-  };
-  return w;
-}
-
-for (const [command, percent, profile] of [['launch', 65, 'chatgpt'], ['tick', 75, 'azure']]) {
-  processTest(command + ' runs the selected implementation profile and records the same route', () => {
-    const w = implementationRoutes('chatgpt,azure', percent);
-    const args = command === 'launch' ? ['--task', '41', '--stage', 'implement'] : [];
-    const r = w.cli(command, ...args);
-    assert.equal(r.code, 0, r.text);
-    const [rec] = json(w.file('sessions.json'));
-    const journal = waitForAttempt(w, rec.id, 'sessionId');
-    w.set(v => { v.finish = [journal.sessionId]; });
-    waitForAttempt(w, rec.id, 'endedAt');
-    assert.deepEqual([rec.profile, journal.attempt.profile], [profile, profile]);
-    assert.equal(w.readCount(), 1);
-    assert.equal(lines(w.file('events.jsonl')).find(e => e.type === 'launch').detail.profile, profile);
-    const [call] = w.calls('codex', 'exec');
-    assert.ok(call.argv.includes('model="' + (profile === 'azure' ? 'api-model' : 'plan-model') + '"'));
-    const status = w.cli('status').out;
-    assert.match(status.codexUsage, command === 'launch' ? /none taken/ : /primary 75% at /);
-    assert.equal(w.readCount(), 1);
-  });
-}
-processTest('failed usage readings appear in status and the worker recognizes JSON and stderr limit diagnostics', () => {
-  for (const [field, message] of [['limitMessage', "You've hit your usage limit"], ['limitStderr', 'HTTP 429 Too Many Requests']]) {
-    const w = implementationRoutes('chatgpt,azure', 65);
-    w.set(v => { v.readingError = 'exit'; });
-    w.cli('tick');
-    const [first] = json(w.file('sessions.json'));
-    const start = waitForAttempt(w, first.id, 'sessionId');
-    assert.match(w.cli('status').out.codexUsage, /no reading \(app-server read failed\) at /);
-    w.set(v => { v.finish = [start.sessionId]; v.exitCode = 1; v[field] = message; });
-    const end = waitForAttempt(w, first.id, 'endedAt');
-    assert.equal(end.rateLimitSign, true);
-    const retry = w.cli('tick');
-    assert.equal(retry.code, 0, retry.text);
-    assert.equal(w.readCount(), 2);
-    const [old, next] = json(w.file('sessions.json'));
-    assert.deepEqual([old.limited, next.profile, next.attempt], [true, 'azure', 1]);
-    assert.equal(w.cli('status').out.codexCooling.chatgpt, Date.parse(end.endedAt) + 3600000);
-    const running = waitForAttempt(w, next.id, 'sessionId');
-    w.set(v => { v.finish.push(running.sessionId); });
-    waitForAttempt(w, next.id, 'endedAt');
-  }
-});
-processTest('a fixed subscription ignores a terminal limit message on both attempts', () => {
-  const w = implementationRoutes('chatgpt', 100);
-  w.cli('tick');
-  for (const attempt of [1, 2]) {
-    const rec = json(w.file('sessions.json')).at(-1);
-    assert.deepEqual([rec.attempt, rec.profile, rec.codex_usage], [attempt, 'chatgpt', undefined]);
-    const running = waitForAttempt(w, rec.id, 'sessionId');
-    w.set(v => { v.finish = [running.sessionId]; v.exitCode = 1; v.limitMessage = "You've hit your usage limit"; });
-    waitForAttempt(w, rec.id, 'endedAt');
-    w.cli('tick');
-  }
-  assert.equal(w.readCount(), 0);
-  assert.deepEqual(w.cli('status').out.codexCooling, {});
-  assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'stage-failed').length, 1);
->>>>>>> a3a7db9a3819d68ad0d4917047739e1b3b1516fc
 });

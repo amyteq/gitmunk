@@ -865,7 +865,7 @@ export function tick(ctx) {
       const original = body.slice(found.start, found.end);
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
-      ledger.decisions = line; // A joined takeover can update just this marker mid-tick, so keep its latest selection and presentation receipts.
+      ledger.decisions = line; // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
       writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
       return true;
     });

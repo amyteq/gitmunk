@@ -871,7 +871,7 @@ async function takeover(flags, words) {
     }
   };
   const joinHeld = (lease) => {
-    if (lease.holder != null || localCommand(lease) !== `${process.execPath} ${SELF} run --batch ${dir}`
+    if (lease.holder != null || !loopHere(lease, dir)
       || !lease.nonce || readJson(join(dir, 'loop-generation.json')) !== lease.nonce) return;
     recordTakeover(true);
     return { selection, loop: { started: false, pid: lease.pid } };

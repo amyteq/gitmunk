@@ -301,19 +301,6 @@ test('the Claude stage accepts signed token counts and keeps auto distinct from 
   }
 });
 
-<<<<<<< HEAD
-test('coordinator failover defaults off and resolves argument, environment and file settings', () => {
-  const file = { coordinator_failover: 'on' };
-  const env = { DEV_BATCH_COORDINATOR_FAILOVER: 'off' };
-  for (const [args, vars, config, value, source] of [
-    [{}, {}, {}, 'off', 'default'], [{}, {}, file, 'on', 'file'], [{}, env, file, 'off', 'environment'],
-    [file, env, {}, 'on', 'argument'],
-  ]) {
-    const { values, sources } = resolveSettings(args, vars, config);
-    assert.deepEqual([values.coordinator_failover, sources.coordinator_failover], [value, source]);
-  }
-  assert.equal(savedSettings({}).coordinator_failover, 'off');
-=======
 
 test('ordered Codex roles keep singleton arrays and inherit the batch cap on reconfiguration', () => {
   const list = ['chatgpt', 'azure'];
@@ -339,5 +326,17 @@ test('ordered Codex roles keep singleton arrays and inherit the batch cap on rec
   const singleton = resolveSettings({ fixer: 'codex' }, {}, { fixer_profile: ['chatgpt'] }).values;
   assert.equal(reviewEnvironment(singleton, 'review').DEV_REVIEW_PR_FIXER_PROFILE, '["chatgpt"]');
   for (const value of ['0', '101', '70.5']) assert.throws(() => resolveSettings({}, { DEV_BATCH_CODEX_USAGE_CAP: value }), /codex_usage_cap/);
->>>>>>> a3a7db9a3819d68ad0d4917047739e1b3b1516fc
+});
+
+test('coordinator failover defaults off and resolves argument, environment and file settings', () => {
+  const file = { coordinator_failover: 'on' };
+  const env = { DEV_BATCH_COORDINATOR_FAILOVER: 'off' };
+  for (const [args, vars, config, value, source] of [
+    [{}, {}, {}, 'off', 'default'], [{}, {}, file, 'on', 'file'], [{}, env, file, 'off', 'environment'],
+    [file, env, {}, 'on', 'argument'],
+  ]) {
+    const { values, sources } = resolveSettings(args, vars, config);
+    assert.deepEqual([values.coordinator_failover, sources.coordinator_failover], [value, source]);
+  }
+  assert.equal(savedSettings({}).coordinator_failover, 'off');
 });
