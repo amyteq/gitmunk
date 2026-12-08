@@ -222,7 +222,7 @@ function isProfileFile(path) {
   try { return statSync(path).isFile(); }
   catch (error) {
     if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return false;
-    throw error; // Match the worker's Path.is_file() by refusing table fallback on other stat errors.
+    throw error; // Treat other stat errors like an unreadable profile file and refuse table fallback.
   }
 }
 
