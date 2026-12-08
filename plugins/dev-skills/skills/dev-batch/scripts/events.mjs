@@ -2,7 +2,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { readJson } from './state.mjs';
+import { read, readJson } from './state.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let seq = 0; // monotonic per process, so names never collide
@@ -69,6 +69,7 @@ export async function wait(dir, { timeoutSeconds, pollMs = 1000, host, checkMs =
 }
 
 const leasePath = (dir) => join(dir, 'lease.json');
+const bootId = read('/proc/sys/kernel/random/boot_id')?.trim();
 
 // The batch is active (no summary.json) and not paused, and no live process on this host holds its lease. Another
 // host's lease cannot be checked from here, so it counts as held.
@@ -114,7 +115,8 @@ export function tryLeaseLock(dir, work) {
       let stale = false;
       try {
         const owner = readJson(join(lock, 'pid'));
-        stale = Date.now() - statSync(lock).mtimeMs > 30_000 && !(owner && pidAlive(owner));
+        const ownerBoot = bootId && read(join(lock, 'boot'));
+        stale = Date.now() - statSync(lock).mtimeMs > 30_000 && ((ownerBoot && ownerBoot !== bootId) || !(owner && pidAlive(owner)));
       } catch { /* gone: retry */ }
       if (stale) rmSync(lock, { recursive: true, force: true });
       else return { busy: true };
@@ -123,14 +125,16 @@ export function tryLeaseLock(dir, work) {
   }
   try {
     writeFileSync(join(lock, 'pid'), String(process.pid));
+    if (bootId) writeFileSync(join(lock, 'boot'), bootId);
     return work();
   } finally { rmSync(lock, { recursive: true, force: true }); }
 }
 
-export async function waitForLock(work) {
+export async function waitForLock(work, timeoutMs = Infinity) {
+  const deadline = performance.now() + timeoutMs;
   for (;;) {
     const result = work();
-    if (!result?.busy) return result;
+    if (!result?.busy || performance.now() >= deadline) return result;
     await sleep(250);
   }
 }

@@ -49,7 +49,7 @@ Every sub-command takes `extra="…"`: free-text rules for this batch. Keep them
 | `handover [acct=…]`, `takeover src= force=yes` | [Handover and takeover](#handover-and-takeover) |
 | `setup acct= apply=yes` | `B setup [--acct all\|this\|<alias>]… [--apply] [key=value…]`: per account, the usage status line, the chosen `DEV_BATCH_*` values and `cleanupPeriodDays` 365 ([accounts.md](references/accounts.md#setup)). Show the changes; write with `--apply` only after the round |
 
-`B config`, `B pause`, `B resume` and a `B takeover` that joins the running loop wait for the current tick to finish.
+`B config`, `B pause`, `B resume` and a `B takeover` that joins the running loop wait for the current tick to finish. A command that waits one minute for `lease.lock` returns `lease-lock-busy` with the lock path. Retry after the holder finishes.
 
 Your own calls: `B start` and `B stop [--force]` for the loop, `B wait` for events, `B tick` for one tick now, and `B launch --task <N> --stage refine|implement|review|merge` to relaunch a stage (`--task` as for `rm`). `launch` retires the stage's earlier session records and uses a fresh name. An unverified Codex attempt blocks a relaunch.
 

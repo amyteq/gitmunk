@@ -1076,6 +1076,23 @@ test('stop keeps the lease and says loop-busy while the loop is still in a tick'
   assert.deepEqual([w.cli('takeover').code, w.cli('takeover').out.error], [1, 'lease-held']); // no second loop meanwhile
 });
 
+test('a command waiting on a live lease lock times out and names the lock', () => {
+  const w = world();
+  assert.equal(w.init().code, 0);
+  const lock = w.file('lease.lock');
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'pid'), String(process.pid));
+  const fastClock = 'let now = 0; Object.defineProperty(performance, "now", { value: () => now += 60_000 });';
+  for (const command of ['pause', 'takeover']) {
+    const r = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(fastClock), BATCH, command, '--batch', w.dir],
+      { cwd: w.root, env: w.env, encoding: 'utf8', timeout: 5000 });
+    assert.equal(r.status, 1, r.error?.message ?? r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), { error: 'lease-lock-busy', lock });
+  }
+  assert.equal(json(w.file('settings.json')).paused, false);
+  assert.equal(readFileSync(join(lock, 'pid'), 'utf8'), String(process.pid));
+});
+
 test('handover to the current or a logged-out account warns and changes nothing', () => {
   const w = world({ accounts: ['A1', 'A2', 'A3'] });
   w.init();
@@ -1112,6 +1129,22 @@ test('automatic handover records the lowest-usage eligible alternative', () => {
   assert.equal(r.out.handedOver, 'A3');
   assert.equal(json(w.file('coordinator.json')).alias, 'A3');
   assert.deepEqual(w.calls('claude', '--bg').map((c) => c.env.CLAUDE_CONFIG_DIR), [w.accts[2].dir]);
+});
+
+test('manual handover records the metered fallback and skips occupied successor names across the pool', () => {
+  const w = world({ accounts: ['A1', 'A2', 'A3'] });
+  assert.equal(w.init('40', '--coordinator', 'claude', '--claude-account', 'A1').code, 0);
+  saveJson(w.file('coordinator.json'), { alias: 'A1', coordinator: 'er-i40c4', metered: false });
+  reviewSnapshot(w.accts[1].dir, 85, 10);
+  w.set(v => {
+    v.providers = { [w.accts[2].dir]: 'metered' };
+    for (const [i, account] of w.accts.entries()) v.agents[account.dir] = [{ name: 'er-i40c' + (i + 5) }];
+  });
+  const r = w.cli('handover', '--batch', w.dir);
+  assert.equal(r.code, 0, r.text);
+  assert.deepEqual([r.out.handedOver, r.out.session], ['A3', 'er-i40c8']);
+  assert.deepEqual(json(w.file('coordinator.json')), { alias: 'A3', coordinator: 'er-i40c8', metered: true });
+  assert.equal(w.ledger().log.at(-1).event, 'handover: A1 → A3, coordinator er-i40c8');
 });
 
 test('automatic handover leaves the batch running when alternatives are capped, cooling or logged out', () => {

@@ -105,6 +105,26 @@ test('lease: a stale lock directory left by a crashed taker is removed', () => {
   assert.equal(existsSync(join(dir, 'lease.lock')), false);
 });
 
+test('an aged lease lock protects a live pid but can be reclaimed after a reboot', { skip: process.platform !== 'linux' }, () => {
+  const dir = tempDir();
+  const lock = join(dir, 'lease.lock');
+  const me = { pid: process.pid, host: 'h1' };
+  const old = new Date(Date.now() - 60_000);
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'pid'), String(me.pid));
+  utimesSync(lock, old, old);
+  assert.deepEqual(takeLease(dir, me), { busy: true }); // A lock from before boot IDs were recorded.
+
+  writeFileSync(join(lock, 'boot'), '00000000-0000-0000-0000-000000000000');
+  utimesSync(lock, old, old);
+  const result = takeLease(dir, { ...me, insideLock() {
+    assert.equal(readFileSync(join(lock, 'boot'), 'utf8'), readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim());
+    utimesSync(lock, old, old);
+    assert.deepEqual(takeLease(dir, me), { busy: true });
+  } });
+  assert.equal(result.ok, true);
+});
+
 test('wait skips an unreadable pending file and still delivers the others', async () => {
   const dir = tempDir();
   mkdirSync(join(dir, 'pending'));

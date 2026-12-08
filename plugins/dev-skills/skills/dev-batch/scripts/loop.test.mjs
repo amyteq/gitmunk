@@ -3953,6 +3953,26 @@ function scanWake(w, threadId, now, turn, onSubmit) {
   return scan(join(w.root, 'state'), { clock: () => now, server });
 }
 
+test('five-minute wake scans hand over on the first failed turn without another submission', async () => {
+  const { w, threadId } = codexFailoverWorld('on');
+  w.usage(0, 90, 90);
+  rmSync(join(w.dir, 'wake-attempt.json'));
+  queueJudgment(w.dir, { type: 'stall' }, T(10));
+  const submissions = [];
+  let turn = null;
+  for (const now of [T(10), T(10, 5)]) {
+    await scanWake(w, threadId, now, turn, () => {
+      submissions.push(now);
+      turn = { id: 'failed-' + now, status: 'failed', startedAt: now / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } };
+    });
+    w.tick(now);
+  }
+  assert.deepEqual(submissions, [T(10)]);
+  assert.equal(w.handoffs().length, 1);
+  assert.equal(w.get('coordinator.json').alias, 'A3');
+  assert.equal(existsSync(join(w.dir, 'wake-binding.json')), false);
+});
+
 test('Codex wakes resume after the cooldown when no Claude target is eligible', async () => {
   const { w, threadId } = codexFailoverWorld('on');
   for (const [i] of w.accts.entries()) w.usage(i, 90, 90, T(14));

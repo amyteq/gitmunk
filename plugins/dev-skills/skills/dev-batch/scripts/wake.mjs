@@ -188,7 +188,10 @@ async function wakeBatch(dir, clock, server) {
           turn = await newestTurn(rpc, threadId);
         }
         const limitedTurn = failedWake(turn, submitted) ? turn.id : undefined;
-        if (limitedTurn !== binding.limitedTurn) save(dir, bindingFile, { ...binding, limitedTurn });
+        if (limitedTurn !== binding.limitedTurn) {
+          save(dir, bindingFile, { ...binding, limitedTurn });
+          if (limitedTurn) return { status: 'usage-limited' };
+        }
         if (skip) return { status: limitedTurn ? 'usage-limited' : skip };
         if (monitor && submitted) record('checking');
         if (await queued(rpc, threadId)) return record('deferred', { reason: 'server has queued input' });

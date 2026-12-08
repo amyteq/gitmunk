@@ -224,7 +224,7 @@ async function underLease(dir, work, { restart = true, force = false, joinHeld }
     refuse('loop-busy', { detail: `the loop (pid ${was.pid}) stops after its current tick and keeps the lease until then: run this command again${restart ? ', then start' : ''}` });
   }
   const { alias, coordinator } = ledgerOf(dir).header;
-  const lease = await events.waitForLock(() => events.takeLease(dir, { pid: process.pid, host: HOST, alias, coordinator, holder: 'cli', force, joinHeld }));
+  const lease = await waitForCommandLock(dir, () => events.takeLease(dir, { pid: process.pid, host: HOST, alias, coordinator, holder: 'cli', force, joinHeld }));
   if (lease.joined) return lease.joined;
   if (!lease.ok) {
     if (lease.held && lease.held.host !== HOST) foreign(lease.held);
@@ -232,11 +232,17 @@ async function underLease(dir, work, { restart = true, force = false, joinHeld }
   }
   let restarted = null;
   let out;
-  try { out = await events.waitForLock(() => events.tryLeaseLock(dir, work)); } finally {
+  try { out = await waitForCommandLock(dir, () => events.tryLeaseLock(dir, work)); } finally {
     events.releaseLease(dir, lease.nonce);
     if (running && restart) restarted = startLoop(dir);
   }
   return restarted ? { ...out, loop: restarted } : out;
+}
+
+async function waitForCommandLock(dir, work) {
+  const result = await events.waitForLock(work, 60_000);
+  if (result?.busy) refuse('lease-lock-busy', { lock: join(dir, 'lease.lock') });
+  return result;
 }
 
 // ---- Tasks and settings from the coordinator ----
@@ -749,51 +755,20 @@ function handoverTarget(dir, s, requested) {
 // §13: choose before taking the lease so a refusal leaves the loop and ledger alone.
 async function handover(dir, flags) {
   const s = settingsOf(dir);
-<<<<<<< HEAD
-  const target = flags.acct ? s.accounts.find((a) => a.alias === flags.acct || resolve(a.dir) === resolve(expandHome(flags.acct))) : null;
-  if (!flags.acct) warn('handover needs a target account; nothing changed');
-  if (!target) warn(`${flags.acct} is not a configured account (${s.accounts.map((a) => a.alias).join(', ')}); nothing changed`);
-  if (resolve(target.dir) === currentDir()) warn(`${target.alias} is the current account; nothing changed`);
-  const auth = sessions.authStatus(cli(target));
-  if (!auth.loggedIn) warn(`${target.alias} is not logged in; nothing changed`);
-=======
   const target = handoverTarget(dir, s, flags.acct);
-  const listed = new Set(s.accounts.flatMap((a) => { const l = sessions.listAgents(cli(a)); return Array.isArray(l) ? l.map((x) => x.name) : []; }));
-  const first = coordinatorName({ abbr: s.abbr, src: s.src });
-  const current = ledgerOf(dir).header.coordinator ?? '';
-  const k = current.startsWith(first) && /^\d*$/.test(current.slice(first.length)) ? Number(current.slice(first.length) || 1) : 0;
-  const name = nextFreeName(first, listed, k + 1);
-
->>>>>>> d9649f3a62c7ae0d8e110a29eb895ecc9bb3550a
   return underLease(dir, () => {
     const cur = settingsOf(dir);
     invalidateWake(dir);
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     const old = loop.coordinatorDisplay(dir, s);
     const pausedTick = tickNow(dir);
-<<<<<<< HEAD
     const agents = Object.fromEntries(s.accounts.map(a => [a.alias, sessions.listAgents(cli(a))]));
     const launch = launchSuccessor({ dir, settings: s, route: ledgerOf(dir).header, display: old, agents, target,
-      metered: isMetered(auth, s.first_party_provider), cli: cli(target) });
+      metered: target.metered, cli: cli(target) });
     if (launch.error) refuse('launch-failed', { detail: `${launch.error}; the batch is paused and its loop stopped`, tick: pausedTick });
     changeLedger(dir, l => l.log.push({ time: utc().slice(5), event: launch.line }));
-    return { handedOver: target.alias, session: launch.name, id: launch.id, compaction: launch.compaction, tick: tickNow(dir) };
-=======
-    const compaction = stageCompaction(s, false);
-    const launched = sessions.launch(cli(target), { name, model: s.model, effort: s.effort, compaction, mcp: 'inherit',
-      scope: appendedScope({ settings: s, authorization: s.authorization, extra: s.extra, coordinator: true })
-        + `\n\nFor this named handover, pass --coordinator claude --session-label ${name} to the takeover helper.`,
-      prompt: `/dev-batch takeover src=${sourceUrl(s.repo, s.src)}` });
-    if (launched.error) refuse('launch-failed', { detail: `${launched.error}; the batch is paused and its loop stopped`, tick: pausedTick });
-    const identity = { agent: 'claude', locator: name, accountDir: resolve(target.dir) };
-    loop.saveCoordinator(dir, { alias: target.alias, coordinator: name, metered: target.metered });
-    saveDisplay(dir, { identity, handedOver: true, refineOwner: old.refineOwner === 'coordinator' ? 'unknown' : old.refineOwner });
-    changeLedger(dir, (l) => {
-      l.log.push({ time: utc().slice(5), event: `handover: ${publicAccount(old.identity, s.accounts) ?? 'unknown'} → ${publicAccount(identity, s.accounts) ?? 'unknown'}, coordinator ${name}` });
-    });
-    return { handedOver: target.alias, session: name, id: launched.id, compaction,
+    return { handedOver: target.alias, session: launch.name, id: launch.id, compaction: launch.compaction,
       ...(target.warning && { warning: target.warning }), tick: tickNow(dir) };
->>>>>>> d9649f3a62c7ae0d8e110a29eb895ecc9bb3550a
   }, { restart: false });
 }
 
@@ -1223,7 +1198,7 @@ async function main([sub, ...argv]) {
   if (sub === 'takeover') return takeover(flags, words); // it may rebuild a batch that is not here yet
   const dir = enter(locate(flags, words), sub);
   const invoke = () => HANDLERS[sub](dir, flags, words);
-  if (['config', 'pause', 'resume'].includes(sub)) return events.waitForLock(() => events.tryLeaseLock(dir, invoke));
+  if (['config', 'pause', 'resume'].includes(sub)) return waitForCommandLock(dir, () => events.tryLeaseLock(dir, invoke));
   return invoke();
 }
 
