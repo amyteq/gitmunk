@@ -850,10 +850,12 @@ def read_settings_document(path, env):
             alias = item in declared
             if not alias and ("/" in item or item.startswith("~") or os.path.isdir(os.path.join(base, item))):
                 continue
-            entry = json.dumps(item)
-            problem = f"{entry} is a declared account alias" if alias else f"no directory named {entry} in {base}"
-            raise ValueError(f'{path}: {location}: {problem}. '
-                             f'Use {{ "alias": {entry}, "dir": "<config dir>" }} to name an account')
+            entry = json.dumps(item, ensure_ascii=False)
+            hint = f'Use {{ "alias": {entry}, "dir": "<config dir>" }} to name an account'
+            if alias:
+                raise ValueError(f"{path}: {location}: {entry} is a declared account alias. {hint}, "
+                                 "or select this alias in a role's accounts list")
+            raise ValueError(f"{path}: {location}: no directory named {entry} in {base}. {hint}")
 
     def check_fields(location, fields, rules):
         if not isinstance(fields, dict):

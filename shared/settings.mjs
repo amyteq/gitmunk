@@ -90,8 +90,9 @@ export function accountDirectoryError(items, declared, base) {
     const alias = declared.has(item);
     if (!alias && (item.includes('/') || item.startsWith('~') || isDirectory(resolve(base, item)))) continue;
     const entry = JSON.stringify(item);
-    const problem = alias ? `${entry} is a declared account alias` : `no directory named ${entry} in ${base}`;
-    return `${problem}. Use { "alias": ${entry}, "dir": "<config dir>" } to name an account`;
+    const hint = `Use { "alias": ${entry}, "dir": "<config dir>" } to name an account`;
+    if (alias) return `${entry} is a declared account alias. ${hint}, or select this alias in a role's accounts list`;
+    return `no directory named ${entry} in ${base}. ${hint}`;
   }
 }
 

@@ -446,6 +446,22 @@ test('skill account lists and environment overrides resolve directory strings an
   }
 });
 
+test('both readers quote non-ASCII account entries and suggest a role list only for declared aliases', (t) => {
+  const { env, exec } = workspace(t);
+  const path = env.DEV_SKILLS_CONFIG;
+  const accounts = [{ alias: 'Ä1', dir: 'acct' }];
+  for (const entry of ['Ä1', 'é']) {
+    writeFileSync(path, JSON.stringify({ accounts, 'dev-batch': { accounts: [entry] } }));
+    const js = exec(process.execPath, [checker]);
+    const py = exec('python3', [...parseClean, cleaner]);
+    assert.equal(js.status, 2, js.stderr);
+    assert.equal(py.status, 2, py.stderr);
+    assertAccountError(js.stderr, `${path}: dev-batch.accounts`, entry);
+    assert.equal(js.stderr.includes("role's accounts list"), entry === 'Ä1', js.stderr);
+    assert.ok(py.stderr.endsWith(js.stderr), py.stderr);
+  }
+});
+
 test('batch resolves an implementation preference independently at each level', (t) => {
   const { dir, run } = workspace(t);
   const path = join(dir, 'role.json');
