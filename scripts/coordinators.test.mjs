@@ -36,7 +36,7 @@ console.log(JSON.stringify({ handedOver: 'A2', session: 'next-c2' }));`);
 if [ "$1" = agents ]; then
   cat "$CLAUDE_CONFIG_DIR/agents.json"
   exit "$(cat "$CLAUDE_CONFIG_DIR/exit-code")"
-else echo "{\\"stop\\":\\"$2\\",\\"caller\\":\\"$CLAUDE_CONFIG_DIR\\"}" >> "${calls}"; fi
+else echo "{\\"$1\\":\\"$2\\",\\"caller\\":\\"$CLAUDE_CONFIG_DIR\\"}" >> "${calls}"; fi
 `);
   write(join(home, 'bin', 'codex'), `#!/bin/sh
 echo "{\\"codex\\":\\"$1 $2\\"}" >> "${calls}"
@@ -491,4 +491,29 @@ test('bulk switch --from A1 hands over only the batches that call the source A1'
   const r = f.run('switch', 'A2', '--from', 'A1', '--apply');
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(f.called().map((x) => x.args[2]).sort(), ['i1', 'i6', 'i7'].map(f.dir));
+});
+
+test('b runs an owner-safe subcommand with the batch\'s helper and refuses the rest', () => {
+  const f = fixture();
+  const r = f.run('b', 'x-i1c', 'status');
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /registry:/);
+  assert.deepEqual(f.called(), [{ version: '0.10.0', args: ['status', '--batch', f.dir('i1')], caller: f.a1 }]);
+  const refused = f.run('b', 'x-i1c', 'launch');
+  assert.equal(refused.status, 1);
+  assert.match(refused.stdout, /b runs only status, pause, resume, clear, start; ask the coordinator to run launch/);
+  assert.equal(f.called().length, 1);
+});
+
+test('attach opens the coordinator\'s background session from its account', () => {
+  const f = fixture();
+  assert.equal(f.run('attach', 'example-org/example-repo/i1').status, 0);
+  assert.deepEqual(f.called(), [{ attach: 's1', caller: f.a1 }]);
+  assert.match(f.run('attach', 'example-org/example-repo/d2').stdout, /Codex coordinator x-d2c: codex resume t-1/);
+  const gone = f.run('attach', 'example-org/example-repo/i7');
+  assert.equal(gone.status, 1);
+  assert.match(gone.stdout, /no running background session for x-i7c; maybe x-i7d \(A1\)/);
+  const sandboxed = fixture({ sandbox: true }).run('attach', 'example-org/example-repo/i1');
+  assert.equal(sandboxed.status, 1);
+  assert.match(sandboxed.stdout, /session listing unavailable/);
 });

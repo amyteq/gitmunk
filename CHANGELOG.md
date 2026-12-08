@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `scripts/coordinators.mjs` lists the Claude and Codex coordinators of unfinished `dev-batch` batches in `coordinators.json` and reports disagreements. `switch <alias>` hands over Claude coordinators in other accounts when the target is in the batch's pool. It skips owner-paused batches and selects Codex coordinators only with `--from codex`. `add`, `stop` and `remove` start, stop or retire one batch's coordinator. It is an interim tool until the loop fails over by itself (#193).
+- `scripts/coordinators.mjs` lists the Claude and Codex coordinators of unfinished `dev-batch` batches in `coordinators.json` and reports disagreements. `switch <alias>` hands over Claude coordinators in other accounts when the target is in the batch's pool. It skips owner-paused batches and selects Codex coordinators only with `--from codex`. `add`, `stop` and `remove` start, stop or retire one batch's coordinator. `b` runs an owner-safe `dev-batch` subcommand with the batch's own helper version, and `attach` opens the coordinator's session. It is an interim tool until the loop fails over by itself (#193).
 
 - `dev-skills` 0.10.22 keeps `—` in the `dev-batch` ledger for rows without a batch layer and repairs existing `BNaN` cells on rewrite. Rows with a priority label keep their ` · P<n>` suffix, and the helper dispatches rows without a layer after all rows with a layer of the same priority (#188).
 
