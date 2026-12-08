@@ -143,3 +143,15 @@ test('wait raises one loop-not-running judgment when no live loop holds the leas
   // Without a host, wait never checks the lease.
   assert.deepEqual(await wait(batch({}), { timeoutSeconds: 0.2, pollMs: 10 }), { code: 3 });
 });
+
+test('wait checks its selection again before claiming newly pending events', async () => {
+  const dir = tempDir();
+  const select = selection => writeFileSync(join(dir, 'coordinator-display.json'), JSON.stringify({ selection }));
+  select('first');
+  const waiting = wait(dir, { selection: 'first', timeoutSeconds: 1, pollMs: 10 });
+  select('second');
+  queueJudgment(dir, { type: 'stall' }, 1000);
+  assert.deepEqual(await waiting, { code: 1, error: 'inactive-coordinator' });
+  assert.equal(pendingCount(dir), 1);
+  assert.deepEqual(await wait(dir, { selection: 'second', timeoutSeconds: 0 }), { code: 0, events: [{ type: 'stall', at: '1970-01-01T00:00:01.000Z' }] });
+});

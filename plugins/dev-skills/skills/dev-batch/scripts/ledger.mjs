@@ -323,6 +323,29 @@ export function tableRows(ledger) {
   return rows.map((r, i) => r.line ? r : { ...r, n: i + 1 });
 }
 
+const routingLine = h => `<!-- dev-batch:routing locator=${publicLocator(h.coordinator) ?? '-'} preferred-account=${publicName(h.alias) ?? '-'} -->`;
+
+// A join already edits the decision receipt on GitHub. Include the new identity in that
+// edit and in local ledger copies, preserving rows and any owner edits awaiting the loop.
+export function coordinatorHeader(region, route, summary) {
+  const eol = region.includes('\r\n') ? '\r\n' : '\n';
+  const lines = region.split(eol);
+  const active = lines.findIndex(l => l.startsWith('Active coordinator:'));
+  const legacy = lines.findIndex(l => l.startsWith('Coordinator:'));
+  if (active >= 0) {
+    lines[active] = summary[0];
+    const refine = lines.findIndex(l => l.startsWith('- Refine:'));
+    if (refine >= 0) lines[refine] = summary[1];
+  } else if (legacy >= 0) {
+    const batch = lines[legacy].replace(/^Coordinator: .*? · (?:metered · )?[^·]+ · /, 'Batch: ');
+    lines.splice(legacy, 1, summary[0], '', ...summary.slice(1), '', batch);
+  }
+  const routing = lines.findIndex(l => l.startsWith('<!-- dev-batch:routing '));
+  if (routing >= 0) lines[routing] = routingLine(route);
+  else lines.splice(lines.findIndex(l => l.startsWith('Roll call:')) + 1, 0, routingLine(route));
+  return lines.join(eol);
+}
+
 export function renderLedger(ledger, { eol = '\n' } = {}) {
   const { header: h, rows } = ledger;
   const table = tableRows(ledger);
@@ -350,7 +373,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
     ...(ledger.decisions ? [ledger.decisions] : []),
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []),
-    ...(ledger.summary ? [`<!-- dev-batch:routing locator=${publicLocator(h.coordinator) ?? '-'} preferred-account=${publicName(h.alias) ?? '-'} -->`] : []), '', LEGEND, '',
+    ...(ledger.summary ? [routingLine(h)] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
     ...table.map((r) => r.line ?? row(r)),
     ...(ledger.preserved?.length ? ['', ...ledger.preserved.map((r) => `- Inspect row ${r.n}: ${[r.reason, holdNote(r)].filter(Boolean).join('. ')}.`)] : []),

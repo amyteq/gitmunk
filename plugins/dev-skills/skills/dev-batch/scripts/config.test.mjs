@@ -300,3 +300,16 @@ test('the Claude stage accepts signed token counts and keeps auto distinct from 
     assert.equal(stageCompaction({ ...values, sources }, false).window, expected);
   }
 });
+
+test('coordinator failover defaults off and resolves argument, environment and file settings', () => {
+  const file = { coordinator_failover: 'on' };
+  const env = { DEV_BATCH_COORDINATOR_FAILOVER: 'off' };
+  for (const [args, vars, config, value, source] of [
+    [{}, {}, {}, 'off', 'default'], [{}, {}, file, 'on', 'file'], [{}, env, file, 'off', 'environment'],
+    [file, env, {}, 'on', 'argument'],
+  ]) {
+    const { values, sources } = resolveSettings(args, vars, config);
+    assert.deepEqual([values.coordinator_failover, sources.coordinator_failover], [value, source]);
+  }
+  assert.equal(savedSettings({}).coordinator_failover, 'off');
+});

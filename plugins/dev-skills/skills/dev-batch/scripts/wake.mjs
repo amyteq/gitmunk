@@ -67,12 +67,25 @@ function boundThread(dir, threadId) {
   return isUuid(threadId) && binding?.host === hostname() && binding.threadId === threadId;
 }
 
-export async function drainWake(dir, threadId) {
+// Re-read the binding under the same lock used by the timer and by manual transfers.
+export function withLimitedWake(dir, transfer) {
+  if (!existsSync(join(dir, bindingFile))) return;
+  const fd = claim(dir);
+  if (fd === null) return;
+  try {
+    const binding = read(dir, bindingFile);
+    if (binding?.limitedTurn && binding.host === hostname() && transfer(binding)) {
+      rmSync(join(dir, bindingFile));
+    }
+  } finally { closeSync(fd); }
+}
+
+export async function drainWake(dir, threadId, selection) {
   if (!existsSync(join(dir, bindingFile))) return null;
   const fd = claim(dir, { wait: true });
   try {
     if (!boundThread(dir, threadId)) return null;
-    return await wait(dir, { timeoutSeconds: 0 });
+    return await wait(dir, { timeoutSeconds: 0, selection });
   } finally { closeSync(fd); }
 }
 
@@ -108,9 +121,25 @@ async function queued(rpc, threadId) {
   return list.data.length > 0 || !!list.nextCursor;
 }
 
-function prompt(dir) {
+async function newestTurn(rpc, threadId) {
+  const { data } = await rpc('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc' });
+  if (!Array.isArray(data)) throw new Error('unrecognized turn list');
+  return data[0] ?? null;
+}
+
+function failedWake(turn, submission) {
+  if (turn?.status !== 'failed' || turn.error?.codexErrorInfo !== 'usageLimitExceeded' || !Number.isFinite(turn.startedAt)
+    || !turn.id || turn.id === submission.previousTurn) return false;
+  // Turn timestamps have only whole seconds. For a same-second submission the pre-send
+  // turn ID distinguishes a new failure from a failure that was already there.
+  return turn.startedAt * 1000 >= submission.startedAt || (turn.startedAt === Math.floor(submission.startedAt / 1000)
+    && submission.previousTurn !== undefined);
+}
+
+function prompt(dir, selection) {
   const quoted = "'" + dir.replaceAll("'", "'\\''") + "'";
-  return `Run B wait --batch ${quoted} --timeout 0 --wake once with the installed dev-batch helper. Exit 3 or stale-wake ends this turn immediately. Handle the returned events under the batch skill's judgment and authorization rules. Handle other judgments first. For owner-question, reuse the linked comment under Asking the owner and use numbered chat if waiting could delay work. Never repost it. Begin only a new task question with <!-- dev-batch:owner issue=<N> --> and leave its row at 👤. Unless a deferred decision needs a bounded foreground retry, end this turn without re-arming wait.`;
+  const selected = isUuid(selection) ? ` --selection ${selection}` : '';
+  return `Run B wait --batch ${quoted}${selected} --timeout 0 --wake once with the installed dev-batch helper. Exit 3, inactive-coordinator or stale-wake ends this turn immediately. Handle the returned events under the batch skill's judgment and authorization rules. Handle other judgments first. For owner-question, reuse the linked comment under Asking the owner and use numbered chat if waiting could delay work. Never repost it. Begin only a new task question with <!-- dev-batch:owner issue=<N> --> and leave its row at 👤. Unless a deferred decision needs a bounded foreground retry, end this turn without re-arming wait.`;
 }
 
 function ensureOutageEvent(dir, clock) {
@@ -135,24 +164,46 @@ async function wakeBatch(dir, clock, server) {
     ensureOutageEvent(dir, clock);
     const last = read(dir, attemptFile);
     if (last?.status === 'uncertain') return { status: 'uncertain' };
-    if (!pendingCount(dir)) return { status: 'empty' };
+    const display = read(dir, 'coordinator-display.json');
+    const monitor = settings.coordinator_failover === 'on' && !settings.paused && display?.identity?.agent === 'codex';
+    const submitted = last?.threadId === binding.threadId
+      ? (last.status === 'submitted' ? { startedAt: last.startedAt, previousTurn: last.previousTurn } : last.lastSubmission) : null;
     const startedAt = clock();
-    if (last && startedAt - last.startedAt < COOLDOWN) return { status: 'cooldown' };
-    const attempt = { startedAt, threadId: binding.threadId, messageId: randomUUID() };
+    const skip = !pendingCount(dir) ? 'empty' : last && startedAt - last.startedAt < COOLDOWN ? 'cooldown' : null;
+    if (skip && !(monitor && submitted)) return { status: skip };
+    const attempt = { startedAt, threadId: binding.threadId, messageId: randomUUID(),
+      ...(monitor && submitted && { lastSubmission: submitted }) };
     const record = (status, more = {}) => {
       save(dir, attemptFile, { ...attempt, status, ...more });
       return { status, ...more };
     };
-    record('checking');
+    if (!skip && !(monitor && submitted)) record('checking');
     let submitting = false;
     try {
       return await server(binding, async (rpc) => {
         const { threadId } = binding;
+        let status, turn;
+        if (monitor && submitted) {
+          status = await readCoordinator(rpc, binding, { requireLoaded: false });
+          turn = await newestTurn(rpc, threadId);
+          if (failedWake(turn, submitted)) {
+            if (binding.limitedTurn !== turn.id) save(dir, bindingFile, { ...binding, limitedTurn: turn.id });
+            return { status: 'usage-limited' };
+          }
+        }
+        if (binding.limitedTurn) {
+          delete binding.limitedTurn;
+          save(dir, bindingFile, binding);
+        }
+        if (skip) return { status: skip };
+        if (monitor && submitted) record('checking');
         if (await queued(rpc, threadId)) return record('deferred', { reason: 'server has queued input' });
-        if (await readCoordinator(rpc, binding) !== 'idle') return record('deferred', { reason: 'thread busy' });
+        if ((status ?? await readCoordinator(rpc, binding)) !== 'idle') return record('deferred', { reason: 'thread busy' });
+        if (monitor) attempt.previousTurn = (turn === undefined ? await newestTurn(rpc, threadId) : turn)?.id ?? null;
         if (!boundThread(dir, threadId) || leaseDefersWake(dir) || !pendingCount(dir)) return record('skipped');
         // Write before sending. A crash on either side of send is ambiguous until a human reconciles it.
-        const input = [{ type: 'text', text: prompt(dir) }];
+        const input = [{ type: 'text', text: prompt(dir, display?.selection) }];
+        if (monitor) attempt.startedAt = clock();
         record('uncertain');
         submitting = true;
         // The server dispatches queued input with start-if-idle. An intervening Desktop turn runs first.
@@ -164,6 +215,7 @@ async function wakeBatch(dir, clock, server) {
       });
     } catch (err) {
       if (submitting) return { status: 'uncertain' };
+      if (skip) return { status: 'deferred', reason: err.message };
       return record('deferred', { reason: err.message });
     }
   } finally { closeSync(fd); }

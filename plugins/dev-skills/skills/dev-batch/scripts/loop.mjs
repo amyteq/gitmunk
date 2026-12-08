@@ -1,15 +1,17 @@
+import { automaticHandover } from './handover.mjs';
+import { read, readJson, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
 import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stageModels } from './config.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
 // advances each row, stops and launches sessions, writes events and metrics, and splices the ledger back. `run`
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { recheckName } from './decisions.mjs';
-import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
+import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease, tryLeaseLock, waitForLock } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
@@ -51,22 +53,13 @@ export const abbrOf = (s, repo) => (repo === s.repo ? s.abbr ?? deriveAbbr(s.rep
 
 const iso = (ms) => new Date(ms).toISOString();
 const registering = (rec, now) => now - Date.parse(rec.startedAt) < GRACE_MS;
-const read = (path) => { try { return readFileSync(path, 'utf8'); } catch { return null; } };
-const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
 const readLines = (path) => (read(path) ?? '').split('\n').flatMap((l) => { try { return l ? [JSON.parse(l)] : []; } catch { return []; } });
-function writeAtomic(path, text) {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, path);
-}
-const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
-
 // Older batches kept the worker account preference and session= locator in their Coordinator line.
 // Neither field identifies the invoking agent. Keep them locally when upgrading the header.
 export const coordinatorOf = (dir, { alias, coordinator, metered = false }) =>
   readJson(join(dir, 'coordinator.json'), { alias, coordinator, metered, fromLedger: true });
-export const saveCoordinator = (dir, record) => writeJson(join(dir, 'coordinator.json'), record);
-// Only coordinator commands write display evidence. A metered refresh may span a local join.
+export { saveCoordinator };
+// Old handover receipts may hold a masked label. Recover the generated locator only from its local route.
 export function coordinatorDisplay(dir, s) {
   const route = readJson(join(dir, 'coordinator.json'), {});
   const display = readJson(join(dir, 'coordinator-display.json')) ?? route;
@@ -258,7 +251,7 @@ export function tick(ctx) {
   const last = lift(lastRaw);
   const current = lift(parsed.ledger);
   const base = next || last || current;
-  const coordinator = coordinatorOf(dir, base.header);
+  let coordinator = coordinatorOf(dir, base.header);
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
@@ -283,9 +276,6 @@ export function tick(ctx) {
   const covered = coveredRepos(s.authorization, v2 ? base.repos.map((r) => r.repo) : [s.repo], s.repo); // D7
   const authorizedFor = (row) => lineOk && covered.has(repoOf(row));
   const decide = grantsMerge(s.authorization) ? s : { ...s, merge: 'off' }; // I1: merge=auto only under the line's merge clause
-  const display = coordinatorDisplay(dir, s);
-  const judgments = readJudgments(dir);
-  const assignments = refinements(rows, judgments, s.repo, display);
 
   // 3. Facts of every active row, one query (D6: an error anywhere aborts the tick for every repository).
   const records = codex.records(dir);
@@ -414,6 +404,12 @@ export function tick(ctx) {
     sessions: records.filter((x) => keyOf(x) === keyOf(r)) })])));
   if (checked.down) return checked.down;
   const facts = checked.value;
+  if (s.coordinator_failover === 'on' && !s.paused) {
+    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev });
+  }
+  const display = coordinatorDisplay(dir, s);
+  const judgments = readJudgments(dir);
+  const assignments = refinements(rows, judgments, s.repo, display);
   // #58: a session adopted at takeover gets the slots its stage needs once its issue's labels are read.
   for (const x of records) if (x.slots === null && facts.has(keyOf(x))) x.slots = slotsNeeded(s, facts.get(keyOf(x)).labels, x.stage);
   const merged = new Set(rows.filter((r) => {
@@ -770,7 +766,8 @@ export function tick(ctx) {
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
   // accounts list (takeover, no account here) has no metrics this machine can collect, so it does not.
-  const complete = !waitForArchive && !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
+  const retiringCoordinator = s.coordinator_failover === 'on' && st.failover?.retired.length;
+  const complete = !retiringCoordinator && !waitForArchive && !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
     && records.every((x) => ENDED.has(x.state) || (!x.account && x.transport !== 'codex'));
   let summary = null;
   let headline = null;
@@ -890,10 +887,14 @@ export async function run(ctx) {
     // Survives lease release and distinguishes outages even if a whole run fell between timer ticks.
     writeJson(join(dir, 'loop-generation.json'), lease.nonce);
     for (;;) {
-      if (readJson(join(dir, 'lease.json'), {}).nonce !== lease.nonce) return { lost: true };
-      const text = read(join(dir, 'settings.json'));
-      const settings = JSON.parse(text);
-      const result = tick({ ...ctx, settings, now: clock() });
+      const pass = await waitForLock(() => tryLeaseLock(dir, () => {
+        if (readJson(join(dir, 'lease.json'), {}).nonce !== lease.nonce) return { lost: true };
+        const text = read(join(dir, 'settings.json'));
+        const settings = JSON.parse(text);
+        return { text, settings, result: tick({ ...ctx, settings, now: clock() }) };
+      }));
+      if (pass.lost) return pass;
+      const { text, settings, result } = pass;
       ctx.log?.(result);
       if (result.complete) return { complete: true };
       for (let waited = 0; waited < TICK_MS; waited += CHECK_MS) {

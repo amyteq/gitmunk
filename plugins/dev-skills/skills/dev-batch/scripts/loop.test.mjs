@@ -3681,3 +3681,232 @@ test('#74 AC-3 releasing a PR label preserves the batch pause, authorization and
   rmSync(w.lock);
   assert.deepEqual(w.tick(T(14)).launched, ['er-pr50m']);
 });
+
+function failoverWorld({ setting = 'on', rows = [], paused = false } = {}) {
+  const w = world({ rows, accounts: ['A1', 'A2', 'A3'] });
+  w.put = (file, value) => writeFileSync(join(w.dir, file), JSON.stringify(value));
+  w.get = file => JSON.parse(readFileSync(join(w.dir, file)));
+  const settings = w.get('settings.json');
+  if (setting === 'legacy') delete settings.coordinator_failover;
+  else settings.coordinator_failover = setting;
+  w.put('settings.json', { ...settings, paused });
+  w.source = () => {
+    w.put('coordinator.json', { coordinator: 'er-i40c', alias: 'A1', metered: false });
+    w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[0].dir }, selection: 'old' });
+  };
+  w.source();
+  w.put('lease.json', { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c', alias: 'A1' });
+  w.usage = (index, five, seven, reset) => writeFileSync(join(w.accts[index].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: five, resets_at: reset && reset / 1000 }, seven_day: { used_percentage: seven, resets_at: reset && reset / 1000 } }));
+  w.usage(1, 40, 40);
+  w.usage(2, 20, 20);
+  w.handoffs = () => w.launches().filter(c => c.args.at(-1).startsWith('/dev-batch takeover '));
+  return w;
+}
+
+for (const setting of ['legacy', 'off']) {
+  test('a limited coordinator leaves no failover traces with ' + setting + ' settings', () => {
+    const w = failoverWorld({ setting });
+    w.put('loop.json', { cooling: { A1: T(13) } });
+    w.usage(0, 100, 100, T(13));
+    w.tick(T(10));
+    assert.deepEqual(w.handoffs(), []);
+    assert.equal(w.loop().failover, undefined);
+    assert.ok(!w.events().some(e => /failover|handover/.test(e.type)));
+    assert.ok(!w.ledger().log.some(e => /failover|handover/.test(e.event)));
+  });
+}
+
+for (const trigger of ['worker limit', 'coordinator limit', '5h', '7d']) {
+  test('automatic coordinator handover within the tick of a ' + trigger, () => {
+    const w = failoverWorld({ rows: [row(1, 41)] });
+    const id = w.agent('er-i40c', { record: false, state: trigger === 'coordinator limit' ? 'blocked' : 'done' });
+    if (trigger === 'worker limit') {
+      const worker = w.agent('er-i42r', { issue: 42, stage: 'refine', state: 'blocked' });
+      w.logs[worker] = "You've hit your session limit · resets 2pm (UTC)";
+    } else if (trigger === 'coordinator limit') w.logs[id] = "You've hit your session limit · resets 2pm (UTC)";
+    else w.usage(0, trigger === '5h' ? 100 : 3, trigger === '7d' ? 100 : 3, T(14));
+    w.tick(T(10));
+    const handoffs = w.handoffs();
+    assert.equal(handoffs.length, 1);
+    assert.equal(handoffs[0].cfg, w.accts[2].dir);
+    assert.equal(handoffs[0].args.at(-1), '/dev-batch takeover src=https://github.com/example-org/example-repo/issues/40');
+    assert.match(handoffs[0].args.join(' '), /--name er-i40c2 .*--remote-control er-i40c2 .*--session-label er-i40c2/s);
+    assert.equal(w.launches().length, 2, 'the queued worker also launched');
+    assert.deepEqual(w.get('coordinator.json'), { alias: 'A3', coordinator: 'er-i40c2', metered: false });
+    const display = w.get('coordinator-display.json');
+    assert.deepEqual([display.handedOver, display.identity.locator, display.identity.accountDir], [true, 'er-i40c2', w.accts[2].dir]);
+    assert.deepEqual(w.get('lease.json'), { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c2', alias: 'A3' });
+    assert.equal(w.get('settings.json').paused, false);
+    assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session er-i40c2 · Claude account A3');
+    assert.equal(w.ledger().log.filter(l => l.event === 'handover: A1 → A3, coordinator er-i40c2 (automatic)').length, 1);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 1);
+    assert.ok(w.claudeCalls.some(c => c.cfg === w.accts[0].dir && c.args.join(' ') === 'stop ' + id));
+    if (trigger.endsWith('limit')) assert.equal(w.loop().cooling.A1, T(14));
+    w.source(); // manual takeover back into the limited account
+    w.tick(T(11));
+    assert.equal(w.handoffs().length, 1);
+  });
+}
+
+test('only a future reset on a saturated window triggers failover, after an owner pause lifts', () => {
+  const w = failoverWorld({ paused: true });
+  for (const [pct, reset, paused] of [[100, T(13), true], [99, T(13), false], [100, T(9), false], [100, null, false]]) {
+    w.put('settings.json', { ...w.get('settings.json'), paused });
+    w.usage(0, pct, 0, reset);
+    w.tick(T(10));
+    assert.equal(w.handoffs().length, 0);
+  }
+  w.usage(0, 100, 0, T(13));
+  w.tick(T(10));
+  assert.equal(w.handoffs().length, 1);
+});
+
+test('no target reports once and retries at the earliest reset, or in one hour', () => {
+  for (const target of ['cooling', 'metered', 'capped']) {
+    const w = failoverWorld();
+    w.put('loop.json', { cooling: { A1: T(14), ...(target === 'cooling' && { A2: T(10, 20) }) } });
+    if (target === 'cooling') w.auth[w.accts[2].dir] = ok({ loggedIn: false });
+    else {
+      w.usage(1, null, null);
+      if (target === 'metered') w.auth[w.accts[2].dir] = ok({ loggedIn: true, apiProvider: 'metered' });
+      else w.usage(2, 10, 85);
+    }
+    w.tick(T(10));
+    assert.equal(w.handoffs().length, 0);
+    const reports = () => w.events().filter(e => e.type === 'coordinator-failover-deferred');
+    assert.equal(reports().length, 1);
+    assert.equal(w.ledger().log.filter(l => /no eligible/i.test(l.event)).length, 1);
+    w.usage(1, 10, 10);
+    const due = target === 'cooling' ? T(10, 20) : T(11);
+    w.tick(due - 1);
+    assert.equal(w.handoffs().length, 0);
+    assert.equal(reports().length, 1);
+    w.tick(due);
+    assert.equal(w.handoffs().length, 1);
+  }
+});
+
+test('renaming the source account during its limit window does not allow a second handover', () => {
+  const w = failoverWorld();
+  w.usage(0, 100, 10, T(14));
+  w.tick(T(10));
+  assert.equal(w.handoffs().length, 1);
+  const settings = w.get('settings.json');
+  settings.accounts[0].alias = 'renamed';
+  w.put('settings.json', settings);
+  w.source();
+  w.put('coordinator.json', { ...w.get('coordinator.json'), alias: 'renamed' });
+  w.tick(T(11));
+  assert.equal(w.handoffs().length, 1);
+});
+
+test('failed coordinator launches keep all identities and back off to sixty minutes', () => {
+  const w = failoverWorld();
+  w.put('loop.json', { cooling: { A1: T(23) } });
+  w.launchFails = true;
+  const files = ['coordinator.json', 'coordinator-display.json', 'lease.json'];
+  const before = files.map(w.get);
+  let now = T(10);
+  for (const [i, delay] of [5, 10, 20, 40, 60, 60].entries()) {
+    w.tick(now);
+    assert.equal(w.handoffs().length, i + 1);
+    assert.deepEqual(files.map(w.get), before);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-launch-failed').length, i + 1);
+    assert.equal(w.ledger().log.filter(l => /handover.*failed/i.test(l.event)).length, i + 1);
+    now += delay * 60_000;
+    w.tick(now - 1);
+    assert.equal(w.handoffs().length, i + 1);
+  }
+  w.launchFails = false;
+  w.tick(now);
+  assert.equal(w.get('coordinator.json').alias, 'A3');
+});
+
+test('automatic handover stops only one listed old session and waits while it works', () => {
+  for (const state of ['working', 'missing', 'ambiguous', 'unreadable', 'manual']) {
+    const w = failoverWorld();
+    const old = w.agent('er-i40c', { record: false, state: state === 'working' ? 'working' : 'done' });
+    if (state === 'missing') w.agents[w.accts[0].dir] = [];
+    if (state === 'ambiguous') w.agent('er-i40c', { record: false });
+    if (state === 'unreadable') w.unreadable.add(w.accts[0].dir);
+    if (state !== 'manual') w.put('loop.json', { cooling: { A1: T(14) } });
+    else {
+      w.put('coordinator.json', { alias: 'A2', coordinator: 'er-i40c2' });
+      w.put('coordinator-display.json', { handedOver: true, identity: { agent: 'claude', locator: 'er-i40c2', accountDir: w.accts[1].dir } });
+    }
+    w.tick(T(10));
+    assert.equal(w.handoffs().length, state === 'manual' ? 0 : 1);
+    const stops = () => w.claudeCalls.filter(c => c.args[0] === 'stop');
+    assert.deepEqual(stops(), []);
+    if (state === 'working') w.set('er-i40c', 'done');
+    w.tick(T(10, 5));
+    w.tick(T(10, 10));
+    assert.deepEqual(stops().map(c => c.args[1]), state === 'working' ? [old] : []);
+  }
+});
+
+test('a coordinator that resumes during the successor launch is stopped only after it finishes', () => {
+  const w = failoverWorld();
+  const id = w.agent('er-i40c', { record: false, state: 'blocked' });
+  w.put('loop.json', { cooling: { A1: T(14) } });
+  w.onLaunch = () => w.set('er-i40c', 'working');
+  w.tick(T(10));
+  const stops = () => w.claudeCalls.filter(c => c.args[0] === 'stop').map(c => c.args[1]);
+  assert.equal(w.handoffs().length, 1);
+  assert.deepEqual(stops(), []);
+  w.set('er-i40c', 'done');
+  w.tick(T(10, 5));
+  assert.deepEqual(stops(), [id]);
+});
+
+test('a reassigned account alias cannot identify a same-named session for retirement', () => {
+  const w = failoverWorld();
+  w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: join(w.root, 'previous-dir') } });
+  const unrelated = w.agent('er-i40c', { state: 'done', record: false });
+  w.put('loop.json', { cooling: { A1: T(14) } });
+  w.tick(T(10));
+  assert.equal(w.handoffs().length, 1);
+  assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop' && c.args[1] === unrelated));
+});
+
+test('wake scan hands only a failed usage-limited wake to the loop, even after the queue was drained', async () => {
+  const { scan } = await import('./wake.mjs');
+  const { hostname } = await import('node:os');
+  for (const [code, start, status, setting, eligible, expected] of [
+    ['usageLimitExceeded', 0, 'failed', 'on', true, 'handed'],
+    ['usageLimitExceeded', 0, 'failed', 'on', false, 'deferred'],
+    ['usageLimitExceeded', -1, 'failed', 'on', true, 'unchanged'],
+    ['usageLimitExceeded', 0, 'completed', 'on', true, 'unchanged'],
+    ['usageLimitExceeded', 0, 'failed', 'off', true, 'unchanged'],
+    ...['rateLimitExceeded', 'apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded', 'other', null]
+      .map(error => [error, 0, 'failed', 'on', true, 'unchanged']),
+  ]) {
+    const w = failoverWorld({ setting });
+    const threadId = '00000000-0000-4000-8000-000000000001';
+    w.put('coordinator-display.json', { identity: { agent: 'codex', label: 'lead' }, selection: 'codex' });
+    w.put('settings.json', { ...w.get('settings.json'), cwd: w.root });
+    w.put('lease.json', { ...w.get('lease.json'), host: hostname() });
+    w.put('wake-binding.json', { host: hostname(), cwd: w.root, threadId, socket: join(w.root, 'socket') });
+    w.put('wake-attempt.json', { status: 'submitted', startedAt: T(10), threadId });
+    for (const [i] of w.accts.entries()) w.usage(i, eligible && i === 2 ? 20 : 90, 10);
+    const calls = [];
+    const server = (binding, action) => action((method, params) => {
+      calls.push(method);
+      assert.equal(params.threadId, threadId);
+      if (method === 'thread/read') return { thread: { id: threadId, cwd: w.root, status: { type: 'idle' } } };
+      assert.equal(method, 'thread/turns/list');
+      assert.equal(params.limit, 1);
+      return { data: [{ id: 'latest', status, startedAt: T(10) / 1000 + start, error: { codexErrorInfo: code } }] };
+    });
+    await scan(join(w.root, 'state'), { clock: () => T(10, 5), server });
+    w.tick(T(10, 5));
+    w.tick(T(10, 10));
+    assert.equal(w.handoffs().length, expected === 'handed' ? 1 : 0, JSON.stringify({ code, start, status, setting, expected }));
+    assert.equal(w.events().filter(e => e.type === 'coordinator-failover-deferred').length, expected === 'deferred' ? 1 : 0);
+    assert.equal(existsSync(join(w.dir, 'wake-binding.json')), expected !== 'handed');
+    assert.ok(!calls.includes('thread/archive'));
+    if (setting === 'off') assert.deepEqual(calls, []);
+    if (expected === 'handed') assert.equal(w.get('coordinator.json').alias, 'A3');
+  }
+});

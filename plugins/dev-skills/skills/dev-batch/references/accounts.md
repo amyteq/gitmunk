@@ -62,6 +62,18 @@ The shapes seen in real transcripts, normalized: `<T>` is a clock time such as `
 - `You've hit your individual spend limit · … · your weekly limit resets <T> (<TZ>)`
 - `You've hit your monthly spend limit. /model to switch models.` (no reset time, so one hour)
 
+## Coordinator usage limits
+
+`coordinator_failover` defaults to `off`, including for saved batches. Set it to `on` with `config` to enable handover on each unpaused tick. A Claude coordinator qualifies when its account is cooling or a five-hour or seven-day window reaches 100% with a future reset. A uniquely listed, blocked coordinator can establish cooling through the same log check as a worker.
+
+The target is another logged-in, non-cooling Claude subscription with readings in both windows below `usage_cap`. The lowest maximum of the two percentages wins, with ties resolved in pool order. If no target qualifies, the loop logs the reason and one event and checks again at the earliest known reset or in one hour. Launch failures back off from five minutes, doubling to a maximum of one hour. A successful transfer suppresses another from the source until its cooling period or triggering window ends.
+
+The loop keeps dispatching workers. It stops the old background coordinator by ID when exactly one matching session is listed and idle. A working session is checked on later ticks. The owner handles missing, ambiguous or unreadable listings. A wait using the retired selection exits 1 with `inactive-coordinator`. Manual handovers leave the old session to end itself.
+
+For a wake-bound Codex coordinator only the newest app-server turn counts. A failure with `usageLimitExceeded` on a turn started at or after the last submitted wake requests handover on the next tick. The loop uses the same Claude eligibility and retry rules. On success it retires the binding and leaves the thread unarchived. Rate-limit and spend-limit errors leave the coordinator in place.
+
+Use `B coordinators` or `B coordinators --text` to inspect local coordinator identities, accounts, loop and pause state, and discrepancies across records for every unfinished batch.
+
 ## Setup
 
 The status line is a standalone script, [`scripts/statusline.mjs`](../scripts/statusline.mjs), with only `node:` imports. `setup` copies it into each config directory as `dev-batch-statusline.mjs`, because the plugin cache path changes with every plugin version.
