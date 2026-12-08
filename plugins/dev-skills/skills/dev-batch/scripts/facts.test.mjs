@@ -832,9 +832,17 @@ test('managed Q1 accepts context and options but never absorbs a second question
 test('the question determines the same requested set at reservation and standalone confirmation', async t => {
   const link = '[schema](https://example.org/schema?v=1)';
   const labels = 'F004: Use S3 for ' + link + '?\nF005: Keep the v1 format?';
+  const mixedLabels = [
+    '**F004 · Which output format should the export use?**\n- CSV\n- JSON\n**F005 · Encoding for non-ASCII names**\n- UTF-8\n- Latin-1',
+    '- F004: Which format?\n- F005: Encoding (UTF-8 recommended).',
+    '1. **F004** Which format?\n2. **F005** Encoding: UTF-8 or Latin-1',
+    '### F004 · Which format?\n### F005 · Encoding',
+    '- F004: Which format?\n    ### F005 · Encoding',
+    '- [ ] **⏳ F004** Export format\n- [ ] **⏳ F005** Which encoding?',
+  ];
   const single = csv.replace('F004', 'Q1');
   const both = csv + '\n' + utf;
-  for (const [text, rows, ids] of [
+  for (const [text, rows, ids, missing] of [
     ...['v1', 'base64', 'S3', 'P1', 'ISO8601', link].map(term => ['Ship ' + term + '?', single, ['Q1']]),
     ['S3 or local disk?', single, ['Q1']], ['S3-backed storage?', single, ['Q1']], ['v1.2 or v2.0?', single, ['Q1']],
     ['Use https://example.org/schema?v=1?', single, ['Q1']],
@@ -845,15 +853,19 @@ test('the question determines the same requested set at reservation and standalo
       .map(option => ['Which format?\n' + option, single, ['Q1']]),
     ['S3 — uploads fail\nWhich store?', single, ['Q1']],
     ['S3: see https://example.org/schema?v=1\nWhich schema？', single, ['Q1']],
-    ['- **S3**: durable\n' + labels, both, ['F004', 'F005']],
+    ['- **S3**: durable\n' + labels, both, ['S3', 'F004', 'F005'], ['S3']],
+    ...mixedLabels.map(text => [text, both, ['F004', 'F005']]),
+    ...mixedLabels.map(text => [text, csv, ['F004', 'F005'], ['F005']]),
     [labels, both, ['F004', 'F005']],
     ['Confirm F004?', csv, ['F004']], ['S3?', single, ['Q1']],
     ['### **[X] F004 · Format?**\n2) **⚠️ F005** Encoding?', both, ['F004', 'F005']],
     ['Decide F005 and F004.\n' + labels, both, ['F005', 'F004']],
     [labels + '\nRequested decisions: F004, F005', both, ['F004', 'F005']],
+    ['Decide F005 and F004.\n- F004: Format?\n- F005: Encoding', both, ['F005', 'F004']],
+    ['- F004: Format?\n- F005: Encoding\nRequested decisions: F004, F005', both, ['F004', 'F005']],
   ]) {
     for (const managed of [true, false]) {
-      await t.test(`${managed ? 'managed' : 'standalone'}: ${text}`, () => {
+      await t.test(`${managed ? 'managed' : 'standalone'}${missing ? ' subset' : ''}: ${text}`, () => {
         const w = interview(pair.split('\n')[0] + '\n' + text);
         if (managed) {
           w.show();
@@ -861,10 +873,17 @@ test('the question determines the same requested set at reservation and standalo
         }
         w.edit(rows);
         const check = w.act();
-        assert.deepEqual(check.requested, ids);
-        if (!managed) assert.equal(check.confirmable, true);
         const verified = managed ? check : w.act('confirm', null, check.fingerprint);
-        assert.deepEqual([verified.status, verified.pickup], ['verified', 'launch']);
+        if (missing) {
+          assert.deepEqual([verified.status, verified.pickup, check.pickup], ['reconcile', undefined, undefined]);
+          assert.equal(check.reason, 'Missing ' + missing.join(', '));
+          assert.deepEqual(check.recorded, ids.filter(id => !missing.includes(id)));
+          assert.deepEqual(check.missing, missing);
+        } else {
+          if (!managed) assert.equal(check.confirmable, true);
+          assert.deepEqual([verified.status, verified.pickup], ['verified', 'launch']);
+        }
+        assert.deepEqual(check.requested, ids);
       });
     }
   }
@@ -890,6 +909,7 @@ test('an uppercase label or explicit request requires its named answer even for 
 test('conflicting labels, duplicate IDs and ambiguous request lists stay waiting on both paths', () => {
   for (const text of [
     'Decide F004 and F005.\nF004: Format?\nF006: Encoding?',
+    'Decide F004.\nF004: Which format?\nF005: Encoding', 'Confirm F004?\nF005: Encoding', '- F004: format\n- F005: encoding',
     'Decide F004 and F005.\nF004: Format?', 'F004: Format?\nF004: Encoding?',
     'Decide F004 and F004.', 'Decide F004 and F005.\nConfirm F004 and F005.',
     'Confirm F004 and f005?', 'Confirm f004 and F005?', 'Choose F004 or F005?', 'F004 or F005?', 'F004 and F005?',

@@ -5,6 +5,7 @@ import { headings, sectionRange, unfenced } from '../../../scripts/edit-body.mjs
 export const digest = text => createHash('sha256').update(text).digest('hex');
 // Pagination can change editor metadata without changing the question or answers.
 export const editKey = q => digest(JSON.stringify([q.url, q.at, q.body, q.replies.map(r => [r.url, r.body])]));
+export const questionKey = text => digest(text.trimEnd().replace(/[⏳❓⚠🔄✅]️?/gu, '✅').replaceAll('[ ]', '[x]'));
 const linkedRows = q => q.replies.some(r => /^\s*\|/m.test(r.body) && r.body.split(/[\s()<>{}]+/).includes(q.url));
 export const hasInterview = (q, attempt) => attempt?.mode === 'interview' || attempt?.seen
   || (q && (interviewHeadings(q.body).length || linkedRows(q)));
@@ -13,7 +14,7 @@ export const interviewHeadings = body => headings(body).filter(h => h.text.endsW
 const requestList = /^(?:((?:please )?(?:decide|confirm|resolve|choose) |(?:requested )?decisions?[: ]+)\s*)?([A-Z]+\d+(?:(?:,\s*(?:(?:and|or) )?| (?:and|or) |\s*[/&+]\s*)[A-Z]+\d+)*)[.?？:]?$/i;
 export function requestedIds(text) {
   const labels = [], questions = [];
-  let listed;
+  let listed, hasLabelledQuestion = false;
   for (const line of unfenced(text).split('\n').slice(1)) {
     if (/^\s*(?:[>|]|Examples?\b)/i.test(line)) continue;
     const content = line.trim().replace(/^(?:[\s#*+`-]|\d+[.)]|\[[ xX]\]|[⏳❓⚠🔄✅]️?)*/u, '');
@@ -23,20 +24,19 @@ export function requestedIds(text) {
       listed = list[2].match(/[A-Z]+\d+/gi);
     } else {
       const asked = content.replace(/https?:\/\/[^\s<>)`]*[^\s<>)`?？]/gi, 'URL').split(/[?？]/).slice(0, -1);
-      const id = asked[0]?.match(/^([A-Z]+\d+)(?=\s*[:：·]|\s*[.—–-]\s|\*\*|`)/)?.[1];
+      const id = content.match(/^([A-Z]+\d+)(?=\s*[:：·]|\s*[.—–-]\s|\*\*|`)/)?.[1];
       if (id) labels.push(id);
+      if (id && asked.length) hasLabelledQuestion = true;
       questions.push(...asked.slice(id ? 1 : 0));
     }
   }
   if (listed && labels.length && listed.toSorted().join() !== labels.toSorted().join()) return [];
-  const ids = listed ?? labels;
+  const ids = listed ?? (hasLabelledQuestion ? labels : []);
   if (ids.length) return !questions.length && new Set(ids).size === ids.length && ids.every(id => id === id.toUpperCase()) ? ids : [];
   const choices = /^\s*\S+ or \S+\s*$/i;
   if (questions.length === 2 && !choices.test(questions[0]) && choices.test(questions[1])) questions.pop();
   return questions.length === 1 && questions[0].trim() ? ['Q1'] : [];
 }
-
-export const questionKey = text => digest(text.trimEnd().replace(/[⏳❓⚠🔄✅]️?/gu, '✅').replaceAll('[ ]', '[x]'));
 
 const cells = line => /^\|.*\|$/.test(line) ? line.slice(1, -1).split(/(?<!\\)\|/).map(x => x.trim()) : [];
 function utcStamp(value) {
