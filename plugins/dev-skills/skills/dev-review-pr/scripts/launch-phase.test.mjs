@@ -52,6 +52,10 @@ if (argv[0] === 'sandbox') {
 }
 if (argv[0] === '--version') { if (env.STUB_VERSION_FAIL) process.exit(1); console.log(cli + ' 9.9.9'); process.exit(0); }
 if (argv[0] === 'login') { console.log(env.STUB_LOGIN ?? 'Logged in using ChatGPT'); process.exit(0); }
+if (argv.join(' ') === 'auth status --json') {
+  console.log(JSON.stringify({ loggedIn: env.STUB_LOGGED_OUT !== env.CLAUDE_CONFIG_DIR, apiProvider: 'firstParty' }));
+  process.exit(0);
+}
 const prompt = readFileSync(0);
 if (env.STUB_PROMPT) writeFileSync(env.STUB_PROMPT, prompt);
 if (env.STUB_LEAK) { const value = env.SYNTHETIC_PROVIDER_KEY ?? env.AZURE_OPENAI_API_KEY; console.log(value); console.error('leak ' + value); }
@@ -309,9 +313,137 @@ test('a Codex reviewer and a named-profile writer inherit model and provider set
   }
 });
 
+test('Codex reviewer and writer use a profile file for model, provider and effort', () => {
+  for (const role of ['reviewer', 'writer']) {
+    const f = fixture();
+    const home = join(f.home, '.codex');
+    writeFileSync(join(home, 'config.toml'), '[model_providers.custom]\nname = "Custom"\n');
+    writeFileSync(join(home, 'work.config.toml'), 'model = "file-model"\nmodel_provider = "custom"\nmodel_reasoning_effort = "high"\n');
+    const run = launch(f, { role, flags: { profile: 'work' } });
+    assert.deepEqual([run.code, run.record.status], [0, 'completed'], run.recordText);
+    const { argv } = run.exec;
+    for (const value of ['model="file-model"', 'model_provider="custom"', 'model_reasoning_effort="high"', 'model_providers.custom={"name"="Custom"}']) {
+      assert.ok(hasPair(argv, '-c', value), value);
+    }
+    assert.ok(!argv.includes('--profile'));
+    const { model, provider, effort } = run.record.observed;
+    assert.deepEqual([model, provider, effort], ['file-model (requested)', 'custom (requested)', 'high (requested)']);
+  }
+});
+
+test('a Codex profile file takes precedence over the profile table', () => {
+  const f = fixture();
+  const home = join(f.home, '.codex');
+  writeFileSync(join(home, 'config.toml'), '[profiles.work]\nmodel = "table-model"\nmodel_verbosity = "table-only"\n');
+  writeFileSync(join(home, 'work.config.toml'), 'model = "file-model"\n');
+  const run = launch(f, { flags: { profile: 'work' } });
+  assert.equal(run.code, 0, run.recordText);
+  assert.ok(hasPair(run.exec.argv, '-c', 'model="file-model"'));
+  assert.ok(!run.log.some(({ argv }) => argv.some((arg) => /table-model|table-only/.test(arg))));
+});
+
+test('a default Codex profile follows a symlink to its profile file', () => {
+  const f = fixture();
+  const home = join(f.home, '.codex');
+  writeFileSync(join(home, 'config.toml'), 'profile = "work.v2"\n');
+  writeFileSync(join(home, 'settings.toml'), 'model = "linked-model"\n');
+  symlinkSync('settings.toml', join(home, 'work.v2.config.toml'));
+  const run = launch(f);
+  assert.equal(run.code, 0, run.recordText);
+  assert.ok(hasPair(run.exec.argv, '-c', 'model="linked-model"'));
+});
+
+for (const kind of ['directory', 'symlink loop']) test(`a ${kind} at the Codex profile file path counts as absent`, () => {
+  const f = fixture();
+  const home = join(f.home, '.codex');
+  const file = join(home, 'work.config.toml');
+  if (kind === 'directory') mkdirSync(file);
+  else symlinkSync('work.config.toml', file);
+  const options = { flags: { profile: 'work' } };
+  const missing = launch(f, options);
+  assert.deepEqual([missing.code, missing.record.status], [1, 'refused']);
+  assert.match(missing.record.blockers.join('\n'), /^codex-profile: .*\/work\.config\.toml.*\[profiles\.work\] in .*\/config\.toml/);
+  assert.deepEqual(missing.log, []);
+
+  writeFileSync(join(home, 'config.toml'), '[profiles.work]\nmodel = "table-model"\n');
+  const run = launch(f, options);
+  assert.equal(run.code, 0, run.recordText);
+  assert.ok(hasPair(run.exec.argv, '-c', 'model="table-model"'));
+});
+
+test('a configured Codex profile outside the name pattern selects only its table', () => {
+  const f = fixture();
+  const config = join(f.home, '.codex', 'config.toml');
+  const selector = 'profile = "../work"\n';
+  writeFileSync(config, selector);
+  writeFileSync(join(f.home, 'work.config.toml'), 'model = "outside-model"\n');
+  const missing = launch(f);
+  assert.deepEqual([missing.code, missing.record.status], [1, 'refused']);
+  assert.match(missing.record.blockers.join('\n'), /^codex-profile: .*\[profiles\."\.\.\/work"\] in .*\/config\.toml/);
+  assert.deepEqual(missing.log, []);
+
+  writeFileSync(config, selector + '[profiles."../work"]\nmodel = "table-model"\n');
+  const run = launch(f);
+  assert.equal(run.code, 0, run.recordText);
+  assert.ok(hasPair(run.exec.argv, '-c', 'model="table-model"'));
+  assert.ok(!run.log.some(({ argv }) => argv.some((arg) => arg.includes('outside-model'))));
+});
+
+test('invalid Codex profile files refuse before any CLI starts even with a valid table', () => {
+  for (const [contents, blocker] of [
+    ['model = "m"\nsandbox_mode = "read-only"\n', /^codex-profile: work also sets sandbox_mode/],
+    ['[mcp_servers.x]\ncommand = "node"\n', /^codex-profile: work also sets mcp_servers/],
+    ['[model_providers.p]\nname = "P"\n', /^codex-profile: work also sets model_providers/],
+    ['model = "unterminated\n', /^codex-config: .*\/work\.config\.toml cannot be read/],
+  ]) {
+    const f = fixture();
+    const home = join(f.home, '.codex');
+    writeFileSync(join(home, 'config.toml'), '[profiles.work]\nmodel = "table-model"\n');
+    writeFileSync(join(home, 'work.config.toml'), contents);
+    const run = launch(f, { flags: { profile: 'work' } });
+    assert.deepEqual([run.code, run.record.status], [1, 'refused'], contents);
+    assert.match(run.record.blockers.join('\n'), blocker);
+    assert.deepEqual(run.log, []);
+  }
+});
+
+for (const [key, value, prefix, reason] of [
+  ['model_provider', '""', 'codex-provider', 'is not a provider name'],
+  ['model_verbosity', '[1]', 'codex-config', 'cannot be passed on as a literal value'],
+  ['model_reasoning_effort', '""', 'codex-config', 'is not an effort name'],
+]) test(`a Codex profile refusal names the source of ${key}`, () => {
+  const setting = `${key} = ${value}\n`;
+  for (const [base, profileFile, source] of [
+    ['', setting, 'work.config.toml'],
+    [setting, 'model = "file-model"\n', 'config.toml'],
+    ['[profiles.work]\n' + setting, null, 'config.toml'],
+  ]) {
+    const f = fixture();
+    const home = join(f.home, '.codex');
+    writeFileSync(join(home, 'config.toml'), 'model = "base"\n' + base);
+    if (profileFile !== null) writeFileSync(join(home, 'work.config.toml'), profileFile);
+    const run = launch(f, { flags: { profile: 'work' } });
+    assert.deepEqual([run.code, run.record.status, run.log], [1, 'refused', []], run.recordText);
+    assert.deepEqual(run.record.blockers, [`${prefix}: ${key} in ${join(home, source)} ${reason}`]);
+  }
+});
+
+test('a Codex profile refusal groups non-literal settings by source file', () => {
+  const f = fixture();
+  const config = join(f.home, '.codex', 'config.toml');
+  const file = join(f.home, '.codex', 'work.config.toml');
+  writeFileSync(config, 'model_verbosity = [1]\nmodel_extra = "base"\nmodel_provider = "custom"\n[model_providers.custom]\nname = [2]\n');
+  writeFileSync(file, 'model_extra = [3]\n');
+  const run = launch(f, { flags: { profile: 'work' } });
+  assert.deepEqual([run.code, run.record.status, run.log], [1, 'refused', []], run.recordText);
+  assert.deepEqual(run.record.blockers, [`codex-config: model_verbosity, model_providers.custom in ${config} and model_extra in ${file} cannot be passed on as a literal value`]);
+});
+
 test('a Codex configuration that cannot be honoured safely refuses before any CLI starts', () => {
+  const missingProfile = /^codex-profile: .*\/\.codex\/absent\.config\.toml.*\[profiles\.absent\] in .*\/\.codex\/config\.toml/;
   for (const [config, flags, blocker] of [
-    ['model = "m"\n', { profile: 'absent' }, /^codex-profile: "absent" is not a profile/],
+    ['model = "m"\n', { profile: 'absent' }, missingProfile],
+    ['profile = "absent"\n', {}, missingProfile],
     ['[profiles.work]\nmodel = "m"\nsandbox_mode = "danger-full-access"\n', { profile: 'work' }, /^codex-profile: work also sets sandbox_mode/],
     ['profile = "work"\n[profiles.work.mcp_servers.x]\ncommand = "node"\n', {}, /^codex-profile: work also sets mcp_servers/],
     ['model_provider = "p"\n[model_providers.p]\nbase_url = "http://127.0.0.1:9"\nhttp_headers = { Authorization = "Bearer synthetic" }\n', {},
@@ -1274,11 +1406,77 @@ test('AC2.i.6 a Codex phase records no sandbox or context, and reads no stderr l
   assert.ok(!run.recordText.includes('stderr-'), run.recordText);
 });
 
+function usage(dir, five, seven) {
+  writeFileSync(join(dir, 'dev-batch-usage.json'), JSON.stringify({
+    five_hour: { used_percentage: five }, seven_day: { used_percentage: seven },
+  }));
+}
+
+function reviewPlan(f, config, args, env = {}) {
+  const options = launchSpec(f)[1];
+  return spawnSync(process.execPath, [HELPER, 'settings', ...args], { ...options,
+    env: { ...Object.fromEntries(Object.entries(options.env).filter(([key]) => !key.startsWith('DEV_REVIEW_PR_'))),
+      DEV_SKILLS_CONFIG: config, ...env } });
+}
+
+test('standalone review settings choose and pin a Claude account for each listed role', () => {
+  const f = fixture();
+  const config = join(f.root, 'roles.json');
+  const accounts = ['A1', 'A2'].map((alias) => {
+    const dir = join(f.home, alias);
+    mkdirSync(dir);
+    return { alias, dir };
+  });
+  const [a1, a2] = accounts;
+  for (const role of ['reviewer', 'fixer']) {
+    const select = (cap, env = {}, listed = true) => {
+      writeFileSync(config, JSON.stringify({ accounts, roles: { [role]: { agent: 'claude', ...(listed && { accounts: ['A1', 'A2'] }) } },
+        'dev-review-pr': { usage_cap: cap } }));
+      return reviewPlan(f, config, [], { CLAUDE_CONFIG_DIR: a1.dir, ...env });
+    };
+    const chosen = (...args) => {
+      const r = select(...args);
+      assert.equal(r.status, 0, r.stderr);
+      return JSON.parse(r.stdout)[role].account;
+    };
+    usage(a1.dir, 95, 10);
+    usage(a2.dir, 40, 40);
+    assert.deepEqual(chosen(90), a2);
+    usage(a1.dir, 50, 50);
+    usage(a2.dir, 10, 10);
+    assert.deepEqual(chosen(90), a1);
+    usage(a1.dir, 85, 10);
+    usage(a2.dir, 40, 40);
+    assert.deepEqual(chosen(), a2);
+    assert.deepEqual(chosen(90), a1);
+    assert.deepEqual(chosen(80, { DEV_REVIEW_PR_USAGE_CAP: '90' }), a1);
+    usage(a1.dir, 95, 10);
+    for (const [seven, env, reason] of [
+      [40, { STUB_LOGGED_OUT: a2.dir }, /A2 is not logged in/],
+      [undefined, {}, /seven.day|both.*windows/i],
+      [90, {}, /cap|90%/i],
+    ]) {
+      usage(a2.dir, 40, seven);
+      const r = select(90, env);
+      assert.equal(r.status, 1, r.stderr);
+      assert.ok(r.stderr.includes(role), r.stderr);
+      assert.match(r.stderr, reason);
+      assert.equal(r.stdout, '');
+    }
+    const log = join(f.root, 'stub.log');
+    const calls = readFileSync(log, 'utf8');
+    assert.equal(chosen(90, { DEV_REVIEW_PR_BATCH_PRESET: '' }), undefined);
+    assert.equal(chosen(90, {}, false), undefined);
+    assert.equal(readFileSync(log, 'utf8'), calls);
+  }
+});
+
 test('review settings supply both bounded phases and explicit positional overrides', () => {
   const f = fixture();
   const config = join(f.root, 'roles.json');
   const account = join(f.home, 'account');
   mkdirSync(account);
+  usage(account, 40, 40);
   writeFileSync(config, JSON.stringify({
     accounts: [{ alias: 'Test', dir: account }],
     roles: { reviewer: { agent: 'claude', accounts: ['Test'], model: 'review-model', effort: 'low' },
@@ -1287,16 +1485,15 @@ test('review settings supply both bounded phases and explicit positional overrid
   }));
   writeFileSync(join(f.home, '.codex', 'config.toml'), '[profiles.test-fix]\nmodel = "profile-model"\n');
   function settings(args, env = {}) {
-    const r = spawnSync(process.execPath, [HELPER, 'settings', ...args],
-      { encoding: 'utf8', env: { HOME: f.home, DEV_SKILLS_CONFIG: config, ...env } });
+    const r = reviewPlan(f, config, args, env);
     assert.equal(r.status, 0, r.stderr);
     return JSON.parse(r.stdout);
   }
   const plan = settings(['pr=7'], { DEV_REVIEW_PR_FIXER_EFFORT: 'high' });
-  assert.deepEqual([plan.pr, plan.rounds, plan.reviewer.accounts], [7, 4, [{ alias: 'Test', dir: account }]]);
+  assert.deepEqual([plan.pr, plan.rounds, plan.reviewer.account], [7, 4, { alias: 'Test', dir: account }]);
   for (const [key, role] of [['reviewer', 'reviewer'], ['fixer', 'writer']]) {
-    const { provider, accounts, ...flags } = plan[key];
-    const result = launch(f, { provider, role, flags, env: accounts ? { CLAUDE_CONFIG_DIR: accounts[0].dir } : {} });
+    const { provider, account, ...flags } = plan[key];
+    const result = launch(f, { provider, role, flags, env: account ? { CLAUDE_CONFIG_DIR: account.dir } : {} });
     assert.equal(result.code, 0, result.stderr + result.recordText);
     assert.deepEqual([result.record.role, result.record.phase, result.record.requested], [
       role, role === 'writer' ? 'writer' : 'review',
