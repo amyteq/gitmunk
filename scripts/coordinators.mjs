@@ -7,28 +7,29 @@
 //   node scripts/coordinators.mjs stop <batch>... [--apply]
 //   node scripts/coordinators.mjs remove <batch>... [--apply]
 //
-// <batch> is a state directory, owner/repo/src as `list` prints it, or the coordinator's name. Every command but `list`
+// <batch> is a state directory, owner/repo/src as `list` prints it, or a unique coordinator name. Every command but `list`
 // only prints its plan unless --apply is given. --helper <batch.mjs> overrides the dev-batch helper that is run.
 //
-// list    Rebuilds <state root>/coordinators.json from every unfinished batch on each run, so it cannot drift from the
-//         batches. A batch records its coordinator in coordinator.json, coordinator-display.json and the ledger, and those
-//         can disagree: the display identity comes first, a live Claude session of that name decides the account, and
-//         each disagreement is listed under `conflicts`. When no session runs under the recorded name, live sessions
-//         named like it in the batch's checkout are listed as `candidates`; no command acts on them.
+// list    Rebuilds <state root>/dev-batch/coordinators.json. The state root is XDG_STATE_HOME or ~/.local/state.
+//         coordinator-display.json identifies the agent. Name and account disagreements with coordinator.json or the
+//         live session appear under `conflicts`. A live Claude session of the recorded name in the batch's checkout
+//         decides the account. Similar names in that checkout are advisory candidates when the recorded session is gone.
+//         The ledger's Active coordinator line is copied into `ledger` for reference.
 // switch  Runs dev-batch's `handover` for each selected batch: it pauses launches, stops the loop and launches the new
 //         coordinator in <alias>, whose takeover restarts the loop. By default it moves the Claude coordinators of every
 //         other account; Codex coordinators move only with --from codex. Batches the owner paused are skipped.
 //         --stop-old stops the old coordinator when it is an idle Claude background session.
 // add     Starts a coordinator in <alias> for a batch whose coordinator is gone, with the same `handover`.
 // stop    Pauses the batch, stops its loop, turns off its Codex wake and stops its coordinator: a Claude background
-//         session that is not working, or a Codex thread, which is archived. `add` brings a coordinator back, and the
+//         session listed as idle, or a Codex thread, which is archived. `add` brings a coordinator back, and the
 //         owner resumes the batch from it.
 // remove  Stops the batch as `stop` does, then moves its state to <state root>/dev-batch-removed/, where dev-batch no
 //         longer sees it. Moving it back restores the batch.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { inCheckout } from '../plugins/dev-skills/skills/dev-batch/scripts/sessions.mjs';
 
 const env = process.env;
 const HOME = env.HOME || homedir();
@@ -39,7 +40,9 @@ const readJsonText = (text) => { try { return JSON.parse(text); } catch { return
 const dirs = (dir) => { try { return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => join(dir, e.name)); } catch { return []; } };
 const known = (v) => (v && v !== 'unknown' ? v : null);
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const ENDED = new Set(['stopped', 'done', 'failed']);
+const live = (s) => s != null && s.state !== 'stopped' && s.state !== 'failed' && (s.state !== 'done' || !!s.pid);
+const idle = (s) => live(s) && (s.kind ?? 'background') === 'background' && ['done', 'blocked', 'limited'].includes(s.state) && s.status !== 'busy';
+const dirOf = (accounts, alias) => accounts.find((a) => a.alias === alias)?.dir ?? null;
 
 function loopOf(pid, dir) { // the batch's loop, and the helper it runs
   try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return { pid, alive: false }; }
@@ -49,27 +52,31 @@ function loopOf(pid, dir) { // the batch's loop, and the helper it runs
   return args.includes(dir) ? { pid, alive: true, helper: args.find((a) => a.endsWith('batch.mjs')) ?? null } : { pid, alive: false };
 }
 
-const listings = new Map();
 function agents(dir) { // Claude background sessions of one account, including stopped ones
-  if (!listings.has(dir)) {
-    const r = spawnSync('claude', ['agents', '--json', '--all'], { env: { ...env, CLAUDE_CONFIG_DIR: dir }, encoding: 'utf8', timeout: 30000 });
-    const list = readJsonText(r.stdout);
-    listings.set(dir, Array.isArray(list) ? list : []);
-  }
-  return listings.get(dir);
+  // Claude's sandbox can report live sessions as failed when it cannot reach the daemon.
+  if (env.SANDBOX_RUNTIME === '1') return null;
+  const r = spawnSync('claude', ['agents', '--json', '--all'], { env: { ...env, CLAUDE_CONFIG_DIR: dir }, encoding: 'utf8', timeout: 30000 });
+  const list = readJsonText(r.stdout);
+  return r.status === 0 && Array.isArray(list) && list.every((x) => typeof x?.id === 'string') ? list : null;
 }
 
 // shortcut: reads Codex's thread index, since no Codex command lists threads by name; switch when one does.
-function codexThread(name) {
+function codexThread(name, batch, sharedName) {
   const home = expand(env.CODEX_HOME) || join(HOME, '.codex');
-  let id = null;
+  const ids = new Set();
   try {
     for (const line of readFileSync(join(home, 'session_index.jsonl'), 'utf8').split('\n')) {
       const e = readJsonText(line);
-      if (e?.thread_name === name) id = e.id;
+      if (e?.thread_name === name && e.id) ids.add(e.id);
     }
   } catch { return null; }
-  if (!id) return null;
+  if (!ids.size) return null;
+  let [id] = ids;
+  const binding = readJson(join(batch.dir, 'wake-binding.json'));
+  if (sharedName || ids.size > 1 || binding?.threadId) {
+    if (binding?.host !== hostname() || !inCheckout(batch.checkout, binding) || !ids.has(binding.threadId)) return { ambiguous: true };
+    id = binding.threadId;
+  }
   let archived = false;
   try { archived = readdirSync(join(home, 'archived_sessions')).some((f) => f.includes(id)); } catch { /* none archived */ }
   return { id, archived };
@@ -83,15 +90,11 @@ function collect() {
     const route = readJson(join(dir, 'coordinator.json'), {});
     const id = readJson(join(dir, 'coordinator-display.json'), {})?.identity ?? {};
     const accounts = (s.accounts ?? []).map((a) => ({ alias: a.alias, dir: resolve(expand(a.dir)) }));
-    const aliasOf = (d) => accounts.find((a) => a.dir === resolve(expand(d)))?.alias ?? null;
-    const routeCodex = /^codex$/i.test(route.alias ?? '');
-    const recorded = {
-      'coordinator.json': { agent: route.alias ? (routeCodex ? 'codex' : 'claude') : null, name: known(route.coordinator), account: routeCodex ? null : known(route.alias) },
-      'coordinator-display.json': { agent: id.agent ?? null, name: known(id.locator) ?? known(id.label), account: id.accountDir ? aliasOf(id.accountDir) : null },
-    };
-    const [r, d] = Object.values(recorded);
-    const pick = (k) => d[k] ?? r[k];
-    const agent = pick('agent');
+    const agent = id.agent ?? null;
+    const r = { name: known(route.coordinator), account: known(route.alias) };
+    const accountDir = agent === 'claude' ? (id.accountDir ? resolve(expand(id.accountDir)) : dirOf(accounts, r.account)) : null;
+    const account = accounts.find((a) => a.dir === accountDir)?.alias ?? null;
+    const d = { name: known(id.locator) ?? known(id.label), account: id.accountDir ? account : null };
     let ledger = null;
     try { ledger = readFileSync(join(dir, 'ledger.last.md'), 'utf8').match(/^Active coordinator: (.*)$/m)?.[1] ?? null; } catch { /* not written yet */ }
     const lease = readJson(join(dir, 'lease.json'));
@@ -99,8 +102,8 @@ function collect() {
       dir, batch: dir.slice(root.length + 1), checkout: s.cwd ?? null, paused: s.paused ?? false, accounts,
       loop: lease?.pid ? loopOf(lease.pid, dir) : null,
       coordinator: {
-        agent, name: pick('name'), account: agent === 'claude' ? pick('account') : null, ledger,
-        conflicts: ['agent', 'name', 'account'].filter((k) => r[k] && d[k] && r[k] !== d[k])
+        agent, name: d.name ?? r.name, account, accountDir, ledger,
+        conflicts: ['name', 'account'].filter((k) => r[k] && d[k] && r[k] !== d[k])
           .map((k) => `${k}: coordinator.json ${r[k]}, coordinator-display.json ${d[k]}`),
         session: null, thread: null,
       },
@@ -108,27 +111,33 @@ function collect() {
   }
   // A coordinator may run outside its batch's pool, so look in every account any batch knows. A live session wins over
   // the records; when none runs under the recorded name, live sessions named like it in the checkout become candidates.
-  const everyAccount = [...new Map(batches.flatMap((b) => b.accounts).map((a) => [a.dir, a])).values()];
-  const live = (x) => !ENDED.has(x.state);
-  for (const { coordinator: c, checkout } of batches) {
-    if (c.agent === 'codex' && c.name) c.thread = codexThread(c.name);
-    if (c.agent !== 'claude' || !c.name) continue;
-    const hits = everyAccount.flatMap((a) => agents(a.dir).filter((x) => x.name === c.name).map((x) => ({ a, x })));
-    const best = hits.sort((p, q) => (live(q.x) - live(p.x)) || ((q.a.alias === c.account) - (p.a.alias === c.account))
-      || ((q.x.startedAt ?? 0) - (p.x.startedAt ?? 0)))[0];
+  const folders = [...new Set(batches.flatMap((b) => [...b.accounts.map((a) => a.dir), b.coordinator.accountDir]).filter(Boolean))];
+  const listings = folders.map((dir) => ({ dir, entries: agents(dir) }));
+  for (const b of batches) {
+    const { coordinator: c, checkout, accounts } = b;
+    if (c.agent !== 'claude' && c.name) c.thread = codexThread(c.name, b, batches.some((other) => other !== b && other.coordinator.name === c.name));
+    if (c.agent === 'codex') continue;
+    if (listings.some((a) => !a.entries)) { c.sessionUnknown = true; continue; }
+    if (!c.name) continue;
+    const local = listings.flatMap(({ dir, entries }) => entries.filter((x) => inCheckout(checkout, x))
+      .map((x) => ({ ...x, dir, account: accounts.find((a) => a.dir === dir)?.alias ?? null })));
+    const best = local.filter((x) => x.name === c.name).sort((p, q) => (live(q) - live(p))
+      || ((q.dir === c.accountDir) - (p.dir === c.accountDir)) || ((q.startedAt ?? 0) - (p.startedAt ?? 0)))[0];
     if (best) {
-      c.session = { account: best.a.alias, dir: best.a.dir, id: best.x.id, state: best.x.state };
-      if (live(best.x) && best.a.alias !== c.account) {
-        c.conflicts.push(`account: recorded ${c.account ?? 'unknown'}, session runs in ${best.a.alias}`);
-        c.account = best.a.alias;
+      const { dir, account, id, state, status, pid, kind } = best;
+      c.session = { dir, account, id, state, status, pid, kind };
+      if (live(best) && dir !== c.accountDir) {
+        c.conflicts.push(`account: recorded ${c.account ?? 'unknown'}, session runs in ${account ?? dir}`);
+        c.account = account;
+        c.accountDir = dir;
       }
     }
     const stem = c.name.match(/^(.*-[id]\d+)[a-z]\d*$/)?.[1]; // <abbr>-<i|d><N> of a coordinator name such as xx-d34c2
-    if (stem && !(best && live(best.x))) {
-      c.candidates = everyAccount.flatMap((a) => agents(a.dir)
+    if (stem && !live(best)) {
+      c.candidates = local
         .filter((x) => live(x) && x.name !== c.name && x.name?.startsWith(stem) && /^[a-z]\d*$/.test(x.name.slice(stem.length))
-          && (!checkout || x.cwd === checkout))
-        .map((x) => ({ account: a.alias, dir: a.dir, name: x.name, id: x.id, state: x.state })));
+          && !/-i\d+[ar]\d*$/.test(x.name))
+        .map(({ account, dir, name, id, state }) => ({ account, dir, name, id, state }));
     }
   }
   return batches;
@@ -144,13 +153,18 @@ function save(batches) {
 
 function show(b) {
   const c = b.coordinator;
-  const where = !c.agent ? 'no coordinator record'
-    : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}, ${c.thread ? `thread ${c.thread.id}${c.thread.archived ? ' (archived)' : ''}` : 'thread not found'}`
-      : `claude ${c.name ?? 'unknown'}@${c.account ?? '?'}, ${c.session ? `session ${c.session.state}` : 'no background session'}`;
+  const session = c.sessionUnknown ? 'session listing unavailable' : c.session ? `session ${c.session.state ?? c.session.status}` : 'no background session';
+  const where = !c.agent ? `unknown coordinator agent (${c.name ?? 'unknown'})`
+    : c.agent === 'codex' ? `codex ${c.name ?? 'unknown'}, ${c.thread?.ambiguous ? 'ambiguous Codex thread' : c.thread ? `thread ${c.thread.id}${c.thread.archived ? ' (archived)' : ''}` : 'thread not found'}`
+      : `claude ${c.name ?? 'unknown'}@${c.account ?? '?'}, ${session}`;
   const loop = b.loop ? (b.loop.alive ? `loop ${b.loop.pid}` : 'loop stopped') : 'no loop';
   console.log(`${b.batch}  ${where}  ${loop}${b.paused ? `  paused(${b.paused})` : ''}`);
   for (const x of c.conflicts) console.log(`  ! ${x}`);
-  for (const x of c.candidates ?? []) console.log(`  ? maybe ${x.name} (${x.account} ${x.state}, id ${x.id})`);
+  showCandidates(c);
+}
+
+function showCandidates(c) {
+  for (const x of c.candidates ?? []) console.log(`  ? maybe the old coordinator: ${x.name} (${x.account ?? x.dir} ${x.state}, id ${x.id})`);
 }
 
 function newestHelper(accountDir) { // the newest dev-skills installed in that account, which its takeover will run
@@ -166,7 +180,7 @@ function helper(B, b, [sub, ...rest], caller) { // → { json } or { error }
   for (let i = 0; i < 3; i += 1) {
     r = spawnSync(process.execPath, [B, sub, '--batch', b.dir, ...rest], { env: { ...env, CLAUDE_CONFIG_DIR: caller }, encoding: 'utf8' });
     if (r.status === 0 || !/loop-busy|lease-held/.test(`${r.stdout}${r.stderr}`)) break;
-    sleep(10_000); // the loop finishes its current tick first
+    if (i < 2) sleep(10_000); // let the loop finish its current tick before the next attempt
   }
   return r.status === 0 ? { json: readJsonText(r.stdout) } : { error: `${r.stdout}${r.stderr}`.trim() || `exit ${r.status}` };
 }
@@ -174,6 +188,13 @@ function helper(B, b, [sub, ...rest], caller) { // → { json } or { error }
 function cli(cmd, args, accountDir) {
   const r = spawnSync(cmd, args, { env: accountDir ? { ...env, CLAUDE_CONFIG_DIR: accountDir } : env, encoding: 'utf8' });
   return r.status === 0 ? {} : { error: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() || r.error?.message || `exit ${r.status}` };
+}
+
+function stopIdle(b) {
+  // Handover or pause may have waited for the lease since collect() observed this session.
+  const { dir, id } = b.coordinator.session;
+  const current = agents(dir)?.find((x) => x.id === id && x.name === b.coordinator.name && inCheckout(b.checkout, x));
+  return idle(current) ? cli('claude', ['stop', id], dir) : { error: 'cannot confirm this session is still idle in the checkout' };
 }
 
 // switch and add: dev-batch's handover launches the coordinator in <target> and records it.
@@ -187,34 +208,34 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   if (b.paused === true) console.log('  the batch stays paused: resume it from the new coordinator with /dev-batch resume');
   if (!apply) return true;
   // handover refuses when the caller's own account is the target, so call it from the old or another account.
-  const caller = b.accounts.find((a) => a.alias === c.account && a.dir !== to.dir) ?? b.accounts.find((a) => a.dir !== to.dir);
-  const r = helper(B, b, ['handover', '--acct', target], caller?.dir ?? join(HOME, '.claude'));
+  const caller = c.accountDir && c.accountDir !== to.dir ? c.accountDir : b.accounts.find((a) => a.dir !== to.dir)?.dir;
+  const r = helper(B, b, ['handover', '--acct', target], caller ?? join(HOME, '.claude'));
   if (r.error) { console.log(`  failed: ${r.error}`); return false; }
   console.log(`  new coordinator ${r.json?.session ?? '(see the ledger)'} in ${target}`);
-  if (c.thread && !c.thread.archived) console.log(`  old Codex thread left open: codex archive ${c.thread.id}`);
-  for (const x of c.candidates ?? []) console.log(`  maybe the old coordinator: CLAUDE_CONFIG_DIR=${x.dir} claude stop ${x.id} (${x.name})`);
+  if (c.thread?.id && !c.thread.archived) console.log(`  old Codex thread left open: codex archive ${c.thread.id}`);
+  showCandidates(c);
   const s = c.session;
-  if (!s || ENDED.has(s.state)) return true;
-  if (stopOld && s.state !== 'working') return report('stop the old coordinator', cli('claude', ['stop', s.id], s.dir));
-  console.log(`  old coordinator still open: CLAUDE_CONFIG_DIR=${s.dir} claude stop ${s.id}`);
+  if (!live(s)) return true;
+  if (stopOld && idle(s)) return report('stop the old coordinator', stopIdle(b));
+  console.log(`  old coordinator still open: ${c.name} (${s.account ?? s.dir}, id ${s.id})`);
   return true;
 }
 
 function stopBatch(b, { helper: B0, apply }) {
   const c = b.coordinator;
   const B = B0 ?? b.loop?.helper ?? b.accounts.map((a) => newestHelper(a.dir)).find(Boolean) ?? null;
-  const caller = (b.accounts.find((a) => a.alias === c.account) ?? b.accounts[0])?.dir ?? join(HOME, '.claude');
+  const caller = c.accountDir ?? b.accounts[0]?.dir ?? join(HOME, '.claude');
   const steps = [];
   if (b.paused !== true) steps.push(['pause the batch', () => helper(B, b, ['pause'], caller)]);
   if (b.loop?.alive) steps.push([`stop loop ${b.loop.pid}`, () => helper(B, b, ['stop'], caller)]);
   if (existsSync(join(b.dir, 'wake-binding.json'))) steps.push(['turn off the Codex wake', () => helper(B, b, ['wake-config', '--off'], caller)]);
   const s = c.session;
-  if (s && !ENDED.has(s.state)) {
-    if (s.state === 'working') console.log(`  ${c.name} is working: stop it later with CLAUDE_CONFIG_DIR=${s.dir} claude stop ${s.id}`);
-    else steps.push([`stop ${c.name} (${s.account}, ${s.state})`, () => cli('claude', ['stop', s.id], s.dir)]);
+  if (live(s)) {
+    if (idle(s)) steps.push([`stop ${c.name} (${s.account ?? s.dir}, ${s.state})`, () => stopIdle(b)]);
+    else console.log(`  ${c.name} is ${s.status === 'busy' ? 'busy' : s.state ?? 'unknown'}: stop it later from its session (id ${s.id})`);
   } else if (c.agent === 'claude') console.log(`  no background session runs ${c.name ?? 'the coordinator'}: close an interactive one yourself`);
-  if (c.thread && !c.thread.archived) steps.push([`archive Codex thread ${c.thread.id}`, () => cli('codex', ['archive', c.thread.id])]);
-  for (const x of c.candidates ?? []) console.log(`  maybe the old coordinator: CLAUDE_CONFIG_DIR=${x.dir} claude stop ${x.id} (${x.name})`);
+  if (c.agent === 'codex' && c.thread && !c.thread.archived) steps.push([`archive Codex thread ${c.thread.id}`, () => cli('codex', ['archive', c.thread.id])]);
+  showCandidates(c);
   if (!steps.length) console.log('  nothing to stop');
   for (const [label, act] of steps) {
     if (!apply) console.log(`  ${label}`);
@@ -236,44 +257,53 @@ function removeBatch(b, opts) {
 
 function skip(b, why) { console.log(`skip ${b.batch}: ${why}`); return true; }
 function report(label, r) { console.log(`  ${label}: ${r.error ? `failed: ${r.error}` : 'done'}`); return !r.error; }
-const matches = (b, o) => b.dir === resolve(expand(o)) || b.batch === o || b.coordinator.name === o;
+function select(batches, names) {
+  const selected = new Set();
+  for (const name of names) {
+    const path = resolve(expand(name));
+    const exact = batches.find((b) => b.dir === path || b.batch === name);
+    const matches = exact ? [exact] : batches.filter((b) => b.coordinator.name === name);
+    if (matches.length !== 1) {
+      console.log(matches.length ? `ambiguous ${name}: ${matches.map((b) => b.batch).join(', ')}` : `no unfinished batch matches ${name}`);
+      return null;
+    }
+    selected.add(matches[0]);
+  }
+  return selected;
+}
+
+function manageBatch(b, cmd, opts) {
+  const c = b.coordinator;
+  const [target] = opts.words;
+  if (cmd === 'switch') {
+    const inAccount = (alias) => c.accountDir && c.accountDir === dirOf(b.accounts, alias);
+    const from = c.agent === 'codex' ? opts.from.includes('codex')
+      : c.agent === 'claude' && (!opts.from.length || opts.from.some((alias) => alias !== 'codex' && inAccount(alias)));
+    if (!from) return true;
+    if (inAccount(target)) return skip(b, `already in ${target}`);
+    if (b.paused && b.paused !== 'handover') return skip(b, 'paused by the owner');
+  }
+  if (c.sessionUnknown && (cmd !== 'switch' || opts.stopOld)) {
+    return report(b.batch, { error: 'session listing unavailable: run from a shell with access to the Claude daemon' });
+  }
+  if (cmd === 'switch') return handover(b, target, opts);
+  if (c.thread?.ambiguous) return report(b.batch, { error: 'ambiguous Codex thread: check the batch wake binding' });
+  if (cmd === 'add') {
+    if (live(c.session)) return skip(b, `${c.name} still runs in ${c.session.account ?? c.session.dir}: use switch`);
+    if (c.thread && !c.thread.archived) return skip(b, `Codex thread ${c.thread.id} is still open: use switch --from codex`);
+    return handover(b, opts.words[1], { ...opts, stopOld: false });
+  }
+  console.log(`${opts.apply ? cmd : `plan ${cmd}`} ${b.batch}`);
+  return cmd === 'stop' ? stopBatch(b, opts) : removeBatch(b, opts);
+}
 
 function manage(cmd, opts) {
   const batches = collect();
-  let failed = 0;
-  const each = (picked, act) => { for (const b of picked) if (!act(b)) failed += 1; };
-  if (cmd === 'switch') {
-    const [target] = opts.words;
-    each(batches.filter((b) => (opts.only.length ? opts.only.some((o) => matches(b, o))
-      : opts.from.length ? opts.from.includes(b.coordinator.agent === 'codex' ? 'codex' : b.coordinator.account) : b.coordinator.agent === 'claude')), (b) => {
-      const c = b.coordinator;
-      if (!c.agent) return skip(b, 'no recorded coordinator');
-      if (c.account === target) return skip(b, `already in ${target}`);
-      if (b.paused && b.paused !== 'handover') return skip(b, 'paused by the owner');
-      return handover(b, target, opts);
-    });
-  } else {
-    const names = cmd === 'add' ? opts.words.slice(0, 1) : opts.words;
-    const picked = names.flatMap((o) => {
-      const found = batches.filter((b) => matches(b, o));
-      if (!found.length) { failed += 1; console.log(`no unfinished batch matches ${o}`); }
-      return found;
-    });
-    if (cmd === 'add') {
-      each(picked, (b) => {
-        const c = b.coordinator;
-        if (c.session && !ENDED.has(c.session.state)) return skip(b, `${c.name} still runs in ${c.session.account}: use switch`);
-        if (c.thread && !c.thread.archived) return skip(b, `Codex thread ${c.thread.id} is still open: use switch --from codex`);
-        return handover(b, opts.words[1], { ...opts, stopOld: false });
-      });
-    } else {
-      each(picked, (b) => {
-        console.log(`${opts.apply ? cmd : `plan ${cmd}`} ${b.batch}`);
-        return cmd === 'stop' ? stopBatch(b, opts) : removeBatch(b, opts);
-      });
-    }
-  }
-  if (opts.apply) listings.clear();
+  const names = cmd === 'switch' ? opts.only : cmd === 'add' ? opts.words.slice(0, 1) : opts.words;
+  const picked = names.length ? select(batches, names) : batches;
+  if (!picked) return 1;
+  let failed = false;
+  for (const b of picked) if (!manageBatch(b, cmd, opts)) failed = true;
   console.log(`registry: ${save(opts.apply ? collect() : batches)}`);
   return failed ? 1 : 0;
 }
@@ -282,7 +312,7 @@ const USAGE = `usage: coordinators.mjs [list] [--json]
        coordinators.mjs switch <alias> [--from <alias|codex>]... [--batch <batch>]... [--stop-old] [--apply]
        coordinators.mjs add <batch> <alias> [--apply]
        coordinators.mjs stop|remove <batch>... [--apply]
-  <batch>: state directory, owner/repo/src or coordinator name; --helper <batch.mjs> overrides the dev-batch helper`;
+  <batch>: state directory, owner/repo/src or unique coordinator name; --helper <batch.mjs> overrides the dev-batch helper`;
 const args = process.argv.slice(2);
 const cmd = args[0] && !args[0].startsWith('--') ? args.shift() : 'list';
 const opts = { words: [], from: [], only: [], helper: null, stopOld: false, apply: false, json: false };
@@ -301,7 +331,9 @@ while (args.length) {
 }
 const arity = { list: [0, 0], switch: [1, 1], add: [2, 2], stop: [1, Infinity], remove: [1, Infinity] }[cmd];
 if (!arity || opts.words.length < arity[0] || opts.words.length > arity[1]) fail();
-if (!existsSync(root)) { console.log(`no dev-batch state in ${root}`); process.exit(0); }
+if (!existsSync(root) && (cmd === 'list' || (cmd === 'switch' && !opts.only.length))) {
+  console.log(`no dev-batch state in ${root}`); process.exit(0);
+}
 if (cmd === 'list') {
   const batches = collect();
   const file = save(batches);

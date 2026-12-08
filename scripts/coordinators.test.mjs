@@ -1,29 +1,41 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 
 const script = new URL('./coordinators.mjs', import.meta.url).pathname;
 
-function fixture() {
+function fixture({ retryErrors = [], sandbox = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'coordinators-'));
+  after(() => rmSync(home, { recursive: true, force: true }));
   const a1 = join(home, 'a1');
   const a2 = join(home, 'a2');
   const calls = join(home, 'calls.log');
   const write = (file, value) => { mkdirSync(join(file, '..'), { recursive: true }); writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); };
+  const checkout = join(home, 'checkout');
+  const listing = (dir, entries, code = 0) => {
+    write(join(dir, 'agents.json'), entries);
+    write(join(dir, 'exit-code'), String(code));
+  };
   const helpers = {};
   for (const version of ['0.9.9', '0.10.0']) { // the newer version must win over the longer string
     helpers[version] = join(a2, 'plugins', 'cache', 'm', 'dev-skills', version, 'skills', 'dev-batch', 'scripts', 'batch.mjs');
-    write(helpers[version], `import { appendFileSync } from 'node:fs';
-appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ version: '${version}', args: process.argv.slice(2), caller: process.env.CLAUDE_CONFIG_DIR }) + '\\n');
+    write(helpers[version], `import { appendFileSync, existsSync, readFileSync, renameSync } from 'node:fs';
+const calls = ${JSON.stringify(calls)};
+const count = existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\\n').length : 0;
+appendFileSync(calls, JSON.stringify({ version: '${version}', args: process.argv.slice(2), caller: process.env.CLAUDE_CONFIG_DIR }) + '\\n');
+const next = ${JSON.stringify(join(a1, 'next.json'))};
+if (existsSync(next)) renameSync(next, ${JSON.stringify(join(a1, 'agents.json'))});
+const error = ${JSON.stringify(retryErrors)}[count];
+if (error) { console.log(JSON.stringify({ error })); process.exit(1); }
 console.log(JSON.stringify({ handedOver: 'A2', session: 'next-c2' }));`);
   }
   write(join(home, 'bin', 'claude'), `#!/bin/sh
 if [ "$1" = agents ]; then
-  if [ "$CLAUDE_CONFIG_DIR" = "${a1}" ]; then echo '[{"id":"s1","name":"x-i1c","state":"blocked","startedAt":1},{"id":"s6","name":"x-i6c","state":"working"},{"id":"s7","name":"x-i7d","state":"blocked","cwd":"/co/i7"},{"id":"s8","name":"x-i7e","state":"blocked","cwd":"/elsewhere"}]'
-  else echo '[{"id":"s6old","name":"x-i6c","state":"stopped","startedAt":9}]'; fi
+  cat "$CLAUDE_CONFIG_DIR/agents.json"
+  exit "$(cat "$CLAUDE_CONFIG_DIR/exit-code")"
 else echo "{\\"stop\\":\\"$2\\",\\"caller\\":\\"$CLAUDE_CONFIG_DIR\\"}" >> "${calls}"; fi
 `);
   write(join(home, 'bin', 'codex'), `#!/bin/sh
@@ -32,26 +44,36 @@ echo "{\\"codex\\":\\"$1 $2\\"}" >> "${calls}"
   chmodSync(join(home, 'bin', 'claude'), 0o755);
   chmodSync(join(home, 'bin', 'codex'), 0o755);
   write(join(home, '.codex', 'session_index.jsonl'), '{"id":"t-1","thread_name":"x-d2c"}\n');
+  listing(a1, [
+    { id: 's1', name: 'x-i1c', state: 'blocked', cwd: checkout, startedAt: 1 },
+    { id: 's6', name: 'x-i6c', state: 'working', status: 'idle', pid: 16, cwd: checkout },
+    { id: 's7', name: 'x-i7d', state: 'blocked', cwd: checkout },
+    { id: 's8', name: 'x-i7e', state: 'blocked', cwd: checkout + '-other' },
+  ]);
+  listing(a2, [{ id: 's6old', name: 'x-i6c', state: 'stopped', startedAt: 9, cwd: checkout }]);
   const both = [{ alias: 'A1', dir: '~/a1' }, { alias: 'A2', dir: a2 }];
-  const dir = (src) => join(home, 'state', 'dev-batch', 'own', 'repo', src);
+  const dir = (src) => join(home, 'state', 'dev-batch', src.includes('/') ? src : `example-org/example-repo/${src}`);
   const batch = (src, { settings = {}, route, display, finished, files = {} } = {}) => {
-    write(join(dir(src), 'settings.json'), { accounts: both, paused: false, ...settings });
-    if (route) write(join(dir(src), 'coordinator.json'), route);
-    if (display) write(join(dir(src), 'coordinator-display.json'), { identity: display });
+    write(join(dir(src), 'settings.json'), { accounts: both, cwd: checkout, paused: false, ...settings });
+    if (route) write(join(dir(src), 'coordinator.json'), { metered: false, ...route });
+    if (display) write(join(dir(src), 'coordinator-display.json'), { selection: 'selection', identity: display, refineOwner: 'native' });
     if (finished) write(join(dir(src), 'summary.json'), {});
     for (const [name, value] of Object.entries(files)) write(join(dir(src), name), value);
   };
   batch('i1', { route: { alias: 'A1', coordinator: 'x-i1c' }, display: { agent: 'claude', locator: 'x-i1c', accountDir: a1 } });
-  batch('d2', { route: { alias: 'Codex', coordinator: 'x-d2c' }, display: { agent: 'codex', label: 'x-d2c' }, files: { 'wake-binding.json': {} } });
-  batch('i3', { settings: { paused: true }, route: { alias: 'Codex', coordinator: 'old-f' }, display: { agent: 'claude', label: 'new-g', accountDir: a1 } });
+  batch('d2', { route: { alias: 'A1', coordinator: 'x-d2c' }, display: { agent: 'codex', locator: 'x-d2c', accountDir: null }, files: { 'wake-binding.json': {} } });
+  batch('i3', { settings: { paused: true }, route: { alias: 'A2', coordinator: 'old-f' }, display: { agent: 'claude', label: 'new-g', accountDir: a1 } });
   batch('i4', { route: { alias: 'A1', coordinator: 'done-c' }, finished: true });
-  batch('i5', { settings: { accounts: [{ alias: 'A1', dir: a1 }] }, route: { alias: 'A1', coordinator: 'x-i5c' } });
+  batch('i5', { settings: { accounts: [{ alias: 'A1', dir: a1 }] }, route: { alias: 'A1', coordinator: 'x-i5c' }, display: { agent: 'claude', locator: 'x-i5c', accountDir: a1 } });
   batch('i6', { route: { alias: 'A2', coordinator: 'x-i6c' }, display: { agent: 'claude', locator: 'x-i6c', accountDir: null } });
-  batch('i7', { settings: { cwd: '/co/i7' }, route: { alias: 'A1', coordinator: 'x-i7c' } });
-  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env: {
-    ...process.env, HOME: home, XDG_STATE_HOME: join(home, 'state'), CODEX_HOME: '', PATH: `${join(home, 'bin')}:${process.env.PATH}` } });
+  batch('i7', { route: { alias: 'A1', coordinator: 'x-i7c' }, display: { agent: 'claude', locator: 'x-i7c', accountDir: a1 } });
+  // Record the real retry delay without waiting ten seconds between fake helper calls.
+  const clock = join(home, 'clock.cjs');
+  write(clock, `Atomics.wait = (_array, _index, _value, ms) => require('node:fs').appendFileSync(${JSON.stringify(join(home, 'waits'))}, ms + '\\n');`);
+  const run = (...args) => spawnSync(process.execPath, ['--require', clock, script, ...args], { encoding: 'utf8', env: {
+    ...process.env, SANDBOX_RUNTIME: sandbox ? '1' : '', HOME: home, XDG_STATE_HOME: join(home, 'state'), CODEX_HOME: '', PATH: `${join(home, 'bin')}:${process.env.PATH}` } });
   const called = () => (existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
-  return { home, a1, a2, helpers, run, called, dir };
+  return { home, a1, a2, helpers, run, called, dir, batch, write, listing, checkout };
 }
 
 test('list writes one registry entry per unfinished batch and names every disagreement', () => {
@@ -60,33 +82,37 @@ test('list writes one registry entry per unfinished batch and names every disagr
   assert.equal(r.status, 0, r.stderr);
   const { batches } = JSON.parse(readFileSync(join(f.home, 'state', 'dev-batch', 'coordinators.json'), 'utf8'));
   const by = Object.fromEntries(batches.map((b) => [b.batch, b.coordinator]));
-  assert.deepEqual(Object.keys(by).sort(), ['own/repo/d2', 'own/repo/i1', 'own/repo/i3', 'own/repo/i5', 'own/repo/i6', 'own/repo/i7']);
-  assert.deepEqual(by['own/repo/i1'].session, { account: 'A1', dir: f.a1, id: 's1', state: 'blocked' });
-  assert.deepEqual(by['own/repo/d2'].thread, { id: 't-1', archived: false });
-  assert.equal(by['own/repo/i3'].name, 'new-g');
-  assert.equal(by['own/repo/i3'].account, 'A1');
-  assert.equal(by['own/repo/i3'].conflicts.length, 2);
+  assert.deepEqual(Object.keys(by).sort(), ['example-org/example-repo/d2', 'example-org/example-repo/i1', 'example-org/example-repo/i3', 'example-org/example-repo/i5', 'example-org/example-repo/i6', 'example-org/example-repo/i7']);
+  assert.deepEqual(by['example-org/example-repo/i1'].session, { account: 'A1', dir: f.a1, id: 's1', state: 'blocked' });
+  assert.deepEqual(by['example-org/example-repo/d2'].thread, { id: 't-1', archived: false });
+  assert.equal(by['example-org/example-repo/i3'].name, 'new-g');
+  assert.equal(by['example-org/example-repo/i3'].account, 'A1');
+  assert.deepEqual(by['example-org/example-repo/d2'].conflicts, []);
+  assert.deepEqual(by['example-org/example-repo/i3'].conflicts, [
+    'name: coordinator.json old-f, coordinator-display.json new-g',
+    'account: coordinator.json A2, coordinator-display.json A1',
+  ]);
   // the live session in A1 beats the recorded A2 and its stopped namesake there
-  assert.equal(by['own/repo/i6'].account, 'A1');
-  assert.deepEqual(by['own/repo/i6'].conflicts, ['account: recorded A2, session runs in A1']);
-  assert.deepEqual(by['own/repo/i7'].candidates.map((x) => x.name), ['x-i7d']);
+  assert.equal(by['example-org/example-repo/i6'].account, 'A1');
+  assert.deepEqual(by['example-org/example-repo/i6'].conflicts, ['account: recorded A2, session runs in A1']);
+  assert.deepEqual(by['example-org/example-repo/i7'].candidates.map((x) => x.name), ['x-i7d']);
 });
 
 test('switch without --apply only plans Claude coordinators of other accounts', () => {
   const f = fixture();
   const r = f.run('switch', 'A2');
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /plan own\/repo\/i1: claude coordinator x-i1c \(A1\) -> A2/);
-  assert.doesNotMatch(r.stdout, /own\/repo\/d2/);
-  assert.match(r.stdout, /skip own\/repo\/i3: paused by the owner/);
-  assert.match(r.stdout, /skip own\/repo\/i5: A2 is not in this batch's accounts \(A1\)/);
-  assert.match(r.stdout, /plan own\/repo\/i6: claude coordinator x-i6c \(A1\) -> A2/);
+  assert.match(r.stdout, /plan example-org\/example-repo\/i1: claude coordinator x-i1c \(A1\) -> A2/);
+  assert.doesNotMatch(r.stdout, /example-org\/example-repo\/d2/);
+  assert.match(r.stdout, /skip example-org\/example-repo\/i3: paused by the owner/);
+  assert.match(r.stdout, /skip example-org\/example-repo\/i5: A2 is not in this batch's accounts \(A1\)/);
+  assert.match(r.stdout, /plan example-org\/example-repo\/i6: claude coordinator x-i6c \(A1\) -> A2/);
   assert.deepEqual(f.called(), []);
 });
 
 test('switch --apply hands over from the old account with the newest helper and stops the idle old session', () => {
   const f = fixture();
-  const r = f.run('switch', 'A2', '--batch', 'own/repo/i1', '--stop-old', '--apply');
+  const r = f.run('switch', 'A2', '--batch', 'example-org/example-repo/i1', '--stop-old', '--apply');
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(f.called(), [
     { version: '0.10.0', args: ['handover', '--batch', f.dir('i1'), '--acct', 'A2'], caller: f.a1 },
@@ -105,12 +131,12 @@ test('switch --from codex moves a Codex coordinator to a Claude account', () => 
 
 test('add starts a coordinator only for a batch whose coordinator is gone', () => {
   const f = fixture();
-  assert.match(f.run('add', 'x-i1c', 'A2', '--apply').stdout, /skip own\/repo\/i1: x-i1c still runs in A1: use switch/);
-  const r = f.run('add', 'own/repo/i3', 'A2', '--apply');
+  assert.match(f.run('add', 'x-i1c', 'A2', '--apply').stdout, /skip example-org\/example-repo\/i1: x-i1c still runs in A1: use switch/);
+  const r = f.run('add', 'example-org/example-repo/i3', 'A2', '--apply');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /the batch stays paused/);
   assert.deepEqual(f.called(), [{ version: '0.10.0', args: ['handover', '--batch', f.dir('i3'), '--acct', 'A2'], caller: f.a1 }]);
-  assert.equal(f.run('add', 'own/repo/nope', 'A2', '--apply').status, 1);
+  assert.equal(f.run('add', 'example-org/example-repo/nope', 'A2', '--apply').status, 1);
 });
 
 test('stop pauses, stops the loop with its own helper, turns off the wake and stops the coordinator', async (t) => {
@@ -119,7 +145,7 @@ test('stop pauses, stops the loop with its own helper, turns off the wake and st
   t.after(() => loop.kill());
   await new Promise((done) => loop.once('spawn', done));
   writeFileSync(join(f.dir('i1'), 'lease.json'), JSON.stringify({ pid: loop.pid }));
-  const r = f.run('stop', 'x-i1c', 'own/repo/d2', '--apply');
+  const r = f.run('stop', 'x-i1c', 'example-org/example-repo/d2', '--apply');
   assert.equal(r.status, 0, r.stderr);
   const step = (c) => (c.args ? [c.version, c.args[0], c.args[2].slice(-2), ...c.args.slice(3)].join(' ') : c.stop ? `stop ${c.stop}` : c.codex);
   assert.deepEqual(f.called().map(step), [
@@ -130,13 +156,339 @@ test('stop pauses, stops the loop with its own helper, turns off the wake and st
 
 test('remove stops the batch and moves its state out of dev-batch\'s view', () => {
   const f = fixture();
-  const plan = f.run('remove', 'own/repo/i6');
-  assert.match(plan.stdout, /plan remove own\/repo\/i6\n {2}x-i6c is working: stop it later[^\n]*\n {2}pause the batch\n {2}move the state to /);
+  const plan = f.run('remove', 'example-org/example-repo/i6');
+  assert.match(plan.stdout, /plan remove example-org\/example-repo\/i6\n {2}x-i6c is working: stop it later[^\n]*\n {2}pause the batch\n {2}move the state to /);
   assert.deepEqual(f.called(), []);
-  const r = f.run('remove', 'own/repo/i6', '--apply');
+  const r = f.run('remove', 'example-org/example-repo/i6', '--apply');
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(f.called(), [{ version: '0.10.0', args: ['pause', '--batch', f.dir('i6')], caller: f.a1 }]);
   assert.ok(!existsSync(f.dir('i6')));
-  assert.ok(existsSync(join(f.home, 'state', 'dev-batch-removed', 'own', 'repo', 'i6', 'settings.json')));
-  assert.doesNotMatch(f.run('list').stdout, /own\/repo\/i6/);
+  assert.ok(existsSync(join(f.home, 'state', 'dev-batch-removed', 'example-org', 'example-repo', 'i6', 'settings.json')));
+  assert.doesNotMatch(f.run('list').stdout, /example-org\/example-repo\/i6/);
+});
+
+const batchKey = (src) => `example-org/example-repo/${src}`;
+const listed = (f, src) => JSON.parse(f.run('list', '--json').stdout).batches.find((b) => b.batch === batchKey(src)).coordinator;
+const session = (f, name, fields) => ({ id: name, name, cwd: f.checkout, ...fields });
+
+test('stop, switch --stop-old and add use CLI state, status and pid', () => {
+  // The three decisions must agree on the same listing, including idle processes whose turn is done.
+  const cases = [
+    [{ state: null, status: 'busy', pid: 10 }, false, true],
+    [{ state: 'working', status: 'busy', pid: 11 }, false, true],
+    [{ state: 'working', status: 'idle', pid: 12 }, false, true],
+    [{ state: 'blocked', status: null }, true, true],
+    [{ state: 'limited', status: null }, true, true],
+    [{ state: 'done', status: 'busy', pid: 13 }, false, true],
+    [{ state: 'done', status: 'idle', pid: 14 }, true, true],
+    [{ state: 'done', status: 'idle', pid: 15, kind: 'interactive' }, false, true],
+    [{ state: 'done', status: null }, false, false],
+    [{ state: 'failed', status: null }, false, false],
+    [{ state: 'stopped', status: null }, false, false],
+  ];
+  const f = fixture();
+  const entries = cases.map(([fields], i) => {
+    const name = `x-i${20 + i}c`;
+    f.batch(`i${20 + i}`, { route: { alias: 'A1', coordinator: name }, display: { agent: 'claude', locator: name, accountDir: f.a1 } });
+    return session(f, name, { kind: 'background', ...fields });
+  });
+  f.listing(f.a1, entries);
+  const names = entries.map((x) => x.name);
+  const stoppable = entries.filter((_, i) => cases[i][1]).map((x) => x.id);
+  for (const args of [['stop', ...names], ['switch', 'A2', '--stop-old', ...names.flatMap((n) => ['--batch', n])]]) {
+    const offset = f.called().length;
+    const r = f.run(...args, '--apply');
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(f.called().slice(offset).filter((x) => x.stop).map((x) => x.stop), stoppable);
+    if (args[0] === 'stop') assert.match(r.stdout, /x-i20c is busy: stop it later/);
+    else for (const [i, name] of names.entries()) {
+      assert.equal(r.stdout.includes(`old coordinator still open: ${name} (A1, id ${name})`), cases[i][2] && !cases[i][1]);
+    }
+  }
+  for (const [i, name] of names.entries()) {
+    const r = f.run('add', name, 'A2');
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, cases[i][2] ? /still runs/ : /plan .* -> A2/);
+  }
+});
+
+test('unreadable accounts and a sandboxed failed listing keep session state unknown', () => {
+  for (const [entries, code, sandbox] of [[[], 1, false], ['bad JSON', 0, false], [[{}], 0, false], [[], 0, true]]) {
+    const f = fixture({ sandbox });
+    if (sandbox) f.listing(f.a1, [session(f, 'x-i1c', { state: 'failed' })]);
+    f.listing(f.a2, entries, code);
+    const key = batchKey('i1');
+    const listing = f.run('list').stdout;
+    assert.match(listing, /session listing unavailable/);
+    assert.doesNotMatch(listing, /no background session/);
+    for (const args of [['add', key, 'A2'], ['stop', key], ['remove', key], ['switch', 'A2', '--batch', key, '--stop-old']]) {
+      const r = f.run(...args, '--apply');
+      assert.equal(r.status, 1, r.stderr);
+      assert.match(r.stdout, /session listing unavailable/);
+      assert.deepEqual(f.called(), []);
+      assert.ok(existsSync(f.dir('i1')));
+    }
+    assert.match(f.run('switch', 'A2', '--batch', key).stdout, /plan .*i1:/);
+  }
+});
+
+test('stop rechecks the same idle session after the helper runs', () => {
+  for (const args of [['stop', batchKey('i1')], ['switch', 'A2', '--stop-old', '--batch', batchKey('i1')]]) {
+    for (const next of [{ status: 'busy' }, { state: 'done' }, { id: 'replacement' }, { cwd: 'elsewhere' }, { name: 'renamed' }, null]) {
+      const f = fixture();
+      f.write(join(f.a1, 'next.json'), next ? [session(f, 'x-i1c', { id: 's1', state: 'blocked', ...next })] : 'unreadable');
+      const r = f.run(...args, '--apply');
+      assert.equal(r.status, 1, r.stderr);
+      assert.deepEqual(f.called().map((c) => c.args?.[0]), [args[0] === 'stop' ? 'pause' : 'handover']);
+    }
+  }
+});
+
+function namesakes(f) {
+  const other = 'example-org/other-repo/i1';
+  const checkout = f.checkout + '-other';
+  f.batch(other, { settings: { cwd: checkout }, route: { alias: 'A2', coordinator: 'x-i1c' },
+    display: { agent: 'claude', locator: 'x-i1c', accountDir: f.a2 } });
+  f.listing(f.a1, [session(f, 'x-i1c', { id: 'ours', state: 'stopped' })]);
+  f.listing(f.a2, [
+    session(f, 'x-i1c', { id: 'theirs', state: 'blocked', cwd: join(checkout, '.claude', 'worktrees', 'one') }),
+    { id: 'no-checkout', name: 'x-i1c', state: 'blocked' },
+  ]);
+  return other;
+}
+
+test('explicit batch paths bind the account, add guard and stop to that checkout', () => {
+  const f = fixture();
+  const other = namesakes(f);
+  const c = listed(f, 'i1');
+  assert.equal(c.session.id, 'ours');
+  assert.equal(c.account, 'A1');
+  assert.deepEqual(c.conflicts, []);
+  for (const args of [['add', f.dir('i1'), 'A2'], ['switch', 'A2', '--batch', batchKey('i1'), '--stop-old'], ['stop', batchKey('i1')]]) {
+    const r = f.run(...args, '--apply');
+    assert.equal(r.status, 0, r.stderr);
+  }
+  assert.deepEqual(f.called().map((x) => x.args?.[0]), ['handover', 'handover', 'pause']);
+  const r = f.run('remove', other, '--apply');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(f.called().at(-1), { stop: 'theirs', caller: f.a2 });
+  assert.ok(existsSync(f.dir('i1')));
+});
+
+test('ambiguous coordinator names fail every command before any batch is touched', () => {
+  const f = fixture();
+  const other = namesakes(f);
+  for (const args of [
+    ['stop', batchKey('i3'), 'x-i1c'], ['remove', 'x-i1c'], ['add', 'x-i1c', 'A2'],
+    ['switch', 'A2', '--from', 'A1', '--batch', 'x-i1c'],
+  ]) {
+    const r = f.run(...args, '--apply');
+    assert.equal(r.status, 1, r.stderr);
+    assert.ok(r.stdout.includes(other) && r.stdout.includes(batchKey('i1')), r.stdout);
+    assert.deepEqual(f.called(), []);
+    assert.ok(existsSync(f.dir('i1')) && existsSync(f.dir(other)));
+  }
+  f.write(join(f.dir(other), 'summary.json'), {});
+  assert.equal(f.run('stop', 'x-i1c', f.dir('i1'), '--apply').status, 0);
+  assert.deepEqual(f.called().map((x) => x.args[0]), ['pause']);
+});
+
+test('state directory and printed batch key take precedence over a matching label', () => {
+  const f = fixture();
+  for (const selector of [f.dir('i1'), batchKey('i1')]) {
+    f.batch('i8', { route: { coordinator: selector } });
+    const r = f.run('stop', selector);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /plan stop example-org\/example-repo\/i1/);
+    assert.doesNotMatch(r.stdout, /example-repo\/i8/);
+  }
+});
+
+test('switch resolves each alias in its own batch and uses the live account folder', () => {
+  const f = fixture();
+  const outside = join(f.home, 'outside');
+  f.batch('i8', { settings: { accounts: [{ alias: 'A1', dir: f.a2 }, { alias: 'A2', dir: f.a1 }, { alias: 'A3', dir: outside }] } });
+  f.listing(outside, [session(f, 'x-i6c', { state: 'blocked' })]);
+  f.listing(f.a1, []);
+  f.listing(f.a2, [session(f, 'x-i1c', { state: 'blocked' })]);
+  assert.equal(listed(f, 'i1').session.account, 'A2');
+  assert.match(f.run('switch', 'A2', '--batch', batchKey('i1')).stdout, /already in A2/);
+  assert.doesNotMatch(f.run('switch', 'A1', '--from', 'A1').stdout, /plan .*i1:/);
+  const from = f.run('switch', 'A1', '--helper', f.helpers['0.10.0'], '--from', 'A2', '--batch', batchKey('i1'), '--apply');
+  assert.equal(from.status, 0, from.stderr);
+  assert.equal(f.called().at(-1).caller, f.a2);
+  assert.equal(listed(f, 'i6').session.account, null);
+  assert.equal(listed(f, 'i6').account, null);
+  assert.doesNotMatch(f.run('switch', 'A2', '--from', 'A3', '--batch', batchKey('i6')).stdout, /plan /);
+  assert.equal(f.run('switch', 'A2', '--batch', batchKey('i6'), '--apply').status, 0);
+  assert.equal(f.called().at(-1).caller, outside);
+  assert.equal(f.run('stop', batchKey('i6'), '--apply').status, 0);
+  assert.equal(f.called().at(-2).caller, outside);
+  assert.deepEqual(f.called().at(-1), { stop: 'x-i6c', caller: outside });
+});
+
+test('a worker preference alone identifies neither a Claude nor a Codex coordinator', () => {
+  const f = fixture();
+  f.batch('i8', { route: { coordinator: 'x-i8c', alias: 'A1' } });
+  assert.equal(listed(f, 'i8').agent, null);
+  assert.doesNotMatch(f.run('switch', 'A2').stdout, /plan .*i8:/);
+  assert.doesNotMatch(f.run('switch', 'A2', '--from', 'A1', '--batch', batchKey('i8')).stdout, /plan /);
+  f.listing(f.a1, [session(f, 'x-i8c', { state: 'blocked' })]);
+  assert.match(f.run('add', batchKey('i8'), 'A2').stdout, /still runs/);
+  f.listing(f.a1, []);
+  f.write(join(f.home, '.codex', 'session_index.jsonl'), '{"id":"other-thread","thread_name":"x-i8c"}\n');
+  assert.match(f.run('add', batchKey('i8'), 'A2').stdout, /still open/);
+  assert.doesNotMatch(f.run('stop', batchKey('i8')).stdout, /archive Codex/);
+  f.write(join(f.home, '.codex', 'archived_sessions', 'other-thread.jsonl'), '');
+  assert.match(f.run('add', batchKey('i8'), 'A2').stdout, /plan .* -> A2/);
+});
+
+test('handover retries a busy loop and a held lease with the same helper arguments', () => {
+  for (const errors of [['loop-busy'], ['lease-held', 'loop-busy']]) {
+    const f = fixture({ retryErrors: errors });
+    const r = f.run('switch', 'A2', '--from', 'A1', '--batch', batchKey('i1'), '--apply');
+    assert.equal(r.status, 0, r.stderr);
+    const call = { version: '0.10.0', args: ['handover', '--batch', f.dir('i1'), '--acct', 'A2'], caller: f.a1 };
+    assert.deepEqual(f.called(), Array(errors.length + 1).fill(call));
+    assert.equal(readFileSync(join(f.home, 'waits'), 'utf8'), '10000\n'.repeat(errors.length));
+  }
+  const f = fixture({ retryErrors: Array(3).fill('loop-busy') });
+  assert.equal(f.run('switch', 'A2', '--batch', 'x-i1c', '--apply').status, 1);
+  assert.equal(f.called().length, 3);
+  assert.equal(readFileSync(join(f.home, 'waits'), 'utf8'), '10000\n10000\n');
+});
+
+test('switch intersects --batch and --from and requires an existing batch', () => {
+  const f = fixture();
+  for (const from of [[], ['--from', 'A1']]) {
+    const r = f.run('switch', 'A2', '--batch', batchKey('d2'), ...from, '--apply');
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(f.called(), []);
+  }
+  for (const args of [['--from', 'A2', '--batch', batchKey('i1')], ['--from', 'codex', '--batch', batchKey('i1')]]) {
+    assert.equal(f.run('switch', 'A2', ...args, '--apply').status, 0);
+    assert.deepEqual(f.called(), []);
+  }
+  const missing = f.run('switch', 'A2', '--batch', batchKey('i1'), '--batch', 'missing', '--apply');
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.match(missing.stdout, /no unfinished batch matches missing/);
+  assert.deepEqual(f.called(), []);
+  const codex = f.run('switch', 'A2', '--from', 'codex', '--from', 'A1', '--batch', batchKey('d2'), '--apply');
+  assert.equal(codex.status, 0, codex.stderr);
+  assert.deepEqual(f.called().map((x) => x.args[2]), [f.dir('d2')]);
+});
+
+test('candidate suggestions keep worktree coordinators and exclude issue workers and retries', () => {
+  const f = fixture();
+  const workers = ['x-i7r', 'x-i7r2', 'x-i7a', 'x-i7a3'];
+  f.listing(f.a1, [...workers, 'x-i7c2', 'x-i7d'].map((name) => session(f, name, {
+    state: 'blocked', cwd: join(f.checkout, '.claude', 'worktrees', 'one'),
+  })));
+  assert.deepEqual(listed(f, 'i7').candidates.map((x) => x.name), ['x-i7c2', 'x-i7d']);
+  const r = f.run('switch', 'A2', '--batch', batchKey('i7'), '--stop-old', '--apply');
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /x-i7[ra]\d*/);
+  assert.match(r.stdout, /maybe the old coordinator: x-i7c2/);
+  assert.doesNotMatch(r.stdout, /claude stop/);
+  assert.match(f.run('stop', 'x-i7c').stdout, /maybe the old coordinator: x-i7d/);
+  assert.deepEqual(f.called().map((x) => x.args[0]), ['handover']);
+});
+
+test('empty state accepts list and bulk switch and reports every explicit selector missing', () => {
+  const f = fixture();
+  renameSync(join(f.home, 'state'), join(f.home, 'old-state'));
+  for (const args of [['list'], ['switch', 'A2']]) {
+    assert.equal(f.run(...args).status, 0);
+  }
+  for (const args of [['stop', 'missing'], ['remove', 'missing'], ['add', 'missing', 'A2'], ['switch', 'A2', '--batch', 'missing']]) {
+    const r = f.run(...args, '--apply');
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /no unfinished batch matches missing/);
+  }
+  assert.deepEqual(f.called(), []);
+});
+
+test('the display folder remains usable after it leaves every pool', () => {
+  const f = fixture();
+  const dir = join(f.home, 'original-account');
+  f.batch('i8', { route: { alias: 'A2', coordinator: 'x-i8c' }, display: { agent: 'claude', locator: 'x-i8c', accountDir: dir } });
+  f.listing(dir, [session(f, 'x-i8c', { state: 'blocked' })]);
+  const c = listed(f, 'i8');
+  assert.equal(c.account, null);
+  assert.equal(c.session?.dir, dir);
+  assert.match(f.run('add', 'x-i8c', 'A2').stdout, /still runs/);
+  assert.equal(f.run('switch', 'A2', '--batch', 'x-i8c', '--apply').status, 0);
+  assert.equal(f.called()[0].caller, dir);
+});
+
+test('irrecoverable helper errors fail each command and preserve the batch state', () => {
+  for (const args of [['add', batchKey('i7'), 'A2'], ['switch', 'A2', '--batch', batchKey('i1')], ['stop', batchKey('i1')], ['remove', batchKey('i1')]]) {
+    const f = fixture({ retryErrors: ['unavailable'] });
+    const r = f.run(...args, '--apply');
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /failed: .*unavailable/);
+    assert.equal(f.called().length, 1);
+    assert.ok(existsSync(f.dir('i1')));
+  }
+});
+
+test('duplicate Codex names need the local wake binding to choose a thread for this batch', () => {
+  const f = fixture();
+  const other = 'example-org/other-repo/d2';
+  f.batch(other, { settings: { cwd: f.checkout + '-other' }, route: { alias: 'A1', coordinator: 'x-d2c' },
+    display: { agent: 'codex', locator: 'x-d2c', accountDir: null } });
+  const index = join(f.home, '.codex', 'session_index.jsonl');
+  const first = '{"id":"t-1","thread_name":"x-d2c"}\n';
+  const second = '{"id":"t-2","thread_name":"x-d2c"}\n';
+  const binding = { threadId: 't-1', cwd: f.checkout, host: hostname() };
+  // Even a single indexed thread might be the other batch's.
+  for (const bad of [{}, { ...binding, host: 'example.invalid' }, { ...binding, cwd: f.checkout + '-other' }, { ...binding, threadId: 'unlisted' }]) {
+    f.write(join(f.dir('d2'), 'wake-binding.json'), bad);
+    const r = f.run('remove', batchKey('d2'), '--apply');
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /ambiguous Codex thread/);
+    assert.deepEqual(f.called(), []);
+  }
+  f.write(index, first + second);
+  f.write(join(f.dir(other), 'summary.json'), {});
+  f.write(join(f.dir('d2'), 'wake-binding.json'), {});
+  assert.match(f.run('list').stdout, /ambiguous Codex thread/);
+  const move = f.run('switch', 'A2', '--from', 'codex', '--apply');
+  assert.equal(move.status, 0);
+  assert.doesNotMatch(move.stdout, /codex archive/);
+  assert.match(f.run('add', batchKey('d2'), 'A2').stdout, /ambiguous Codex thread/);
+  f.write(index, first);
+  f.write(join(f.dir('d2'), 'wake-binding.json'), { ...binding, threadId: 'unlisted' });
+  assert.match(f.run('remove', batchKey('d2')).stdout, /ambiguous Codex thread/);
+  f.write(index, first + second);
+  f.write(join(f.dir('d2'), 'wake-binding.json'), binding);
+  assert.equal(f.run('stop', batchKey('d2'), '--apply').status, 0);
+  assert.deepEqual(f.called().at(-1), { codex: 'archive t-1' });
+});
+
+test('two live matches prefer the recorded folder and its newest session', () => {
+  const f = fixture();
+  const name = 'x-i1c';
+  f.listing(f.a1, [1, 2].map((startedAt) => session(f, name, { id: 'ours' + startedAt, startedAt, state: 'blocked' })));
+  f.listing(f.a2, [session(f, name, { id: 'newest', startedAt: 3, state: 'blocked' })]);
+  assert.equal(listed(f, 'i1').session.id, 'ours2');
+  f.listing(f.a1, []);
+  assert.equal(listed(f, 'i1').account, 'A2');
+});
+
+test('the codex source selects agents even when a Claude pool uses the same alias', () => {
+  const f = fixture();
+  f.batch('i8', { settings: { accounts: [{ alias: 'codex', dir: f.a1 }, { alias: 'A2', dir: f.a2 }] },
+    route: { alias: 'codex', coordinator: 'x-i8c' }, display: { agent: 'claude', locator: 'x-i8c', accountDir: f.a1 } });
+  assert.equal(f.run('switch', 'A2', '--from', 'codex', '--apply').status, 0);
+  assert.deepEqual(f.called().map((x) => x.args[2]), [f.dir('d2')]);
+});
+
+test('bulk switch --from A1 hands over only the batches that call the source A1', () => {
+  const f = fixture();
+  f.batch('i8', { settings: { accounts: [{ alias: 'A3', dir: f.a1 }, { alias: 'A2', dir: f.a2 }] },
+    route: { alias: 'A3', coordinator: 'x-i8c' }, display: { agent: 'claude', locator: 'x-i8c', accountDir: f.a1 } });
+  const r = f.run('switch', 'A2', '--from', 'A1', '--apply');
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(f.called().map((x) => x.args[2]).sort(), ['i1', 'i6', 'i7'].map(f.dir));
 });

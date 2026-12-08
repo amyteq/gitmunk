@@ -120,7 +120,7 @@ To pin a commit, use the full 40-character SHA where each tool accepts one:
 
 **Why does Codex need `npm ci --prefix`?** The `dev-skills` helper scripts need one locked npm package. Claude Code installs it from the plugin's `package-lock.json`, but Codex does not install plugin npm dependencies, so run `npm ci --prefix "<installed plugin folder>"` once after installing or updating.
 
-**How do I move every `dev-batch` coordinator to another Claude account at once?** From a gitmunk checkout, `node scripts/coordinators.mjs` lists the coordinators of every batch on the host, Claude and Codex, and writes them to `coordinators.json` in the `dev-batch` state folder. `switch <alias> --apply` runs `handover` for each of them; `add`, `stop` and `remove` start, stop or retire one batch's coordinator. Without `--apply` each command only prints its plan. The script's header lists the options.
+**How do I move `dev-batch` coordinators to another Claude account at once?** From a gitmunk checkout, `node scripts/coordinators.mjs` lists the Claude and Codex coordinators of every unfinished batch on the host and writes `coordinators.json` in the `dev-batch` state folder. `switch <alias> --apply` hands over Claude coordinators in other accounts when the batch's pool includes the target. It skips owner-paused batches. Use `--from codex` to select Codex coordinators. `add`, `stop` and `remove` start, stop or retire one batch's coordinator. Omit `--apply` to preview a change. The script's header lists the options.
 
 **How do I pin a version?** Use a full 40-character commit SHA where each tool accepts one; [Versions](#versions) shows the form for Claude Code, Codex and the Ask workflow. Each release is also tagged `vX.Y.Z`.
 
