@@ -27,7 +27,9 @@ function fixture(t) {
   reply({});
   stubBin(root, 'claude', `
 const fx = fixture();
-if (argv[0] === 'agents') {
+if (argv.join(' ') === 'auth status --json') {
+  console.log(JSON.stringify(fx.auth ?? { loggedIn: true }));
+} else if (argv[0] === 'agents') {
   const listing = fx.inventory?.[env.CLAUDE_CONFIG_DIR] ?? [];
   if (listing === 'unavailable') process.exit(2);
   console.log(JSON.stringify(listing));
@@ -80,7 +82,7 @@ test('name and launch use the discovered shared pool until the batch overrides i
   writeFileSync(file, JSON.stringify(settings));
   assert.equal(f.run(...nameArgs).stdout, 'er-pr52\n');
   assert.equal(f.launch().status, 0);
-  assert.deepEqual(f.calls().map((call) => call.env.CLAUDE_CONFIG_DIR), [f.account, f.account, f.root, f.root]);
+  assert.deepEqual(f.calls().map((call) => call.env.CLAUDE_CONFIG_DIR), [f.account, f.account, f.account, f.root, f.root, f.root]);
 });
 
 test('name uses the source issue for a coordinator', (t) => {
@@ -109,10 +111,11 @@ test('launch uses a configured alias or an explicit directory with one literal p
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(JSON.parse(r.stdout), { name: 'er-pr52', session: '1234abcd' });
   }
-  assert.equal(f.calls().length, 2);
+  assert.deepEqual(f.calls().map((c) => c.argv[0]), ['auth', '--bg', 'auth', '--bg']);
   for (const c of f.calls()) {
     assert.equal(c.cwd, f.checkout);
     assert.equal(c.env.CLAUDE_CONFIG_DIR, f.account);
+    if (c.argv[0] === 'auth') continue;
     assert.deepEqual(c.argv, ['--bg', '--name', 'er-pr52', '--model', 'opus', '--effort', 'high', '--autocompact', '320k', '--remote-control', 'er-pr52', '--', prompt]);
   }
   assert.equal(existsSync(join(f.checkout, 'SENTINEL')), false);
@@ -123,7 +126,7 @@ test('the environment account mapping overrides the file and model and effort ma
   f.env.DEV_BATCH_ACCOUNTS = JSON.stringify([{ alias: 'review', dir: f.root }]);
   const r = f.launch('review', 'er-d8c10');
   assert.equal(r.status, 0, r.stderr);
-  const [c] = f.calls();
+  const c = f.calls().at(-1);
   assert.equal(c.env.CLAUDE_CONFIG_DIR, f.root);
   assert.deepEqual(c.argv, ['--bg', '--name', 'er-d8c10', '--autocompact', '320k', '--remote-control', 'er-d8c10', '--', prompt]);
 });
@@ -133,14 +136,34 @@ test('invalid stage, PR, alias and manual name fail before invoking Claude', (t)
   for (const [r, message] of [
     [f.run(...nameArgs.slice(0, -2)), /--pr/],
     [f.run('name', '--abbr', 'er', '--issue', '41', '--stage', 'publish'), /unknown stage/],
-    [f.launch('absent'), /Unknown account alias/],
+    [f.launch('A9'), /Unknown account alias: A9/],
     ...['scheduled-check', 'er-i0a', 'er-i1a1', 'er-d2r', 'er-pr3m01'].map((name) => [f.launch('review', name), /canonical batch/]),
   ]) {
-    assert.notEqual(r.status, 0);
+    assert.equal(r.status, 1);
     assert.equal(r.stdout, '');
     assert.match(r.stderr, message);
   }
   assert.deepEqual(f.calls(), []);
+});
+
+test('launch checks the resolved account login before starting a session', (t) => {
+  const f = fixture(t);
+  f.env.DEV_BATCH_ACCOUNTS = JSON.stringify([f.root, f.account]);
+  for (const [target, auth] of [['A2', { loggedIn: false }], [f.account, { loggedIn: 'true' }], ['A2', {}]]) {
+    f.reply({ auth });
+    const r = f.launch(target);
+    assert.equal(r.status, 1);
+    assert.ok(r.stderr.includes(target), r.stderr);
+    assert.match(r.stderr, /log.*in/i);
+  }
+  assert.deepEqual(f.calls().map((c) => [c.argv, c.env.CLAUDE_CONFIG_DIR]),
+    Array(3).fill([['auth', 'status', '--json'], f.account]));
+  writeFileSync(join(f.account, 'dev-batch-usage.json'), JSON.stringify({
+    five_hour: { used_percentage: 100 }, seven_day: { used_percentage: 100 },
+  }));
+  f.reply({ auth: { loggedIn: true, apiProvider: 'metered' } });
+  assert.equal(f.launch('A2').status, 0);
+  assert.equal(f.calls().at(-1).env.CLAUDE_CONFIG_DIR, f.account);
 });
 
 test('failed or unidentified launches print no success receipt and never launch twice', (t) => {
@@ -154,7 +177,6 @@ test('failed or unidentified launches print no success receipt and never launch 
     assert.notEqual(r.status, 0);
     assert.equal(r.stdout, '');
     assert.ok(r.stderr.trim());
-    assert.equal(f.calls().length, index + 1);
+    assert.equal(f.calls().filter((c) => c.argv[0] === '--bg').length, index + 1);
   }
-  assert.ok(f.calls().every((c) => c.argv[0] === '--bg'));
 });
