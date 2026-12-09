@@ -365,7 +365,7 @@ export function coordinatorHeader(region, route, summary) {
   } else if (legacy >= 0) {
     const batch = lines[legacy].replace(/^Coordinator: .*? · (?:metered · )?[^·]+ · /, 'Batch: ');
     lines.splice(legacy, 1, summary[0], '', ...summary.slice(1), '', batch);
-  } else if (lines.some(l => l.startsWith('- Refine:'))) lines.splice(lines.findIndex(l => l.startsWith('- Refine:')), 1, summary[0], '', summary[1]); // #202 F020: a deleted line
+  }
   const routing = lines.findIndex(l => l.startsWith('<!-- dev-batch:routing '));
   if (routing >= 0) lines[routing] = routingLine(route);
   else lines.splice(lines.findIndex(l => l.startsWith('Roll call:')) + 1, 0, routingLine(route));

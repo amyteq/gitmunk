@@ -27,7 +27,7 @@ import { coordinatorHeader, isHeld, findRegion, foldEarlierList, handWrittenLine
 import * as loop from './loop.mjs';
 import { coordinators, coordinatorsText } from './coordinators.mjs';
 import { launchSuccessor } from './handover.mjs';
-import { coordinatorIdentity, publicAccount, publicName, stageSummary } from './summary.mjs';
+import { coordinatorIdentity, publicAccount, publicLocator, publicName, stageSummary } from './summary.mjs';
 import { coordinatorName, nextFreeName, parseAccounts, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -891,11 +891,10 @@ async function takeover(flags, words) {
       metered: !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider) };
     const summary = stageSummary(s, identity, refineOwner, !!identity.accountDir && next.metered);
     const header = region => coordinatorHeader(region, next, summary);
-    invalidateWake(dir); // Retire the old thread's drain authority before publishing the new identity.
     const { receipts, save, body, found } = decisionLedger(s);
     warnings = [...resolved.warnings, ...handWrittenLines(body, found).map((n) =>
       `hand-written-coordinator-line: line ${n} of the source, outside the ledger region, names a coordinator or a Batch ledger heading; the owner can remove it if it is stale`)];
-    save({ ...receipts, active: digest(selection) }, header); // published with the receipt, as a tick may not write
+    save({ ...receipts, active: digest(selection) }, header, { header: next, summary }, () => invalidateWake(dir)); // published with the receipt, as a tick may not write; the old thread's drain authority is retired just before (F030)
     recordRoute(dir, next);
     saveDisplay(dir, { identity, refineOwner, selection });
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
@@ -1110,11 +1109,12 @@ function decisionLedger(s) {
   const region = body.slice(found.start, found.end);
   const line = ledger.decisions;
   const receipts = readReceipts(line) ?? refuse('decision-deferred', { detail: 'Unreadable decision receipts' });
-  const save = (next, updateHeader = region => region) => {
+  const save = (next, updateHeader = region => region, want = {}, beforeWrite) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     if (read() !== body) refuse('decision-deferred');
-    const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header, summary, decisions, ...rest }) => JSON.stringify(rest); // #202 F019
-    if (at?.start !== 0 || at.end !== edited.length || kept(regionOf(edited, s.repo).ledger) !== kept(ledger)) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header: nothing changed' });
+    const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header: h, summary, decisions, ...rest }) => JSON.stringify([rest, publicLocator(h.coordinator), publicName(h.alias), summary?.[0]]); // #202 F019, F020: as parsed, only the header changes, to `want`'s Active line and routing values
+    if (at?.start !== 0 || at.end !== edited.length || kept(regionOf(edited, s.repo).ledger) !== kept({ ...ledger, ...want })) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header, or the header has no Active coordinator line or routing marker in place: nothing changed' });
+    beforeWrite?.(); // #202 F030: after every check, so a refused edit retires nothing
     writeSource({ ...target, body: spliceLedger(body, edited) });
     if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');
   };

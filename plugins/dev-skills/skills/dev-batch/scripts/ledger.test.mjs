@@ -802,12 +802,12 @@ test('#202 F019, F020: coordinatorHeader edits only the header lines, whatever e
     assert.equal(out.includes('\r\n'), text.includes('\r\n')); // one ending, the region's, as a tick writes it
     assert.doesNotMatch(out.replaceAll('\r\n', ''), /\r/);
   }
-  // F020: a deleted Active coordinator line comes back above the stage lines; the other lines stay.
+  // F020: a deleted Active coordinator line is not guessed back, so the receipt edit's check refuses it (batch.test.mjs).
   for (const eol of ['\n', '\r\n']) {
     const deleted = region.replace(/^Active coordinator: .*\n/m, '').replaceAll('\n', eol);
     const out = coordinatorHeader(deleted, route, summary);
-    assert.deepEqual(parseLedger(out).ledger.summary, [...summary, '- Implement: Claude']);
-    assert.ok(out.includes(`${summary[0]}${eol}${eol}${summary[1]}${eol}- Implement: Claude${eol}`));
+    assert.equal(parseLedger(out).ledger.summary, undefined);
+    assert.doesNotMatch(out, /^Active coordinator:/m);
     assert.deepEqual(kept(out), kept(deleted));
   }
 });
