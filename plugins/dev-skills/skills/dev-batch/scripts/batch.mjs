@@ -108,10 +108,11 @@ function checkoutRoot() {
   const r = git(['rev-parse', '--show-toplevel']);
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : refuse('checkout-missing', { detail: "run this command inside a checkout of the batch's repository" });
 }
-const currentDir = () => currentAccountDir(env);
+const invokingDir = currentAccountDir(env); // #202: a relative CLAUDE_CONFIG_DIR resolves before enter() changes directory
+const currentDir = () => invokingDir;
 const accountInDir = (accounts, dir) => accounts.find(a => resolve(a.dir) === dir);
 // #202 D3: after the pool, a coordinator's alias comes from the settings file's `dev-batch.accounts`, then its `accounts`.
-const identityOf = (flags, pool, src) => coordinatorIdentity(flags, { env, pool, src,
+const identityOf = (flags, pool, locator) => coordinatorIdentity(flags, { env, accountDir: currentDir(), pool, locator,
   declared: [batchFile?.accounts, sharedDefaults.accounts].filter((list) => list?.length).flatMap((list) => parseAccounts(JSON.stringify(list), env)) });
 const cli = (account) => ({ configDir: account.dir });
 const loopCtx = (dir) => ({ dir, settings: settingsOf(dir), gh, now: Date.now(), host: HOST, pid: process.pid });
@@ -469,7 +470,7 @@ function init(flags) {
   const coordinator = accountInDir(values.accounts, currentDir());
   const locator = coordinatorName({ abbr, src });
   // D7: the session's own name and account are displayed; the route keeps the batch locator.
-  const resolved = identityOf(flags, values.accounts, src);
+  const resolved = identityOf(flags, values.accounts, locator);
   warnings.push(...resolved.warnings);
   const { locator: session, ...rest } = resolved.identity;
   const identity = session && session === locator ? resolved.identity : { ...rest, label: session };
@@ -809,6 +810,7 @@ async function handover(dir, flags) {
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     const old = loop.coordinatorDisplay(dir, s);
     const pausedTick = tickNow(dir);
+    if (pausedTick.githubDown) refuse('github-unavailable', { detail: 'the ledger cannot name a successor; the batch is paused and its loop stopped', tick: pausedTick });
     const agents = Object.fromEntries(s.accounts.map(a => [a.alias, sessions.listAgents(cli(a))]));
     const launch = launchSuccessor({ dir, settings: s, route: ledgerOf(dir).header, display: old, agents, target,
       metered: target.metered, cli: cli(target) });
@@ -874,32 +876,28 @@ async function takeover(flags, words) {
   enter(dir, 'takeover');
   const selection = randomUUID();
   let warnings = [];
-  const recordTakeover = (joined = false) => {
+  const recordTakeover = () => {
     const s = settingsOf(dir);
     const route = ledgerOf(dir).header;
     const old = loop.coordinatorDisplay(dir, s);
-    // #202: never the previous coordinator's locator. D4: the preferred worker account is the coordinator's only in the pool.
-    const resolved = identityOf(flags, s.accounts, s.src);
+    // #202: never a previous locator or alias, for any --coordinator value; the route only vouches for a key-shaped own name. D4: pool aliases only.
+    const resolved = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s));
     const { identity } = resolved;
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
-    const next = { alias: route.alias, metered: route.metered, coordinator: route.coordinator ?? coordinatorName(s) };
-    if (identity.agent) {
-      const account = accountInDir(s.accounts, identity.accountDir);
-      next.coordinator = identity.locator;
-      next.alias = account?.alias ?? null;
-      next.metered = !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider);
-    }
+    const account = accountInDir(s.accounts, identity.accountDir);
+    const next = { alias: account?.alias ?? null, coordinator: identity.locator,
+      metered: !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider) };
     const summary = stageSummary(s, identity, refineOwner, !!identity.accountDir && next.metered);
     const header = region => coordinatorHeader(region, next, summary);
     invalidateWake(dir); // Retire the old thread's drain authority before publishing the new identity.
     const { receipts, save, body, found } = decisionLedger(s);
     warnings = [...resolved.warnings, ...handWrittenLines(body, found).map((n) =>
       `hand-written-coordinator-line: line ${n} of the source, outside the ledger region, names a coordinator or a Batch ledger heading; the owner can remove it if it is stale`)];
-    save({ ...receipts, active: digest(selection) }, joined ? header : undefined);
+    save({ ...receipts, active: digest(selection) }, header); // published with the receipt, as a tick may not write
     recordRoute(dir, next);
     saveDisplay(dir, { identity, refineOwner, selection });
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
-    if (joined) for (const name of ['ledger.last.md', 'ledger.next.md']) {
+    for (const name of ['ledger.last.md', 'ledger.next.md']) {
       const path = join(dir, name);
       const text = read(path);
       if (text) writeAtomic(path, header(text));
@@ -908,7 +906,7 @@ async function takeover(flags, words) {
   const joinHeld = (lease) => {
     if (lease.holder != null || !loopHere(lease, dir)
       || !lease.nonce || readJson(join(dir, 'loop-generation.json')) !== lease.nonce) return;
-    recordTakeover(true);
+    recordTakeover();
     return { selection, loop: { started: false, pid: lease.pid } };
   };
   const out = await underLease(dir, () => {
@@ -1255,9 +1253,10 @@ async function main([sub, ...argv]) {
   const located = Object.hasOwn(HANDLERS, sub);
   let parsed;
   try {
-    parsed = parseArgs({ args: argv, options: { ...FLAGS[sub], ...(located && { batch: S }) }, allowPositionals: true, strict: true });
+    parsed = parseArgs({ args: argv, options: { ...FLAGS[sub], ...(located && { batch: S }) }, allowPositionals: true, strict: true, tokens: true });
   } catch (e) { bad(e.message); }
   const { values: flags, positionals } = parsed;
+  for (const f of ['coordinator', 'session-label', 'codex-profile', 'refine-owner']) if (parsed.tokens.filter((t) => t.name === f).length > 1) bad(`--${f} may be given only once`);
   if (flags.coordinator !== undefined && !['claude', 'codex'].includes(flags.coordinator)) bad('--coordinator must be claude or codex');
   if (flags['codex-profile'] !== undefined && flags.coordinator !== 'codex') bad('--codex-profile needs --coordinator codex');
   if (flags['refine-owner'] !== undefined && !['coordinator', 'native'].includes(flags['refine-owner'])) bad('--refine-owner must be coordinator or native');

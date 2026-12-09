@@ -51,16 +51,17 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
-// The name of the session's latest `agent-name` entry, or null.
+// The name of the session's latest `agent-name` entry, or null; a missing or unreadable transcript names nothing.
 export function transcriptName(configDir, sessionId) {
-  const path = transcriptPath(configDir, sessionId);
   let name = null;
-  for (const line of path ? readFileSync(path, 'utf8').split('\n') : []) {
-    if (!line.includes('"agent-name"')) continue;
-    try {
-      const entry = JSON.parse(line);
-      if (entry?.type === 'agent-name' && typeof entry.agentName === 'string') name = entry.agentName;
-    } catch { /* a partial line */ }
-  }
+  try {
+    for (const line of readFileSync(transcriptPath(configDir, sessionId), 'utf8').split('\n')) {
+      if (!line.includes('"agent-name"')) continue;
+      try {
+        const entry = JSON.parse(line);
+        if (entry?.type === 'agent-name') name = typeof entry.agentName === 'string' ? entry.agentName : null;
+      } catch { /* a partial line */ }
+    }
+  } catch { return null; }
   return name;
 }

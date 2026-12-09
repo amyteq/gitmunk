@@ -1,5 +1,5 @@
 import { automaticHandover } from './handover.mjs';
-import { read, readJson, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
+import { read, readJson, recordRoute, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
 import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stageModels } from './config.mjs';
 import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-profiles.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
@@ -7,7 +7,7 @@ import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-pr
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
@@ -265,6 +265,8 @@ export function tick(ctx) {
   const current = lift(parsed.ledger);
   const base = next || last || current;
   let coordinator = coordinatorOf(dir, base.header);
+  const bound = coordinatorDisplay(dir, s).identity?.accountDir; // #202 D4: the preference follows it through pool changes
+  if (bound) coordinator = { ...coordinator, alias: s.accounts.find((a) => resolve(a.dir) === bound)?.alias ?? null };
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
@@ -872,7 +874,7 @@ export function tick(ctx) {
     log = [...log, ...next.log.slice(stillActive)];
   }
   const metered = accountStatus(coordinator.alias, false).metered;
-  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
+  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered || coordinatorOf(dir, {}).alias !== coordinator.alias) recordRoute(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
     preserved, decisions: withObservations(current.decisions),

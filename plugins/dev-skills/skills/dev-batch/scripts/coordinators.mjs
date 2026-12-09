@@ -67,7 +67,7 @@ function inspect(dir) {
   if (active) compare('agent', { 'coordinator-display.json': agent, 'ledger.last.md': summary(active[1].toLowerCase()) });
   const running = lease && !lease.holder && lease.host === hostname() && Number.isInteger(lease.pid) && lease.pid > 0 && pidAlive(lease.pid);
   return { dir, repo, source: settings?.src ? sourceUrl(repo, settings.src) : null, agent,
-    ...(agent === 'claude' ? { session: session ?? route?.coordinator ?? null, account: alias ?? route?.alias ?? null }
+    ...(agent === 'claude' ? { session: session ?? route?.coordinator ?? null, account: alias ?? (identity?.accountDir ? null : route?.alias) ?? null }
       : { threadId: binding?.threadId ?? null }),
     loop: running ? { state: 'running', pid: lease.pid } : { state: 'stopped' }, paused: settings?.paused ?? false, conflicts, unreadable };
 }

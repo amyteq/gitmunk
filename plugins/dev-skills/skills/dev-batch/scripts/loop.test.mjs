@@ -4206,7 +4206,8 @@ test('a reassigned account alias cannot identify a same-named session for retire
   const unrelated = w.agent('er-i40c', { state: 'done', record: false });
   w.put('loop.json', { cooling: { A1: T(14) } });
   w.tick(T(10));
-  assert.equal(w.handoffs().length, 1);
+  // #202 D4: the coordinator's own directory is outside the pool, so the stale alias A1 neither routes nor fails over.
+  assert.deepEqual([w.handoffs().length, w.get('coordinator.json').alias, w.get('lease.json').alias], [0, null, null]);
   assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop' && c.args[1] === unrelated));
 });
 
