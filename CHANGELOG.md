@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.25 makes `dev-batch` init and takeover take a Claude coordinator's session name from its own `claude agents` listing entry or transcript, and its account from `CLAUDE_CONFIG_DIR` matched against the pool and then the settings file. `coordinator.json`, the lease, the display record, the `Active coordinator:` line, the routing marker and the loop's later writes agree after every takeover, on the joining path too. `--session-label` and `--claude-account` become cross-checks reported in `warnings`. A Codex coordinator shows `--codex-profile`. Takeover also warns about hand-written coordinator lines outside the ledger region and leaves them unchanged (#202).
+
 - `dev-skills` 0.10.24 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Claude Code installs the locked package automatically. After updating in Codex, rerun the `npm ci --prefix` step in the [Codex install guide](docs/install.md#codex) (#186).
 
 - `dev-skills` 0.10.23 alerts the `dev-batch` coordinator when an interview edits a pending question. Pickup checks every requested decision and reserves the asking stage once (#180). Stop the old loop and run takeover with the updated helper before resuming an existing batch.

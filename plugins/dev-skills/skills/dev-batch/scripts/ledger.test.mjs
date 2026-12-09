@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STATUS, findRegion, foldEarlierList, ownerEdits, parseLedger, renderLedger, spliceLedger } from './ledger.mjs';
+import { STATUS, findRegion, foldEarlierList, handWrittenLines, ownerEdits, parseLedger, renderLedger, spliceLedger } from './ledger.mjs';
 import { noTable } from './test-helpers.mjs';
 
 const row = (n, issue, over = {}) => ({ n, issue, title: `Task ${issue}`, deps: [], batch: 1, status: 'queued', pr: null, head: null, session: null, next: '', ...over });
@@ -767,4 +767,19 @@ test('#197 a v=1 PR link requires the source repository', () => {
   const expected = example().rows;
   Object.assign(expected[1], { pr: null, head: null });
   checkUnreadablePr(v1Text, 2, link147, {}, expected, '—');
+});
+
+test('#202 D6 finds hand-written coordinator lines and Batch ledger headings only outside the region', () => {
+  const region = renderLedger({ ...example(), summary: ['Active coordinator: Claude · session ex-i40c · Claude account A1'] })
+    .replace('### Batch ledger', '### Batch ledger\nCoordinator: inside · **Coordinator:** inside');
+  const outside = ['**Coordinator:** old-lead', '   Coordinator: three spaces', '# Batch ledger', '###### Batch ledger ##',
+    '```', 'Coordinator: in a code block', '```',
+    '    Coordinator: four spaces', '####### Batch ledger', '### Batch ledger notes', '> Coordinator: quoted', 'The Coordinator: inline'];
+  for (const eol of ['\n', '\r\n']) {
+    const body = ['Intro.', ...outside.slice(0, 4), region, ...outside.slice(4)].join('\n').replaceAll('\n', eol);
+    const after = region.split('\n').length + 5;
+    assert.deepEqual(handWrittenLines(body, findRegion(body)), [2, 3, 4, 5, after + 2], eol);
+    const alone = region.replaceAll('\n', eol);
+    assert.deepEqual(handWrittenLines(alone, findRegion(alone)), []);
+  }
 });

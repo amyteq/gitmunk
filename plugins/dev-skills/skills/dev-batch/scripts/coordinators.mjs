@@ -6,6 +6,7 @@ import { batchDirectories } from './config.mjs';
 import { pidAlive } from './events.mjs';
 import { sourceUrl } from './facts.mjs';
 import { parseLedger } from './ledger.mjs';
+import { poolAlias } from './summary.mjs';
 
 function inspect(dir) {
   const unreadable = [];
@@ -37,7 +38,7 @@ function inspect(dir) {
   const agent = identity?.agent ?? (binding ? 'codex' : null);
   const session = identity?.locator ?? identity?.label ?? null;
   const accounts = Array.isArray(settings?.accounts) ? settings.accounts.filter(a => typeof a?.dir === 'string') : [];
-  const alias = accounts.find(a => resolve(a.dir) === identity?.accountDir)?.alias;
+  const alias = poolAlias(identity, accounts); // #202 D3: as the Active coordinator line resolves it
   const conflicts = [];
   function compare(field, records) {
     const values = Object.fromEntries(Object.entries(records).filter(([, v]) => v != null));

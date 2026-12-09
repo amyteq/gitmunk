@@ -52,6 +52,19 @@ export function findRegion(body) {
   return { start: opens[0], end: closes[0] };
 }
 
+// #202 D6: the 1-based numbers of hand-written coordinator lines and `Batch ledger` headings outside the region
+// (`found`), code blocks included. Takeover only reports them.
+export function handWrittenLines(body, { start, end }) {
+  const numbers = [];
+  let offset = 0;
+  body.split('\n').forEach((raw, i) => {
+    const outside = offset + raw.length < start || offset > end;
+    if (outside && /^ {0,3}(?:\*\*Coordinator:\*\*|Coordinator:|#{1,6}[ \t]+Batch ledger(?:[ \t]+#+)?[ \t]*$)/.test(raw.replace(/\r$/, ''))) numbers.push(i + 1);
+    offset += raw.length + 1;
+  });
+  return numbers;
+}
+
 const escapeCell = (s) => String(s).replaceAll('|', '\\|');
 // Splits on unescaped `|`, tolerating a missing leading or trailing pipe; each cell keeps its bytes, `cellText` reads it.
 function rawCells(line) {

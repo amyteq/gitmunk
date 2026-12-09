@@ -70,7 +70,7 @@ The shapes seen in real transcripts, normalized: `<T>` is a clock time such as `
 
 ## Coordinator usage limits
 
-`coordinator_failover` defaults to `off`, including for saved batches. Set it to `on` with `config` to enable handover on each unpaused tick. A Claude coordinator qualifies when its account is cooling or a five-hour or seven-day window reaches 100% with a future reset. A uniquely listed, blocked coordinator can establish cooling through the same log check as a worker.
+`coordinator_failover` defaults to `off`, including for saved batches. Set it to `on` with `config` to enable handover on each unpaused tick. Only a Claude coordinator whose account is in the batch pool is watched. It qualifies when its account is cooling or a five-hour or seven-day window reaches 100% with a future reset. A uniquely listed, blocked coordinator can establish cooling through the same log check as a worker.
 
 The target is another logged-in, non-cooling Claude subscription with readings in both windows below `usage_cap`. The lowest maximum of the two percentages wins, with ties resolved in pool order. If no target qualifies, the loop logs the reason and one event and checks again at the earliest known reset or in one hour. Launch failures back off from five minutes, doubling to a maximum of one hour. A successful transfer suppresses another from the source until its cooling period or triggering window ends.
 

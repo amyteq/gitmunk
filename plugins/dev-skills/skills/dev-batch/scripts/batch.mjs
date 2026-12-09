@@ -23,12 +23,12 @@ import { hasInterview, interview } from './interviews.mjs';
 import * as events from './events.mjs';
 import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
-import { coordinatorHeader, isHeld, findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
+import { coordinatorHeader, isHeld, findRegion, foldEarlierList, handWrittenLines, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
 import { coordinators, coordinatorsText } from './coordinators.mjs';
 import { launchSuccessor } from './handover.mjs';
-import { invocationIdentity, publicAccount, publicName, stageSummary } from './summary.mjs';
-import { coordinatorName, currentAccountDir, nextFreeName, sessionName } from '../../../scripts/session.mjs';
+import { coordinatorIdentity, publicAccount, stageSummary } from './summary.mjs';
+import { coordinatorName, currentAccountDir, nextFreeName, parseAccounts, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
@@ -110,6 +110,9 @@ function checkoutRoot() {
 }
 const currentDir = () => currentAccountDir(env);
 const accountInDir = (accounts, dir) => accounts.find(a => resolve(a.dir) === dir);
+// #202 D3: after the pool, a coordinator's alias comes from the settings file's `dev-batch.accounts`, then its `accounts`.
+const identityOf = (flags, pool, src) => coordinatorIdentity(flags, { env, pool, src,
+  declared: [batchFile?.accounts, sharedDefaults.accounts].filter((list) => list?.length).flatMap((list) => parseAccounts(JSON.stringify(list), env)) });
 const cli = (account) => ({ configDir: account.dir });
 const loopCtx = (dir) => ({ dir, settings: settingsOf(dir), gh, now: Date.now(), host: HOST, pid: process.pid });
 const brief = (t) => ({ wrote: t.wrote, launched: t.launched, stopped: t.stopped, ...(t.githubDown && { githubDown: true }) });
@@ -465,7 +468,11 @@ function init(flags) {
   warnings.push(...joined.warnings);
   const coordinator = accountInDir(values.accounts, currentDir());
   const locator = coordinatorName({ abbr, src });
-  const identity = invocationIdentity(flags, values.accounts, locator);
+  // D7: the session's own name and account are displayed; the route keeps the batch locator.
+  const resolved = identityOf(flags, values.accounts, src);
+  warnings.push(...resolved.warnings);
+  const { locator: session, ...rest } = resolved.identity;
+  const identity = session && session === locator ? resolved.identity : { ...rest, label: session };
   const metered = new Set();
   for (const a of values.accounts) {
     const auth = sessions.authStatus(cli(a));
@@ -866,31 +873,31 @@ async function takeover(flags, words) {
   if (!rebuilt.rebuilt && Object.keys(settingWords).length) bad('key=value settings apply only when takeover rebuilds a batch: change them with config');
   enter(dir, 'takeover');
   const selection = randomUUID();
+  let warnings = [];
   const recordTakeover = (joined = false) => {
     const s = settingsOf(dir);
     const route = ledgerOf(dir).header;
     const old = loop.coordinatorDisplay(dir, s);
-    const locator = old.identity?.locator ?? (old.handedOver ? publicName(old.identity?.label) : coordinatorName(s));
-    const identity = invocationIdentity(flags, s.accounts, locator);
-    const handedOver = old.handedOver && identity.agent === 'claude' && identity.locator === route.coordinator
-      && identity.locator && currentDir() === old.identity?.accountDir
-      && (!flags['claude-account'] || identity.accountDir === old.identity.accountDir);
-    if (handedOver) identity.accountDir = old.identity.accountDir;
+    // #202: never the previous coordinator's locator. D4: the preferred worker account is the coordinator's only in the pool.
+    const resolved = identityOf(flags, s.accounts, s.src);
+    const { identity } = resolved;
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
     const next = { alias: route.alias, metered: route.metered, coordinator: route.coordinator ?? coordinatorName(s) };
-    if (identity.agent === 'claude') {
-      const account = accountInDir(s.accounts, identity.accountDir ?? currentDir());
-      next.coordinator = identity.locator ?? identity.label ?? next.coordinator;
+    if (identity.agent) {
+      const account = accountInDir(s.accounts, identity.accountDir);
+      next.coordinator = identity.locator;
       next.alias = account?.alias ?? null;
       next.metered = !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider);
     }
     const summary = stageSummary(s, identity, refineOwner, !!identity.accountDir && next.metered);
     const header = region => coordinatorHeader(region, next, summary);
     invalidateWake(dir); // Retire the old thread's drain authority before publishing the new identity.
-    const { receipts, save } = decisionLedger(s);
+    const { receipts, save, body, found } = decisionLedger(s);
+    warnings = [...resolved.warnings, ...handWrittenLines(body, found).map((n) =>
+      `hand-written-coordinator-line: line ${n} of the source, outside the ledger region, names a coordinator or a Batch ledger heading; the owner can remove it if it is stale`)];
     save({ ...receipts, active: digest(selection) }, joined ? header : undefined);
     recordRoute(dir, next);
-    saveDisplay(dir, { identity, refineOwner, selection, ...(handedOver && { handedOver: true }) });
+    saveDisplay(dir, { identity, refineOwner, selection });
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
     if (joined) for (const name of ['ledger.last.md', 'ledger.next.md']) {
       const path = join(dir, name);
@@ -909,10 +916,10 @@ async function takeover(flags, words) {
     const r = loop.reconcile(loopCtx(dir));
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };
   }, { restart: false, force: !!flags.force, joinHeld });
-  if (out.loop) return out;
+  if (out.loop) return { ...out, warnings };
   // §12: every account is checked here; the loop's hourly check keeps one that is not logged in from launching.
-  const warnings = settingsOf(dir).accounts.filter((a) => !sessions.authStatus(cli(a)).loggedIn)
-    .map((a) => `account ${a.alias} (${a.dir}) is not logged in: no session launches in it until it is`);
+  warnings.push(...settingsOf(dir).accounts.filter((a) => !sessions.authStatus(cli(a)).loggedIn)
+    .map((a) => `account ${a.alias} (${a.dir}) is not logged in: no session launches in it until it is`));
   return { ...rebuilt, ...out, selection, warnings, loop: startLoop(dir) };
 }
 
@@ -1109,7 +1116,7 @@ function decisionLedger(s) {
     writeSource({ ...target, body: spliceLedger(body, updateHeader(updated)) });
     if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');
   };
-  return { ledger, receipts, save };
+  return { ledger, receipts, save, body, found };
 }
 
 function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'body-file': file }, pickup) {
@@ -1201,7 +1208,7 @@ async function waitEvents(dir, flags) {
 const S = { type: 'string' };
 const B = { type: 'boolean' };
 const M = { type: 'string', multiple: true };
-const IDENTITY_FLAGS = { coordinator: S, 'session-label': S, 'claude-account': S, 'refine-owner': S };
+const IDENTITY_FLAGS = { coordinator: S, 'session-label': S, 'claude-account': M, 'codex-profile': S, 'refine-owner': S };
 const FLAGS = {
   ask: {}, init: { ...IDENTITY_FLAGS, src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S, comment: S, selection: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
@@ -1252,6 +1259,7 @@ async function main([sub, ...argv]) {
   } catch (e) { bad(e.message); }
   const { values: flags, positionals } = parsed;
   if (flags.coordinator !== undefined && !['claude', 'codex'].includes(flags.coordinator)) bad('--coordinator must be claude or codex');
+  if (flags['codex-profile'] !== undefined && flags.coordinator !== 'codex') bad('--codex-profile needs --coordinator codex');
   if (flags['refine-owner'] !== undefined && !['coordinator', 'native'].includes(flags['refine-owner'])) bad('--refine-owner must be coordinator or native');
   const allowed = [...(WORDS[sub] ?? []), ...(located ? ['src', 'session'] : [])];
   const words = {};

@@ -1,6 +1,6 @@
 // The adapter for background Claude Code sessions: launch, list, stop, logs, login check, transcript lookup.
 // One account (config directory) per call; spawns argument arrays, never a shell.
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 
 import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
@@ -49,4 +49,18 @@ export function transcriptPath(configDir, sessionId) {
     if (existsSync(p)) return p;
   }
   return null;
+}
+
+// The name of the session's latest `agent-name` entry, or null.
+export function transcriptName(configDir, sessionId) {
+  const path = transcriptPath(configDir, sessionId);
+  let name = null;
+  for (const line of path ? readFileSync(path, 'utf8').split('\n') : []) {
+    if (!line.includes('"agent-name"')) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (entry?.type === 'agent-name' && typeof entry.agentName === 'string') name = entry.agentName;
+    } catch { /* a partial line */ }
+  }
+  return name;
 }

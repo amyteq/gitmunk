@@ -1,8 +1,10 @@
 // Public display only. Launch and authorization decisions never read these fields from the ledger.
 import { resolve } from 'node:path';
-import { coordinatorName } from '../../../scripts/session.mjs';
+import { coordinatorName, currentAccountDir } from '../../../scripts/session.mjs';
 import { positiveNumber } from '../../../scripts/target.mjs';
 import { stageAccounts, stageModels } from './config.mjs';
+import * as sessions from './sessions.mjs';
+import { isUuid } from './wake-server.mjs';
 
 const UNKNOWN = 'unknown';
 const agentName = (agent) => agent === 'claude' ? 'Claude' : agent === 'codex' ? 'Codex' : UNKNOWN;
@@ -23,27 +25,61 @@ export function generatedLocator(value, source) {
 }
 export const publicLocator = (value, src) => publicName(value) ?? generatedLocator(value, src);
 
-export function invocationIdentity({ coordinator: agent, 'session-label': label, 'claude-account': alias }, accounts, locator) {
-  const account = agent === 'claude' && accounts.find((a) => a.alias === alias);
-  return {
-    agent: agent ?? null,
-    ...(agent && label && label === locator ? { locator } : { label: publicName(agent && label) }),
-    accountDir: account ? resolve(account.dir) : null,
-  };
+// A Claude coordinator's name comes from its own records: its `claude agents` entry in CLAUDE_CONFIG_DIR, else the
+// latest `agent-name` entry of its transcript. Its account is the alias of that directory in the pool, else in the
+// settings file (`declared`). The flags only cross-check these; each mismatch is a warning. A Codex coordinator reads
+// no Claude variables. → { identity: { agent, locator, accountDir?, account?, profile? }, warnings }
+export function coordinatorIdentity(flags, { env, pool, declared = [], src }) {
+  const agent = flags.coordinator ?? null;
+  const label = flags['session-label'];
+  if (agent !== 'claude') {
+    return { identity: { agent, locator: agent && label ? publicLocator(label, src) : null,
+      ...(agent === 'codex' && { profile: publicName(flags['codex-profile']) }) }, warnings: [] };
+  }
+  const warnings = [];
+  const accountDir = currentAccountDir(env);
+  const id = env.CLAUDE_CODE_SESSION_ID;
+  let recorded = null;
+  if (isUuid(id)) {
+    const listing = sessions.listAgents({ configDir: accountDir });
+    const names = new Set(Array.isArray(listing) ? listing.filter((a) => a.sessionId === id).map((a) => a.name) : []);
+    recorded = (names.size === 1 && [...names][0]) || sessions.transcriptName(accountDir, id);
+  }
+  const name = recorded ? publicLocator(recorded, src) : null;
+  if (label !== undefined && label !== name) {
+    warnings.push(name ? `coordinator-identity: --session-label does not match this session's own name ${name}, which the records keep`
+      : 'coordinator-identity: --session-label could not be confirmed: no listing entry or transcript names this session, so it shows as unknown');
+  }
+  const accounts = [...pool, ...declared];
+  const account = accounts.find((a) => resolve(a.dir) === accountDir)?.alias ?? null;
+  if (!account) warnings.push('coordinator-identity: CLAUDE_CONFIG_DIR is declared in neither the batch pool nor the settings file, so the Claude account shows as unknown');
+  for (const alias of flags['claude-account'] ?? []) {
+    const named = accounts.find((a) => a.alias === alias);
+    const shown = publicName(alias) ?? 'its value';
+    if (!named) warnings.push(`coordinator-identity: --claude-account ${shown} is declared in neither the batch pool nor the settings file`);
+    else if (resolve(named.dir) !== accountDir) warnings.push(`coordinator-identity: --claude-account ${shown} is not this session's CLAUDE_CONFIG_DIR, so the records name ${publicName(account) ?? 'unknown'}`);
+  }
+  return { identity: { agent, locator: name, accountDir, account }, warnings };
 }
 
-// The pool can be reconfigured after the invocation. A renamed account still has its directory.
+// The pool can be reconfigured after the invocation. A renamed account still has its directory; an account outside
+// the pool keeps the alias it was resolved with, unless the pool now gives that alias to another directory.
 export function publicAccount(identity, accounts) {
   if (identity?.agent !== 'claude' || !identity.accountDir) return null;
-  const matches = accounts.filter((a) => resolve(a.dir) === identity.accountDir);
-  return matches.length === 1 ? publicName(matches[0].alias) : null;
+  return publicName(poolAlias(identity, accounts));
+}
+export function poolAlias(identity, accounts) {
+  const matches = accounts.filter((a) => resolve(a.dir) === identity?.accountDir);
+  if (matches.length) return matches.length === 1 ? matches[0].alias : null;
+  return identity?.accountDir && !accounts.some((a) => a.alias === identity.account) ? identity.account ?? null : null;
 }
 
 export function stageSummary(s, identity = {}, refineOwner, metered = false) {
   const provider = agentName(identity.agent);
   const label = identity.locator ? publicLocator(identity.locator, s.src) : publicName(identity.label);
   const active = [provider, `session ${label ?? UNKNOWN}`];
-  if (identity.agent !== 'codex') active.push(`Claude account ${publicAccount(identity, s.accounts) ?? UNKNOWN}${metered ? ' (metered)' : ''}`);
+  if (identity.agent === 'codex') active.push(`profile ${publicName(identity.profile) ?? UNKNOWN}`);
+  else active.push(`Claude account ${publicAccount(identity, s.accounts) ?? UNKNOWN}${metered ? ' (metered)' : ''}`);
   const option = (v, pattern) => v == null ? 'CLI default' : publicName(v, pattern) ?? UNKNOWN;
   const profile = (v) => Array.isArray(v) ? publicProfileNames(v).join(', ') : option(v);
   const options = ({ model, effort }) => [`model ${option(model, modelName)}`, `effort ${option(effort)}`];
