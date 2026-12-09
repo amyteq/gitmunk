@@ -146,6 +146,10 @@ Add returns the registered path and head as JSON. PR roles are `check`, `review`
 
 The issue form uses `--issue <n> --role implement --batch <state-dir> --repo <owner/repo>`. A batch recovers its existing registration, including edits from a previous attempt. Issue removal reports `batch-recovery` and keeps the registered worktree.
 
+## Background review route
+
+`dev-review-pr`'s phase launcher can run a Claude reviewer phase as a named background session with `--route background`. The brief (`--prompt`) and the evidence files (`--evidence DIR`) travel in one appended system-prompt file, the session gets no tools, and its only prompt argument is a fixed first message. Before any launch the helper estimates the packet at its UTF-8 bytes divided by 2. It refuses a packet over the token budget, 100,000 estimated tokens by default or `--token-budget TOKENS`, and lists each file's size. Every phase record lists each packet file's size and SHA-256. See [the background route](skills/dev-review-pr/references/agents.md#background-route) for the staging rules.
+
 ## Check quoted evidence
 
 To find several literal quotations in saved evidence, write a nonempty JSON array to `checks.json` in the run's private scratch directory.

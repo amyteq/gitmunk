@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { after } from 'node:test';
-import { BOUNDED_SHELL, readToml, resolveCodex, toolchainDirs } from './launch-phase.mjs';
+import { BOUNDED_SHELL, FIRST_MESSAGE, readToml, resolveCodex, toolchainDirs } from './launch-phase.mjs';
+import { createHash } from 'node:crypto';
 
 const HELPER = fileURLToPath(new URL('./launch-phase.mjs', import.meta.url));
 const noInput = { stdio: ['ignore', 'pipe', 'pipe'] };
@@ -78,6 +79,33 @@ if (argv.join(' ') === 'auth status --json') {
   console.log(JSON.stringify({ loggedIn: env.STUB_LOGGED_OUT !== env.CLAUDE_CONFIG_DIR, apiProvider: 'firstParty' }));
   process.exit(0);
 }
+// Like Claude Code 2.1.340's background sessions: --bg prints a receipt, \`agents --json --all\` lists the session, and its
+// transcript sits under CLAUDE_CONFIG_DIR/projects. The fake writes the whole transcript at launch and copies the appended file.
+if (argv[0] === '--bg') {
+  const fs = require('node:fs');
+  fs.copyFileSync(after('--append-system-prompt-file'), env.STUB_LOG + '.appended');
+  if (env.STUB_BG_EXIT) { console.error('Error: synthetic launch failure'); process.exit(Number(env.STUB_BG_EXIT)); }
+  if (env.STUB_BG_RECEIPT !== undefined) { console.log(env.STUB_BG_RECEIPT); process.exit(0); }
+  const session = '00000000-0000-4000-8000-00000000b001';
+  fs.writeFileSync(env.STUB_LOG + '.bg', JSON.stringify({ id: 'b9a8c7d6', sessionId: session, name: after('--name'), cwd: process.cwd(), kind: 'background' }));
+  const usage = { input_tokens: 1200, output_tokens: 300, cache_creation_input_tokens: 100, cache_read_input_tokens: 50 };
+  const model = env.STUB_MODEL ?? after('--model') ?? 'configured-claude';
+  const message = (content) => ({ type: 'assistant', message: { id: 'msg-1', model, content, usage } });
+  const reply = env.STUB_BG_REPLY === undefined ? 'OK' : JSON.parse(env.STUB_BG_REPLY);
+  const lines = [{ type: 'user', message: { role: 'user', content: argv.at(-1) } }];
+  if (reply !== null) lines.push(message([{ type: 'thinking', thinking: 'weighing' }]), message([{ type: 'text', text: reply }]));
+  fs.mkdirSync(env.CLAUDE_CONFIG_DIR + '/projects/-stub', { recursive: true });
+  fs.writeFileSync(env.CLAUDE_CONFIG_DIR + '/projects/-stub/' + session + '.jsonl', lines.map((line) => JSON.stringify(line) + '\\n').join(''));
+  console.log('backgrounded · b9a8c7d6 · ' + after('--name'));
+  process.exit(0);
+}
+if (argv[0] === 'agents') {
+  const fs = require('node:fs');
+  const bg = fs.existsSync(env.STUB_LOG + '.bg') ? JSON.parse(fs.readFileSync(env.STUB_LOG + '.bg', 'utf8')) : null;
+  console.log(JSON.stringify(bg ? [{ ...bg, state: env.STUB_BG_STATE ?? 'done' }] : []));
+  process.exit(0);
+}
+if (argv[0] === 'stop') process.exit(0);
 const prompt = readFileSync(0);
 if (env.STUB_PROMPT) writeFileSync(env.STUB_PROMPT, prompt);
 if (env.STUB_LEAK) { const value = env.SYNTHETIC_PROVIDER_KEY ?? env.AZURE_OPENAI_API_KEY; console.log(value); console.error('leak ' + value); }
@@ -1761,4 +1789,163 @@ test('failed readings prefer a free subscription, and fixed and metered-only pha
   assert.equal(wait.record.status, 'refused');
   assert.ok(wait.record.blockers.join(' ').includes(new Date(reset * 1000).toISOString()));
   assert.ok(wait.log.every(x => x.argv[0] === 'app-server'));
+});
+
+// ---- #208: the background route, its token budget and the packet record. ----
+
+const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+const claudeCalls = (run) => run.log.filter((entry) => entry.cli === 'claude');
+const bgCalls = (run) => run.log.filter((entry) => entry.argv[0] === '--bg');
+const stopCalls = (run) => run.log.filter((entry) => entry.argv[0] === 'stop').map((entry) => entry.argv);
+const background = (f, flags = {}, env = {}) => launch(f, { provider: 'claude', flags: { route: 'background', ...flags }, env });
+
+test('#208 AC-1 a 300 KB background packet travels in the appended file, and every argument stays under 131,072 bytes', () => {
+  const f = fixture();
+  const evidence = join(f.root, 'evidence');
+  mkdirSync(evidence);
+  const parts = [[join(f.root, 'brief.md'), 'MARKER-BRIEF-1'], [join(evidence, 'a-ci.txt'), 'MARKER-CI-2'], [join(evidence, 'b-diff.txt'), 'MARKER-DIFF-3']];
+  for (const [path, marker] of parts) writeFileSync(path, `${marker}\n${'x'.repeat(102400 - marker.length - 1)}`);
+  const run = background(f, { prompt: parts[0][0], evidence, 'token-budget': '200000' });
+  assert.deepEqual([run.code, run.record.status, run.record.token_budget.bytes], [0, 'completed', 307200], run.stderr + run.recordText);
+  assert.equal(bgCalls(run).length, 1);
+  const { argv } = bgCalls(run)[0];
+  for (const arg of argv) {
+    assert.ok(Buffer.byteLength(arg) < 131072, `${Buffer.byteLength(arg)} bytes`);
+    for (const [, marker] of parts) assert.ok(!arg.includes(marker), marker);
+  }
+  // Case 2: the appended file holds every packet file whole, and the only prompt argument is the fixed first message.
+  const appended = readFileSync(join(f.root, 'stub.log.appended'), 'utf8');
+  for (const [path] of parts) assert.ok(appended.includes(readFileSync(path, 'utf8')), path);
+  assert.equal(argv.at(-1), FIRST_MESSAGE);
+  const other = fixture();
+  writeFileSync(join(other.root, 'brief.md'), 'A different brief.\n');
+  const second = background(other, { prompt: join(other.root, 'brief.md') });
+  assert.equal(second.code, 0, second.recordText);
+  assert.equal(bgCalls(second)[0].argv.at(-1), argv.at(-1));
+  // AC-3 case 2: three packet entries, the brief first.
+  assert.deepEqual(run.record.packet, parts.map(([path]) => ({ path, bytes: 102400, sha256: sha256(path) })));
+});
+
+// The round-3 bundle's observed part sizes in bytes (D5): synthetic filler, staged as agents.md's staging rules say.
+const ROUND3 = { 'ci-log.txt': 51000, 'issue-body.md': 20000, 'task-comment.md': 24000, 'pr-diff.patch': 18000, 'review-history.md': 22500,
+  'latest-review.md': 24500, 'other-evidence.md': 78384 };
+function round3(f, staged) {
+  const brief = join(f.root, 'brief.md');
+  const evidence = join(f.root, 'evidence');
+  mkdirSync(evidence);
+  writeFileSync(brief, 'b'.repeat(15727));
+  for (const [name, size] of Object.entries(ROUND3)) {
+    if (staged && ['issue-body.md', 'review-history.md'].includes(name)) continue;
+    if (staged && name === 'ci-log.txt') {
+      const link = '\nFull log: https://example.com/example-org/example-repo/actions/runs/1\n';
+      writeFileSync(join(evidence, 'ci-excerpt.txt'), 'c'.repeat(8000 - link.length) + link);
+    } else writeFileSync(join(evidence, name), 'e'.repeat(size));
+  }
+  return { prompt: brief, evidence };
+}
+
+test('#208 AC-2 AC-3 an over-budget packet launches nothing and lists each file; the staged round-3 packet fits the default budget', () => {
+  // Case 1, and AC-3 case 3: the unstaged bundle is refused before any claude call and still records every packet file.
+  const f = fixture();
+  const packet = round3(f, false);
+  const run = background(f, packet);
+  assert.deepEqual([run.code, run.record.status, claudeCalls(run)], [1, 'refused', []], run.stderr + run.recordText);
+  const files = [packet.prompt, ...readdirSync(packet.evidence).sort().map((name) => join(packet.evidence, name))];
+  assert.deepEqual(run.record.packet, files.map((path) => ({ path, bytes: statSync(path).size, sha256: sha256(path) })));
+  assert.deepEqual(run.record.token_budget, { bytes: 254111, estimate: 127056, budget: 100000 });
+  const lines = run.stderr.split('\n');
+  const positions = files.map((path) => lines.findIndex((line) => line.includes(path) && line.includes(`${statSync(path).size} bytes`)));
+  assert.ok(positions.every((index, n) => index > 0 && (n === 0 || index > positions[n - 1])), run.stderr);
+  assert.ok(lines.findIndex((line) => /\b127056\b/.test(line) && /\b100000\b/.test(line)) > positions.at(-1), run.stderr);
+  assert.ok(!existsSync(join(f.root, 'report.md')));
+
+  // Case 2: the staged bundle, 168,611 bytes estimated at 84,306 tokens, launches under the default budget.
+  const staged = fixture();
+  const fits = background(staged, round3(staged, true));
+  assert.deepEqual([fits.code, fits.record.token_budget, bgCalls(fits).length], [0, { bytes: 168611, estimate: 84306, budget: 100000 }, 1],
+    fits.stderr + fits.recordText);
+
+  // Case 3: a configured budget one token below the estimate refuses, and one equal to it launches.
+  for (const [budget, code, calls] of [['84305', 1, 0], ['84306', 0, 1]]) {
+    const g = fixture();
+    const result = background(g, { ...round3(g, true), 'token-budget': budget });
+    assert.deepEqual([result.code, bgCalls(result).length, claudeCalls(result).length > 0], [code, calls, calls > 0], budget + result.stderr + result.recordText);
+  }
+});
+
+test('#208 AC-3 each foreground Claude and Codex phase records its --prompt file in packet', () => {
+  for (const provider of ['claude', 'codex']) {
+    const f = fixture();
+    const prompt = join(f.root, 'prompt.md');
+    const run = launch(f, { provider });
+    assert.equal(run.code, 0, run.recordText);
+    assert.deepEqual(run.record.packet, [{ path: prompt, bytes: statSync(prompt).size, sha256: sha256(prompt) }]);
+    assert.match(run.record.packet[0].sha256, /^[0-9a-f]{64}$/);
+  }
+});
+
+test('#208 AC-5 a finished background session writes the report and a completed record from its transcript', () => {
+  for (const state of ['done', 'blocked']) {
+    const f = fixture();
+    const run = background(f, {}, { STUB_BG_STATE: state, STUB_BG_REPLY: JSON.stringify('```markdown\n## Review\n\nNo findings.\n```\n') });
+    assert.deepEqual([run.code, run.record.status, run.report], [0, 'completed', '## Review\n\nNo findings.\n'], run.stderr + run.recordText);
+    assert.equal(run.record.observed.session, '00000000-0000-4000-8000-00000000b001');
+    assert.equal(run.record.observed.model, 'configured-claude');
+    assert.deepEqual(run.record.usage, { input: 1350, cached_input: 50, cache_write: 100, output: 300, cost_usd: null, source: 'claude:transcript' });
+    assert.deepEqual(run.record.background, { name: 'run-1-r1-review-1', id: 'b9a8c7d6', session: '00000000-0000-4000-8000-00000000b001', state });
+    // An answered session that stays listed as active is stopped; a done one is left alone.
+    assert.deepEqual(stopCalls(run), state === 'done' ? [] : [['stop', 'b9a8c7d6']]);
+    assert.match(run.output, /"type":"assistant"/);
+  }
+});
+
+test('#208 AC-5 a background session still working at the timeout is stopped and records a timeout', () => {
+  const f = fixture();
+  const run = background(f, { timeout: '2' }, { STUB_BG_STATE: 'working' });
+  assert.deepEqual([run.code, run.record.status], [1, 'timeout'], run.stderr + run.recordText);
+  assert.deepEqual(stopCalls(run), [['stop', 'b9a8c7d6']]);
+  assert.match(run.record.transport_failure, /^timeout after \d+s$/);
+  assert.ok(!existsSync(join(f.root, 'report.md')));
+});
+
+test('#208 AC-5 a failed launch, a missing receipt or a session without a final answer fails with its cause and no report', () => {
+  for (const [env, cause] of [[{ STUB_BG_EXIT: '1' }, /^claude --bg: Error: synthetic launch failure/], [{ STUB_BG_RECEIPT: 'started' }, /^claude --bg: started/],
+    [{ STUB_BG_REPLY: 'null' }, /^report: the session ended \(done\) without a final assistant message/]]) {
+    const f = fixture();
+    const run = background(f, {}, env);
+    assert.deepEqual([run.code, run.record.status], [1, 'failed'], run.stderr + run.recordText);
+    assert.match(run.record.transport_failure, cause);
+    assert.ok(!existsSync(join(f.root, 'report.md')));
+  }
+});
+
+test('#208 AC-6 a background reviewer is a named session with no tools, hooks or MCP server and user settings only', () => {
+  for (const phase of ['review', 'closing-review', 'final-review']) {
+    const f = fixture();
+    const run = launch(f, { provider: 'claude', phase, flags: { route: 'background' } });
+    assert.equal(run.code, 0, run.recordText);
+    const { argv } = bgCalls(run)[0];
+    const name = argv[argv.indexOf('--name') + 1];
+    assert.equal(name, `run-1-r1-${phase}-1`);
+    assert.ok(hasPair(argv, '--remote-control', name));
+    assert.ok(hasPair(argv, '--tools', ''));
+    assert.ok(hasPair(argv, '--setting-sources', 'user'));
+    assert.equal(JSON.parse(argv[argv.indexOf('--settings') + 1]).disableAllHooks, true);
+    assert.ok(argv.includes('--strict-mcp-config') && hasPair(argv, '--mcp-config', '{"mcpServers":{}}'));
+    // The session runs outside the PR worktree, so none of its files load.
+    const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.bg'), 'utf8'));
+    assert.ok(!cwd.startsWith(realpathSync(f.repo)) && !cwd.startsWith(f.repo), cwd);
+  }
+});
+
+test('#208 AC-6 the background route refuses a writer phase or a Codex reviewer before any CLI call', () => {
+  for (const options of [{ provider: 'claude', role: 'writer', phase: 'writer' }, { provider: 'claude', role: 'writer', phase: 'closing-writer' },
+    { provider: 'codex', role: 'reviewer' }]) {
+    const run = launch(fixture(), { ...options, flags: { route: 'background' } });
+    assert.equal(run.code, 2, run.stderr);
+    assert.match(run.stderr, /--route background runs only a claude reviewer phase/);
+    assert.deepEqual(run.log, []);
+  }
+  const run = launch(fixture(), { provider: 'claude', flags: { 'token-budget': '5' } });
+  assert.deepEqual([run.code, run.log], [2, []], run.stderr);
 });

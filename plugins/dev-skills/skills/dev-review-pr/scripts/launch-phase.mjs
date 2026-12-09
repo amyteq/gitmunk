@@ -3,9 +3,12 @@ import { LIMIT_DIAGNOSTIC, PROFILE_NAME, activeCooling, codexHome, coolUntil, lo
 export { readToml, resolveCodex } from '../../../scripts/codex-profiles.mjs';
 import { LIMIT, claudeCompaction, claudeEnvironment, codexCompaction, integerLimit } from '../../../scripts/compaction.mjs';
 import { chooseAccount, isMetered, readSnapshot } from '../../../scripts/account-usage.mjs';
-import { accountLogin, currentAccountDir } from '../../../scripts/session.mjs';
+import { accountLogin, callClaude, currentAccountDir, launchReceipt, listAgents } from '../../../scripts/session.mjs';
 import { parseProfile, readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
+import { stop, transcriptPath } from '../../dev-batch/scripts/sessions.mjs';
+import { summarizeTranscript } from '../../dev-batch/scripts/metrics.mjs';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -45,6 +48,14 @@ const PHASES = { reviewer: ['review', 'closing-review', 'final-review'], writer:
 const QUOTE_HANDOFF = 'For line-number checks on known quotes in saved evidence, return candidates for the coordinator to verify with check-text.mjs. '
   + 'In the relevant finding or disposition, give the snapshot-relative file and an exact single-line literal that occurs on only one line of it. '
   + 'Skip inline lookup loops and leave the manifest to the coordinator. Pass this rule to any reader already authorized to supply evidence. Do not start subagents.';
+// The background route's only prompt argument, the same for every packet: the brief and evidence travel in the appended
+// system-prompt file, so no packet text reaches the command line and its 131,072-byte argument limit.
+export const FIRST_MESSAGE = 'Carry out the review phase described in your system prompt and reply with its report only.';
+// Estimated tokens: the packet's UTF-8 bytes / 2, rounded up, over-counts the ~2.1 characters per token observed in reviews.
+export const DEFAULT_TOKEN_BUDGET = 100000;
+const POLL_MS = 5000;
+// A listed background session in one of these states has ended; one in another state after it answered is still active.
+const ENDED = new Set(['done', 'stopped', 'failed']);
 
 // Hands each stdout line to onLine as it arrives, so the capture cap never hides a later event. A line longer than the cap
 // is not kept and arrives as null.
@@ -438,6 +449,79 @@ function verify(request, requested, observed) {
 const errorLines = (stderr) => stderr.split(/\r\n|\n|\r/)
   .filter((line) => /^(?:\S+Z\s+)?ERROR\b|^Error:|stream disconnected|error sending request/.test(line)).slice(0, 3).map((line) => line.slice(0, 240));
 
+// A transcript stores each content block of an assistant message as its own line, so the answer joins the text blocks of
+// the last assistant message. An API error in last place means the session never answered.
+function finalAnswer(lines) {
+  const messages = lines.map(streamEvent).filter((entry) => entry?.type === 'assistant' && isTable(entry.message));
+  const last = messages.at(-1);
+  if (!last || last.isApiErrorMessage) return {};
+  const parts = last.message.id ? messages.filter((entry) => entry.message.id === last.message.id) : [last];
+  const texts = parts.flatMap((entry) => (Array.isArray(entry.message.content) ? entry.message.content : []))
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text);
+  return { text: texts.length ? texts.join('') : undefined, model: typeof last.message.model === 'string' ? last.message.model : null };
+}
+
+// The background route: one named `claude --bg` session with no tools, run from the phase's scratch directory, so no PR
+// file loads. The helper waits until the listing shows it has left `working`, then reads its transcript as the result.
+async function runBackground(request, record, env, scratch, probeSeconds, finish) {
+  const name = `${request.runId}-r${request.round}-${request.phase}-${request.attempt}`;
+  const appended = join(scratch, 'packet.md');
+  const [brief, ...evidence] = request.packet;
+  writeFileSync(appended, Buffer.concat([brief.data, ...evidence.flatMap((file) => [Buffer.from(`\n\n## Evidence file: ${basename(file.path)}\n\n`), file.data]),
+    Buffer.from(`\n\n${QUOTE_HANDOFF}\n`)]), { mode: 0o600 });
+  const ctx = { configDir: currentAccountDir(env), cwd: scratch, env, timeout: probeSeconds * 1000 };
+  const args = ['--bg', '--name', name, '--remote-control', name, ...(request.compaction.window ? ['--autocompact', request.compaction.window] : []),
+    ...(request.model ? ['--model', request.model] : []), ...(request.effort ? ['--effort', request.effort] : []),
+    // No tool, hook or MCP server, and only user settings: nothing the PR or the packet says can run a command.
+    '--tools', '', '--setting-sources', 'user', '--settings', JSON.stringify({ disableAllHooks: true }),
+    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--append-system-prompt-file', appended, '--', FIRST_MESSAGE];
+  record.compaction = request.compaction;
+  record.started_at = new Date().toISOString();
+  const started = Date.now();
+  const deadline = started + request.timeout * 1000;
+  const launched = callClaude(ctx, args);
+  const receipt = launchReceipt(launched);
+  record.exit_code = launched.code;
+  record.background = { name, id: receipt.id ?? null };
+  const output = { output: '', meta: `${launched.stdout ?? ''}${launched.stderr ?? ''}` };
+  const ended = (status, fields) => {
+    record.ended_at = new Date().toISOString();
+    record.elapsed_seconds = Math.round((Date.now() - started) / 1000);
+    return { ...finish(status, fields), output };
+  };
+  if (receipt.error) return ended('failed', { transport_failure: `claude --bg: ${receipt.error.split('\n')[0].slice(0, 240)}` });
+  let entry;
+  for (;;) {
+    const list = listAgents(ctx);
+    entry = Array.isArray(list) ? list.find((agent) => agent.id === receipt.id) : undefined;
+    if ((entry && entry.state !== 'working') || Date.now() >= deadline) break;
+    await new Promise((resolve) => { setTimeout(resolve, Math.min(POLL_MS, deadline - Date.now())); });
+  }
+  if (!entry || entry.state === 'working') {
+    stop(ctx, receipt.id);
+    return ended('timeout', { transport_failure: `timeout after ${Math.round((Date.now() - started) / 1000)}s` });
+  }
+  Object.assign(record.background, { session: entry.sessionId ?? null, state: entry.state ?? null });
+  if (!ENDED.has(entry.state)) stop(ctx, receipt.id);
+  const path = typeof entry.sessionId === 'string' && entry.sessionId ? transcriptPath(ctx.configDir, entry.sessionId) : null;
+  try { output.output = path ? readFileSync(path, 'utf8') : ''; } catch { /* reported below as a missing answer */ }
+  const lines = output.output.split('\n');
+  const answer = finalAnswer(lines);
+  const summary = summarizeTranscript(lines);
+  const tokens = usageOf(summary.requests ? [[summary.tokens.input, summary.tokens.cacheRead, summary.tokens.cacheWrite, summary.tokens.output]] : [],
+    { cost_usd: summary.costUsd, source: 'claude:transcript' });
+  if (tokens.usage) tokens.usage.input += tokens.usage.cached_input + tokens.usage.cache_write;
+  Object.assign(record, tokens);
+  record.observed = { provider: 'claude', model: answer.model ?? null, reported_model: answer.model ?? null, context: 'N/A (not emitted)',
+    effort: request.effort ? `${request.effort} (requested)` : 'N/A (not emitted)', session: entry.sessionId ?? null, completed: answer.text !== undefined };
+  if (!path) return ended('failed', { transport_failure: `transcript: no transcript of session ${entry.sessionId ?? '(none listed)'} under ${ctx.configDir}/projects` });
+  if (answer.text === undefined) return ended('failed', { transport_failure: `report: the session ended (${entry.state}) without a final assistant message` });
+  record.blockers.push(...verify(request, record.requested, record.observed));
+  const report = unwrapReport(answer.text);
+  if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
+  return ended(record.blockers.length ? 'blocked' : 'completed');
+}
+
 async function runPhase(request) {
   const route = ROUTES[request.provider];
   const probeSeconds = Math.min(PROBE_SECONDS, request.timeout);
@@ -445,8 +529,9 @@ async function runPhase(request) {
     !SESSION_VARIABLE.test(name) || (route.cli === 'claude' && CLAUDE_ROUTE.test(name))));
   const record = { run_id: request.runId, round: request.round, phase: request.phase, attempt: request.attempt,
     role: request.role, provider: route.cli, route: Array.isArray(request.profile) ? null : request.profile ? `profile:${request.profile}` : 'cli-configured',
-    worktree: request.worktree,
+    launch: request.route, worktree: request.worktree,
     requested: { model: request.model ?? null, effort: request.effort ?? null, profile: request.profile ?? null },
+    packet: request.packet.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 })),
     started_at: new Date().toISOString(), blockers: [], coordinator: [], usage: null, usage_reason: 'not-run' };
   const secrets = Object.entries(env).filter(([name, value]) => /(?:API_KEY|TOKEN|SECRET|PASSWORD)$/.test(name) && value.length >= 8).map(([, value]) => value);
   let scratch;
@@ -457,6 +542,19 @@ async function runPhase(request) {
     Object.assign(record, fields, { status, ended_at: record.ended_at ?? new Date().toISOString() });
     return { status, record, secrets }; };
 
+  const background = request.route === 'background';
+  if (background) {
+    const bytes = record.packet.reduce((total, file) => total + file.bytes, 0);
+    const estimate = Math.ceil(bytes / 2);
+    record.token_budget = { bytes, estimate, budget: request.budget };
+    if (estimate > request.budget) {
+      console.error('launch-phase: the packet is over its token budget; stage it smaller or pass a larger --token-budget');
+      for (const file of record.packet) console.error(`  ${file.path}: ${file.bytes} bytes`);
+      console.error(`  estimate: ${estimate} tokens (${bytes} bytes / 2, rounded up); budget: ${request.budget} tokens`);
+      record.blockers.push(`token-budget: the packet's ${bytes} bytes are estimated at ${estimate} tokens, over the budget of ${request.budget}`);
+      return finish('refused');
+    }
+  }
   record.head_before = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
   if (record.head_before !== request.expectedHead) {
     record.blockers.push(`head-mismatch: worktree HEAD ${record.head_before ?? 'unreadable'} differs from expected ${request.expectedHead}`);
@@ -464,7 +562,7 @@ async function runPhase(request) {
     record.blockers.push('dirty-worktree: the worktree has uncommitted changes or its status is unreadable');
   }
   // The bounded worker is built on Linux namespaces, bubblewrap for Claude and Codex's Linux sandbox; elsewhere no role runs.
-  if (process.platform !== 'linux') record.blockers.push(`bounded-tools: role tools run only in the Linux bounded worker, not on ${process.platform}`);
+  if (process.platform !== 'linux' && !background) record.blockers.push(`bounded-tools: role tools run only in the Linux bounded worker, not on ${process.platform}`);
   const home = codexHome(env);
   const resolved = route.cli === 'codex' ? resolveCodex(env.PATH ?? '', env) : {};
   const readUsage = () => readCodexUsage(resolved.exe, env, Date.now(), Math.min(5000, probeSeconds * 1000));
@@ -490,7 +588,7 @@ async function runPhase(request) {
   const codex = route.cli === 'codex' ? codexSettings(home, request) : {};
   if (codex.blocker) record.blockers.push(codex.blocker);
   for (const name of codex.credentialNames ?? []) if (typeof env[name] === 'string' && env[name]) secrets.push(env[name]);
-  if (route.cli === 'claude') {
+  if (route.cli === 'claude' && !background) {
     const blocker = managedSandboxBlocker(env.DEV_REVIEW_PR_MANAGED_SETTINGS_DIR || '/etc/claude-code');
     if (blocker) record.blockers.push(blocker);
   }
@@ -507,6 +605,7 @@ async function runPhase(request) {
   if (timeouts.length) return finish('timeout');
   if (version.code !== 0) { record.blockers.push(`${route.cli}: version probe failed; check the installed CLI`); return finish('refused'); }
   scratch = mkdtempSync(join(tmpdir(), 'dev-review-pr-'));
+  if (background) return runBackground(request, record, claudeEnvironment(env, request.compaction), scratch, probeSeconds, finish);
   const gitDirs = await git(request.worktree, ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], probeSeconds);
   const bounds = { scratch, path: env.PATH ?? '', read: [...toolchainDirs(env.PATH ?? '', process.env), ...(resolved.release ? [resolved.release] : [])],
     git: [...new Set((gitDirs ?? '').split('\n').filter(Boolean))] };
@@ -751,7 +850,8 @@ function readInput(argv) {
   const given = {};
   for (let index = 0; index < args.length; index += 2) {
     const flag = String(args[index]).replace(/^--/, '');
-    const allowed = [...FLAGS[command], ...(command === 'run' ? ['model', 'effort', 'profile', 'push', 'model-auto-compact-token-limit'] : [])];
+    const allowed = [...FLAGS[command], ...(command === 'run'
+      ? ['model', 'effort', 'profile', 'push', 'model-auto-compact-token-limit', 'route', 'evidence', 'token-budget'] : [])];
     if (!args[index].startsWith('--') || !allowed.includes(flag) || Object.hasOwn(given, flag) || index + 1 >= args.length) {
       fail(`${command} does not accept ${args[index]} here`);
     }
@@ -772,7 +872,21 @@ function readInput(argv) {
   if (!existsSync(absolute(given.prompt, 'prompt')) || !statSync(given.prompt).isFile()) fail('--prompt must be an existing file');
   checkRoute(given);
   if (Object.hasOwn(given, 'push') && (given.role !== 'writer' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(given.push))) fail('--push names one remote a writer phase is authorized to push to');
-  return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'],
+  const route = given.route ?? 'foreground';
+  if (!['foreground', 'background'].includes(route)) fail('--route must be foreground or background');
+  if (route === 'background' && (given.provider !== 'claude' || given.role !== 'reviewer')) fail('--route background runs only a claude reviewer phase');
+  if (route !== 'background' && (Object.hasOwn(given, 'evidence') || Object.hasOwn(given, 'token-budget'))) fail('--evidence and --token-budget need --route background');
+  let evidence = [];
+  if (Object.hasOwn(given, 'evidence')) {
+    if (!existsSync(absolute(given.evidence, 'evidence')) || !statSync(given.evidence).isDirectory()) fail('--evidence must be an existing directory');
+    evidence = readdirSync(given.evidence, { withFileTypes: true })
+      .map((entry) => (entry.isFile() ? join(given.evidence, entry.name) : fail(`--evidence holds ${entry.name}, which is not a regular file`))).sort();
+  }
+  const budget = Object.hasOwn(given, 'token-budget') ? positive(given['token-budget'], 'token-budget') : DEFAULT_TOKEN_BUDGET;
+  // Read once, before any CLI call, so the record, the budget and the appended file all describe the same bytes.
+  const packet = [given.prompt, ...evidence].map((path) => { const data = readFileSync(path);
+    return { path, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data }; });
+  return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'], route, budget, packet,
     round: positive(given.round, 'round'), attempt: positive(given.attempt, 'attempt'), timeout: positive(given.timeout, 'timeout'),
     worktree: given.worktree, expectedHead: given['expected-head'], prompt: given.prompt, push: given.push,
     output: destination(given.output, 'output'), meta: destination(given.meta, 'meta'), record: destination(given.record, 'record'),
@@ -827,7 +941,7 @@ async function main(argv) {
     console.error(`launch-phase: ${error.message}`);
     if (error instanceof AccountUnavailable) return 1;
     if (error instanceof InputError) {
-      console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE]`);
+      console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE] [--route foreground|background] [--evidence DIR] [--token-budget TOKENS]`);
       console.error('       node launch-phase.mjs attribute --record PATH --operation commit|push --sha SHA');
       console.error('       node launch-phase.mjs settings [pr=<n>] [rounds] [reviewer] [fixer]');
     }

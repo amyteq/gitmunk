@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.26 adds a background route to `dev-review-pr`'s phase launcher. `run --route background` runs a Claude reviewer phase as a named background session with no tools: the brief (`--prompt`) and the evidence files (`--evidence DIR`) go in one appended system-prompt file, and the only prompt argument is a fixed first message. Before any launch the helper refuses a packet whose estimate, its UTF-8 bytes divided by 2, is over the token budget (100,000 by default, `--token-budget TOKENS`), and lists each file's size. It then waits for the session and writes the report and record from its transcript. Every phase record now lists each packet file's size and SHA-256 in `packet` (#208).
+
 - `dev-skills` 0.10.25 lets `/dev-batch config` show, set and clear a batch's Claude role account lists after `init` as `impl_accounts`, `reviewer_accounts` and `fixer_accounts`: `none`, or distinct aliases of the batch pool for a role on `claude`. `config` with no keys shows each list and its source, and a pool change that leaves a stage without an account names these keys (#201).
 
 - `dev-skills` 0.10.25 makes `session.mjs launch` refuse, before any `claude` call, a prompt whose `/goal` condition is over 4,000 characters (the limit `dev-batch` already applies) and a prompt of 131,072 bytes or more, which Linux would reject as one command-line argument (#205).
