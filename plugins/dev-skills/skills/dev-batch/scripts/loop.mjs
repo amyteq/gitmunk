@@ -221,8 +221,8 @@ export function tick(ctx) {
   const out = { wrote: false, launched: [], stopped: [], events: [], complete: false };
   const queued = [];
   const logLines = [];
-  // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
-  const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
+  // Events are collected and written together in step 8; `line` also goes to the ledger's Log, alone with a null event.
+  const ev = (event, line) => { if (event) queued.push(event); if (line) logLines.push(line); };
   const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
   let pickupError;
   const finish = () => {

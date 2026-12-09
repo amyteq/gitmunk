@@ -4022,8 +4022,8 @@ test('a malformed saved cooldown stops dispatch before the loop can discard it',
   assert.equal(calls(), 0);
 });
 
-function failoverWorld({ setting = 'on', rows = [], paused = false } = {}) {
-  const w = world({ rows, accounts: ['A1', 'A2', 'A3'] });
+function failoverWorld({ setting = 'on', rows = [], paused = false, accounts = ['A1', 'A2', 'A3'] } = {}) {
+  const w = world({ rows, accounts });
   w.put = (file, value) => writeFileSync(join(w.dir, file), JSON.stringify(value));
   w.get = file => JSON.parse(readFileSync(join(w.dir, file)));
   const settings = w.get('settings.json');
@@ -4038,8 +4038,10 @@ function failoverWorld({ setting = 'on', rows = [], paused = false } = {}) {
   w.put('lease.json', { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c', alias: 'A1' });
   w.usage = (index, five, seven, reset) => writeFileSync(join(w.accts[index].dir, 'dev-batch-usage.json'),
     JSON.stringify({ five_hour: { used_percentage: five, resets_at: reset && reset / 1000 }, seven_day: { used_percentage: seven, resets_at: reset && reset / 1000 } }));
-  w.usage(1, 40, 40);
-  w.usage(2, 20, 20);
+  if (accounts.length > 1) {
+    w.usage(1, 40, 40);
+    w.usage(2, 20, 20);
+  }
   w.handoffs = () => w.launches().filter(c => c.args.at(-1).startsWith('/dev-batch takeover '));
   return w;
 }
@@ -4348,4 +4350,113 @@ test('a submitted wake supersedes the failed turn before the next loop tick', as
   assert.equal(w.get('wake-binding.json').limitedTurn, 'limited-again');
   w.tick(T(10, 7));
   assert.equal(w.handoffs().length, 1);
+});
+
+// #203: a pool [A1] whose coordinator er-i40c is listed in A1 with a transcript, and A1's five-hour window full until RESET.
+const RESET = T(14);
+const MINUTE = 60_000;
+function resetWorld({ setting = 'on', state = 'done' } = {}) {
+  const w = failoverWorld({ setting, accounts: ['A1'] });
+  w.usage(0, 100, 10, RESET);
+  const id = w.agent('er-i40c', { record: false, state });
+  if (state === 'blocked') w.logs[id] = "You've hit your session limit · resets 2pm (UTC)";
+  const project = join(w.accts[0].dir, 'projects', 'fixture');
+  mkdirSync(project, { recursive: true });
+  w.transcript = join(project, `session-${id}.jsonl`);
+  w.lastEntry = at => writeFileSync(w.transcript, [{ type: 'summary' }, { type: 'user', timestamp: new Date(T(9)).toISOString() },
+    { type: 'assistant', timestamp: new Date(at).toISOString() }].map(l => JSON.stringify(l) + '\n').join(''));
+  w.lastEntry(RESET - MINUTE);
+  return w;
+}
+
+// AC-2: one deferral that names the reset, and nothing more before it.
+function deferUntilReset(w) {
+  const reset = new Date(RESET).toISOString();
+  for (const now of [T(12), T(13), RESET - 1]) {
+    w.tick(now);
+    assert.deepEqual(w.launches(), []);
+    const deferred = w.events().filter(e => e.type === 'coordinator-failover-deferred');
+    assert.equal(deferred.length, 1);
+    assert.ok(deferred[0].detail.includes(reset), deferred[0].detail);
+    assert.equal(w.ledger().log.filter(l => l.event.includes(reset)).length, 1);
+  }
+}
+
+for (const setting of ['legacy', 'off']) {
+  test(`#203 AC-1 a one-account pool with ${setting} failover leaves its limited coordinator alone`, () => {
+    const w = resetWorld({ setting });
+    const files = ['coordinator.json', 'coordinator-display.json', 'lease.json'];
+    const before = files.map(w.get);
+    for (const now of [T(12), RESET, T(15)]) {
+      w.tick(now);
+      assert.deepEqual(w.launches(), []);
+      assert.deepEqual(files.map(w.get), before);
+      assert.ok(!Object.hasOwn(w.loop(), 'failover'));
+    }
+    assert.ok(!w.events().some(e => /failover|handover/.test(e.type)));
+    assert.ok(!w.ledger().log.some(e => /failover|handover/.test(e.event)));
+  });
+}
+
+test('#203 AC-2 a one-account pool defers the handover once, to its window’s reset', () => {
+  deferUntilReset(resetWorld());
+});
+
+test('#203 AC-3 an idle coordinator gets one successor in its own account at the first tick from the reset', async () => {
+  for (const [state, first] of [['done', RESET], ['done', T(16)], ['blocked', RESET]]) {
+    const w = resetWorld({ state });
+    deferUntilReset(w);
+    w.tick(first);
+    const handoffs = w.handoffs();
+    assert.equal(w.launches().length, 1, `${state} at ${first}`);
+    assert.equal(handoffs.length, 1);
+    assert.equal(handoffs[0].cfg, w.accts[0].dir);
+    assert.equal(handoffs[0].args.at(-1), '/dev-batch takeover src=https://github.com/example-org/example-repo/issues/40');
+    assert.match(handoffs[0].args.join(' '), /--name er-i40c2 /);
+    assert.deepEqual(w.get('coordinator.json'), { alias: 'A1', coordinator: 'er-i40c2', metered: false });
+    assert.deepEqual(w.get('lease.json'), { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c2', alias: 'A1' });
+    const display = w.get('coordinator-display.json');
+    assert.deepEqual([display.identity.locator, display.identity.accountDir], ['er-i40c2', w.accts[0].dir]);
+    assert.ok(display.selection && display.selection !== 'old');
+    assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session er-i40c2 · Claude account A1');
+    assert.equal(w.ledger().log.filter(l => l.event === 'handover: A1 → A1, coordinator er-i40c2 (automatic)').length, 1);
+    assert.deepEqual(await wait(w.dir, { timeoutSeconds: 0, selection: 'old' }), { code: 1, error: 'inactive-coordinator' });
+    for (const later of [first + 5 * MINUTE, first + 60 * MINUTE]) w.tick(later);
+    assert.equal(w.launches().length, 1);
+    assert.equal(w.loop().failover.retry, undefined);
+  }
+});
+
+test('#203 AC-4 a coordinator that wrote to its transcript since the reset keeps running and the retry clears', () => {
+  for (const entry of [RESET + MINUTE, RESET]) {
+    const w = resetWorld();
+    deferUntilReset(w);
+    const events = w.events().length;
+    w.lastEntry(entry);
+    for (const now of [entry, RESET + 5 * MINUTE, RESET + 60 * MINUTE]) {
+      w.tick(now);
+      assert.deepEqual(w.launches(), []);
+      assert.equal(w.loop().failover.retry, undefined);
+    }
+    assert.equal(w.events().length, events);
+  }
+});
+
+test('#203 AC-6 unreadable coordinator activity at the reset launches nothing, clears the retry and logs once', () => {
+  for (const unreadable of ['unlisted', 'ambiguous', 'listing', 'transcript']) {
+    const w = resetWorld();
+    deferUntilReset(w);
+    if (unreadable === 'unlisted') w.agents[w.accts[0].dir] = [];
+    if (unreadable === 'ambiguous') w.agent('er-i40c', { record: false });
+    if (unreadable === 'listing') w.unreadable.add(w.accts[0].dir);
+    if (unreadable === 'transcript') rmSync(w.transcript);
+    for (const now of [RESET, RESET + 5 * MINUTE]) {
+      w.tick(now);
+      assert.deepEqual(w.launches(), [], unreadable);
+      assert.equal(w.loop().failover.retry, undefined);
+      const lines = w.ledger().log.filter(l => /could not be read/.test(l.event));
+      assert.equal(lines.length, 1, unreadable);
+      assert.ok(lines[0].event.includes(new Date(RESET).toISOString()), lines[0].event);
+    }
+  }
 });

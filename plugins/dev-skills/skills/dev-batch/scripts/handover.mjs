@@ -5,7 +5,7 @@ import { stageCompaction } from './config.mjs';
 import { sourceUrl } from './facts.mjs';
 import { appendedScope } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
-import { recordRoute, saveDisplay } from './state.mjs';
+import { read, recordRoute, saveDisplay } from './state.mjs';
 import { publicAccount, publicName } from './summary.mjs';
 import { invalidateWake, withLimitedWake } from './wake.mjs';
 
@@ -99,22 +99,26 @@ export function automaticHandover(ctx) {
   const listed = named?.length === 1 ? named[0] : null;
   let current = route;
 
-  function transfer(source, windowEnd) {
+  // `same`: the successor starts in the source account itself (#203).
+  function transfer(source, windowEnd, same = false) {
     const state = st.failover ??= { windows: {}, retired: [] };
     if (state.windows[source] > now || (state.retry?.source === source && state.retry.at > now)) return false;
     const failures = state.retry?.source === source ? state.retry.failures : 0;
-    const choice = targetChoice(ctx, alias);
+    // A Claude source keeps its window's end with the retry: from then on the same-account rule applies.
+    const until = windowEnd && { until: windowEnd };
+    const choice = same ? { alias } : targetChoice(ctx, alias);
     if (!choice.alias) {
-      const at = choice.waitUntil ?? now + HOUR;
+      let at = choice.waitUntil ?? now + HOUR;
+      if (windowEnd) at = settings.accounts.length > 1 ? Math.min(at, windowEnd) : windowEnd;
       const detail = `coordinator handover: no eligible Claude account, retry at ${new Date(at).toISOString()}`;
-      state.retry = { source, at, failures };
+      state.retry = { source, at, failures, ...until };
       ev({ type: 'coordinator-failover-deferred', detail }, detail);
       return false;
     }
     const target = settings.accounts.find(a => a.alias === choice.alias);
     const launch = launchSuccessor({ dir, settings, route, display, agents, target, metered: false, cli: cli(target.alias), automatic: true });
     if (launch.error) {
-      state.retry = { source, failures: failures + 1, at: now + Math.min(5 * 2 ** failures, 60) * 60_000 };
+      state.retry = { source, failures: failures + 1, at: now + Math.min(5 * 2 ** failures, 60) * 60_000, ...until };
       const line = `coordinator handover to ${publicName(target.alias) ?? 'unknown'} failed, retry at ${new Date(state.retry.at).toISOString()}`;
       ev({ type: 'coordinator-launch-failed', account: target.alias, detail: launch.error }, line);
       return false;
@@ -127,9 +131,26 @@ export function automaticHandover(ctx) {
     return true;
   }
 
+  // #203: once the window of a deferred retry has ended, restart the coordinator in its own account unless its
+  // transcript has an entry since the reset. An unreadable listing or transcript is left to the owner.
+  function resume({ until }) {
+    const path = listed?.sessionId && sessions.transcriptPath(account.dir, listed.sessionId);
+    const text = path ? read(path) : null;
+    const since = line => { try { return Date.parse(JSON.parse(line).timestamp) >= until; } catch { return false; } };
+    if (text !== null && !text.split('\n').some(since)) return transfer(account.dir, until, true);
+    delete st.failover.retry;
+    if (text === null) ev(null, `coordinator handover: the activity of coordinator ${name ?? 'unknown'} since ${new Date(until).toISOString()} could not be read, no restart`);
+  }
+
   if (claude) {
-    const until = sourceWindow({ alias, account, now, st, cli, listed, accountStatus });
-    if (until) transfer(account.dir, until);
+    const retry = st.failover?.retry;
+    // Before sourceWindow: a blocked coordinator's stale "resets 2pm" log would read as tomorrow's window.
+    if (account && retry?.source === account.dir && retry.until <= now) {
+      if (retry.at <= now) resume(retry);
+    } else {
+      const until = sourceWindow({ alias, account, now, st, cli, listed, accountStatus });
+      if (until) transfer(account.dir, until);
+    }
   } else if (display.identity?.agent === 'codex') {
     withLimitedWake(dir, (binding) => transfer(binding.threadId, null));
   }
