@@ -69,6 +69,16 @@ export function resolveAccountDir(account) {
   return entry.dir;
 }
 
+// Claude Code takes a /goal condition of at most this many UTF-16 units (#121); dev-batch and dev-refine-issue share it.
+export const GOAL_LIMIT = 4000;
+
+export function goalConditionLength(line) {
+  return line.slice('/goal '.length).trim().length;
+}
+
+// Linux refuses one argument of 131,072 bytes or more, its NUL included, with E2BIG.
+const ARGUMENT_LIMIT = 131071;
+
 export function readPrompt(file) {
   const prompt = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(file));
   if (!prompt.trim() || prompt.includes('\0')) throw new Error('Provide a nonempty UTF-8 prompt without NUL bytes.');
@@ -179,6 +189,10 @@ function manualLaunch({ name, account, cwd, model, effort, 'prompt-file': file }
   const compaction = claudeCompaction((process.env.DEV_BATCH_AUTOCOMPACT || process.env.DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT)
     || (stage?.autocompact ?? stage?.[LIMIT] ?? settings[LIMIT]));
   const prompt = readPrompt(file);
+  const goal = prompt.startsWith('/goal ') ? goalConditionLength(prompt) : 0;
+  if (goal > GOAL_LIMIT) throw new Error(`the /goal condition is ${goal} characters; Claude Code takes at most ${GOAL_LIMIT}`);
+  const bytes = Buffer.byteLength(prompt);
+  if (bytes > ARGUMENT_LIMIT) throw new Error(`the prompt is ${bytes} bytes; one command-line argument takes at most ${ARGUMENT_LIMIT}`);
   if (!accountLogin(ctx).loggedIn) throw new Error(`${account} is not logged in.`);
   const result = launchReceipt(launchClaude(ctx, { name, model, effort, compaction, remoteControl: true, prompt }));
   if (result.error) throw new Error(result.error);

@@ -41,8 +41,36 @@ if (argv.join(' ') === 'auth status --json') {
   const calls = () => existsSync(env.STUB_LOG) ? readFileSync(env.STUB_LOG, 'utf8').trim().split('\n').map(JSON.parse) : [];
   const launch = (target = 'review', name = 'er-pr52', ...extra) => run('launch', '--name', name, '--account', target,
     '--cwd', checkout, '--prompt-file', promptFile, ...extra);
-  return { root, env, account, checkout, run, launch, calls, reply };
+  return { root, env, account, checkout, promptFile, run, launch, calls, reply };
 }
+
+// The first text is refused with the exact one-line message and no Claude call; the second launches unchanged.
+function refusesThenLaunches(f, refused, message, accepted) {
+  writeFileSync(f.promptFile, refused);
+  const r = f.launch();
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, '');
+  assert.equal(r.stderr, `${message}\n`);
+  assert.deepEqual(f.calls(), []);
+  writeFileSync(f.promptFile, accepted);
+  assert.equal(f.launch().status, 0);
+  assert.deepEqual(f.calls().map((c) => c.argv[0]), ['auth', '--bg']);
+  assert.equal(f.calls().at(-1).argv.at(-1), accepted);
+}
+
+test('launch refuses a /goal condition over 4000 UTF-16 units before any Claude call', (t) => {
+  // Each é is one UTF-16 unit and two bytes; the trailing newline is trimmed from the condition.
+  const goal = (units) => `/goal ${'é'.repeat(units)}\n`;
+  for (const units of [4000, 4001]) assert.equal(goal(units).slice('/goal '.length).trim().length, units);
+  refusesThenLaunches(fixture(t), goal(4001), 'the /goal condition is 4001 characters; Claude Code takes at most 4000', goal(4000));
+});
+
+test('launch refuses a prompt of 131072 bytes before any Claude call', (t) => {
+  // The byte order mark is one UTF-16 unit and three bytes, and keeps the /goal check off this prompt.
+  const sized = (bytes) => `﻿/goal ${'x'.repeat(bytes - 9)}`;
+  for (const bytes of [131071, 131072]) assert.equal(Buffer.byteLength(sized(bytes)), bytes);
+  refusesThenLaunches(fixture(t), sized(131072), 'the prompt is 131072 bytes; one command-line argument takes at most 131071', sized(131071));
+});
 
 test('name checks all configured accounts and any supplied ledger or attempt names', (t) => {
   const f = fixture(t);
