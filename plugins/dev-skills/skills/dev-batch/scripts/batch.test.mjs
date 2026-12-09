@@ -9,6 +9,7 @@ import { runGuardedEdit } from '../../../scripts/edit-body.mjs';
 import { savedSettings } from './config.mjs';
 import { digest, recheckName } from './decisions.mjs';
 import { queueJudgment } from './events.mjs';
+import { issueFacts } from './facts.mjs';
 import { configureWake, scan } from './wake.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { tick as batchTick } from './loop.mjs';
@@ -1919,6 +1920,49 @@ test('#204 F025 launch keeps the grace mark of the limited session it stops, so 
     assert.deepEqual([r.code, r.out?.error], [1, 'launch-failed'], r.text);
     assert.deepEqual(w.calls('claude', 'stop').map((c) => c.argv[1]), ['er-i41r'], String(limited));
     assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.name, x.state, x.limited]), [['er-i41r', 'stopped', limited]], String(limited));
+  }
+});
+
+// F033 (decision 15): #41's refiner er-i41r asked the owner, and a tick found it grace-stopped; that tick's stop for the question failed. With no
+// tick in between, it resumed, posted a progress comment and ended its turn; then `launch` stops it for a replacement that fails or starts.
+test('#204 F033 a grace-stopped worker\'s comment before launch stopped it is no owner answer, with a failed or a started replacement', () => {
+  for (const fails of [true, false]) {
+    const w = world({ accounts: ['A1', 'A2'] });
+    w.init();
+    const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
+    const comment = (id, body, createdAt) => ({ databaseId: id, body, authorAssociation: 'OWNER', author: { login: LOGIN }, url: `https://github.com/${REPO}/issues/41#issuecomment-${id}`, createdAt });
+    const question = comment(10, '<!-- dev-batch:owner issue=41 -->\nWhich format? CSV or JSON?', ago(30));
+    const last = parseLedger(readFileSync(w.file('ledger.last.md'), 'utf8')).ledger;
+    Object.assign(last.rows[0], { status: 'refining', session: 'er-i41r' });
+    writeFileSync(w.file('ledger.last.md'), renderLedger(last));
+    w.set((v) => { const b = v.sources[ISSUE].body, { start, end } = findRegion(b); v.sources[ISSUE].body = b.slice(0, start) + renderLedger(last) + b.slice(end); });
+    const transcript = join(w.accts[0].dir, 'projects', 'fixture', 'session-er-i41r.jsonl');
+    mkdirSync(dirname(transcript), { recursive: true });
+    const entries = (...e) => e.map((x) => `${JSON.stringify(x)}\n`).join('');
+    writeFileSync(transcript, entries({ type: 'user', isMeta: true, usageLimitNote: 'wrap_up', timestamp: ago(21), message: { content: '[Usage limit reached…]' } },
+      { type: 'system', subtype: 'turn_duration', timestamp: ago(20) }));
+    writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i41r', stage: 'refine', issue: 41, pr: null, attempt: 1, account: 'A1', id: 'er-i41r',
+      sessionId: 'session-er-i41r', startedAt: ago(60), endedAt: null, state: 'working' }]));
+    w.set((v) => {
+      v.agents[w.accts[0].dir] = [{ id: 'er-i41r', name: 'er-i41r', sessionId: 'session-er-i41r', state: 'working', cwd: w.checkout }];
+      v.node = { ...PLAIN, comments: { totalCount: 1, nodes: [question] } };
+      Object.assign(v, { stopFails: true, afterStop: 'stopped' });
+    });
+    assert.equal(w.cli('tick').code, 0);
+    assert.deepEqual([w.ledger().rows[0].status, json(w.file('sessions.json'))[0].state, json(w.file('sessions.json'))[0].limited], ['owner', 'limited', 'grace']);
+    const progress = comment(11, 'Parser done; still waiting for the format.', new Date().toISOString()); // after that tick
+    fs.appendFileSync(transcript, entries({ type: 'user', message: { content: 'Go on.' } }, { type: 'assistant', message: { content: [{ type: 'text', text: 'Posted progress.' }] } },
+      { type: 'system', subtype: 'turn_duration', timestamp: progress.createdAt }));
+    w.set((v) => { v.node.comments = { totalCount: 2, nodes: [question, progress] }; Object.assign(v, { stopFails: false, launchFails: fails }); });
+    const r = w.cli('launch', '--task', '41', '--stage', 'refine');
+    assert.deepEqual([r.code, r.out?.error ?? r.out?.launched], fails ? [1, 'launch-failed'] : [0, 'er-i41r2'], r.text);
+    assert.deepEqual(w.calls('claude', 'stop').map((c) => c.argv[1]), ['er-i41r', 'er-i41r'], String(fails)); // the tick's failed stop, then launch's
+    if (fails) assert.equal(w.cli('tick').code, 0);
+    const records = json(w.file('sessions.json'));
+    assert.deepEqual(records.map((x) => [x.name, x.state]), fails ? [['er-i41r', 'stopped']] : [['er-i41r', 'stopped'], ['er-i41r2', 'working']], String(fails));
+    assert.equal(issueFacts({ repository: { issue_41: w.get().node } }, 41, { repo: REPO, login: LOGIN, sessions: records }).ownerAnswer, null, String(fails));
+    assert.deepEqual(lines(w.file('events.jsonl')).filter((e) => e.type === 'owner-reply'), [], String(fails));
+    assert.doesNotMatch(w.ledger().rows[0].next, /^owner replied/, String(fails));
   }
 });
 

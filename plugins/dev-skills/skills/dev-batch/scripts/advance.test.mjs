@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advance, checkpoint, dispatchOrder, dispatchable, layers, refinements, selectOwner, verdictKey } from './advance.mjs';
+import { advance, checkpoint, deferLaunch, dispatchOrder, dispatchable, layers, refinements, selectOwner, verdictKey } from './advance.mjs';
 
 const row = (n, issue, over = {}) => ({ n, issue, title: `Task ${issue}`, deps: [], batch: 1, status: 'queued', pr: null, head: null, session: null, next: '', ...over });
 const tasks = (map) => Object.entries(map).map(([issue, deps]) => ({ issue: Number(issue), deps }));
@@ -400,4 +400,35 @@ test('#204 F028 a closed issue ends a needs-input row of a grace-stopped worker 
         ['blocked', 'issue closed (not planned) without a merged PR of this batch', [event('issue-closed', true)]], `${state}, question: ${!!facts.ownerQuestion}`);
     }
   }
+});
+
+test('#204 F025 a needs-input row of a grace-stopped worker names the worker it adopts in another stage, which needs input itself', () => {
+  const stopped = ses('er-i41a', 'implement', 'stopped', { limited: 'grace', endedAt: T(11) });
+  const finished = ses('er-i41a2', 'implement', 'done', { startedAt: T(11) }); // a replacement the row does not name yet
+  for (const [facts, adopted, stage] of [[{}, 'er-i41r2', 'refine'], [prFacts(), 'er-pr55', 'review']]) { // a new task revision, or the PR is in
+    for (const sessions of [[stopped], [stopped, finished]]) {
+      const got = afterInput({ name: 'er-i41a', facts, sessions: [...sessions, ses(adopted, stage, 'blocked', { startedAt: T(11, 30) })] });
+      assert.deepEqual([got.status, got.next, got.session, got.actions.filter((a) => a.type === 'launch')], ['blocked', `${adopted} needs input`, adopted, []], `${stage}, ${sessions.length}`);
+    }
+  }
+});
+
+test('#204 F034 a hold keeps the needs-input row of a grace-stopped worker as it is, and with the hold gone its stage launches at the same attempt', () => {
+  const hold = { labelHolds: ['issue example-org/example-repo#41'] };
+  for (const [name, stage, facts, mergeLock] of [['er-i41r', 'refine', {}], ['er-i41a', 'implement', READY], ['er-pr55', 'review', prFacts()], ['er-pr55m', 'merge', APPROVED, 'mine']]) {
+    const sessions = [ses(name, stage, 'limited', { limited: 'grace', attempt: 2 })];
+    const held = afterInput({ name, facts: { ...facts, ...hold }, mergeLock, sessions });
+    assert.deepEqual([held.status, held.next, held.session, held.actions.filter((a) => a.type === 'launch')], ['blocked', `${name} needs input`, undefined, []], stage);
+    const released = afterInput({ name, facts, mergeLock, sessions });
+    assert.deepEqual([released.session, released.actions.filter((a) => a.type === 'launch')], [undefined, [launch(stage, 2)]], stage); // the loop names the worker it launches
+  }
+});
+
+test('#204 F034 deferLaunch keeps the Next of a needs-input row only for its grace-stopped worker; any other row defers as before', () => {
+  const blocked = row(1, 41, NEEDS('er-i41a'));
+  for (const [limited, next] of [['grace', 'er-i41a needs input'], [true, 'ready verdict for revision 2'], [undefined, 'ready verdict for revision 2']]) {
+    assert.deepEqual(deferLaunch(blocked, READY, [ses('er-i41a', 'implement', 'stopped', { limited })]), { status: 'blocked', next }, String(limited));
+  }
+  assert.deepEqual(deferLaunch(blocked, READY), { status: 'blocked', next: 'ready verdict for revision 2' }); // no records given (an assigned row)
+  assert.deepEqual(deferLaunch(row(1, 41, NEEDS('er-i41a')), READY, [ses('er-i41a2', 'implement', 'stopped', { limited: 'grace' })]), { status: 'blocked', next: 'ready verdict for revision 2' }); // another worker's mark
 });

@@ -1653,7 +1653,7 @@ function stoppedAgain({ first, session, posted, owner = [], comments = [], stopF
     w.logs[w.worker().id] = "You've hit your session limit · resets 3pm (UTC)\n";
   }
   w.tick(T(13, 45));
-  assert.deepEqual([w.worker().state, w.worker().idleAt], ['limited', new Date(first === 'blocked' ? T(13, 45) : T(13, 44) + 30_000).toISOString()]);
+  assert.deepEqual([w.worker().state, w.worker().idleAt], ['limited', first === 'blocked' ? new Date(T(13, 45)).toISOString() : null]);
   w.set('er-i41a', 'working');
   w.issues[41].comments.push(...posted, ...owner);
   const again = graceTranscript({ note: 'note-2', ended: '2026-11-19T13:49:00.000Z' });
@@ -1662,7 +1662,7 @@ function stoppedAgain({ first, session, posted, owner = [], comments = [], stopF
     writeFileSync(join(dirname(w.transcript), 'session-native-2.jsonl'), again);
   } else writeFileSync(w.transcript, again, { flag: 'a' });
   w.tick(T(13, 50));
-  assert.equal(w.worker().idleAt, new Date(T(13, 49)).toISOString()); // its new turn end
+  assert.equal(w.worker().idleAt, null); // grace-limited: running for owner answers (decision 15)
   return w;
 }
 const question = () => ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T13:30:00Z');
@@ -1673,23 +1673,31 @@ test('#204 F026 a worker comment in a new grace turn after a failed stop for the
       const w = stoppedAgain({ first, session, comments: [question()], stopFails: true, posted: [ask('Tests pass; still waiting.', '2026-11-19T13:48:00Z')] });
       assert.deepEqual([w.status()[41], w.ledger().rows[0].next, w.pending().map((e) => e.type)],
         ['owner', `[decision on #41](${question().url})`, ['owner-question']], `${first}, ${session}`);
-      w.tick(T(13, 55)); // a reread of the same stop keeps its idle time
-      assert.deepEqual([w.worker().idleAt, w.pending().map((e) => e.type)], [new Date(T(13, 49)).toISOString(), ['owner-question']], `${first}, ${session}`);
+      w.tick(T(13, 55)); // the same stop read again: still running
+      assert.deepEqual([w.worker().idleAt, w.pending().map((e) => e.type)], [null, ['owner-question']], `${first}, ${session}`);
     }
   }
 });
 
-test('#204 F026 a grace stop read again keeps its idle time; one whose turn end has no timestamp is idle from the tick that records it', () => {
-  const w = graceWorker(graceTranscript());
-  for (const m of [45, 50, 55]) {
-    w.tick(T(13, m));
-    assert.deepEqual([w.worker().state, w.worker().idleAt], ['limited', new Date(T(13, 45)).toISOString()], `13:${m}`);
+test('#204 decision 15: a worker that a tick finds grace-limited has no idle time, whether or not its turn end has a timestamp', () => {
+  for (const ended of ['2026-11-19T13:44:30.000Z', null]) {
+    const w = graceWorker(graceTranscript({ ended }));
+    for (const m of [45, 50, 55]) {
+      w.tick(T(13, m));
+      assert.deepEqual([w.worker().state, w.worker().idleAt, w.worker().endedAt], ['limited', null, null], `${ended}, 13:${m}`);
+    }
   }
 });
 
-test('#204 F026 an owner reply posted after a new grace turn ended, before the tick, is the answer', () => {
+test('#204 F026 an owner reply after a new grace turn ended is not seen while the worker is grace-limited; one after its stop counts', () => {
   for (const session of ['same', 'new']) {
     const w = stoppedAgain({ first: 'grace', session, comments: [question()], stopFails: true, posted: [], owner: [ask('Take CSV.', '2026-11-19T13:49:30Z')] });
+    assert.deepEqual(w.pending().map((e) => e.type), ['owner-question'], session); // decision 15: posted before the worker's end
+    w.stopFails = false;
+    assert.deepEqual(w.tick(T(13, 55)).stopped, ['er-i41a'], session);
+    assert.deepEqual(w.pending().map((e) => e.type), ['owner-question'], session);
+    w.issues[41].comments.push(ask('Take CSV, as I said.', '2026-11-19T13:56:00Z'));
+    w.tick(T(14));
     assert.deepEqual(w.pending().map((e) => e.type), ['owner-question', 'owner-reply'], session);
     assert.match(w.ledger().rows[0].next, /^owner replied: /, session);
   }
@@ -1764,77 +1772,69 @@ test('#204 F028 a closed issue ends a needs-input row of a grace-stopped worker 
   }
 });
 
-// F026, round 1 of the second review run: #41's worker asked the owner at 13:30 and the 13:45 tick finds it grace-stopped; its stop
-// fails. The 13:50 tick cannot read that stop (`lost`), the owner answers at 13:51, and the 13:55 tick reads the same stop again.
 const lostStop = {
   'a listing without a native session ID': (w) => { const a = w.agents[w.accts[0].dir][0], id = a.sessionId; delete a.sessionId; return () => { a.sessionId = id; }; },
   'a transcript that cannot be found': (w) => { renameSync(w.transcript, `${w.transcript}.away`); return () => renameSync(`${w.transcript}.away`, w.transcript); },
   'a last line still being written': (w) => { writeFileSync(w.transcript, '{"type":"system","subtype":"bridge_st', { flag: 'a' }); return () => writeFileSync(w.transcript, 'atus"}\n', { flag: 'a' }); },
 };
-test('#204 F026 an owner reply after a grace turn ended counts once its stop is read again after a tick that could not read it', () => {
-  for (const ended of ['2026-11-19T13:44:30.000Z', null]) { // without a timestamp the turn ended when the 13:45 tick first read it
-    const cutoff = ended ?? new Date(T(13, 45)).toISOString();
+// How a grace-limited worker ends: the loop stops it, or `claude agents` lists it ended or no longer lists it.
+const workerEnds = {
+  'the loop stops it': (w) => { w.stopFails = false; },
+  ...Object.fromEntries(['done', 'failed', 'stopped'].map((state) => [`it is listed ${state}`, (w) => w.set('er-i41a', state)])),
+  'it is no longer listed': (w) => { w.agents[w.accts[0].dir] = []; },
+};
+
+// F026, F029 (decision 15): #41's worker asked the owner at 13:30 and the 13:45 tick finds it grace-stopped; its stop fails. The 13:47 tick
+// cannot read that stop (`lost`) and the owner answers at 13:48; by 13:50 the worker ends (`end`). The owner answers again at 13:52.
+test('#204 F026 F029 an owner answer posted before a grace-limited worker ends is not seen; one posted after its stop or listed end counts', () => {
+  for (const ended of ['2026-11-19T13:44:30.000Z', null]) {
     for (const [lost, setUp] of Object.entries(lostStop)) {
-      const at = `${lost}, turn end ${cutoff}`;
-      const w = graceWorker(graceTranscript({ ended }));
-      w.issues[41] = { refined: true, comments: [question()] };
-      w.stopFails = true;
-      w.tick(T(13, 45));
-      assert.deepEqual([w.status()[41], w.worker().idleAt], ['owner', cutoff], at);
-      const restore = setUp(w);
-      w.tick(T(13, 50));
-      assert.deepEqual([w.worker().state, w.worker().idleAt, w.pending().map((e) => e.type)], ['working', null, ['owner-question']], at); // decision 6
-      w.issues[41].comments.push(ask('Take CSV.', '2026-11-19T13:51:00Z'));
-      restore();
-      w.tick(T(13, 55));
-      assert.deepEqual([w.worker().state, w.worker().idleAt, w.pending().map((e) => e.type)], ['limited', cutoff, ['owner-question', 'owner-reply']], at);
-      assert.match(w.ledger().rows[0].next, /^owner replied: /, at);
+      for (const [end, finish] of Object.entries(workerEnds)) {
+        const at = `${lost}, ${end}, turn end ${ended}`;
+        const w = graceWorker(graceTranscript({ ended }));
+        w.issues[41] = { refined: true, comments: [question()] };
+        w.stopFails = true;
+        w.tick(T(13, 45));
+        assert.deepEqual([w.status()[41], w.worker().state, w.worker().idleAt], ['owner', 'limited', null], at);
+        const restore = setUp(w);
+        w.tick(T(13, 47));
+        assert.deepEqual([w.worker().state, w.worker().idleAt], ['working', null], at); // decision 6
+        restore();
+        w.issues[41].comments.push(ask('Take CSV.', '2026-11-19T13:48:00Z'));
+        finish(w);
+        for (const m of [50, 51]) {
+          w.tick(T(13, m));
+          assert.deepEqual([w.pending().map((e) => e.type), w.ledger().rows[0].next], [['owner-question'], `[decision on #41](${question().url})`], `${at}, 13:${m}`);
+        }
+        assert.ok(['stopped', 'done', 'failed'].includes(w.worker().state), at);
+        w.issues[41].comments.push(ask('Take CSV, as I said.', '2026-11-19T13:52:00Z'));
+        w.tick(T(13, 55));
+        assert.deepEqual(w.pending().map((e) => e.type), ['owner-question', 'owner-reply'], at);
+        assert.match(w.ledger().rows[0].next, /^owner replied: /, at);
+      }
     }
   }
 });
 
-test('#204 F026 a grace stop that a record handled before it kept a cutoff is idle from the tick that reads it again', () => {
-  const w = graceWorker(graceTranscript({ ended: '2026-11-19T13:44:30.000Z' }));
-  w.tick(T(13, 45));
-  const [saved] = w.sessions(); // as a loop without the kept cutoff left it, after a tick that listed it working
-  delete saved.graceCutoff;
-  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify([{ ...saved, state: 'working', idleAt: null }]));
-  w.tick(T(13, 50));
-  assert.deepEqual([w.worker().state, w.worker().idleAt, w.limits().length], ['limited', new Date(T(13, 50)).toISOString(), 1]);
-});
-
-// F029: #41's worker asks the owner at 13:47 inside its grace turn, which ends at 13:49; the 13:50 tick finds it grace-stopped and stops it
-// for the question. The owner answers at `at`, seen by the 13:50 tick or only after the stop.
-test('#204 F029 an owner reply between the grace turn end and the stop counts once the worker is stopped; the stop keeps its own time', () => {
-  for (const [at, seen] of [['13:49:30', 'at the stop'], ['13:49:30', 'after the stop'], ['13:50:00', 'after the stop']]) {
+// F029 (decision 15): #41's worker asks the owner at 13:47 inside its grace turn, which ends at 13:49; the 13:50 tick finds it grace-stopped and
+// stops it for the question. The owner answers at `at`, which the 13:55 tick reads.
+test('#204 F029 an owner reply posted before the loop stops a grace-limited worker is not seen; one after the stop counts', () => {
+  for (const [at, seen] of [['13:49:30', false], ['13:50:00', false], ['13:50:30', true]]) {
     const w = graceWorker(graceTranscript({ ended: '2026-11-19T13:49:00.000Z' }));
-    const reply = ask('Take CSV.', `2026-11-19T${at}Z`);
     w.issues[41] = { refined: true, comments: [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T13:47:00Z'), ask('Asked the owner.', '2026-11-19T13:48:00Z')] };
-    if (seen === 'at the stop') w.issues[41].comments.push(reply);
-    assert.deepEqual(w.tick(T(13, 50)).stopped, ['er-i41a'], `${at} ${seen}`);
-    if (seen === 'after the stop') w.issues[41].comments.push(reply);
+    assert.deepEqual(w.tick(T(13, 50)).stopped, ['er-i41a'], at);
+    assert.deepEqual([w.worker().state, w.worker().idleAt, w.worker().endedAt], ['stopped', null, new Date(T(13, 50)).toISOString()], at); // the stop's own time
+    w.issues[41].comments.push(ask('Take CSV.', `2026-11-19T${at}Z`));
     w.tick(T(13, 55));
-    assert.deepEqual([w.worker().state, w.worker().idleAt, w.worker().endedAt], ['stopped', new Date(T(13, 49)).toISOString(), new Date(T(13, 50)).toISOString()], `${at} ${seen}`);
-    assert.match(w.ledger().rows[0].next, /^owner replied: /, `${at} ${seen}`);
-    assert.equal(w.pending().map((e) => e.type).at(-1), 'owner-reply', `${at} ${seen}`); // the question is no judgment when its answer is already in
+    assert.equal(w.pending().map((e) => e.type).at(-1), seen ? 'owner-reply' : 'owner-question', at);
+    assert.equal(/^owner replied: /.test(w.ledger().rows[0].next), seen, at);
   }
 });
 
-// F030: stoppedAgain's worker, limited at 13:45 (`first`) and grace-stopped at 13:49 in a new native session after its comment at 13:48, is
-// listed at 13:55 with its first native session again, whose grace turn ended at 13:44:30.
-test('#204 F030 a return to an older native transcript keeps the later cutoff, so the worker\'s comment is no owner reply', () => {
-  for (const first of ['grace', 'blocked']) {
-    const w = stoppedAgain({ first, session: 'new', comments: [question()], stopFails: true, posted: [ask('Tests pass; still waiting.', '2026-11-19T13:48:00Z')] });
-    w.agents[w.accts[0].dir][0].sessionId = basename(w.transcript, '.jsonl');
-    w.tick(T(13, 55));
-    assert.deepEqual([w.worker().state, w.worker().idleAt, w.pending().map((e) => e.type)], ['limited', new Date(T(13, 49)).toISOString(), ['owner-question']], first);
-    assert.equal(w.ledger().rows[0].next, `[decision on #41](${question().url})`, first);
-  }
-});
-
-// F030: #41's worker is listed at 13:47 working in another native session and comments at 13:48; at 13:50 it is listed with its first native
-// session again, whose grace stop the 13:45 tick read (`handled`; its turn ended at 13:44:30) or no tick read (its turn ended at 13:35).
-test('#204 F030 after another native session was listed working, an older grace stop gives no cutoff before the worker\'s comment', () => {
+// F030 (decision 15): #41's worker asked the owner at 13:30, and the 13:45 tick finds it grace-stopped in native session A (`handled`, its turn
+// ended at 13:44:30) or no tick read that stop (its turn ended at 13:35); its stop fails. At 13:47 it is listed working in native session B and
+// comments at 13:48. At 13:50 it is listed with A again, whose transcript cannot be found until 13:55. At 14:00 the loop stops it for the question.
+test('#204 F030 after a return to an older native session whose transcript cannot be read, the other session\'s worker comment is no owner answer', () => {
   for (const handled of [true, false]) {
     const w = graceWorker(graceTranscript({ ended: handled ? '2026-11-19T13:44:30.000Z' : '2026-11-19T13:35:00.000Z' }));
     w.issues[41] = { refined: true, comments: [question()] };
@@ -1844,15 +1844,123 @@ test('#204 F030 after another native session was listed working, an older grace 
     agent.sessionId = 'session-native-2';
     writeFileSync(join(dirname(w.transcript), 'session-native-2.jsonl'), `${JSON.stringify(assistantEntry)}\n`);
     w.tick(T(13, 47));
-    assert.deepEqual([w.worker().state, w.worker().idleAt], ['working', null], `handled: ${handled}`);
     w.issues[41].comments.push(ask('Still checking the parser.', '2026-11-19T13:48:00Z'));
     agent.sessionId = first;
-    for (const m of [50, 55]) {
-      w.tick(T(13, m));
-      assert.deepEqual([w.worker().state, w.worker().idleAt], ['limited', new Date(T(13, 50)).toISOString()], `handled: ${handled}, 13:${m}`);
-      assert.deepEqual(w.pending().map((e) => e.type), ['owner-question'], `handled: ${handled}, 13:${m}`);
+    renameSync(w.transcript, `${w.transcript}.away`);
+    for (const [h, m, state] of [[13, 50, 'working'], [13, 55, 'limited'], [14, 0, 'stopped'], [14, 5, 'stopped']]) {
+      if (h === 13 && m === 55) renameSync(`${w.transcript}.away`, w.transcript);
+      if (h === 14) w.stopFails = false;
+      w.tick(T(h, m));
+      assert.deepEqual([w.worker().state, w.pending().map((e) => e.type), w.ledger().rows[0].next], [state, handled || h === 14 || m === 55 ? ['owner-question'] : [],
+        handled || h === 14 || m === 55 ? `[decision on #41](${question().url})` : ''], `handled: ${handled}, ${h}:${m}`); // asked once a tick finds it idle
     }
   }
+});
+
+// F032 (decision 15): #41's worker asked the owner at 13:30 and the 13:45 tick finds it grace-stopped; its stop fails. Before 13:50 it resumes in
+// the same or another native session, comments at 13:48 and ends its turn; the 13:50 tick finds it listed `end`, or no longer listed.
+test('#204 F032 a grace-limited worker that resumes, comments and ends between ticks gives no owner answer', () => {
+  const work = [userEntry, assistantEntry, { type: 'system', subtype: 'turn_duration', timestamp: '2026-11-19T13:49:00.000Z' }].map((e) => `${JSON.stringify(e)}\n`).join('');
+  for (const session of ['same', 'new']) {
+    for (const end of ['done', 'failed', 'stopped', 'gone']) {
+      if (session === 'new' && end === 'gone') continue; // a session no longer listed names no native session
+      const at = `${session}, ${end}`;
+      const w = graceWorker(graceTranscript({ ended: '2026-11-19T13:44:30.000Z' }));
+      w.issues[41] = { refined: true, comments: [question()] };
+      w.stopFails = true;
+      w.tick(T(13, 45));
+      if (session === 'new') {
+        w.agents[w.accts[0].dir][0].sessionId = 'session-native-2';
+        writeFileSync(join(dirname(w.transcript), 'session-native-2.jsonl'), work);
+      } else writeFileSync(w.transcript, work, { flag: 'a' });
+      w.issues[41].comments.push(ask('Tests pass; still waiting.', '2026-11-19T13:48:00Z'));
+      if (end === 'gone') w.agents[w.accts[0].dir] = [];
+      else w.set('er-i41a', end);
+      for (const m of [50, 55]) {
+        w.tick(T(13, m));
+        assert.deepEqual([w.status()[41], w.ledger().rows[0].next, w.pending().map((e) => e.type)], ['owner', `[decision on #41](${question().url})`, ['owner-question']], `${at}, 13:${m}`);
+      }
+    }
+  }
+});
+
+// F034: #41's row waits on input from its worker, which the 13:45 tick finds grace-stopped while the issue has a `hold` label: in the facts that
+// tick reads first (`reconciliation`), or only at the final check before a launch (`dispatch`). The label goes before 13:50.
+test('#204 F034 a hold keeps the needs-input row of a grace-stopped worker, which relaunches at the same attempt once released, in every stage', () => {
+  for (const [stage, [name, status, pr, issue]] of Object.entries({ ...inputStages, merge: ['er-pr50m', 'merging', 50, { refined: true, pr: { number: 50, approved: true } }] })) {
+    for (const seen of ['reconciliation', 'dispatch']) {
+      const at = `${stage}, ${seen}`;
+      const w = neededInput(['A1', 'A2'], { name, stage, pr, issue, rows: [row(1, 41, { status, pr, session: name })] });
+      if (seen === 'reconciliation') w.issues[41] = { ...issue, labels: ['hold'] };
+      else w.onLabels = () => ok([[{ name: 'hold' }]]);
+      for (const m of [45, 47]) {
+        const r = w.tick(T(13, m));
+        assert.deepEqual([r.stopped, r.launched, w.worker().state, w.worker().limited], [[], [], 'limited', 'grace'], `${at}, 13:${m}`);
+        assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [['blocked', name, `${name} needs input`]], `${at}, 13:${m}`);
+      }
+      if (seen === 'reconciliation') w.issues[41] = issue;
+      else delete w.onLabels;
+      const r = w.tick(T(13, 50));
+      assert.deepEqual([r.stopped, r.launched], [[name], [`${name}2`]], at);
+      assert.deepEqual(w.sessions().map((x) => [x.name, x.account, x.attempt, x.state]), [[name, 'A1', 1, 'stopped'], [`${name}2`, 'A2', 1, 'working']], at);
+      assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [[status, `${name}2`, '']], at);
+    }
+  }
+});
+
+// F025 (decision 16): the 13:45 tick replaces #41's grace-stopped worker, whose row needed input, and the loop dies before the ledger names the
+// replacement. `checkpoint(w)` restores the ledger as it was before that tick.
+function replacedUnnamed(stage, name, status, pr, issue, crash) {
+  const w = neededInput(['A1', 'A2'], { name, stage, pr, issue, rows: [row(1, 41, { status, pr, session: name })] });
+  const [claude, body, last] = [w.claude, w.body, readFileSync(join(w.dir, 'ledger.last.md'), 'utf8')];
+  let saved;
+  if (crash === 'before its launch ran') w.claude = (cmd, args, opts) => { if (args[0] !== '--bg') return claude(cmd, args, opts); saved = readFileSync(join(w.dir, 'sessions.json'), 'utf8'); return { code: 1, stdout: '', stderr: 'killed' }; };
+  w.tick(T(13, 45));
+  Object.assign(w, { claude, body });
+  if (saved) writeFileSync(join(w.dir, 'sessions.json'), saved);
+  writeFileSync(join(w.dir, 'ledger.last.md'), last);
+  for (const f of ['ledger.next.md', 'ledger.seen.md']) rmSync(join(w.dir, f), { force: true });
+  assert.deepEqual([w.ledger().rows[0].next, w.sessions().at(-1).name, w.sessions().at(-1).id === null], [`${name} needs input`, `${name}2`, !!saved], crash);
+  return w;
+}
+const pause = (w, on) => writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...w.ctx(T(12)).settings, paused: on }));
+
+test('#204 F025 a deferred relaunch for a needs-input row of a grace-stopped worker keeps the row, which relaunches on a later tick, in every stage', () => {
+  const histories = { // what the 13:50 tick finds, and how its launch is deferred
+    'a reservation whose launch never ran, then a failed launch': ['before its launch ran', null, (w, on) => { w.launchFails = on; }, 1],
+    'a finished replacement, then a failed launch': ['after it launched', 'done', (w, on) => { w.launchFails = on; }, 2],
+    'a finished replacement, then a paused batch': ['after it launched', 'done', pause, 2],
+  };
+  for (const [stage, [name, status, pr, issue]] of Object.entries(inputStages)) {
+    for (const [history, [crash, ended, defer, attempt]] of Object.entries(histories)) {
+      const at = `${stage}, ${history}`;
+      const w = replacedUnnamed(stage, name, status, pr, issue, crash);
+      if (ended) w.set(`${name}2`, ended);
+      defer(w, true);
+      assert.deepEqual(w.tick(T(13, 50)).launched, [], at);
+      assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [['blocked', name, `${name} needs input`]], at);
+      defer(w, false);
+      assert.deepEqual(w.tick(T(13, 55)).launched, [`${name}3`], at);
+      assert.deepEqual([w.sessions().at(-1).attempt, w.sessions().at(-1).account], [attempt, 'A2'], at);
+      assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [[status, `${name}3`, '']], at);
+    }
+  }
+});
+
+// F025 (decision 16): the replacement er-i41a2 opens PR #50 and ends, and a reviewer er-pr50 that a later tick launched, again before the ledger
+// named it, needs input. Its prompt is then cleared.
+test('#204 F025 a needs-input row of a grace-stopped worker names the reviewer it adopts, and follows it once that reviewer works again', () => {
+  const w = replacedUnnamed('implement', 'er-i41a', 'implementing', null, { refined: true }, 'after it launched');
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  w.set('er-i41a2', 'done');
+  const id = w.agent('er-pr50', { alias: 'A2', state: 'blocked', record: false });
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify([...w.sessions(), { name: 'er-pr50', stage: 'review', issue: 41, pr: 50, attempt: 1, account: 'A2', id,
+    sessionId: `session-${id}`, startedAt: new Date(T(13, 50)).toISOString(), endedAt: null, state: 'working' }]));
+  assert.deepEqual(w.tick(T(13, 55)).launched, []);
+  assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [['blocked', 'er-pr50', 'er-pr50 needs input']]);
+  w.set('er-pr50', 'working');
+  assert.deepEqual(w.tick(T(14)).launched, []);
+  assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [['reviewing', 'er-pr50', '']]);
 });
 
 test('metrics report the effort and autocompact a session launched with, not later settings (§16)', () => {

@@ -89,12 +89,13 @@ export function refinements(rows, receipts, source, display) {
 }
 
 // A suspended launch leaves the row at its current stage, so an ended attempt keeps its retry number.
-export function deferLaunch(row, facts) {
+export function deferLaunch(row, facts, sessions = []) {
   const step = wanted(facts);
   const checkpoint = step === 'merge' ? `approval at ${facts.pr.head}`
     : step === 'review' ? `awaiting review of PR #${facts.pr.number}`
     : step === 'implement' ? `ready verdict for revision ${facts.verdict.revision}` : '';
-  return { status: row.status, next: row.status === 'owner' || row.next.startsWith('coordinator PR handoff for ') ? row.next : checkpoint };
+  const input = row.next === `${row.session} needs input` && sessions.findLast((x) => x.name === row.session)?.limited === 'grace'; // #204: input recovery runs again
+  return { status: row.status, next: row.status === 'owner' || input || row.next.startsWith('coordinator PR handoff for ') ? row.next : checkpoint };
 }
 
 const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr: row.pr, head: row.head, next: row.next, actions: [] });
@@ -179,6 +180,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   // The row is in `stage`, whose latest session is `s` (if any).
   function inStage(stage, s) {
+    named = s; // #204: the session that input recovery names, unless it launches
     if (s?.state === 'unknown') return null; // Review Focus 3: never relaunch or stop what cannot be seen
     if (s?.state === 'working') {
       // The stall clock starts at the newest GitHub activity, but never before the session itself started.
@@ -203,16 +205,16 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     return launch(stage, s.attempt + 1);
   }
 
-  let out;
+  let out, named;
   if (want === 'merged') out = to('merged');
   else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = refineWait ? goTo(want) : launch('refine', 1);
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
-    const s = sessions.findLast((x) => x.name === row.session), n = s?.limited === 'grace' ? latest(s.stage) : s; // #204: its stage's newest record, a replacement the row does not name yet included
+    const s = sessions.findLast((x) => x.name === row.session), n = named = s?.limited === 'grace' ? latest(s.stage) : s; // #204: its stage's newest record, a replacement the row does not name yet included
     if (s?.limited === 'grace' && want === 'closed') out = closedIssue(); // before its stage or a question, as for any row
     else if (s?.state === 'working' || s?.limited === 'grace') out = inStage(n.stage, n); // #204: a grace-stopped worker is listed working; its mark outlives its stop
     else if (s?.state === 'done' && q && !facts.ownerAnswer && Date.parse(q.at) > Date.parse(s.startedAt)) out = halt('owner', decision, 'owner-question');
     else out = to(row.status, row.next);
-    if (out && n !== s) out.session = n.name;
+    if (out && s?.limited === 'grace' && !out.actions.some((a) => a.type === 'launch')) out.session = named.name; // the worker it adopted or decided on; a launch keeps the row until it starts (decision 16)
   } else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next);
   else if (want === 'closed') out = closedIssue();
   else if (assignment) {
@@ -243,7 +245,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = [];
   }
   if (facts.labelHolds?.length) {
-    if (actions.some((a) => a.type === 'launch')) ({ status, next } = deferLaunch(row, facts));
+    if (actions.some((a) => a.type === 'launch')) ({ status, next } = deferLaunch(row, facts, sessions));
     actions = actions.filter((a) => a.type !== 'launch' && a.kind !== 'implement-handoff');
   }
   if (!authorized && actions.some((a) => a.type === 'launch' || a.kind === 'implement-handoff')) ({ status, next, actions } = halt('owner', WAITING.authorization, 'authorization-missing'));
