@@ -120,6 +120,8 @@ To pin a commit, use the full 40-character SHA where each tool accepts one:
 
 **Why does Codex need `npm ci --prefix`?** The `dev-skills` helper scripts need one locked npm package. Claude Code installs it from the plugin's `package-lock.json`, but Codex does not install plugin npm dependencies, so run `npm ci --prefix "<installed plugin folder>"` once after installing or updating.
 
+**How do I move `dev-batch` coordinators to another Claude account at once?** In a gitmunk checkout, `node scripts/coordinators.mjs` lists each unfinished batch with its recorded coordinator and writes `dev-batch/coordinators.json` when the state directory exists. `switch <alias> --apply` moves Claude coordinators from other known accounts to a target in the pool. It skips owner-paused batches. Use `--batch <batch>` for a Claude coordinator whose account is unknown and `--from codex` for Codex coordinators. `add` starts a coordinator when the recorded one is gone. `remove` stops the batch like `stop` and moves its state to `dev-batch-removed/`. Move it back into `dev-batch/` to restore the batch. Omit `--apply` to preview. See the header for options.
+
 **How do I pin a version?** Use a full 40-character commit SHA where each tool accepts one; [Versions](#versions) shows the form for Claude Code, Codex and the Ask workflow. Each release is also tagged `vX.Y.Z`.
 
 **Are the Ask workflows on by default?** No. Since 0.3.0 an agent runs only when its repository variable (`CLAUDE_ACTION_ENABLED` or `CODEX_ACTION_ENABLED`) is `true` and its secret reaches the workflow; otherwise the run stops at routing with the reason in the log. See [setting up a repository](scripts/github-agent/README.md#set-up-a-repository).
@@ -155,6 +157,7 @@ To pin a commit, use the full 40-character SHA where each tool accepts one:
 ```bash
 node scripts/sync-shared.mjs            # copy shared/ helpers into each plugin
 node scripts/sync-shared.mjs --check    # CI: fail on drift
+node --test scripts/coordinators.test.mjs
 (cd plugins/dev-skills && npm ci && npm test)
 python3 -m unittest discover -s plugins/dev-hooks/tests
 python3 -m unittest discover -s plugins/dev-skills/skills/dev-clean/tests
