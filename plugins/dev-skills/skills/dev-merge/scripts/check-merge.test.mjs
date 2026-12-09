@@ -419,7 +419,8 @@ test('#200 the gate needs the plugin version facts of its own head and main', ()
   }
 });
 
-test('#200 AC-3a a base that moves to the PR\'s version after a passing gate stops the fresh snapshot', (t) => {
+/** A throwaway repository for the plugin facts: commit() writes text or bytes, commits them and returns the SHA. */
+const pluginRepo = (t) => {
   const { root, repo } = tempRepo('dev-merge-versions-');
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const run = (...args) => git(repo, ...args);
@@ -429,11 +430,26 @@ test('#200 AC-3a a base that moves to the PR\'s version after a passing gate sto
     for (const [path, text] of Object.entries(files)) {
       mkdirSync(join(repo, path, '..'), { recursive: true });
       writeFileSync(join(repo, path), text);
-      run('add', '--', path);
+      run('--literal-pathspecs', 'add', '--', path);
     }
     run('commit', '-qm', message);
     return run('rev-parse', 'HEAD');
   };
+  // A reviewed snapshot of a head that contains main, so only its plugin facts can stop the gate.
+  const current = (head, main, plugins) => ({ pr: pr({ headRefOid: head, comments: [terminal(head, main)] }), main, headTree: run('rev-parse', `${head}^{tree}`), ancestryExit: 0, plugins });
+  return { root, repo, run, commit, current };
+};
+/** A repository where the head changes dev-skills without bumping it from 0.10.23. */
+const unbumped = (t) => {
+  const fixture = pluginRepo(t);
+  const main = fixture.commit({ '.claude-plugin/marketplace.json': MARKETPLACE, 'plugins/dev-skills/.claude-plugin/plugin.json': manifest('0.10.23') }, 'base');
+  fixture.run('switch', '-qc', 'topic');
+  return { ...fixture, main, head: fixture.commit({ 'plugins/dev-skills/a.md': 'a\n' }, 'head without a bump') };
+};
+const UNBUMPED_DETAIL = 'dev-skills: head 0.10.23, base 0.10.23, next free 0.10.24';
+
+test('#200 AC-3a a base that moves to the PR\'s version after a passing gate stops the fresh snapshot', (t) => {
+  const { root, repo, run, commit } = pluginRepo(t);
   const version = (v) => ({ 'plugins/dev-skills/.claude-plugin/plugin.json': manifest(v) });
   const fork = commit({ '.claude-plugin/marketplace.json': MARKETPLACE, ...version('0.10.23') }, 'base at 0.10.23');
   run('switch', '-qc', 'topic');
@@ -459,6 +475,104 @@ test('#200 AC-3a a base that moves to the PR\'s version after a passing gate sto
   assert.deepEqual(fresh.changed, first.changed, 'the changes are counted from the merge base, not the moved tip');
   assert.deepEqual(outcome(gate(snapshot(main, fresh))), ['stop', NOT_BUMPED, 'dev-skills: head 0.10.24, base 0.10.24, next free 0.10.25']);
   assert.throws(() => collectPlugins({ head, main: 'main' }, repo), /full commit SHA/);
+});
+
+test('#200 F001 a changed gitlink under a plugin counts, whatever submodule changes the local settings hide', (t) => {
+  const { repo, run, commit, current } = pluginRepo(t);
+  const fork = commit({ '.claude-plugin/marketplace.json': JSON.stringify({ plugins: [{ name: 'one', source: './plugins/one' }] }),
+    'plugins/one/.claude-plugin/plugin.json': manifest('1.2.3') }, 'base');
+  run('update-index', '--add', '--cacheinfo', `160000,${fork},plugins/one/vendor`);
+  const main = commit({}, 'vendor at the base');
+  run('switch', '-qc', 'topic');
+  run('update-index', '--cacheinfo', `160000,${main},plugins/one/vendor`);
+  const head = commit({}, 'vendor moved, version kept');
+  // The repository-wide, per-submodule and working-copy .gitmodules settings each hide the gitlink from a plain diff.
+  writeFileSync(join(repo, '.gitmodules'), '[submodule "vendor"]\n\tpath = plugins/one/vendor\n\turl = ./vendor\n\tignore = all\n');
+  run('config', 'diff.ignoreSubmodules', 'all');
+  run('config', 'submodule.vendor.ignore', 'all');
+  assert.equal(run('diff', '--name-only', `${main}...${head}`), '', 'the fixture hides the gitlink from a plain diff');
+  const plugins = collectPlugins({ head, main }, repo);
+  assert.deepEqual(plugins.changed, ['plugins/one/vendor']);
+  assert.deepEqual(outcome(gate(current(head, main, plugins))), ['stop', NOT_BUMPED, 'one: head 1.2.3, base 1.2.3, next free 1.2.4']);
+});
+
+test('#200 F002 a marketplace or a changed plugin\'s manifest that is not UTF-8 stops collection with exit 2', (t) => {
+  const { root, repo, run, commit, current } = pluginRepo(t);
+  // Windows-1252 writes é as the single byte 0xE9, which is not valid UTF-8.
+  const cp1252 = (text) => Buffer.from(text, 'latin1');
+  const described = (version) => JSON.stringify({ name: 'p', version, description: 'café' });
+  const marketplace = JSON.stringify({ plugins: [{ name: 'café', source: './plugins/café' }, { name: 'other', source: './plugins/other' }] });
+  const main = commit({ '.claude-plugin/marketplace.json': marketplace, 'plugins/café/.claude-plugin/plugin.json': manifest('1.2.3'),
+    'plugins/other/.claude-plugin/plugin.json': cp1252(described('1.0.0')) }, 'base');
+  const collect = (files) => {
+    run('switch', '-qC', 'topic', main);
+    return collectPlugins({ head: commit(files, 'head'), main }, repo);
+  };
+  const cases = [
+    [{ '.claude-plugin/marketplace.json': cp1252(marketplace), 'plugins/café/x': 'x\n' }, '.claude-plugin/marketplace.json'],
+    [{ 'plugins/café/.claude-plugin/plugin.json': cp1252(described('1.2.4')) }, 'plugins/café/.claude-plugin/plugin.json'],
+    [{ 'plugins/other/.claude-plugin/plugin.json': described('1.0.1') }, `${main}:plugins/other/.claude-plugin/plugin.json`],
+  ];
+  for (const [files, read] of cases) assert.throws(() => collect(files), (error) => error.message.includes(read) && /output is not UTF-8$/.test(error.message), read);
+  const input = join(root, 'pair.json');
+  writeFileSync(input, JSON.stringify({ head: run('rev-parse', 'HEAD'), main }));
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./check-merge.mjs', import.meta.url)), 'plugins', '--input', input], { cwd: repo, encoding: 'utf8' });
+  assert.deepEqual([cli.status, cli.stdout], [2, ''], cli.stderr);
+  assert.match(cli.stderr, /plugins\/other\/\.claude-plugin\/plugin\.json: output is not UTF-8/);
+  // Only a changed plugin's manifests are read, so an unchanged plugin's undecodable one does not stop the snapshot.
+  const untouched = collect({ 'plugins/café/x': 'x\n', 'plugins/café/.claude-plugin/plugin.json': manifest('1.2.4') });
+  assert.deepEqual(Object.keys(untouched.manifests), ['plugins/café']);
+  assert.equal(gate(current(run('rev-parse', 'HEAD'), main, untouched)).verdict, 'pass');
+  // The bytes stay exact: a byte order mark is kept, so JSON.parse rejects it as it does for the plugin itself.
+  const bom = collect({ 'plugins/café/.claude-plugin/plugin.json': `\uFEFF${manifest('1.2.4')}` });
+  assert.deepEqual(outcome(gate(current(run('rev-parse', 'HEAD'), main, bom))), ['stop', UNREADABLE, 'café: plugins/café/.claude-plugin/plugin.json is not valid JSON at head']);
+});
+
+test('#200 F003 a git read that reports an error beside status 0, or ends on a signal, stops collection', (t) => {
+  const { repo, head, main } = unbumped(t);
+  const calls = [];
+  const facts = collectPlugins({ head, main }, repo, (...call) => { calls.push(call[1][1]); return spawnSync(...call); });
+  assert.deepEqual(facts.changed, ['plugins/dev-skills/a.md']);
+  // The root, the marketplace, the changed paths, then the changed plugin's manifest at head and at main.
+  assert.deepEqual(calls, ['rev-parse', 'ls-tree', 'show', 'diff', 'ls-tree', 'show', 'ls-tree', 'show']);
+  const failures = [{ status: 0, signal: null, error: new Error('spawnSync git EPERM') }, { status: null, signal: 'SIGKILL' }];
+  for (const [index, call] of calls.entries()) {
+    for (const failure of failures) {
+      let n = 0;
+      const spawn = (...args) => (n++ === index ? { ...failure, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) } : spawnSync(...args));
+      assert.throws(() => collectPlugins({ head, main }, repo, spawn), new RegExp(`^Error: git ${call} .*: ${failure.signal ?? 'spawnSync git EPERM'}$`), `${index} ${call} ${failure.signal ?? 'EPERM'}`);
+    }
+  }
+});
+
+test('#200 F004 collection from a subdirectory of the checkout reads the same facts as from its root', (t) => {
+  const { repo, run, head, main, current } = unbumped(t);
+  // diff.relative would also limit a diff run below the root to that directory.
+  run('config', 'diff.relative', 'true');
+  const facts = collectPlugins({ head, main }, repo);
+  assert.equal(facts.marketplace, MARKETPLACE);
+  for (const dir of ['plugins', 'plugins/dev-skills/.claude-plugin']) assert.deepEqual(collectPlugins({ head, main }, join(repo, dir)), facts, dir);
+  assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, UNBUMPED_DETAIL]);
+});
+
+test('#200 F006 versions above the safe integer range compare exactly', () => {
+  assert.deepEqual(outcome(versionGate({ skills: ['1.9007199254740992.1', '1.9007199254740993.0'] })), ['stop', NOT_BUMPED,
+    'dev-skills: head 1.9007199254740992.1, base 1.9007199254740993.0, next free 1.9007199254740993.1']);
+  assert.deepEqual(outcome(versionGate({ skills: ['1.0.9007199254740992', '1.0.9007199254740992'] })), ['stop', NOT_BUMPED,
+    'dev-skills: head 1.0.9007199254740992, base 1.0.9007199254740992, next free 1.0.9007199254740993']);
+  assert.equal(versionGate({ skills: ['1.0.9007199254740993', '1.0.9007199254740992'] }).verdict, 'pass');
+});
+
+test('#200 F007 a source directory whose name starts with ":" is read as that literal path at both commits', (t) => {
+  const { repo, run, commit, current } = pluginRepo(t);
+  const main = commit({ '.claude-plugin/marketplace.json': JSON.stringify({ plugins: [{ name: 'demo', source: './:demo' }] }),
+    ':demo/.claude-plugin/plugin.json': manifest('1.2.3') }, 'base');
+  run('switch', '-qc', 'topic');
+  // As a pathspec, ":demo/…" would name the sibling "demo/…" that only the head has.
+  const head = commit({ ':demo/readme': 'x\n', 'demo/.claude-plugin/plugin.json': manifest('9.9.9') }, 'a sibling demo/ and an unbumped :demo');
+  const facts = collectPlugins({ head, main }, repo);
+  assert.deepEqual(facts.manifests, { ':demo': { head: manifest('1.2.3'), base: manifest('1.2.3') } });
+  assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, 'demo: head 1.2.3, base 1.2.3, next free 1.2.4']);
 });
 
 // ---------- AC-4 ----------

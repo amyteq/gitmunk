@@ -183,27 +183,34 @@ function localPlugins(text) {
     return dir === '..' || dir.startsWith('../') ? [] : [{ name: String(entry.name ?? entry.source), dir }];
   });
 }
+const touches = (changed, dir) => changed.some((path) => !dir || path.startsWith(`${dir}/`));
+
+/** One git read for the plugin facts: literal pathspecs, raw bytes as strict UTF-8, and any failure throws (CLI exit 2). */
+function readGit(spawn, cwd, args) {
+  const result = spawn('git', ['--literal-pathspecs', ...args], { cwd, maxBuffer: 1 << 28 });
+  // A runner can report an I/O error beside status 0, and a signal leaves status null.
+  if (result.error || result.status !== 0) throw new Error(`git ${args.join(' ')}: ${String(result.stderr ?? '').trim() || result.error?.message || result.signal || `exit ${result.status}`}`);
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout); } catch { throw new Error(`git ${args.join(' ')}: output is not UTF-8`); }
+}
 
 /**
  * The plugin version facts of one snapshot, read from the local repository: the head's marketplace text (null when
- * absent), the paths `<main>...<head>` changes, and each local plugin's manifest text at head and at main (null when absent).
+ * absent), the paths `<main>...<head>` changes, and each changed local plugin's manifest text at head and at main (null when absent).
  */
-export function collectPlugins({ head, main }, cwd = process.cwd()) {
+export function collectPlugins({ head, main }, cwd = process.cwd(), spawn = spawnSync) {
   if (!objectId(head) || !objectId(main)) throw new Error('head and main must each be a full commit SHA');
-  const git = (...args) => {
-    const result = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 1 << 28 });
-    if (result.status !== 0) throw new Error(`git ${args.join(' ')}: ${(result.stderr || result.error?.message || '').trim()}`);
-    return result.stdout;
-  };
+  // Every path below is relative to the repository root, whatever directory the helper runs in.
+  const root = readGit(spawn, cwd, ['rev-parse', '--show-toplevel']).replace(/\n$/, '');
+  const git = (...args) => readGit(spawn, root, args);
   // ls-tree tells an absent path from a failed read, so a git failure can never pass as a new plugin.
   const show = (sha, path) => (git('ls-tree', '--name-only', sha, '--', path) ? git('show', `${sha}:${path}`) : null);
   const marketplace = show(head, MARKETPLACE);
-  // Renames would hide the old path, so a file moved out of a plugin would not count as a change to it.
-  const changed = git('diff', '--no-renames', '--name-only', '-z', `${main}...${head}`, '--').split('\0').filter(Boolean);
+  // Renames would hide a file moved out of a plugin, and a local submodule-ignore setting a changed gitlink.
+  const changed = git('diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', `${main}...${head}`, '--').split('\0').filter(Boolean);
   const manifests = {};
   const plugins = marketplace === null ? [] : localPlugins(marketplace);
   for (const { dir } of Array.isArray(plugins) ? plugins : []) {
-    manifests[dir] = { head: show(head, manifestPath(dir)), base: show(main, manifestPath(dir)) };
+    if (touches(changed, dir)) manifests[dir] = { head: show(head, manifestPath(dir)), base: show(main, manifestPath(dir)) };
   }
   return { head, main, marketplace, changed, manifests };
 }
@@ -216,7 +223,7 @@ function pluginVersionStop({ marketplace, changed, manifests = {} }) {
   const unreadable = [];
   const stale = [];
   for (const { name, dir } of plugins) {
-    if (!changed.some((path) => !dir || path.startsWith(`${dir}/`))) continue;
+    if (!touches(changed, dir)) continue;
     const file = manifestPath(dir);
     const version = (side) => {
       const text = manifests[dir]?.[side];
@@ -224,7 +231,7 @@ function pluginVersionStop({ marketplace, changed, manifests = {} }) {
       if (text === null) return side === 'head' ? { problem: 'is missing at head' } : { parts: null };
       let value;
       try { value = JSON.parse(text)?.version; } catch { return { problem: `is not valid JSON at ${side}` }; }
-      const parts = typeof value === 'string' && value.match(VERSION)?.slice(1).map(Number);
+      const parts = typeof value === 'string' && value.match(VERSION)?.slice(1).map(BigInt);
       return parts ? { value, parts } : { problem: `has version ${JSON.stringify(value)} at ${side}, not X.Y.Z` };
     };
     const head = version('head');
@@ -233,8 +240,9 @@ function pluginVersionStop({ marketplace, changed, manifests = {} }) {
     if (problem) { unreadable.push(`${name}: ${file} ${problem}`); continue; }
     // A plugin new at the head has no base version to stay above.
     if (!base.parts) continue;
-    const order = head.parts.map((n, i) => n - base.parts[i]).find((d) => d !== 0) ?? 0;
-    if (order <= 0) stale.push(`${name}: head ${head.value}, base ${base.value}, next free ${base.parts[0]}.${base.parts[1]}.${base.parts[2] + 1}`);
+    // BigInt keeps fields above Number.MAX_SAFE_INTEGER exact.
+    const order = head.parts.map((n, i) => n - base.parts[i]).find((d) => d !== 0n) ?? 0n;
+    if (order <= 0n) stale.push(`${name}: head ${head.value}, base ${base.value}, next free ${base.parts[0]}.${base.parts[1]}.${base.parts[2] + 1n}`);
   }
   if (unreadable.length) return { reason: 'plugin-version-unreadable', detail: unreadable.join('; ') };
   return stale.length ? { reason: 'plugin-version-not-bumped', detail: stale.join('; ') } : null;
