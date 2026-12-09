@@ -4,6 +4,8 @@
 
 - `dev-skills` 0.10.25 restarts a usage-limited Claude `dev-batch` coordinator in its own account after the limit resets when `coordinator_failover=on` and no other account can take it. The deferred handover is retried no later than the end of the limit window, which, once recorded, only a later full window in the account's usage snapshot moves. If the coordinator's transcript has no entry since that end, the loop launches its successor in the same account once per window, and it leaves an unreadable listing or transcript, or an account that is no longer a logged-in subscription or has an API-key login, to the owner. A Claude coordinator's event `wait` takes no `--timeout` and is re-armed before any turn ends on a usage-limit note (#203).
 
+- `dev-skills` 0.10.25 lets `/dev-batch config` show, set and clear a batch's Claude role account lists after `init` as `impl_accounts`, `reviewer_accounts` and `fixer_accounts`: `none`, or distinct aliases of the batch pool for a role on `claude`. `config` with no keys shows each list and its source, and a pool change that leaves a stage without an account names these keys (#201).
+
 - `dev-skills` 0.10.25 makes `session.mjs launch` refuse, before any `claude` call, a prompt whose `/goal` condition is over 4,000 characters (the limit `dev-batch` already applies) and a prompt of 131,072 bytes or more, which Linux would reject as one command-line argument (#205).
 
 - `dev-skills` 0.10.24 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Claude Code installs the locked package automatically. After updating in Codex, rerun the `npm ci --prefix` step in the [Codex install guide](docs/install.md#codex) (#186).
