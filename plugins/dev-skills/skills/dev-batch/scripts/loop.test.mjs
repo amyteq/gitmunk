@@ -1476,6 +1476,18 @@ test('#204 F012 a grace event names the cooling that a later record of the same 
   }
 });
 
+test('#204 F012 a grace event names the cooling that automatic coordinator handover sets for its account later in the tick', () => {
+  const w = graceWorker(graceTranscript({ timestamp: '2026-11-19T13:44:00.000Z' })); // its stated reset, 15:10, has passed at 15:11
+  w.put = (file, value) => writeFileSync(join(w.dir, file), JSON.stringify(value));
+  w.put('settings.json', { ...JSON.parse(readFileSync(join(w.dir, 'settings.json'), 'utf8')), coordinator_failover: 'on' });
+  w.put('coordinator.json', { coordinator: 'er-i40c', alias: 'A1', metered: false });
+  w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[0].dir }, selection: 'old' });
+  w.logs[w.agent('er-i40c', { record: false, state: 'blocked' })] = "You've hit your session limit · resets 4pm (UTC)\n"; // the coordinator, on A1
+  const r = w.tick(T(15, 11));
+  assert.deepEqual(w.limits().map((e) => e.detail), ['usage-limit grace stop; A1 cools until 2026-11-19T16:00:00.000Z']);
+  assert.deepEqual([w.loop().cooling, w.worker().coolUntil, r.launched], [{ A1: T(16) }, T(15, 10), []]);
+});
+
 test('#204 F015 a torn turn end inside the grace turn is no grace stop, also after later work ends a complete turn', () => {
   for (const sep of ['', '\n']) { // the next entry continues the torn line, or starts a line of its own
     const w = graceWorker(`${graceTranscript({ end: false })}{"type":"system","subtype":"turn_dur`, { accounts: ['A1', 'A2'] });
@@ -1504,6 +1516,16 @@ test('#204 F016 a grace stop first read after its stated reset keeps that reset 
     const r = w.tick(T(15, 11));
     assert.deepEqual([w.worker().coolUntil, w.loop().cooling, w.limits().length], [T(15, 10), {}, 1], String(before));
     assert.deepEqual([r.stopped, r.launched], [['er-i41a'], ['er-i41a2']], String(before));
+  }
+});
+
+test('#204 F016 a grace stop whose stated reset is at or before the Unix epoch keeps that reset on its record and in its event', () => {
+  for (const [timestamp, until] of [['1969-12-31T12:00:00.000Z', 0], ['1969-12-30T12:00:00.000Z', -86400000]]) { // the next 12am UTC after the note
+    const w = graceWorker(graceTranscript({ timestamp, limit: "You've hit your 5-hour limit · resets 12am (UTC)" }));
+    const r = w.tick(T(13, 45));
+    assert.deepEqual([w.worker().coolUntil, w.loop().cooling, w.limits().map((e) => e.detail)],
+      [until, {}, [`usage-limit grace stop; A1 cools until ${new Date(until).toISOString()}`]], timestamp);
+    assert.deepEqual([r.stopped, r.launched], [['er-i41a'], ['er-i41a2']], timestamp);
   }
 });
 

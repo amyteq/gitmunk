@@ -346,7 +346,7 @@ export function tick(ctx) {
     return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
   };
   const ended = []; // ended by themselves this tick: metrics in step 6
-  const graced = []; // #204: grace stops' `limit` events with their resets, named with the account's cooling once every record is read
+  const graced = []; // #204: grace stops' `limit` events with their resets, named with the account's cooling as dispatch sees it, automatic handover's included
   for (const rec of records) {
     if (rec.transport === 'codex') {
       const was = rec.state;
@@ -419,7 +419,7 @@ export function tick(ctx) {
     if (until || graceLimited) {
       rec.state = 'limited';
       rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
-      if (until) rec.coolUntil = Math.max(rec.coolUntil ?? 0, until); // kept once it has passed; recordCooling below applies only a future one
+      if (Number.isFinite(until)) rec.coolUntil = Math.max(rec.coolUntil ?? until, until); // kept once it has passed; recordCooling below applies only a future one
       if (graceLimited ? fresh : was !== 'limited') {
         ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
           `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
@@ -430,7 +430,6 @@ export function tick(ctx) {
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
   recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included
-  for (const [e, until] of graced) e.detail = `usage-limit grace stop; ${e.account} cools until ${iso(Math.max(st.cooling[e.account] ?? 0, until))}`;
 
   // 5. advance every active row. The merge lock is followed in memory while deciding, so two rows never both take
   //    it (R9); a lock left by a merged row of this batch, by a removed row whose merge session ended, or by a batch
@@ -455,6 +454,7 @@ export function tick(ctx) {
   if (s.coordinator_failover === 'on' && !s.paused) {
     coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev });
   }
+  for (const [e, until] of graced) e.detail = `usage-limit grace stop; ${e.account} cools until ${iso(Math.max(st.cooling[e.account] ?? until, until))}`;
   const display = coordinatorDisplay(dir, s);
   const judgments = readJudgments(dir);
   const assignments = refinements(rows, judgments, s.repo, display);
