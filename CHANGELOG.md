@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.24 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Claude Code installs the locked package automatically. After updating in Codex, rerun the `npm ci --prefix` step in the [Codex install guide](docs/install.md#codex) (#186).
+
 - `dev-skills` 0.10.23 alerts the `dev-batch` coordinator when an interview edits a pending question. Pickup checks every requested decision and reserves the asking stage once (#180). Stop the old loop and run takeover with the updated helper before resuming an existing batch.
 
 - `scripts/coordinators.mjs` lists unfinished batches' recorded coordinators and conflicts in `dev-batch/coordinators.json`. `switch <alias>` moves Claude coordinators from other known accounts if the target is in the pool. It skips owner-paused batches. Use `--batch <batch>` for an unknown Claude account and `--from codex` for Codex. `add` starts a coordinator when the recorded one is gone. `remove` stops the batch like `stop` and moves its state to `dev-batch-removed/`. Move it back into `dev-batch/` to restore the batch.
