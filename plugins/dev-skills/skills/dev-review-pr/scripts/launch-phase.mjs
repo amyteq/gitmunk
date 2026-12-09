@@ -7,9 +7,9 @@ import { accountLogin, callClaude, currentAccountDir, launchReceipt, listAgents 
 import { parseProfile, readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
 import { stop, transcriptPath } from '../../dev-batch/scripts/sessions.mjs';
 import { summarizeTranscript } from '../../dev-batch/scripts/metrics.mjs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -56,6 +56,9 @@ export const DEFAULT_TOKEN_BUDGET = 100000;
 const POLL_MS = 5000;
 // A listed background session in one of these states has ended; one in another state after it answered is still active.
 const ENDED = new Set(['done', 'stopped', 'failed']);
+// `claude agents --json --all` lists every session the account has run, so its output can outgrow spawnSync's 1 MiB default.
+const runClaude = (cmd, args, options) => { const r = spawnSync(cmd, args, { ...options, encoding: 'utf8', maxBuffer: Infinity });
+  return { code: r.status, stdout: r.stdout, stderr: r.stderr, error: r.error }; };
 
 // Hands each stdout line to onLine as it arrives, so the capture cap never hides a later event. A line longer than the cap
 // is not kept and arrives as null.
@@ -76,7 +79,7 @@ function lineReader(onLine) {
 
 // Every probe and phase runs as its own process group, so a timeout, or the end of the phase,
 // stops the whole tree, including children that outlive their parent.
-function runBounded(command, args, { cwd, env, promptPath, timeoutSeconds, label, onLine }) {
+function runBounded(command, args, { cwd, env, prompt, timeoutSeconds, label, onLine }) {
   return new Promise((resolve) => {
     const started = Date.now();
     const out = [];
@@ -84,7 +87,7 @@ function runBounded(command, args, { cwd, env, promptPath, timeoutSeconds, label
     let timedOut = false;
     let settled = false;
     const lines = onLine && lineReader(onLine);
-    const child = spawn(command, args, { cwd, env, detached: true, stdio: [promptPath ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { cwd, env, detached: true, stdio: [prompt ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     groups.add(child.pid);
     const signalGroup = (signal) => killGroup(child.pid, signal);
     const finish = (fields) => {
@@ -114,12 +117,9 @@ function runBounded(command, args, { cwd, env, promptPath, timeoutSeconds, label
     child.on('error', (error) => finish({ code: null, signal: null, spawnError: error.code ?? error.message }));
     child.on('exit', () => signalGroup('SIGKILL'));
     child.on('close', (code, signal) => finish({ code, signal }));
-    if (promptPath) {
+    if (prompt) {
       child.stdin.on('error', () => {});
-      const prompt = createReadStream(promptPath);
-      prompt.on('error', () => child.stdin.end());
-      prompt.on('end', () => child.stdin.end(`\n\n${QUOTE_HANDOFF}\n`));
-      prompt.pipe(child.stdin, { end: false });
+      child.stdin.end(Buffer.concat([prompt, Buffer.from(`\n\n${QUOTE_HANDOFF}\n`)]));
     }
   });
 }
@@ -127,12 +127,19 @@ function runBounded(command, args, { cwd, env, promptPath, timeoutSeconds, label
 const git = async (worktree, args, timeoutSeconds) => {
   const result = await runBounded('git', ['-C', worktree, ...args], { env: process.env, timeoutSeconds, label: `git ${args[0]}` });
   return result.code === 0 ? result.stdout.trim() : null; };
+// After a phase, the worktree's HEAD and state; a reviewer that changed either is blocked.
+const worktreeAfter = async (request, record, probeSeconds) => {
+  record.head_after = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
+  record.dirty_after = (await git(request.worktree, ['status', '--porcelain'], probeSeconds)) !== '';
+  if (request.role === 'reviewer' && (record.head_after !== record.head_before || record.dirty_after)) record.blockers.push('read-only violation: the reviewer changed the worktree'); };
 
 // ---- The bounded worker: every model-directed read, edit and command runs apart from the logged-in CLI. ----
 
 export const BOUNDED_SHELL = fileURLToPath(new URL('./bounded-shell.sh', import.meta.url));
 const real = (path) => { try { return realpathSync(path); } catch { return null; } };
 const covers = (outer, inner) => outer === inner || inner.startsWith(`${outer}/`);
+// The first of `mounts` that holds `dir`, by real path: a host-written file there is in reach of the worker or the PR.
+const within = (dir, mounts) => mounts.map(real).find((mount) => mount && covers(mount, real(dir)));
 
 // Read-only toolchain mounts: each absolute PATH directory and, for a `bin` directory deeper than a home subdirectory such
 // as ~/.local, its installation prefix. A directory that is or holds the home directory or a CLI login is never mounted.
@@ -449,77 +456,91 @@ function verify(request, requested, observed) {
 const errorLines = (stderr) => stderr.split(/\r\n|\n|\r/)
   .filter((line) => /^(?:\S+Z\s+)?ERROR\b|^Error:|stream disconnected|error sending request/.test(line)).slice(0, 3).map((line) => line.slice(0, 240));
 
-// A transcript stores each content block of an assistant message as its own line, so the answer joins the text blocks of
-// the last assistant message. An API error in last place means the session never answered.
-function finalAnswer(lines) {
-  const messages = lines.map(streamEvent).filter((entry) => entry?.type === 'assistant' && isTable(entry.message));
-  const last = messages.at(-1);
+// A transcript stores each content block of an assistant message as its own line. The answer joins the text blocks of the last
+// assistant message after the last user entry, the final turn, and counts only if the one-fence rule leaves more than whitespace.
+function finalAnswer(transcript) {
+  const entries = transcript.split('\n').map(streamEvent).filter((entry) => ['user', 'assistant'].includes(entry?.type) && isTable(entry.message));
+  const turn = entries.slice(entries.findLastIndex((entry) => entry.type === 'user') + 1);
+  const last = turn.at(-1);
   if (!last || last.isApiErrorMessage) return {};
-  const parts = last.message.id ? messages.filter((entry) => entry.message.id === last.message.id) : [last];
-  const texts = parts.flatMap((entry) => (Array.isArray(entry.message.content) ? entry.message.content : []))
-    .filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text);
-  return { text: texts.length ? texts.join('') : undefined, model: typeof last.message.model === 'string' ? last.message.model : null };
+  const parts = last.message.id ? turn.filter((entry) => entry.message.id === last.message.id) : [last];
+  const report = unwrapReport(parts.flatMap((entry) => (Array.isArray(entry.message.content) ? entry.message.content : []))
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join(''));
+  return report.blocker || report.text.trim() ? { report, model: typeof last.message.model === 'string' ? last.message.model : null } : {};
 }
 
-// The background route: one named `claude --bg` session with no tools, run from the phase's scratch directory, so no PR
-// file loads. The helper waits until the listing shows it has left `working`, then reads its transcript as the result.
+// The background route: one named `claude --bg` session with no tools, run from the phase's scratch directory, so no PR file
+// loads. One deadline, counted from the start of the phase, bounds the launch and every listing. A session still `working` at
+// the deadline is stopped; one that has ended is read once; one listed in another state is collected once it has answered.
 async function runBackground(request, record, env, scratch, probeSeconds, finish) {
+  const inside = within(scratch, [request.worktree]);
+  if (inside) { record.blockers.push(`scratch: the scratch directory lies inside the worktree ${inside}; set TMPDIR outside it`); return finish('refused'); }
   const name = `${request.runId}-r${request.round}-${request.phase}-${request.attempt}`;
   const appended = join(scratch, 'packet.md');
   const [brief, ...evidence] = request.packet;
   writeFileSync(appended, Buffer.concat([brief.data, ...evidence.flatMap((file) => [Buffer.from(`\n\n## Evidence file: ${basename(file.path)}\n\n`), file.data]),
     Buffer.from(`\n\n${QUOTE_HANDOFF}\n`)]), { mode: 0o600 });
-  const ctx = { configDir: currentAccountDir(env), cwd: scratch, env, timeout: probeSeconds * 1000 };
+  const started = Date.parse(record.started_at);
+  const deadline = started + request.timeout * 1000;
+  const ctx = { configDir: currentAccountDir(env), cwd: scratch, env, run: runClaude,
+    get timeout() { return Math.max(1, Math.min(probeSeconds * 1000, deadline - Date.now())); } };
   const args = ['--bg', '--name', name, '--remote-control', name, ...(request.compaction.window ? ['--autocompact', request.compaction.window] : []),
     ...(request.model ? ['--model', request.model] : []), ...(request.effort ? ['--effort', request.effort] : []),
-    // No tool, hook or MCP server, and only user settings: nothing the PR or the packet says can run a command.
+    // No tool, MCP server or user hook, and only user settings, so no PR or packet text selects a command; managed hooks still run.
     '--tools', '', '--setting-sources', 'user', '--settings', JSON.stringify({ disableAllHooks: true }),
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--append-system-prompt-file', appended, '--', FIRST_MESSAGE];
   record.compaction = request.compaction;
-  record.started_at = new Date().toISOString();
-  const started = Date.now();
-  const deadline = started + request.timeout * 1000;
+  const timedOut = (fields) => ({ transport_failure: `timeout after ${Math.round((Date.now() - started) / 1000)}s`, ...fields });
+  if (Date.now() >= deadline) return finish('timeout', timedOut());
   const launched = callClaude(ctx, args);
   const receipt = launchReceipt(launched);
   record.exit_code = launched.code;
   record.background = { name, id: receipt.id ?? null };
   const output = { output: '', meta: `${launched.stdout ?? ''}${launched.stderr ?? ''}` };
-  const ended = (status, fields) => {
-    record.ended_at = new Date().toISOString();
-    record.elapsed_seconds = Math.round((Date.now() - started) / 1000);
-    return { ...finish(status, fields), output };
-  };
+  let keep = false;
+  const ended = async (status, fields) => { record.elapsed_seconds = Math.round((Date.now() - started) / 1000); await worktreeAfter(request, record, probeSeconds);
+    return { ...finish(status ?? (record.blockers.length ? 'blocked' : 'completed'), fields, keep), output }; };
+  // A session the helper may have started but cannot show to have stopped keeps its files, and the record says how to stop it.
+  const unstopped = () => { keep = true; record.blockers.push(`background: session ${name} (${receipt.id ?? 'no receipt'}) may still be running; stop it, then remove ${scratch}`); };
+  // At a timeout `claude stop` must follow the deadline, so it gets the probe limit rather than the time left.
+  const halt = () => { if (!stop({ ...ctx, timeout: probeSeconds * 1000 }, receipt.id)) unstopped(); };
+  // Discovery and reading fail alike, with the filesystem's cause, so an unreadable account directory still ends in a record.
+  const transcript = (id) => { try { const path = typeof id === 'string' && id ? transcriptPath(ctx.configDir, id) : null;
+    return path ? { text: readFileSync(path, 'utf8') } : { cause: `no transcript of session ${id ?? '(none listed)'} under ${ctx.configDir}/projects` };
+  } catch (error) { return { cause: `the transcript of session ${id} cannot be read (${error.code ?? error.message})` }; } };
+  // Only a non-zero exit shows that no session started.
+  if (receipt.error && !(launched.code > 0)) unstopped();
   if (receipt.error) return ended('failed', { transport_failure: `claude --bg: ${receipt.error.split('\n')[0].slice(0, 240)}` });
-  let entry;
+  let entry, read, answer;
   for (;;) {
-    const list = listAgents(ctx);
+    const list = Date.now() < deadline ? listAgents(ctx) : {};
+    if (list.error) record.background.listing_error = list.error;
+    if (Date.now() >= deadline) { halt(); return ended('timeout', timedOut({ usage_reason: 'not-reported' })); }
     entry = Array.isArray(list) ? list.find((agent) => agent.id === receipt.id) : undefined;
-    if ((entry && entry.state !== 'working') || Date.now() >= deadline) break;
+    if (entry) Object.assign(record.background, { session: entry.sessionId ?? null, state: entry.state ?? null });
+    read = entry && entry.state !== 'working' ? transcript(entry.sessionId) : {};
+    answer = read.text === undefined ? {} : finalAnswer(read.text);
+    if (entry && (ENDED.has(entry.state) || answer.report)) break;
     await new Promise((resolve) => { setTimeout(resolve, Math.min(POLL_MS, deadline - Date.now())); });
   }
-  if (!entry || entry.state === 'working') {
-    stop(ctx, receipt.id);
-    return ended('timeout', { transport_failure: `timeout after ${Math.round((Date.now() - started) / 1000)}s` });
-  }
-  Object.assign(record.background, { session: entry.sessionId ?? null, state: entry.state ?? null });
-  if (!ENDED.has(entry.state)) stop(ctx, receipt.id);
-  const path = typeof entry.sessionId === 'string' && entry.sessionId ? transcriptPath(ctx.configDir, entry.sessionId) : null;
-  try { output.output = path ? readFileSync(path, 'utf8') : ''; } catch { /* reported below as a missing answer */ }
-  const lines = output.output.split('\n');
-  const answer = finalAnswer(lines);
-  const summary = summarizeTranscript(lines);
-  const tokens = usageOf(summary.requests ? [[summary.tokens.input, summary.tokens.cacheRead, summary.tokens.cacheWrite, summary.tokens.output]] : [],
+  if (!ENDED.has(entry.state)) halt();
+  output.output = read.text ?? '';
+  const summary = summarizeTranscript(output.output.split('\n'));
+  // summarizeTranscript counts a missing counter as 0, so the usage stands only if every message it sums reports all four.
+  const whole = output.output.split('\n').map(streamEvent).every((event) => event?.type !== 'assistant' || event.isApiErrorMessage || !event.message?.usage
+    || event.message.model === '<synthetic>' || ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'].every((key) => count(event.message.usage[key])));
+  const tokens = usageOf(!whole ? null : summary.requests ? [[summary.tokens.input, summary.tokens.cacheRead, summary.tokens.cacheWrite, summary.tokens.output]] : [],
     { cost_usd: summary.costUsd, source: 'claude:transcript' });
   if (tokens.usage) tokens.usage.input += tokens.usage.cached_input + tokens.usage.cache_write;
   Object.assign(record, tokens);
   record.observed = { provider: 'claude', model: answer.model ?? null, reported_model: answer.model ?? null, context: 'N/A (not emitted)',
-    effort: request.effort ? `${request.effort} (requested)` : 'N/A (not emitted)', session: entry.sessionId ?? null, completed: answer.text !== undefined };
-  if (!path) return ended('failed', { transport_failure: `transcript: no transcript of session ${entry.sessionId ?? '(none listed)'} under ${ctx.configDir}/projects` });
-  if (answer.text === undefined) return ended('failed', { transport_failure: `report: the session ended (${entry.state}) without a final assistant message` });
+    effort: /Unknown --effort value/.test(output.meta) ? 'rejected' : request.effort ? `${request.effort} (requested)` : 'N/A (not emitted)',
+    session: entry.sessionId ?? null, completed: answer.report !== undefined };
+  if (read.cause) return ended('failed', { transport_failure: `transcript: ${read.cause}` });
+  if (!answer.report) return ended('failed', { transport_failure: `report: the session ended (${entry.state}) without a final answer` });
   record.blockers.push(...verify(request, record.requested, record.observed));
-  const report = unwrapReport(answer.text);
-  if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
-  return ended(record.blockers.length ? 'blocked' : 'completed');
+  if (answer.report.blocker) record.blockers.push(answer.report.blocker); else output.report = answer.report.text;
+  return ended();
 }
 
 async function runPhase(request) {
@@ -536,8 +557,8 @@ async function runPhase(request) {
   const secrets = Object.entries(env).filter(([name, value]) => /(?:API_KEY|TOKEN|SECRET|PASSWORD)$/.test(name) && value.length >= 8).map(([, value]) => value);
   let scratch;
   let lastDir;
-  const finish = (status, fields = {}) => {
-    for (const dir of [scratch, lastDir]) if (dir) rmSync(dir, { recursive: true, force: true });
+  const finish = (status, fields = {}, keep = false) => {
+    for (const dir of keep ? [] : [scratch, lastDir]) if (dir) rmSync(dir, { recursive: true, force: true });
     if (timeouts.length) { status = 'timeout'; fields = { timeouts, transport_failure: timeouts[0], ...fields }; }
     Object.assign(record, fields, { status, ended_at: record.ended_at ?? new Date().toISOString() });
     return { status, record, secrets }; };
@@ -613,7 +634,7 @@ async function runPhase(request) {
     // The CLI writes -o as a host process, so a path the worker could reach would let a role plant the report or redirect the write.
     lastDir = mkdtempSync(join(tmpdir(), 'dev-review-pr-last-'));
     bounds.last = join(lastDir, 'last-message.md');
-    const inside = [request.worktree, scratch, ...bounds.read, ...bounds.git].map(real).find((mount) => mount && covers(mount, real(lastDir)));
+    const inside = within(lastDir, [request.worktree, scratch, ...bounds.read, ...bounds.git]);
     if (inside) { record.blockers.push(`bounded-tools: the last-message directory lies inside the worker mount ${inside}; set TMPDIR outside it`); return finish('refused'); }
   }
   if (route.cli === 'codex') {
@@ -657,7 +678,7 @@ async function runPhase(request) {
   const isCodex = route.cli === 'codex';
   const events = isCodex ? codexEvents() : claudeEvents();
   record.compaction = request.compaction;
-  const phase = await runBounded(cli, args, { cwd: request.worktree, env: phaseEnv, promptPath: request.prompt,
+  const phase = await runBounded(cli, args, { cwd: request.worktree, env: phaseEnv, prompt: request.packet[0].data,
     timeoutSeconds: request.timeout, label: `the ${request.role} phase`, onLine: events.line });
   record.ended_at = new Date().toISOString();
   record.elapsed_seconds = Math.round(phase.elapsedMs / 1000);
@@ -672,8 +693,7 @@ async function runPhase(request) {
     record.blockers.push('git-metadata: the phase changed the worktree\'s .git entry, so no Git command runs in it; inspect it before any commit');
     return { ...finish('blocked'), output: { output: phase.stdout, meta: phase.stderr } };
   }
-  record.head_after = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
-  record.dirty_after = (await git(request.worktree, ['status', '--porcelain'], probeSeconds)) !== '';
+  await worktreeAfter(request, record, probeSeconds);
   record.commits = record.head_after && record.head_after !== record.head_before
     ? ((await git(request.worktree, ['log', '--format=%H%x09%an <%ae>%x09%cn <%ce>', `${record.head_before}..${record.head_after}`], probeSeconds)) ?? '')
       .split('\n').filter(Boolean).map((line) => { const [sha, author, committer] = line.split('\t'); return { sha, author, committer }; }) : [];
@@ -698,7 +718,6 @@ async function runPhase(request) {
   if (toolBlocker) record.blockers.push(toolBlocker);
   const report = isCodex ? lastMessage(bounds.last) : unwrapReport(text);
   if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
-  if (request.role === 'reviewer' && (record.head_after !== record.head_before || record.dirty_after)) record.blockers.push('read-only violation: the reviewer changed the worktree');
   return { ...finish(record.blockers.length ? 'blocked' : 'completed'), output };
 }
 
@@ -883,7 +902,7 @@ function readInput(argv) {
       .map((entry) => (entry.isFile() ? join(given.evidence, entry.name) : fail(`--evidence holds ${entry.name}, which is not a regular file`))).sort();
   }
   const budget = Object.hasOwn(given, 'token-budget') ? positive(given['token-budget'], 'token-budget') : DEFAULT_TOKEN_BUDGET;
-  // Read once, before any CLI call, so the record, the budget and the appended file all describe the same bytes.
+  // Read once, before any CLI call, so the record, the budget, the appended file and the phase's stdin are the same bytes.
   const packet = [given.prompt, ...evidence].map((path) => { const data = readFileSync(path);
     return { path, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data }; });
   return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'], route, budget, packet,
@@ -894,7 +913,9 @@ function readInput(argv) {
     model: given.model, effort: given.effort, profile: given.profile, limit: given['model-auto-compact-token-limit'] };
 }
 
-const redact = (text, secrets) => secrets.reduce((value, secret) => value.split(secret).join('<redacted>'), text);
+// A secret quoted in JSON, or in JSON quoted again as a transcript does, is escaped once or twice; the longest form goes first.
+const escaped = (secret, times) => (times ? escaped(JSON.stringify(secret).slice(1, -1), times - 1) : secret);
+const redact = (text, secrets) => secrets.flatMap((secret) => [2, 1, 0].map((times) => escaped(secret, times))).reduce((value, form) => value.split(form).join('<redacted>'), text);
 
 async function main(argv) {
   let request;

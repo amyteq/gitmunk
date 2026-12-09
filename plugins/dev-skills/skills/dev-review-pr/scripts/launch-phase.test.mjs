@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { after } from 'node:test';
 import { BOUNDED_SHELL, FIRST_MESSAGE, readToml, resolveCodex, toolchainDirs } from './launch-phase.mjs';
@@ -73,39 +73,64 @@ if (argv[0] === 'sandbox') {
   if (!mounts.some((dir) => self === dir || self.startsWith(dir + '/'))) { console.error('bwrap: execvp ' + self + ': No such file or directory'); process.exit(1); }
   process.exit(0);
 }
-if (argv[0] === '--version') { if (env.STUB_VERSION_FAIL) process.exit(1); console.log(cli + ' 9.9.9'); process.exit(0); }
+if (argv[0] === '--version') {
+  // A coordinator that revises the brief during preflight: the phase must still receive the bytes the record hashes.
+  if (env.STUB_REWRITE) writeFileSync(env.STUB_REWRITE, 'Revised prompt\\n');
+  if (env.STUB_VERSION_FAIL) process.exit(1); console.log(cli + ' 9.9.9'); process.exit(0);
+}
 if (argv[0] === 'login') { console.log(env.STUB_LOGIN ?? 'Logged in using ChatGPT'); process.exit(0); }
 if (argv.join(' ') === 'auth status --json') {
   console.log(JSON.stringify({ loggedIn: env.STUB_LOGGED_OUT !== env.CLAUDE_CONFIG_DIR, apiProvider: 'firstParty' }));
   process.exit(0);
 }
 // Like Claude Code 2.1.340's background sessions: --bg prints a receipt, \`agents --json --all\` lists the session, and its
-// transcript sits under CLAUDE_CONFIG_DIR/projects. The fake writes the whole transcript at launch and copies the appended file.
+// transcript sits under CLAUDE_CONFIG_DIR/projects. STUB_BG_STATE is the state of each listing in turn, the last one repeating;
+// the session writes its reply when it reaches the last state (at launch when there is one). The fake copies the appended file.
+function bgTranscript(fs, bg, answered) {
+  const usage = { input_tokens: 1200, output_tokens: 300, cache_creation_input_tokens: 100, cache_read_input_tokens: 50 };
+  const message = (content) => ({ type: 'assistant', message: { id: 'msg-1', model: bg.model, content, usage } });
+  const reply = env.STUB_BG_REPLY === undefined ? 'OK' : JSON.parse(env.STUB_BG_REPLY);
+  let lines = [{ type: 'user', message: { role: 'user', content: bg.first } }];
+  if (answered && reply !== null) lines.push(message([{ type: 'thinking', thinking: 'weighing' }]), message([{ type: 'text', text: reply }]));
+  if (env.STUB_BG_TRANSCRIPT) lines = JSON.parse(env.STUB_BG_TRANSCRIPT);
+  fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true });
+  if (env.STUB_BG_PROJECTS === 'file') return fs.writeFileSync(env.CLAUDE_CONFIG_DIR + '/projects', '');
+  if (env.STUB_BG_PROJECTS === 'none') return;
+  fs.mkdirSync(env.CLAUDE_CONFIG_DIR + '/projects/-stub', { recursive: true });
+  fs.writeFileSync(env.CLAUDE_CONFIG_DIR + '/projects/-stub/' + bg.sessionId + '.jsonl', lines.map((line) => JSON.stringify(line) + '\\n').join(''));
+}
+const bgStates = (env.STUB_BG_STATE ?? 'done').split(',');
 if (argv[0] === '--bg') {
   const fs = require('node:fs');
   fs.copyFileSync(after('--append-system-prompt-file'), env.STUB_LOG + '.appended');
-  if (env.STUB_BG_EXIT) { console.error('Error: synthetic launch failure'); process.exit(Number(env.STUB_BG_EXIT)); }
+  if (env.STUB_BG_ECHO) console.error(env.STUB_BG_ECHO);
   if (env.STUB_BG_RECEIPT !== undefined) { console.log(env.STUB_BG_RECEIPT); process.exit(0); }
-  const session = '00000000-0000-4000-8000-00000000b001';
-  fs.writeFileSync(env.STUB_LOG + '.bg', JSON.stringify({ id: 'b9a8c7d6', sessionId: session, name: after('--name'), cwd: process.cwd(), kind: 'background' }));
-  const usage = { input_tokens: 1200, output_tokens: 300, cache_creation_input_tokens: 100, cache_read_input_tokens: 50 };
-  const model = env.STUB_MODEL ?? after('--model') ?? 'configured-claude';
-  const message = (content) => ({ type: 'assistant', message: { id: 'msg-1', model, content, usage } });
-  const reply = env.STUB_BG_REPLY === undefined ? 'OK' : JSON.parse(env.STUB_BG_REPLY);
-  const lines = [{ type: 'user', message: { role: 'user', content: argv.at(-1) } }];
-  if (reply !== null) lines.push(message([{ type: 'thinking', thinking: 'weighing' }]), message([{ type: 'text', text: reply }]));
-  fs.mkdirSync(env.CLAUDE_CONFIG_DIR + '/projects/-stub', { recursive: true });
-  fs.writeFileSync(env.CLAUDE_CONFIG_DIR + '/projects/-stub/' + session + '.jsonl', lines.map((line) => JSON.stringify(line) + '\\n').join(''));
+  if (env.STUB_BG_TOUCH) fs.writeFileSync(env.STUB_BG_TOUCH, 'changed during the review');
+  const bg = { id: 'b9a8c7d6', sessionId: '00000000-0000-4000-8000-00000000b001', name: after('--name'), cwd: process.cwd(), kind: 'background',
+    model: env.STUB_MODEL ?? after('--model') ?? 'configured-claude', first: argv.at(-1) };
+  fs.writeFileSync(env.STUB_LOG + '.bg', JSON.stringify(bg));
+  bgTranscript(fs, bg, bgStates.length === 1);
   console.log('backgrounded · b9a8c7d6 · ' + after('--name'));
+  // A launch can print a valid receipt and still exit non-zero.
+  if (env.STUB_BG_EXIT) { console.error('Error: synthetic launch failure'); process.exit(Number(env.STUB_BG_EXIT)); }
   process.exit(0);
 }
 if (argv[0] === 'agents') {
   const fs = require('node:fs');
+  if (env.STUB_BG_LISTING === 'fail') { console.error('Error: synthetic listing failure'); process.exitCode = 4; return; }
+  const polls = fs.existsSync(env.STUB_LOG + '.polls') ? Number(fs.readFileSync(env.STUB_LOG + '.polls', 'utf8')) : 0;
+  fs.writeFileSync(env.STUB_LOG + '.polls', String(polls + 1));
   const bg = fs.existsSync(env.STUB_LOG + '.bg') ? JSON.parse(fs.readFileSync(env.STUB_LOG + '.bg', 'utf8')) : null;
-  console.log(JSON.stringify(bg ? [{ ...bg, state: env.STUB_BG_STATE ?? 'done' }] : []));
-  process.exit(0);
+  if (bg && bgStates.length > 1 && polls === bgStates.length - 1) bgTranscript(fs, bg, true);
+  const { model, first, ...entry } = bg ?? {};
+  // A long-lived account lists thousands of earlier sessions: here 1,752,001 bytes, over spawnSync's default 1 MiB capture.
+  const earlier = env.STUB_BG_LISTING === 'large' ? Array.from({ length: 6000 }, (_, i) => ({ id: i.toString(16).padStart(8, '0'),
+    sessionId: '00000000-0000-4000-8000-' + String(i).padStart(12, '0'), name: 'earlier-' + 'x'.repeat(160), state: 'done', cwd: '/', kind: 'background' })) : [];
+  // Written without process.exit, so a large listing reaches the pipe whole.
+  process.stdout.write(JSON.stringify([...earlier, ...(bg ? [{ ...entry, state: bgStates[Math.min(polls, bgStates.length - 1)] }] : [])]) + '\\n');
+  return;
 }
-if (argv[0] === 'stop') process.exit(0);
+if (argv[0] === 'stop') process.exit(Number(env.STUB_STOP_EXIT ?? 0));
 const prompt = readFileSync(0);
 if (env.STUB_PROMPT) writeFileSync(env.STUB_PROMPT, prompt);
 if (env.STUB_LEAK) { const value = env.SYNTHETIC_PROVIDER_KEY ?? env.AZURE_OPENAI_API_KEY; console.log(value); console.error('leak ' + value); }
@@ -194,7 +219,13 @@ if (env.STUB_FLOOD) { const block = 'x'.repeat(1 << 20); for (let i = 0; i < 5; 
 const roots = [];
 after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 
-function fixture({ gitHang } = {}) {
+// A git that takes `ms` on every call, so the probes before a launch use up a short timeout without any one expiring.
+const slowGit = (ms) => `#!/usr/bin/env node
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms});
+process.exit(require('node:child_process').spawnSync('${GIT}', process.argv.slice(2), { stdio: 'inherit' }).status ?? 1);
+`;
+
+function fixture({ gitHang, gitDelay } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'launch-phase-'));
   roots.push(root);
   const bin = join(root, 'bin');
@@ -209,6 +240,7 @@ function fixture({ gitHang } = {}) {
   writeFileSync(join(bin, 'bwrap'), '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; exec "$@"\n');
   chmodSync(join(bin, 'bwrap'), 0o755);
   if (gitHang) { writeFileSync(join(bin, 'git'), gitStub(gitHang)); chmodSync(join(bin, 'git'), 0o755); }
+  if (gitDelay) { writeFileSync(join(bin, 'git'), slowGit(gitDelay)); chmodSync(join(bin, 'git'), 0o755); }
   const gitIn = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@x', ...args], noInput).toString().trim();
   gitIn('init', '-q');
   writeFileSync(join(repo, 'file.txt'), 'base');
@@ -1796,8 +1828,13 @@ test('failed readings prefer a free subscription, and fixed and metered-only pha
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const claudeCalls = (run) => run.log.filter((entry) => entry.cli === 'claude');
 const bgCalls = (run) => run.log.filter((entry) => entry.argv[0] === '--bg');
+const listCalls = (run) => run.log.filter((entry) => entry.argv[0] === 'agents');
 const stopCalls = (run) => run.log.filter((entry) => entry.argv[0] === 'stop').map((entry) => entry.argv);
-const background = (f, flags = {}, env = {}) => launch(f, { provider: 'claude', flags: { route: 'background', ...flags }, env });
+const SESSION = '00000000-0000-4000-8000-00000000b001';
+// The phase's scratch directory lies in the fixture, so a kept one is removed with it.
+const background = (f, flags = {}, env = {}) => { mkdirSync(join(f.root, 'tmp'), { recursive: true });
+  return launch(f, { provider: 'claude', flags: { route: 'background', ...flags }, env: { TMPDIR: join(f.root, 'tmp'), ...env } }); };
+const sessionCwd = (f) => JSON.parse(readFileSync(join(f.root, 'stub.log.bg'), 'utf8')).cwd;
 
 test('#208 AC-1 a 300 KB background packet travels in the appended file, and every argument stays under 131,072 bytes', () => {
   const f = fixture();
@@ -1813,9 +1850,15 @@ test('#208 AC-1 a 300 KB background packet travels in the appended file, and eve
     assert.ok(Buffer.byteLength(arg) < 131072, `${Buffer.byteLength(arg)} bytes`);
     for (const [, marker] of parts) assert.ok(!arg.includes(marker), marker);
   }
-  // Case 2: the appended file holds every packet file whole, and the only prompt argument is the fixed first message.
-  const appended = readFileSync(join(f.root, 'stub.log.appended'), 'utf8');
-  for (const [path] of parts) assert.ok(appended.includes(readFileSync(path, 'utf8')), path);
+  // Case 2: the appended file is exactly the brief, each evidence file in name order under its header, then the quotation rule the
+  // foreground route appends to stdin; the only prompt argument is the fixed first message.
+  const foreground = fixture();
+  const received = join(foreground.root, 'received.md');
+  assert.equal(launch(foreground, { provider: 'claude', env: { STUB_PROMPT: received } }).code, 0);
+  const rule = readFileSync(received, 'utf8').slice(readFileSync(join(foreground.root, 'prompt.md'), 'utf8').length);
+  const [brief, ...files] = parts.map(([path]) => readFileSync(path, 'utf8'));
+  const expected = brief + files.map((text, n) => `\n\n## Evidence file: ${basename(parts[n + 1][0])}\n\n${text}`).join('') + rule;
+  assert.ok(readFileSync(join(f.root, 'stub.log.appended'), 'utf8') === expected, 'the appended file differs from the ordered packet');
   assert.equal(argv.at(-1), FIRST_MESSAGE);
   const other = fixture();
   writeFileSync(join(other.root, 'brief.md'), 'A different brief.\n');
@@ -1873,6 +1916,18 @@ test('#208 AC-2 AC-3 an over-budget packet launches nothing and lists each file;
   }
 });
 
+test('#208 AC-2 the estimate counts UTF-8 bytes, not characters', () => {
+  // 'é€😀' is 9 bytes in UTF-8 but 4 UTF-16 units: three of them are 27 bytes, an estimate of 14 tokens.
+  for (const [budget, code, calls] of [['13', 1, 0], ['14', 0, 1]]) {
+    const f = fixture();
+    const brief = join(f.root, 'brief.md');
+    writeFileSync(brief, 'é€😀'.repeat(3));
+    const run = background(f, { prompt: brief, 'token-budget': budget });
+    assert.deepEqual([run.code, bgCalls(run).length, run.record.packet[0].bytes, run.record.token_budget], [code, calls, 27, { bytes: 27, estimate: 14, budget: Number(budget) }],
+      budget + run.stderr + run.recordText);
+  }
+});
+
 test('#208 AC-3 each foreground Claude and Codex phase records its --prompt file in packet', () => {
   for (const provider of ['claude', 'codex']) {
     const f = fixture();
@@ -1884,39 +1939,174 @@ test('#208 AC-3 each foreground Claude and Codex phase records its --prompt file
   }
 });
 
+test('#208 AC-3 a foreground phase receives the brief its record hashes, though the file changes during preflight', () => {
+  for (const provider of ['claude', 'codex']) {
+    const f = fixture();
+    const prompt = join(f.root, 'prompt.md');
+    const original = readFileSync(prompt, 'utf8');
+    const received = join(f.root, 'received.md');
+    const run = launch(f, { provider, env: { STUB_PROMPT: received, STUB_REWRITE: prompt } });
+    assert.equal(run.code, 0, run.recordText);
+    assert.equal(readFileSync(prompt, 'utf8'), 'Revised prompt\n', 'the fake rewrote the brief at the version probe');
+    const stdin = readFileSync(received, 'utf8');
+    assert.ok(stdin.startsWith(`${original}\n\n`) && !stdin.includes('Revised prompt'), `${provider}: ${stdin.slice(0, 60)}`);
+    assert.equal(run.record.packet[0].sha256, createHash('sha256').update(original).digest('hex'));
+  }
+});
+
 test('#208 AC-5 a finished background session writes the report and a completed record from its transcript', () => {
   for (const state of ['done', 'blocked']) {
     const f = fixture();
     const run = background(f, {}, { STUB_BG_STATE: state, STUB_BG_REPLY: JSON.stringify('```markdown\n## Review\n\nNo findings.\n```\n') });
     assert.deepEqual([run.code, run.record.status, run.report], [0, 'completed', '## Review\n\nNo findings.\n'], run.stderr + run.recordText);
-    assert.equal(run.record.observed.session, '00000000-0000-4000-8000-00000000b001');
+    assert.equal(run.record.observed.session, SESSION);
     assert.equal(run.record.observed.model, 'configured-claude');
     assert.deepEqual(run.record.usage, { input: 1350, cached_input: 50, cache_write: 100, output: 300, cost_usd: null, source: 'claude:transcript' });
-    assert.deepEqual(run.record.background, { name: 'run-1-r1-review-1', id: 'b9a8c7d6', session: '00000000-0000-4000-8000-00000000b001', state });
+    assert.deepEqual(run.record.background, { name: 'run-1-r1-review-1', id: 'b9a8c7d6', session: SESSION, state });
     // An answered session that stays listed as active is stopped; a done one is left alone.
     assert.deepEqual(stopCalls(run), state === 'done' ? [] : [['stop', 'b9a8c7d6']]);
     assert.match(run.output, /"type":"assistant"/);
+    // The reviewer post-phase check ran, and the scratch directory, appended file included, is gone.
+    assert.deepEqual([run.record.head_after, run.record.dirty_after], [f.head, false]);
+    assert.ok(!existsSync(sessionCwd(f)));
   }
 });
 
-test('#208 AC-5 a background session still working at the timeout is stopped and records a timeout', () => {
-  const f = fixture();
-  const run = background(f, { timeout: '2' }, { STUB_BG_STATE: 'working' });
-  assert.deepEqual([run.code, run.record.status], [1, 'timeout'], run.stderr + run.recordText);
-  assert.deepEqual(stopCalls(run), [['stop', 'b9a8c7d6']]);
+test('#208 AC-5 a listing larger than 1 MiB still finds the finished session', () => {
+  const run = background(fixture(), {}, { STUB_BG_LISTING: 'large' });
+  assert.deepEqual([run.code, run.record.status, run.report], [0, 'completed', 'OK'], run.stderr + run.recordText);
+});
+
+test('#208 AC-5 a transcript message without all four token counts leaves usage malformed, not zero', () => {
+  const lines = [{ type: 'user', message: { role: 'user', content: 'Review.' } },
+    { type: 'assistant', message: { id: 'm1', model: 'configured-claude', content: [{ type: 'text', text: 'OK' }], usage: { input_tokens: 20, output_tokens: 5 } } }];
+  const run = background(fixture(), {}, { STUB_BG_TRANSCRIPT: JSON.stringify(lines) });
+  assert.deepEqual([run.code, run.record.status, run.report, run.record.usage, run.record.usage_reason], [0, 'completed', 'OK', null, 'malformed'], run.recordText);
+});
+
+test('#208 AC-5 a session is stopped neither while it works nor while it is listed without an answer, before the deadline', () => {
+  // Listed working, then blocked with no answer yet, then done with one: three listings 5 s apart, no stop, a completed record.
+  const run = background(fixture(), {}, { STUB_BG_STATE: 'working,blocked,done' });
+  assert.deepEqual([run.code, run.record.status, run.report, stopCalls(run), listCalls(run).length], [0, 'completed', 'OK', [], 3], run.stderr + run.recordText);
+});
+
+test('#208 AC-5 a background session still working, or listed without an answer, at the timeout is stopped and records a timeout', () => {
+  for (const env of [{ STUB_BG_STATE: 'working' }, { STUB_BG_STATE: 'blocked', STUB_BG_REPLY: 'null' }, { STUB_BG_STATE: 'working,done' }]) {
+    const f = fixture();
+    const run = background(f, { timeout: '2' }, env);
+    // The deadline wins: no listing after it counts, though the next one would show the session done.
+    assert.deepEqual([run.code, run.record.status, stopCalls(run), listCalls(run).length], [1, 'timeout', [['stop', 'b9a8c7d6']], 1], run.stderr + run.recordText);
+    assert.match(run.record.transport_failure, /^timeout after \d+s$/);
+    assert.ok(!existsSync(join(f.root, 'report.md')));
+    // The record keeps the last listing's session and state, and a launched session without counts is not-reported.
+    assert.deepEqual(run.record.background, { name: 'run-1-r1-review-1', id: 'b9a8c7d6', session: SESSION, state: env.STUB_BG_STATE.split(',')[0] });
+    assert.deepEqual([run.record.usage, run.record.usage_reason, run.record.elapsed_seconds >= 2], [null, 'not-reported', true]);
+  }
+  // A failing listing leaves its diagnostic in the record.
+  const failing = background(fixture(), { timeout: '2' }, { STUB_BG_LISTING: 'fail' });
+  assert.deepEqual([failing.record.status, failing.record.background.listing_error], ['timeout', 'Error: synthetic listing failure'], failing.recordText);
+});
+
+test('#208 AC-5 the deadline counts from the start of the phase, so a slow preflight launches nothing', () => {
+  // Two Git probes of 1.2 s each use up a 2 s timeout, though neither expires on its own.
+  const run = background(fixture({ gitDelay: 1200 }), { timeout: '2' });
+  assert.deepEqual([run.code, run.record.status, claudeCalls(run).map(({ argv }) => argv[0])], [1, 'timeout', ['--version']], run.stderr + run.recordText);
   assert.match(run.record.transport_failure, /^timeout after \d+s$/);
-  assert.ok(!existsSync(join(f.root, 'report.md')));
 });
 
 test('#208 AC-5 a failed launch, a missing receipt or a session without a final answer fails with its cause and no report', () => {
-  for (const [env, cause] of [[{ STUB_BG_EXIT: '1' }, /^claude --bg: Error: synthetic launch failure/], [{ STUB_BG_RECEIPT: 'started' }, /^claude --bg: started/],
-    [{ STUB_BG_REPLY: 'null' }, /^report: the session ended \(done\) without a final assistant message/]]) {
+  for (const [env, cause] of [[{ STUB_BG_EXIT: '1' }, /^claude --bg: Error: synthetic launch failure$/], [{ STUB_BG_RECEIPT: 'started' }, /^claude --bg: started$/],
+    [{ STUB_BG_REPLY: 'null' }, /^report: the session ended \(done\) without a final answer$/],
+    [{ STUB_BG_PROJECTS: 'none' }, new RegExp(`^transcript: no transcript of session ${SESSION} under .*/projects$`)]]) {
     const f = fixture();
     const run = background(f, {}, env);
     assert.deepEqual([run.code, run.record.status], [1, 'failed'], run.stderr + run.recordText);
     assert.match(run.record.transport_failure, cause);
     assert.ok(!existsSync(join(f.root, 'report.md')));
   }
+});
+
+test('#208 AC-5 the report is the non-empty answer of the final turn; any other transcript fails with no report', () => {
+  const user = (content) => ({ type: 'user', message: { role: 'user', content } });
+  const reply = (id, text) => ({ type: 'assistant', message: { id, model: 'configured-claude', content: [{ type: 'text', text }] } });
+  for (const [state, lines] of [
+    ['stopped', [user('Review.'), reply('m1', 'Earlier update'), user([{ type: 'text', text: '[Request interrupted by user]' }])]],
+    ['done', [user('Review.'), reply('m1', '')]],
+    ['stopped', [user('Review.'), reply('m1', ' \n\t')]],
+    ['done', [user('Review.'), reply('m1', '```markdown\n\n```\n')]],
+  ]) {
+    const f = fixture();
+    const run = background(f, {}, { STUB_BG_STATE: state, STUB_BG_TRANSCRIPT: JSON.stringify(lines) });
+    assert.deepEqual([run.code, run.record.status, run.record.transport_failure], [1, 'failed', `report: the session ended (${state}) without a final answer`],
+      run.stderr + run.recordText);
+    assert.ok(!existsSync(join(f.root, 'report.md')));
+  }
+  // The final turn's split text blocks join into the report; an earlier turn's answer does not count.
+  const lines = [user('Review.'), reply('m1', 'Earlier update'), user('Continue.'), reply('m2', 'Final '), reply('m2', 'answer')];
+  const run = background(fixture(), {}, { STUB_BG_TRANSCRIPT: JSON.stringify(lines) });
+  assert.deepEqual([run.code, run.report], [0, 'Final answer'], run.recordText);
+});
+
+test('#208 AC-5 an unreadable projects directory fails the ended session with its cause and removes its scratch', () => {
+  const f = fixture();
+  const run = background(f, {}, { STUB_BG_PROJECTS: 'file' });
+  assert.deepEqual([run.code, run.record.status], [1, 'failed'], run.stderr + run.recordText);
+  assert.equal(run.record.transport_failure, `transcript: the transcript of session ${SESSION} cannot be read (ENOTDIR)`);
+  assert.ok(!existsSync(sessionCwd(f)));
+});
+
+test('#208 AC-5 a session the helper cannot show to have stopped keeps its scratch, and the record says how to stop it', () => {
+  for (const [env, status, id] of [[{ STUB_BG_STATE: 'working', STUB_STOP_EXIT: '7' }, 'timeout', 'b9a8c7d6'],
+    [{ STUB_BG_STATE: 'blocked', STUB_STOP_EXIT: '7' }, 'blocked', 'b9a8c7d6'], [{ STUB_BG_RECEIPT: 'started' }, 'failed', 'no receipt']]) {
+    const f = fixture();
+    const run = background(f, { timeout: '2' }, env);
+    assert.deepEqual([run.code, run.record.status], [1, status], run.stderr + run.recordText);
+    const [blocker, ...more] = run.record.blockers.filter((line) => line.startsWith('background: '));
+    const kept = blocker?.match(/^background: session run-1-r1-review-1 \((.+)\) may still be running; stop it, then remove (.+)$/);
+    assert.ok(kept && kept[1] === id && !more.length, run.recordText);
+    assert.ok(existsSync(join(kept[2], 'packet.md')), 'the appended file stays for the session');
+  }
+});
+
+test('#208 AC-5 a background launch whose output rejects the requested effort blocks', () => {
+  const run = background(fixture(), { effort: 'xhigh' }, { STUB_BG_ECHO: 'Unknown --effort value: xhigh' });
+  assert.deepEqual([run.code, run.record.status, run.record.observed.effort], [1, 'blocked', 'rejected'], run.recordText);
+  assert.ok(run.record.blockers.includes('effort mismatch: requested xhigh, observed rejected'), run.recordText);
+});
+
+test('#208 AC-5 a worktree changed during a background review blocks it as a read-only violation', () => {
+  const f = fixture();
+  const run = background(f, {}, { STUB_BG_TOUCH: join(f.repo, 'file.txt') });
+  assert.deepEqual([run.code, run.record.status, run.record.head_after, run.record.dirty_after], [1, 'blocked', f.head, true], run.recordText);
+  assert.deepEqual(run.record.blockers, ['read-only violation: the reviewer changed the worktree']);
+});
+
+test('#208 a known secret with a quote and a backslash is redacted from every artifact, also where JSON escapes it', () => {
+  // Synthetic, never a real credential: the report quotes it inside JSON, so the transcript escapes it twice.
+  const secret = 'SYNTH"pa\\ss-208';
+  const once = JSON.stringify(secret).slice(1, -1);
+  const forms = [secret, once, JSON.stringify(once).slice(1, -1)];
+  const quoted = `{"password":${JSON.stringify(secret)}} ${secret}`;
+  const env = { SYNTHETIC_PASSWORD: secret, STUB_BG_REPLY: JSON.stringify(`Diagnostic: ${quoted}`), STUB_BG_ECHO: quoted };
+  const run = background(fixture(), {}, env);
+  const failed = background(fixture(), {}, { ...env, STUB_BG_EXIT: '1' });
+  assert.deepEqual([run.code, failed.record.status], [0, 'failed'], run.recordText + failed.recordText);
+  assert.match(run.report, /^Diagnostic: \{"password":"<redacted>"\} <redacted>$/);
+  assert.match(failed.record.transport_failure, /^claude --bg: \{"password":"<redacted>"\} <redacted>$/);
+  for (const [name, text] of Object.entries({ report: run.report, output: run.output, meta: run.meta, record: run.recordText, stdout: run.stdout,
+    failedMeta: failed.meta, failedRecord: failed.recordText, failedStdout: failed.stdout })) {
+    for (const form of forms) assert.ok(!text.includes(form), `${name} holds ${form}`);
+  }
+});
+
+test('#208 a TMPDIR inside the worktree refuses the background phase before the packet is written', () => {
+  const f = fixture();
+  const tmp = join(f.repo, 'tmp');
+  mkdirSync(tmp);
+  const run = background(f, {}, { TMPDIR: tmp });
+  assert.deepEqual([run.code, run.record.status, claudeCalls(run).map(({ argv }) => argv[0])], [1, 'refused', ['--version']], run.stderr + run.recordText);
+  assert.equal(run.record.blockers[0], `scratch: the scratch directory lies inside the worktree ${realpathSync(f.repo)}; set TMPDIR outside it`);
+  assert.deepEqual(readdirSync(tmp), []);
 });
 
 test('#208 AC-6 a background reviewer is a named session with no tools, hooks or MCP server and user settings only', () => {
@@ -1933,7 +2123,7 @@ test('#208 AC-6 a background reviewer is a named session with no tools, hooks or
     assert.equal(JSON.parse(argv[argv.indexOf('--settings') + 1]).disableAllHooks, true);
     assert.ok(argv.includes('--strict-mcp-config') && hasPair(argv, '--mcp-config', '{"mcpServers":{}}'));
     // The session runs outside the PR worktree, so none of its files load.
-    const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.bg'), 'utf8'));
+    const cwd = sessionCwd(f);
     assert.ok(!cwd.startsWith(realpathSync(f.repo)) && !cwd.startsWith(f.repo), cwd);
   }
 });
