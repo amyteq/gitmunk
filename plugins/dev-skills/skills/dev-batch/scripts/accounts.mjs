@@ -22,13 +22,10 @@ function zonedMs(y, mo, d, h, mi, tz) {
   return wall - off(first);
 }
 
-// Usage-limit message → ms until which the account is cooling (stated reset, else one hour); null for any other text.
-// Only the log's last 20 lines count, and the last stated reset in them: a limited session resumes by itself, so an
-// older limit line is history (I5).
-export function limitCooling(logText, now) {
-  const tail = logText.trimEnd().split(/\r\n|\n|\r/).slice(-20).join('\n');
-  if (!/hit your [^\n]*limit/i.test(tail)) return null;
-  const m = [...tail.matchAll(/resets (?:([A-Za-z]{3})[a-z]* (\d{1,2}), )?(\d{1,2})(?::(\d{2}))?\s*([ap])m \(([^)]+)\)/gi)].at(-1);
+// The last "resets [<D>, ]<T> (<TZ>)" in text → ms of that time's next occurrence after now; null without one or for an
+// unknown time zone.
+function statedReset(text, now) {
+  const m = [...text.matchAll(/resets (?:([A-Za-z]{3})[a-z]* (\d{1,2}), )?(\d{1,2})(?::(\d{2}))?\s*([ap])m \(([^)]+)\)/gi)].at(-1);
   if (m) {
     try {
       const [, mon, day, hh, mm = '0', ap, tz] = m;
@@ -44,7 +41,35 @@ export function limitCooling(logText, now) {
         if (at <= now) at = zonedMs(t.year, t.month - 1, t.day + 1, h, Number(mm), tz);
       }
       if (Number.isFinite(at)) return at;
-    } catch { /* unknown time zone: fall back */ }
+    } catch { /* unknown time zone: none stated */ }
   }
-  return now + HOUR;
+  return null;
+}
+
+// Usage-limit message → ms until which the account is cooling (stated reset, else one hour); null for any other text.
+// Only the log's last 20 lines count, and the last stated reset in them: a blocked session can resume after its reset,
+// so an older limit line is history (I5).
+export function limitCooling(logText, now) {
+  const tail = logText.trimEnd().split(/\r\n|\n|\r/).slice(-20).join('\n');
+  if (!/hit your [^\n]*limit/i.test(tail)) return null;
+  return statedReset(tail, now) ?? now + HOUR;
+}
+
+// Usage snapshot → the latest future reset of a window at 100% (ms), or 0.
+export const fullWindowReset = (s, now) => Math.max(0, ...[['five', 'fiveResetsAt'], ['seven', 'sevenResetsAt']]
+  .filter(([w, reset]) => s?.[w] === 100 && s[reset] > now).map(([, reset]) => s[reset]));
+
+const strings = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : []);
+
+// #204: a transcript (JSONL) whose newest usage-limit grace note ended its turn (`turn_duration`) with no `user` or
+// `assistant` entry since → { reset }: the reset a "hit your … limit" line in that turn states (ms), or null.
+// Any other transcript → null.
+export function graceStop(jsonl, now) {
+  if (!jsonl.includes('usageLimitNote')) return null; // almost every transcript: nothing to parse
+  const entries = jsonl.split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  const note = entries.findLastIndex((e) => e?.type === 'user' && e.isMeta && e.usageLimitNote);
+  const end = note < 0 ? -1 : entries.findIndex((e, i) => i > note && e?.type === 'system' && e.subtype === 'turn_duration');
+  if (end < 0 || entries.slice(end + 1).some((e) => e?.type === 'user' || e?.type === 'assistant')) return null;
+  const said = entries.slice(note + 1, end).flatMap(strings).join('\n').split(/\r\n|\n|\r/).filter((l) => /hit your [^\n]*limit/i.test(l));
+  return { reset: statedReset(said.join('\n'), now) };
 }

@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { coordinatorName, nextFreeName } from '../../../scripts/session.mjs';
-import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
+import { chooseAccount, fullWindowReset, limitCooling, readSnapshot } from './accounts.mjs';
 import { stageCompaction } from './config.mjs';
 import { sourceUrl } from './facts.mjs';
 import { appendedScope } from './prompts.mjs';
@@ -49,8 +49,7 @@ function sourceWindow({ alias, account, now, st, cli, listed, accountStatus }) {
   }
   const s = readSnapshot(account.dir, now);
   if (!s) return null;
-  return Math.max(0, ...[['five', 'fiveResetsAt'], ['seven', 'sevenResetsAt']]
-    .filter(([w, reset]) => s[w] === 100 && s[reset] > now).map(([, reset]) => s[reset]));
+  return fullWindowReset(s, now);
 }
 
 function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {

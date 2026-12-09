@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
-import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
+import { chooseAccount, fullWindowReset, graceStop, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
 import { editKey, hasInterview, questionKey } from './interviews.mjs';
@@ -32,7 +32,7 @@ const STAGE_OF = Object.fromEntries(Object.entries(STATUS_OF).map(([stage, statu
 export const askingStage = (row, receipt, records) => receipt?.stage ?? records.findLast(r => r.name === row.session)?.stage
   ?? STAGE_OF[row.status] ?? (!row.session && !row.pr ? 'refine' : null);
 const PIPELINE = ['refining', 'implementing', 'reviewing', 'merging', 'merged'];
-// Holds a cap slot. A limited session resumes by itself after the reset, so it holds its slot until it is stopped (§12).
+// Holds a cap slot. A limited session holds its slot until the loop stops it for its replacement (§12).
 export const RUNNING = new Set(['working', 'blocked', 'unknown', 'limited']);
 const LIVE = RUNNING; // may still merge
 // #58: the named slots a row's stage needs: configured, labelled `slot:<name>` on its issue, and its stage in the list.
@@ -392,23 +392,31 @@ export function tick(ctx) {
     rec.state = agent?.state ?? (ENDED.has(was) ? was : registering(rec, now) ? 'working' : 'stopped');
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
     rec.sessionId = agent?.sessionId ?? rec.sessionId;
-    rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
     if (agent?.state === 'working') { // listed as resumed (not merely registering): a later end is its own
       rec.endedAt = null;
       delete rec.limited;
     }
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
-    const until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
-    if (until) {
+    let until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
+    // #204: a worker that the usage-limit grace note stopped stays listed `working`. It is limited while its transcript
+    // shows that stop, and its account cools once, as it turns limited: a passed stated reset would roll to the next day.
+    const path = agent?.state === 'working' && rec.sessionId ? sessions.transcriptPath(account.get(rec.account).dir, rec.sessionId) : null;
+    let grace = null;
+    try { grace = path && graceStop(readFileSync(path, 'utf8'), now); } catch { /* unreadable: not limited */ }
+    const graceAccount = grace && accountStatus(rec.account, true);
+    const graceLimited = !!graceAccount?.loggedIn && !graceAccount.metered;
+    if (graceLimited && was !== 'limited') until = grace.reset ?? (fullWindowReset(readSnapshot(account.get(rec.account).dir, now), now) || now + HOUR);
+    if (until || graceLimited) {
       rec.state = 'limited';
       rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
-      st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, until);
+      if (until) st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, until);
       if (was !== 'limited') {
-        ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
-          `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
+        ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account,
+          detail: `${grace ? 'usage-limit grace stop' : 'usage limit'}; ${rec.account} cools until ${iso(until)}` }, `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
       }
     }
+    rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
 
@@ -704,7 +712,8 @@ export function tick(ctx) {
     if (!onCodex && stage === 'review') st.reviewAtCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
-    // §12, R9: a limited session resumes by itself after its reset, so it is stopped before its replacement launches.
+    // §12, R9: a blocked limited session can resume after its reset and a grace-stopped one never does (#204), so a
+    // limited session is stopped before its replacement launches.
     // A failed stop is retried on the next tick; until then nothing launches for the row, and a lock it claimed stays
     // with it, since a limited merge session may still merge.
     if (limited.length) writeJson(at('sessions.json'), records); // their `limited` mark is on disk before they stop

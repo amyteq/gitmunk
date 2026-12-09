@@ -1150,6 +1150,136 @@ test('a limited session keeps its cap slot until it is stopped for its replaceme
   assert.deepEqual(w.status(), { 43: 'queued', 41: 'implementing' });
 });
 
+// #204: the transcript of a worker that Claude Code stopped with its usage-limit grace note, still listed `working`.
+// `reset`: the turn quotes "hit your … limit" in a tool result; `end`: the turn ended (`turn_duration`); `after`: later entries.
+const GRACE_LIMIT = "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)"; // 15:10 UTC on 2026-11-19
+const graceTranscript = ({ reset = true, end = true, after = [] } = {}) => [
+  { type: 'assistant', message: { content: [{ type: 'text', text: 'Reviewing the diff.' }] } },
+  { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', message: { content: '[Usage limit reached; a short grace allowance remains, then this turn is cut off without warning.]' } },
+  { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'gh pr view 50' } }] } },
+  { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: reset ? `Error: ${GRACE_LIMIT}` : 'PR 50 open' }] } },
+  { type: 'assistant', message: { content: [{ type: 'text', text: 'Stopping here.' }] } },
+  ...(end ? [{ type: 'system', subtype: 'turn_duration', durationMs: 34000 }] : []),
+  ...after,
+].map((e) => `${JSON.stringify(e)}\n`).join('');
+const userEntry = { type: 'user', message: { content: 'Go on.' } };
+const assistantEntry = { type: 'assistant', message: { content: [{ type: 'text', text: 'Continuing.' }] } };
+
+// #41's implement worker er-i41a on A1, launched at 13:00 and listed `working`, wrote `transcript` (null: no file).
+function graceWorker(transcript, { accounts = ['A1'], rows = [row(1, 41, { status: 'implementing', session: 'er-i41a' })], cap = 4 } = {}) {
+  const w = world({ rows, accounts, cap });
+  w.issues[41] = { refined: true };
+  const id = w.agent('er-i41a', { alias: 'A1', state: 'working', stage: 'implement', issue: 41 });
+  w.records[0].startedAt = new Date(T(13)).toISOString(); // the 4-hour stall clock stays out of these timelines
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  const project = join(w.accts[0].dir, 'projects', 'fixture');
+  mkdirSync(project, { recursive: true });
+  w.transcript = join(project, `session-${id}.jsonl`);
+  if (transcript !== null) writeFileSync(w.transcript, transcript);
+  w.limits = () => w.events().filter((e) => e.type === 'limit');
+  w.worker = () => w.sessions().find((s) => s.name === 'er-i41a');
+  return w;
+}
+
+test('#204 AC-1 (a) a grace-stopped worker turns limited once and cools its account until the stated reset', () => {
+  const w = graceWorker(graceTranscript());
+  const r = w.tick(T(13, 45));
+  assert.deepEqual([r.stopped, r.launched], [[], []]);
+  assert.deepEqual(w.limits().map((e) => [e.session, e.account]), [['er-i41a', 'A1']]);
+  assert.deepEqual([w.worker().state, w.worker().limited], ['limited', true]);
+  assert.deepEqual(w.loop().cooling, { A1: T(15, 10) });
+});
+
+test('#204 AC-1 (b) before the reset the limited worker keeps its cap slot, and nothing stops, launches or cools again', () => {
+  const w = graceWorker(graceTranscript(), { rows: [row(1, 43), row(2, 41, { status: 'implementing', session: 'er-i41a' })], cap: 1 });
+  w.tick(T(13, 45));
+  for (const [h, m] of [[13, 50], [15, 5]]) {
+    const r = w.tick(T(h, m));
+    assert.deepEqual([r.stopped, r.launched], [[], []]);
+    assert.deepEqual([w.worker().state, w.limits().length], ['limited', 1]);
+    assert.deepEqual(w.loop().cooling, { A1: T(15, 10) });
+    assert.deepEqual(w.status(), { 43: 'queued', 41: 'implementing' }); // #43 waits: the limited worker holds the one slot
+  }
+  assert.deepEqual(w.launches(), []);
+});
+
+test('#204 AC-1 (c) bookkeeping entries after the grace turn still count as a grace stop', () => {
+  const w = graceWorker(graceTranscript({ after: [{ type: 'pr-link', prNumber: 50 }, { type: 'system', subtype: 'bridge_status', content: 'connected' }] }));
+  assert.deepEqual(w.tick(T(13, 45)).stopped, []);
+  assert.deepEqual(w.limits().map((e) => e.session), ['er-i41a']);
+  assert.equal(w.worker().state, 'limited');
+  assert.deepEqual(w.loop().cooling, { A1: T(15, 10) });
+});
+
+test('#204 AC-1 (d) without a stated reset the account cools until the latest future reset of a window at 100%', () => {
+  const w = graceWorker(graceTranscript({ reset: false }));
+  writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'), JSON.stringify({ at: 0,
+    five_hour: { used_percentage: 100, resets_at: T(16, 30) / 1000 }, seven_day: { used_percentage: 60, resets_at: T(23) / 1000 } }));
+  w.tick(T(13, 45));
+  assert.deepEqual([w.worker().state, w.limits().length], ['limited', 1]);
+  assert.deepEqual(w.loop().cooling, { A1: T(16, 30) });
+});
+
+test('#204 AC-1 (e) without a stated reset or a full window the account cools for one hour', () => {
+  const w = graceWorker(graceTranscript({ reset: false }));
+  w.tick(T(13, 45));
+  assert.deepEqual([w.worker().state, w.limits().length], ['limited', 1]);
+  assert.deepEqual(w.loop().cooling, { A1: T(14, 45) });
+});
+
+test('#204 AC-2 (a) in a one-account pool the first tick at the reset stops the worker and relaunches at the same attempt', () => {
+  const w = graceWorker(graceTranscript());
+  for (const [h, m] of [[13, 45], [13, 50], [15, 5]]) assert.deepEqual(w.tick(T(h, m)).launched, []);
+  const r = w.tick(T(15, 10));
+  assert.deepEqual([r.stopped, r.launched], [['er-i41a'], ['er-i41a2']]);
+  assert.equal(w.launches()[0].cfg, w.accts[0].dir);
+  assert.deepEqual(w.sessions().map((s) => [s.name, s.account, s.attempt, s.state]), [['er-i41a', 'A1', 1, 'stopped'], ['er-i41a2', 'A1', 1, 'working']]);
+  const row41 = w.events().filter((e) => e.task === 41);
+  assert.deepEqual(['stop', 'launch'].map((t) => row41.filter((e) => e.type === t).map((e) => e.session)), [['er-i41a'], ['er-i41a2']]);
+  assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session]), [['implementing', 'er-i41a2']]);
+});
+
+test('#204 AC-2 (b) with another eligible account the replacement launches there at once, at the same attempt', () => {
+  const w = graceWorker(graceTranscript(), { accounts: ['A1', 'A2'] });
+  const r = w.tick(T(13, 45));
+  assert.deepEqual([r.stopped, r.launched], [['er-i41a'], ['er-i41a2']]);
+  assert.equal(w.launches()[0].cfg, w.accts[1].dir);
+  assert.equal(w.loop().cooling.A1, T(15, 10));
+  assert.deepEqual(w.sessions().map((s) => [s.name, s.account, s.attempt, s.state]), [['er-i41a', 'A1', 1, 'stopped'], ['er-i41a2', 'A2', 1, 'working']]);
+  assert.deepEqual(w.limits().map((e) => e.session), ['er-i41a']);
+});
+
+const notLimited = {
+  '(a) a user entry after the grace turn ended': (w) => writeFileSync(w.transcript, graceTranscript({ after: [userEntry] })),
+  '(b) an assistant entry after the grace turn ended': (w) => writeFileSync(w.transcript, graceTranscript({ after: [assistantEntry] })),
+  '(c) a grace turn that has not ended': (w) => writeFileSync(w.transcript, graceTranscript({ end: false })),
+  '(d) a metered account': (w) => { w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'vertex' }); },
+  '(e) a transcript that cannot be found': (w) => rmSync(w.transcript),
+  '(e) a transcript that cannot be read': (w) => { rmSync(w.transcript); mkdirSync(w.transcript); },
+};
+for (const [shape, setUp] of Object.entries(notLimited)) {
+  test(`#204 AC-3 ${shape} is not a grace stop`, () => {
+    const w = graceWorker(graceTranscript());
+    setUp(w);
+    const r = w.tick(T(13, 45));
+    assert.deepEqual([r.stopped, r.launched], [[], []]);
+    assert.deepEqual([w.worker().state, w.worker().limited, w.limits()], ['working', undefined, []]);
+    assert.deepEqual(w.loop().cooling, {});
+  });
+}
+
+test('#204 AC-3 (f) a limited worker that writes again is working, is not relaunched at the reset, and its cooling stays', () => {
+  const w = graceWorker(graceTranscript());
+  w.tick(T(13, 45));
+  assert.equal(w.worker().state, 'limited');
+  writeFileSync(w.transcript, `${JSON.stringify(assistantEntry)}\n`, { flag: 'a' });
+  assert.deepEqual(w.tick(T(13, 50)).stopped, []);
+  assert.deepEqual([w.worker().state, w.worker().limited, w.limits().length], ['working', undefined, 1]);
+  assert.deepEqual(w.loop().cooling, { A1: T(15, 10) });
+  const r = w.tick(T(15, 10));
+  assert.deepEqual([r.stopped, r.launched, w.worker().state], [[], [], 'working']);
+});
+
 test('metrics report the effort and autocompact a session launched with, not later settings (§16)', () => {
   const w = world({ rows: [row(1, 41)] });
   assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
+import { chooseAccount, fullWindowReset, graceStop, limitCooling, readSnapshot } from './accounts.mjs';
 import { tempDir } from './test-helpers.mjs';
 
 const now = Date.parse('2026-11-19T10:00:00Z');
@@ -103,8 +103,32 @@ test('limitCooling takes the last stated reset, and only a limit message in the 
   const evening = Date.parse('2026-11-19T20:00:00Z');
   const limit = (at) => `You've hit your session limit · resets ${at} (UTC)`;
   assert.equal(limitCooling(`${limit('3pm')}\nresumed\n${limit('9pm')}\n`, evening), Date.parse('2026-11-19T21:00:00Z'));
-  // A limited session resumes by itself: an old limit line followed by other work is history, not a limit now.
+  // A blocked session can resume after its reset: an old limit line followed by other work is history, not a limit now.
   const later = Array.from({ length: 20 }, (_, i) => `step ${i}`).join('\n');
   assert.equal(limitCooling(`${limit('9pm')}\n${later}\nDo you want to allow this command?\n`, evening), null);
   assert.equal(limitCooling(`${later}\n${limit('9pm')}\n\n`, evening), Date.parse('2026-11-19T21:00:00Z'));
+});
+
+test('graceStop reads a usage-limit grace stop and the reset its turn states from a transcript (#204)', () => {
+  const at = Date.parse('2026-11-19T13:45:00Z');
+  const jsonl = (...entries) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
+  const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', message: { content: '[Usage limit reached; a short grace allowance remains…]' } };
+  const said = { type: 'user', message: { content: [{ type: 'tool_result', content: [{ type: 'text', text: "log\nYou've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)" }] }] } };
+  const end = { type: 'system', subtype: 'turn_duration' };
+  const work = { type: 'assistant', message: { content: [{ type: 'text', text: 'Next step.' }] } };
+  assert.deepEqual(graceStop(jsonl(note, said, end), at), { reset: Date.parse('2026-11-19T15:10:00Z') });
+  assert.deepEqual(graceStop(`not json\n${jsonl(note, work, end, { type: 'pr-link' })}`, at), { reset: null });
+  assert.deepEqual(graceStop(jsonl(said, note, end), at), { reset: null }); // a limit line before the note is history
+  assert.equal(graceStop(jsonl(note, said, end, work), at), null);
+  assert.equal(graceStop(jsonl(note, said), at), null); // still inside its grace allowance
+  assert.equal(graceStop(jsonl(said, end), at), null); // no grace note
+  assert.equal(graceStop(jsonl(note, end, { type: 'user', message: { content: 'Go on.' } }, note, said), at), null); // the newest note counts
+  assert.equal(graceStop(jsonl({ ...note, isMeta: false }, end), at), null);
+});
+
+test('fullWindowReset is the latest future reset of a window at 100% (#204)', () => {
+  assert.equal(fullWindowReset(snap(100, 100), now), now + 86400_000);
+  assert.equal(fullWindowReset(snap(100, 99), now), now + 3600_000);
+  assert.equal(fullWindowReset(snap(100, 0, now), now), 0); // the reset is not in the future
+  assert.equal(fullWindowReset(null, now), 0);
 });

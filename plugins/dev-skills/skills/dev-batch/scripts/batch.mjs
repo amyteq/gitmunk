@@ -724,7 +724,7 @@ function launchStage(dir, flags) {
     const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const releaseLock = () => { if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo); };
     const startedAt = new Date(now).toISOString();
-    // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
+    // §12, R9: a limited session is stopped first, as the loop does, so it never runs beside its replacement.
     for (const r of limited) {
       const home = s.accounts.find((a) => a.alias === r.account);
       if (!(home && r.id && sessions.stop(cli(home), r.id))) { // by id only (C29); a lock it claimed stays, as in the loop
