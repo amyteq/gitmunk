@@ -1868,6 +1868,29 @@ test('launch stops the row\'s limited session before it launches, and refuses wh
   assert.deepEqual(json(join(w.root, 'world.json.launch')).map((x) => [x.name, x.state]), [['er-i41r', 'stopped'], ['er-i41r2', 'working']]);
 });
 
+test('#204 F014 launch chooses no account that a limited record\'s unexpired reset cools, though loop.json lacks it', () => {
+  for (const [accounts, paused] of [[['A1'], true], [['A1'], false], [['A1', 'A2'], true]]) {
+    const w = world({ accounts });
+    w.init();
+    if (paused) w.cli('pause');
+    // What a tick leaves when it is interrupted right after its session checkpoint: the grace stop's record, and loop.json without its cooling.
+    writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i41r', stage: 'refine', issue: 41, pr: null, attempt: 1, account: 'A1', id: 'er-i41r',
+      sessionId: 'session-er-i41r', startedAt: new Date(Date.now() - 3_600_000).toISOString(), endedAt: null, state: 'limited', limited: true,
+      coolUntil: Date.now() + 80 * 60_000, graceNotes: ['session-er-i41r line 2'] }]));
+    writeFileSync(w.file('loop.json'), JSON.stringify({ cooling: {} }));
+    const r = w.cli('launch', '--task', '41', '--stage', 'refine');
+    const what = `${accounts} ${paused ? 'paused' : 'running'}`;
+    if (accounts.length === 1) {
+      assert.deepEqual([r.code, r.out?.error], [1, 'no-account'], r.text);
+      assert.deepEqual([w.calls('claude', 'stop'), w.calls('claude', '--bg')], [[], []], what);
+    } else { // control: an eligible account takes the replacement, and the limited session is stopped first
+      assert.deepEqual([r.code, r.out?.account], [0, 'A2'], r.text);
+      assert.deepEqual(w.calls('claude', 'stop').map((c) => c.argv[1]), ['er-i41r'], what);
+      assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.name, x.account, x.state]), [['er-i41r', 'A1', 'stopped'], ['er-i41r2', 'A2', 'working']], what);
+    }
+  }
+});
+
 test('init validates and persists the configured first-party provider', () => {
   const w = world();
   w.env.DEV_BATCH_FIRST_PARTY_PROVIDER = 'windowed';

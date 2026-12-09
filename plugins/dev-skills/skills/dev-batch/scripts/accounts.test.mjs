@@ -171,6 +171,30 @@ test('graceStop reads the stated reset after the note\'s timestamp, else after n
   for (const timestamp of [undefined, 'soon', 2026]) assert.equal(graceStop(jsonl(note(timestamp), said, end), later).reset, Date.parse('2026-11-20T15:10:00Z'), String(timestamp)); // after now
 });
 
+test('graceStop: a line that is no entry ends no grace turn and bounds the start of one (#204 F015)', () => {
+  const at = Date.parse('2026-11-19T13:45:00Z');
+  const jsonl = (...entries) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
+  const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', uuid: 'n1', message: { content: '[Usage limit reached…]' } };
+  const said = { type: 'user', message: { content: [{ type: 'tool_result', content: "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)" }] } };
+  const end = { type: 'system', subtype: 'turn_duration' };
+  const work = [{ type: 'user', message: { content: 'Go on.' } }, { type: 'assistant', message: { content: [{ type: 'text', text: 'Next step.' }] } }];
+  for (const line of ['{"type":"system","subtype":"turn_dur', '42', '{}', 'not json']) {
+    assert.equal(graceStop(`${jsonl(note, said)}${line}\n${jsonl(end)}`, at), null, line); // between the note and its turn end
+    assert.equal(graceStop(`${jsonl(note, said)}${line}${jsonl(...work, end)}`, at), null, line); // the next entry written on that line
+    assert.equal(graceStop(`${jsonl(note, said)}${line}\n${jsonl(...work, end)}`, at), null, line);
+    assert.deepEqual(graceStop(`${jsonl(said)}${line}\n${jsonl(note, end)}`, at), { note: 'n1', reset: null }, line); // before the note: the turn starts after it
+  }
+  assert.deepEqual(graceStop(jsonl(said, note, end), at), { note: 'n1', reset: Date.parse('2026-11-19T15:10:00Z') }); // control
+});
+
+test('graceStop reads the stated reset after a timestamp at the Unix epoch, not after now (#204 F017)', () => {
+  const jsonl = (...entries) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
+  const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', timestamp: '1970-01-01T00:00:00Z', message: { content: '[Usage limit reached…]' } };
+  const said = { type: 'user', message: { content: [{ type: 'tool_result', content: "You've hit your session limit · resets 3:10pm (UTC)" }] } };
+  const end = { type: 'system', subtype: 'turn_duration' };
+  assert.equal(graceStop(jsonl(note, said, end), Date.parse('2026-11-19T13:45:00Z')).reset, Date.parse('1970-01-01T15:10:00Z'));
+});
+
 test('fullWindowReset is the latest future reset of a window at 100% (#204)', () => {
   assert.equal(fullWindowReset(snap(100, 100), now), now + 86400_000);
   assert.equal(fullWindowReset(snap(100, 99), now), now + 3600_000);

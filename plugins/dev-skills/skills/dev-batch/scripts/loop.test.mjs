@@ -1263,6 +1263,7 @@ const notLimited = {
   '(a) JSON that is not an entry (42) after the grace turn ended': (w) => writeFileSync(w.transcript, `${graceTranscript()}42\n`),
   '(a) JSON that is not an entry ({}) after the grace turn ended': (w) => writeFileSync(w.transcript, `${graceTranscript()}{}\n`),
   '(e) a working listing without a native session ID': (w) => { delete w.agents[w.accts[0].dir][0].sessionId; },
+  '(c) JSON that is not an entry (42) between the grace note and its turn end': (w) => writeFileSync(w.transcript, `${graceTranscript({ end: false })}42\n${JSON.stringify({ type: 'system', subtype: 'turn_duration' })}\n`), // F015
 };
 for (const [shape, setUp] of Object.entries(notLimited)) {
   test(`#204 AC-3 ${shape} is not a grace stop`, () => {
@@ -1455,6 +1456,55 @@ test('#204 F012 the grace limit event names the account\'s effective cooling end
   writeFileSync(join(other.dir, 'sessions.json'), JSON.stringify(other.records));
   other.tick(T(13, 45));
   assert.deepEqual(other.limits().map((e) => e.detail), ['usage-limit grace stop; A1 cools until 2026-11-19T16:00:00.000Z']);
+});
+
+test('#204 F012 a grace event names the cooling that a later record of the same tick sets for its account', () => {
+  const later = "You've hit your session limit · resets 4pm (UTC)";
+  for (const kind of ['blocked', 'grace']) {
+    const w = graceWorker(graceTranscript(), { rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43, { status: 'implementing', session: 'er-i43a' })] });
+    w.issues[43] = { refined: true };
+    const id = w.agent('er-i43a', { alias: 'A1', state: kind === 'blocked' ? 'blocked' : 'working', stage: 'implement', issue: 43 }); // after er-i41a in sessions.json
+    w.records[1].startedAt = new Date(T(13)).toISOString();
+    writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+    if (kind === 'blocked') w.logs[id] = `${later}\n`;
+    else writeFileSync(join(dirname(w.transcript), `session-${id}.jsonl`), graceTranscript({ note: 'note-43', limit: later }));
+    w.tick(T(13, 45));
+    const until = 'cools until 2026-11-19T16:00:00.000Z';
+    assert.deepEqual(w.limits().map((e) => [e.session, e.detail]), [['er-i41a', `usage-limit grace stop; A1 ${until}`],
+      ['er-i43a', `${kind === 'blocked' ? 'usage limit' : 'usage-limit grace stop'}; A1 ${until}`]], kind);
+    assert.deepEqual(w.loop().cooling, { A1: T(16) }, kind);
+  }
+});
+
+test('#204 F015 a torn turn end inside the grace turn is no grace stop, also after later work ends a complete turn', () => {
+  for (const sep of ['', '\n']) { // the next entry continues the torn line, or starts a line of its own
+    const w = graceWorker(`${graceTranscript({ end: false })}{"type":"system","subtype":"turn_dur`, { accounts: ['A1', 'A2'] });
+    for (const at of [T(13, 45), T(13, 50)]) {
+      const r = w.tick(at);
+      assert.deepEqual([r.stopped, r.launched, w.limits(), w.worker().state, w.loop().cooling], [[], [], [], 'working', {}], JSON.stringify(sep));
+      writeFileSync(w.transcript, `${sep}${[userEntry, assistantEntry, { type: 'system', subtype: 'turn_duration' }].map((e) => `${JSON.stringify(e)}\n`).join('')}`, { flag: 'a' });
+    }
+  }
+});
+
+test('#204 F015 a damaged turn end before the grace note bounds its turn: a reset stated before it is history', () => {
+  const said = { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't0', content: `Error: ${GRACE_LIMIT}` }] } };
+  for (const boundary of [JSON.stringify({ type: 'system', subtype: 'turn_duration' }), '{"type":"system","subtype":"turn_dur', '42']) { // intact, torn, no entry
+    const w = graceWorker(`${JSON.stringify(said)}\n${boundary}\n${graceTranscript({ reset: false })}`);
+    w.tick(T(13, 45));
+    assert.deepEqual([w.worker().state, w.limits().length, w.loop().cooling], ['limited', 1, { A1: T(14, 45) }], boundary); // the one-hour fallback
+  }
+});
+
+test('#204 F016 a grace stop first read after its stated reset keeps that reset on its record and cools nothing', () => {
+  for (const before of [undefined, T(14)]) { // no deadline yet, or an older one from the blocked path
+    const w = graceWorker(graceTranscript({ timestamp: '2026-11-19T13:44:00.000Z' }));
+    w.records[0].coolUntil = before;
+    writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+    const r = w.tick(T(15, 11));
+    assert.deepEqual([w.worker().coolUntil, w.loop().cooling, w.limits().length], [T(15, 10), {}, 1], String(before));
+    assert.deepEqual([r.stopped, r.launched], [['er-i41a'], ['er-i41a2']], String(before));
+  }
 });
 
 test('#204 a worker found grace-stopped at reconciliation is replaced in that tick, even if it writes before the stop', () => {

@@ -35,6 +35,8 @@ const PIPELINE = ['refining', 'implementing', 'reviewing', 'merging', 'merged'];
 // Holds a cap slot. A limited session holds its slot until the loop stops it for its replacement (§12).
 export const RUNNING = new Set(['working', 'blocked', 'unknown', 'limited']);
 const LIVE = RUNNING; // may still merge
+// #204: `cooling` (alias → ms, loop.json's) with the unexpired `coolUntil` of the Claude session records on top, which it may lag.
+export function recordCooling(cooling, records, now) { for (const r of records) if (r.transport !== 'codex' && r.coolUntil > now) cooling[r.account] = Math.max(cooling[r.account] ?? 0, r.coolUntil); return cooling; }
 // #58: the named slots a row's stage needs: configured, labelled `slot:<name>` on its issue, and its stage in the list.
 export const slotsNeeded = (settings, labels, stage) => (Array.isArray(settings.slots) ? settings.slots : [])
   .filter((x) => x.stages.includes(stage) && labels.some((l) => l.toLowerCase() === `slot:${x.name}`)).map((x) => x.name);
@@ -330,7 +332,6 @@ export function tick(ctx) {
   }
   st.unreadable = unreadable;
   for (const [alias, until] of Object.entries(st.cooling)) if (until <= now) delete st.cooling[alias];
-  for (const r of records) if (r.transport !== 'codex' && r.coolUntil > now) st.cooling[r.account] = Math.max(st.cooling[r.account] ?? 0, r.coolUntil); // #204: loop.json may lag
   const probed = new Set();
   const accountStatus = (alias, fresh) => {
     if (!account.has(alias) || !agents[alias]) return { loggedIn: false, metered: false };
@@ -345,6 +346,7 @@ export function tick(ctx) {
     return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
   };
   const ended = []; // ended by themselves this tick: metrics in step 6
+  const graced = []; // #204: grace stops' `limit` events with their resets, named with the account's cooling once every record is read
   for (const rec of records) {
     if (rec.transport === 'codex') {
       const was = rec.state;
@@ -417,15 +419,18 @@ export function tick(ctx) {
     if (until || graceLimited) {
       rec.state = 'limited';
       rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
-      if (until > now) st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, rec.coolUntil = Math.max(rec.coolUntil ?? 0, until)); // a passed reset cools nothing
+      if (until) rec.coolUntil = Math.max(rec.coolUntil ?? 0, until); // kept once it has passed; recordCooling below applies only a future one
       if (graceLimited ? fresh : was !== 'limited') {
-        ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account,
-          detail: `${grace ? 'usage-limit grace stop' : 'usage limit'}; ${rec.account} cools until ${iso(grace ? st.cooling[rec.account] ?? until : until)}` }, `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
+        ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
+          `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
+        if (grace) graced.push([queued.at(-1), until]);
       }
     }
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
+  recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included
+  for (const [e, until] of graced) e.detail = `usage-limit grace stop; ${e.account} cools until ${iso(Math.max(st.cooling[e.account] ?? 0, until))}`;
 
   // 5. advance every active row. The merge lock is followed in memory while deciding, so two rows never both take
   //    it (R9); a lock left by a merged row of this batch, by a removed row whose merge session ended, or by a batch
