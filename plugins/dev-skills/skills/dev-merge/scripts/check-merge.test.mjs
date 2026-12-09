@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  cleanupOutcome, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
+  cleanupOutcome, collectPlugins, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
   renderCi, renderCloseout, renderReport, resolvePr, t, verifyMerge, warningText,
 } from './check-merge.mjs';
 import {
@@ -26,7 +26,9 @@ const M = 'c'.repeat(40);
 const D = 'd'.repeat(40);
 const T1 = 'e'.repeat(40); // head tree
 const T2 = 'f'.repeat(40); // merge tree
-const contained = { main: B, headTree: T1, ancestryExit: 0 };
+// The plugin version facts of a snapshot in a repository without a marketplace file.
+const noPlugins = (main = B, head = H) => ({ head, main, marketplace: null, changed: [], manifests: {} });
+const contained = { main: B, headTree: T1, ancestryExit: 0, plugins: noPlugins() };
 
 // ---------- AC-2 ----------
 
@@ -130,7 +132,7 @@ test('AC-3b each blocking state stops with its reason', () => {
 });
 
 test('a missing ancestry result requires collection and a failed lookup stops the snapshot', () => {
-  const snapshot = { pr: pr(), main: B, headTree: T1 };
+  const snapshot = { pr: pr(), main: B, headTree: T1, plugins: noPlugins() };
   assert.equal(gate(snapshot).verdict, 'collect');
   const failed = gate({ ...snapshot, ancestryExit: 128, mergeTree: { tree: T2 }, mainChanges: [] });
   assert.deepEqual([failed.verdict, failed.reason], ['stop', 'ancestry-check-failed']);
@@ -155,6 +157,7 @@ for (const basePath of ['guide.md', 'base.js']) {
     const snapshot = (main) => ({
       pr: pr({ baseRefName: 'main', baseRefOid: fork, headRefOid: head, comments: [terminal(head, main)] }), main, headTree,
       ancestryExit: spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', main, head]).status,
+      plugins: collectPlugins({ head, main }, repo),
     });
 
     const before = gate(snapshot(fork));
@@ -196,7 +199,7 @@ for (const basePath of ['guide.md', 'base.js']) {
 }
 
 test('AC-3c a moved main needs merge-tree facts, then docs-only reuse, verify or stop', () => {
-  const moved = { pr: pr(), ...contained, main: M };
+  const moved = { pr: pr(), ...contained, main: M, plugins: noPlugins(M) };
   const collect = gate(moved);
   assert.equal(collect.verdict, 'collect');
   assert.deepEqual(collect.mainDiffArgs, [B, M]);
@@ -315,7 +318,7 @@ test('AC-3d the latest approval by submission time restores a withdrawn marked r
 });
 
 test('AC-3a the pre-merge recheck reruns the whole gate: a later hold stops, and facts bind to their head and main', () => {
-  const facts = { pr: pr(), main: B, ancestryExit: 1, mergeTree: { tree: T2 }, mainChanges: ['base.js'], verifyExit: 0 };
+  const facts = { pr: pr(), main: B, ancestryExit: 1, mergeTree: { tree: T2 }, mainChanges: ['base.js'], verifyExit: 0, plugins: noPlugins() };
   const first = gate(facts);
   const expected = { head: first.head, main: first.main };
   assert.equal(gate({ ...facts, expected }).verdict, 'pass');
@@ -325,8 +328,137 @@ test('AC-3a the pre-merge recheck reruns the whole gate: a later hold stops, and
 });
 
 test('AC-12c a dry-run stops at the gate instead of creating and removing a verification worktree', () => {
-  const result = gate({ pr: pr(), main: M, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['server/x.ts'], dryRun: true });
+  const result = gate({ pr: pr(), main: M, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['server/x.ts'], dryRun: true, plugins: noPlugins(M) });
   assert.deepEqual([result.verdict, result.reason], ['stop', 'dry-run-no-verify']);
+});
+
+// ---------- #200: plugin version gate ----------
+
+const MARKETPLACE = JSON.stringify({ name: 'm', plugins: [{ name: 'dev-skills', source: './plugins/dev-skills' }, { name: 'dev-hooks', source: './plugins/dev-hooks/' }] });
+const manifest = (version) => JSON.stringify({ name: 'p', version }, null, 2);
+/** Gate a reviewed, contained head whose snapshot has these plugin facts; `[head, base]` versions, a raw text or null per side. */
+const versionGate = ({ changed = ['plugins/dev-skills/skills/x.md'], skills = ['0.10.24', '0.10.23'], hooks = ['0.1.0', '0.1.0'], marketplace = MARKETPLACE } = {}) => {
+  const side = (value) => (value === null ? null : /^[\d.]/.test(value) ? manifest(value) : value);
+  const manifests = { 'plugins/dev-skills': { head: side(skills[0]), base: side(skills[1]) }, 'plugins/dev-hooks': { head: side(hooks[0]), base: side(hooks[1]) } };
+  return gate({ pr: pr(), ...contained, plugins: { head: H, main: B, marketplace, changed, manifests } });
+};
+const outcome = (result) => [result.verdict, result.reason, result.detail];
+const NOT_BUMPED = 'plugin-version-not-bumped';
+const UNREADABLE = 'plugin-version-unreadable';
+
+test('#200 AC-2a a changed plugin whose head version is above the base version passes', () => {
+  assert.equal(versionGate().verdict, 'pass');
+  assert.equal(versionGate({ skills: ['0.11.0', '0.10.23'] }).verdict, 'pass', 'a minor bump');
+  assert.equal(versionGate({ skills: ['0.10.10', '0.10.9'] }).verdict, 'pass', 'versions compare numerically, not as text');
+});
+
+test('#200 AC-2b a changed plugin at the base version stops with the plugin, both versions and the next free one', () => {
+  assert.deepEqual(outcome(versionGate({ skills: ['0.10.23', '0.10.23'] })), ['stop', NOT_BUMPED, 'dev-skills: head 0.10.23, base 0.10.23, next free 0.10.24']);
+  // A source spelled with extra ./ segments or a trailing slash names the same directory.
+  const marketplace = JSON.stringify({ plugins: [{ name: 'dev-skills', source: './plugins/./dev-skills/' }] });
+  assert.equal(versionGate({ marketplace, skills: ['0.10.23', '0.10.23'] }).reason, NOT_BUMPED);
+});
+
+test('#200 AC-2c a changed plugin below the base version stops the same way', () => {
+  assert.deepEqual(outcome(versionGate({ skills: ['0.10.22', '0.10.23'] })), ['stop', NOT_BUMPED, 'dev-skills: head 0.10.22, base 0.10.23, next free 0.10.24']);
+  assert.deepEqual(outcome(versionGate({ skills: ['0.9.30', '0.10.1'] })), ['stop', NOT_BUMPED, 'dev-skills: head 0.9.30, base 0.10.1, next free 0.10.2']);
+});
+
+test('#200 AC-2d a PR that changes no path under a plugin source is not affected, even at equal versions', () => {
+  for (const changed of [['CHANGELOG.md'], ['README.md', 'scripts/sync-shared.mjs'], ['plugins/dev-skills-extra/x.md', 'plugins/dev-skills.md'], []]) {
+    assert.equal(versionGate({ changed, skills: ['0.10.23', '0.10.23'] }).verdict, 'pass', JSON.stringify(changed));
+  }
+  // Only a changed plugin's manifest is read, so an unchanged plugin's unreadable one does not stop either.
+  assert.equal(versionGate({ hooks: [null, '{'] }).verdict, 'pass');
+});
+
+test('#200 AC-2e a plugin added without a base manifest passes with a plain X.Y.Z head version', () => {
+  assert.equal(versionGate({ skills: ['0.1.0', null] }).verdict, 'pass');
+  assert.equal(versionGate({ skills: ['0.1', null] }).reason, UNREADABLE, 'a new plugin still needs a plain version');
+});
+
+test('#200 AC-2f with two changed plugins the stop names only the one that is not bumped', () => {
+  const changed = ['plugins/dev-skills/a.mjs', 'plugins/dev-hooks/hooks/b.py'];
+  assert.deepEqual(outcome(versionGate({ changed })), ['stop', NOT_BUMPED, 'dev-hooks: head 0.1.0, base 0.1.0, next free 0.1.1']);
+  assert.equal(versionGate({ changed, hooks: ['0.2.0', '0.1.0'] }).verdict, 'pass');
+  assert.deepEqual(outcome(versionGate({ changed, skills: ['0.10.23', '0.10.23'] })), ['stop', NOT_BUMPED,
+    'dev-skills: head 0.10.23, base 0.10.23, next free 0.10.24; dev-hooks: head 0.1.0, base 0.1.0, next free 0.1.1']);
+});
+
+test('#200 AC-2g no root marketplace file, or a source that is not a relative local path, adds no version stop', () => {
+  assert.equal(versionGate({ marketplace: null, skills: ['0.10.23', '0.10.23'] }).verdict, 'pass');
+  for (const source of [{ source: 'github', repo: 'example-org/example-repo' }, { source: 'git-subdir', url: 'https://example.invalid/r.git', path: 'plugins/dev-skills' },
+    'https://example.invalid/r.git', '../plugins/dev-skills', './../plugins/dev-skills']) {
+    const marketplace = JSON.stringify({ plugins: [{ name: 'dev-skills', source }] });
+    assert.equal(versionGate({ marketplace, skills: ['0.10.23', '0.10.23'] }).verdict, 'pass', JSON.stringify(source));
+  }
+});
+
+test('#200 AC-2h every unreadable shape stops naming the plugin and the file', () => {
+  const file = 'plugins/dev-skills/.claude-plugin/plugin.json';
+  const cases = [
+    [{ marketplace: '{' }, '.claude-plugin/marketplace.json is not valid JSON'],
+    [{ marketplace: '{"plugins": {}}' }, '.claude-plugin/marketplace.json has no plugins list'],
+    [{ skills: [null, '0.10.23'] }, `dev-skills: ${file} is missing at head`],
+    [{ skills: ['{', '0.10.23'] }, `dev-skills: ${file} is not valid JSON at head`],
+    [{ skills: ['0.10.24', '{'] }, `dev-skills: ${file} is not valid JSON at base`],
+    [{ skills: ['0.10', '0.10.23'] }, `dev-skills: ${file} has version "0.10" at head, not X.Y.Z`],
+    [{ skills: ['0.10.24', '0.10.23-beta.1'] }, `dev-skills: ${file} has version "0.10.23-beta.1" at base, not X.Y.Z`],
+    [{ skills: ['{"name": "p"}', '0.10.23'] }, `dev-skills: ${file} has version undefined at head, not X.Y.Z`],
+  ];
+  for (const [facts, detail] of cases) assert.deepEqual(outcome(versionGate(facts)), ['stop', UNREADABLE, detail], detail);
+  // A changed plugin whose manifests were not collected is never passed.
+  const uncollected = gate({ pr: pr(), ...contained, plugins: { ...noPlugins(), marketplace: MARKETPLACE, changed: ['plugins/dev-skills/a.md'] } });
+  assert.deepEqual(outcome(uncollected), ['stop', UNREADABLE, `dev-skills: ${file} was not collected`]);
+});
+
+test('#200 the gate needs the plugin version facts of its own head and main', () => {
+  // Facts without the changed paths or the marketplace read are as good as none, never "no plugin changed".
+  for (const plugins of [undefined, noPlugins(M), noPlugins(B, D), { head: H, main: B }, { ...noPlugins(), changed: undefined }, { ...noPlugins(), marketplace: undefined }]) {
+    assert.equal(gate({ pr: pr(), ...contained, plugins }).reason, 'plugin-versions-missing', JSON.stringify(plugins));
+  }
+});
+
+test('#200 AC-3a a base that moves to the PR\'s version after a passing gate stops the fresh snapshot', (t) => {
+  const { root, repo } = tempRepo('dev-merge-versions-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (...args) => git(repo, ...args);
+  run('config', 'user.name', 'fixture');
+  run('config', 'user.email', 'fixture@example.invalid');
+  const commit = (files, message) => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(repo, path, '..'), { recursive: true });
+      writeFileSync(join(repo, path), text);
+      run('add', '--', path);
+    }
+    run('commit', '-qm', message);
+    return run('rev-parse', 'HEAD');
+  };
+  const version = (v) => ({ 'plugins/dev-skills/.claude-plugin/plugin.json': manifest(v) });
+  const fork = commit({ '.claude-plugin/marketplace.json': MARKETPLACE, ...version('0.10.23') }, 'base at 0.10.23');
+  run('switch', '-qc', 'topic');
+  const head = commit({ 'plugins/dev-skills/skills/gate.md': 'gate\n', ...version('0.10.24') }, 'gate at 0.10.24');
+  const snapshot = (main, plugins) => ({
+    pr: pr({ headRefOid: head, comments: [terminal(head, fork)] }), main, headTree: run('rev-parse', `${head}^{tree}`),
+    ancestryExit: spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', main, head]).status, plugins,
+  });
+
+  const first = collectPlugins({ head, main: fork }, repo);
+  assert.deepEqual(first.changed, ['plugins/dev-skills/.claude-plugin/plugin.json', 'plugins/dev-skills/skills/gate.md']);
+  assert.equal(gate(snapshot(fork, first)).verdict, 'pass');
+
+  // Another PR merges first and takes 0.10.24 on the base branch.
+  run('switch', '-q', 'main');
+  const main = commit({ 'plugins/dev-skills/skills/other.md': 'other\n', ...version('0.10.24') }, 'other at 0.10.24');
+  assert.equal(gate(snapshot(main, first)).reason, 'plugin-versions-missing', 'the first snapshot\'s facts do not carry over');
+  const input = join(root, 'pair.json');
+  writeFileSync(input, JSON.stringify({ head, main }));
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./check-merge.mjs', import.meta.url)), 'plugins', '--input', input], { cwd: repo, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  const fresh = JSON.parse(cli.stdout);
+  assert.deepEqual(fresh.changed, first.changed, 'the changes are counted from the merge base, not the moved tip');
+  assert.deepEqual(outcome(gate(snapshot(main, fresh))), ['stop', NOT_BUMPED, 'dev-skills: head 0.10.24, base 0.10.24, next free 0.10.25']);
+  assert.throws(() => collectPlugins({ head, main: 'main' }, repo), /full commit SHA/);
 });
 
 // ---------- AC-4 ----------
@@ -918,7 +1050,7 @@ function cli(command, input) {
 }
 
 test('AC-3 the gate exits 0 on every verdict the procedure continues on and 1 only on a stop', () => {
-  const moved = { pr: pr(), ...contained, main: M };
+  const moved = { pr: pr(), ...contained, main: M, plugins: noPlugins(M) };
   const cases = [['pass', { pr: pr(), ...contained }], ['collect', moved],
     ['verify', { ...moved, mergeTree: { conflict: false, tree: T2 }, mainChanges: ['server/x.ts'] }]];
   for (const [verdict, input] of cases) {
