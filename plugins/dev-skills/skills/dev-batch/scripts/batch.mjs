@@ -911,7 +911,7 @@ async function takeover(flags, words) {
     return { selection, loop: { started: false, pid: lease.pid } };
   };
   const out = await underLease(dir, () => {
-    recordTakeover();
+    try { recordTakeover(); } catch (e) { if (rebuilt.rebuilt) for (const name of ['settings.json', 'sessions.json', 'ledger.last.md']) rmSync(join(dir, name), { force: true }); throw e; } // #202 F032 (D14): a refused rebuild leaves no batch, so a retry rebuilds again
     const r = loop.reconcile(loopCtx(dir));
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };
   }, { restart: false, force: !!flags.force, joinHeld });
@@ -1112,8 +1112,8 @@ function decisionLedger(s) {
   const save = (next, updateHeader = region => region, want = {}, beforeWrite) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     if (read() !== body) refuse('decision-deferred');
-    const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header: h, summary, decisions, ...rest }) => JSON.stringify([rest, publicLocator(h.coordinator), publicName(h.alias), summary?.[0]]); // #202 F019, F020: as parsed, only the header changes, to `want`'s Active line and routing values
-    if (at?.start !== 0 || at.end !== edited.length || kept(regionOf(edited, s.repo).ledger) !== kept({ ...ledger, ...want })) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header, or the header has no Active coordinator line or routing marker in place: nothing changed' });
+    const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header: h, summary, decisions, ...rest }) => JSON.stringify([rest, publicLocator(h.coordinator), publicName(h.alias), summary?.filter(l => /^(?:Active coordinator|- Refine):/.test(l)), decisions]); // #202 F019, F020, F030 (D14): as parsed, only the header changes, to `want`'s Active and Refine lines and routing values, and the receipt read is this one
+    if (at?.start !== 0 || at.end !== edited.length || kept(regionOf(edited, s.repo).ledger) !== kept({ ...ledger, decisions: marker(next), ...want })) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header, or a header line is missing, duplicated or misplaced: nothing changed' });
     beforeWrite?.(); // #202 F030: after every check, so a refused edit retires nothing
     writeSource({ ...target, body: spliceLedger(body, edited) });
     if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');

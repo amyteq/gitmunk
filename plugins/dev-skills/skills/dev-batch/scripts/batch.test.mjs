@@ -4997,14 +4997,19 @@ test('#202 F019: a receipt edit of a region with mixed line endings keeps every 
   assert.equal(w.body(), bare);
 });
 
-// #202 F020, F030: header shapes whose receipt edit would not show the new Active coordinator line or routing values.
+// #202 F020, F030 (D14): header shapes whose receipt edit would not read as exactly the new Active coordinator and Refine
+// lines, decision receipt and routing values: a header line missing, duplicated or misplaced.
 const unplaceable = (body) => {
-  const marker = /^<!-- dev-batch:routing .*\n/m.exec(body)[0];
+  const below = (line) => body.replace(line, '').replace(/^\| 2 \|.*\n/m, (row) => row + line);
+  const [marker, refine] = [/^<!-- dev-batch:routing .*\n/m, /^- Refine: .*\n/m].map((re) => re.exec(body)[0]);
   return [
     ['no Active coordinator line', body.replace(/^Active coordinator: .*\n/m, '')],
     ['no Active coordinator or Refine line', body.replace(/^Active coordinator: .*\n/m, '').replace(/^- Refine: .*\n/m, '')],
     ['no stage summary', body.replace(/^Active coordinator: [^]*?\n(?=Batch: )/m, '')],
-    ['the routing marker below the task table', body.replace(marker, '').replace(/^(\| 2 \|.*\n)/m, `$1${marker}`)],
+    ['the routing marker below the task table', below(marker)],
+    ['two identical Active coordinator lines', body.replace(/^Active coordinator: .*\n/m, (line) => line + line)], // F020 (round 4)
+    ['two identical decision receipts', body.replace(/^<!-- dev-batch:decisions .*\n/m, (line) => line + line)], // F030 (round 4)
+    ['no Refine line in the header, and a matching note below the task table', below(refine)],
   ];
 };
 
@@ -5017,13 +5022,13 @@ test('#202 F020: a takeover whose receipt edit would not show its Active coordin
     const before = records();
     const r = w.cli('takeover', '--coordinator', 'claude', ...args);
     assert.deepEqual([r.code, r.out?.error], [1, 'ledger-region'], `${label}: ${r.text}`);
-    assert.match(r.out.detail, /no Active coordinator line or routing marker in place: nothing changed/);
+    assert.match(r.out.detail, /a header line is missing, duplicated or misplaced: nothing changed/);
     assert.deepEqual(w.get().writes, [], label); // no source write
     assert.equal(w.body(), shape, label);
     assert.deepEqual(records(), before, label);
   };
   const shapes = unplaceable(body);
-  assert.equal(new Set(shapes.map(([, shape]) => shape)).size, 4);
+  assert.equal(new Set([body, ...shapes.map(([, shape]) => shape)]).size, 8);
   for (const [label, shape] of shapes) assert.notEqual(shape, body, label);
   for (const [label, shape] of shapes) refuses(`loop-starting, ${label}`, shape);
   assert.equal(w.cli('pause').code, 0);
@@ -5060,6 +5065,8 @@ test('#202 F030: a refused takeover leaves the selected Codex coordinator\'s wak
   const shapes = [
     ['Roll call and routing lines removed', body.replace(/^Roll call: .*\n/m, '').replace(/^<!-- dev-batch:routing .*\n/m, '')], // the probe's shape
     unplaceable(body)[0], // the F020 check
+    unplaceable(body)[4], // F020 (round 4): the first of two identical Active coordinator lines
+    unplaceable(body)[5], // F030 (round 4): the first of two identical receipts, while the parser reads the second
     ['no ledger region', body.slice(0, from) + body.slice(to)], // refused while reading the receipts
   ];
   const refused = (path, ...args) => {
@@ -5086,6 +5093,27 @@ test('#202 F030: a refused takeover leaves the selected Codex coordinator\'s wak
   assert.deepEqual([woken.batches.length, woken.batches[0]?.status], [1, 'submitted'], JSON.stringify(woken));
   assert.equal(prior.queued.length, 1);
   assert.equal(w.cli('stop').out.exited, true);
+});
+
+test('#202 F032 (D14): a forced rebuild whose receipt edit is refused leaves no batch state, so the retry after the repair rebuilds again', async (t) => {
+  const w = identityWorld();
+  const body = w.body();
+  rmSync(join(w.root, 'state'), { recursive: true }); // another host
+  for (const [label, shape] of unplaceable(body)) {
+    w.set((v) => { v.sources[ISSUE].body = shape; v.writes = []; });
+    const r = w.cli('takeover', 'src=40', 'cap=3', '--force', '--coordinator', 'claude');
+    assert.deepEqual([r.code, r.out?.error], [1, 'ledger-region'], `${label}: ${r.text}`);
+    assert.deepEqual([w.body(), w.get().writes], [shape, []], label);
+    assert.deepEqual(readdirSync(w.dir), [], label); // no settings.json, sessions.json or ledger.last.md
+  }
+  w.set((v) => { v.sources[ISSUE].body = body; }); // the owner repairs the header
+  const retry = w.cli('takeover', 'src=40', 'cap=3', '--force', '--coordinator', 'claude');
+  assert.equal(retry.code, 0, retry.text);
+  t.after(() => { try { process.kill(retry.out.loop.pid); } catch { /* already stopped */ } });
+  await stopLoopOf(w, w.dir, retry);
+  assert.deepEqual([retry.out.rebuilt, retry.out.authorization, json(w.file('settings.json')).cap], [w.dir, 'needs-owner', 3]);
+  assert.equal(json(w.file('coordinator-display.json')).refineOwner, 'unknown');
+  assert.match(region(w.body()), /^- Refine: owner unknown$/m);
 });
 
 test('#202 F023: a Codex takeover reads neither Claude variable', async () => {
