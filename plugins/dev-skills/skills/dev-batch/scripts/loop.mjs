@@ -337,7 +337,7 @@ export function tick(ctx) {
     const cached = st.login[alias];
     // A routing change can make a second worker billable. Only display can reuse an earlier tick's probe.
     if (!probed.has(alias) && (fresh || cached?.dir !== dir || !(now - cached.at < HOUR))) {
-      st.login[alias] = { ...sessions.authStatus(cli(alias)), dir, at: now };
+      st.login[alias] = Object.defineProperty({ ...sessions.authStatus(cli(alias)), dir, at: now }, 'authMethod', { enumerable: false }); // D12 reads this tick's probe; loop.json keeps develop's fields (AC-1)
       probed.add(alias);
     }
     const auth = st.login[alias];

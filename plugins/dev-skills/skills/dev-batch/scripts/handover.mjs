@@ -91,35 +91,36 @@ function stopRetired({ settings, cli, ev }, state, current) {
 export function automaticHandover(ctx) {
   const { dir, settings, route, display, agents, accountStatus, cli, now, st, ev } = ctx;
   const claude = display.identity?.agent === 'claude';
-  const alias = claude ? route.alias : null;
-  const account = settings.accounts.find(a => a.alias === alias);
+  if ((st.failover?.retry?.selection ?? display.selection) !== display.selection) delete st.failover.retry; // #203: a takeover cancels the retry its predecessor deferred (D14)
+  const retry = claude && st.failover?.retry?.until ? st.failover.retry : null; // its account is the one with its directory, under any alias (D13)
+  const account = settings.accounts.find(a => (retry ? a.dir === retry.source : claude && a.alias === route.alias));
+  const alias = account?.alias;
   const name = display.identity?.locator ?? display.identity?.label;
   const sameAccount = !display.identity?.accountDir || display.identity.accountDir === account?.dir;
   const named = name && sameAccount && agents[alias]?.filter(a => a.name === name && sessions.inCheckout(settings.cwd, a));
   const listed = named?.length === 1 ? named[0] : null;
   let current = route;
 
-  function transfer(source, windowEnd, fixed) {
+  function transfer(source, windowEnd, until, fixed) {
     const state = st.failover ??= { windows: {}, retired: [] };
-    // A retry written before #203 has no window end: take the known one before the retry's own time can pass it.
-    if (windowEnd && state.retry?.source === source && !state.retry.until) Object.assign(state.retry, { until: windowEnd, at: Math.min(state.retry.at, windowEnd) });
+    const kept = until && { until, selection: display.selection }; // a Claude retry keeps its window's end and selection; one written before #203 takes the end of a window it sees (D10)
+    if (kept && state.retry?.source === source && !state.retry.until) Object.assign(state.retry, kept, { at: Math.min(state.retry.at, until) });
     if (state.windows[source] > now || (state.retry?.source === source && state.retry.at > now)) return false;
     const failures = state.retry?.source === source ? state.retry.failures : 0;
-    // A Claude source keeps its window's end with the retry, and a retry set before the end is due by then: from then on the same-account rule applies (`fixed`, the source account itself; #203).
-    const until = windowEnd && { until: windowEnd };
     const choice = fixed ?? targetChoice(ctx, alias);
     if (!choice.alias) {
       let at = choice.waitUntil ?? now + HOUR;
-      if (windowEnd) at = settings.accounts.length > 1 ? Math.min(at, windowEnd) : windowEnd;
-      const detail = `coordinator handover: no eligible Claude account, retry at ${new Date(at).toISOString()}${windowEnd > at ? `, limit ends ${new Date(windowEnd).toISOString()}` : ''}`;
-      state.retry = { source, at, failures, ...until };
+      if (until) at = settings.accounts.length > 1 ? Math.min(at, until) : until;
+      const detail = `coordinator handover: no eligible Claude account, retry at ${new Date(at).toISOString()}${until > at ? `, limit ends ${new Date(until).toISOString()}` : ''}`;
+      state.retry = { source, at, failures, ...kept };
       ev({ type: 'coordinator-failover-deferred', detail }, detail);
       return false;
     }
     const target = settings.accounts.find(a => a.alias === choice.alias);
+    if (state.retry?.until < until) { const detail = `coordinator handover: limit now ends ${new Date(until).toISOString()}, trying ${publicName(target.alias) ?? 'unknown'}`; ev({ type: 'coordinator-failover-deferred', detail }, detail); } // D9's later end, once whatever the launch's outcome
     const launch = launchSuccessor({ dir, settings, route, display, agents, target, metered: false, cli: cli(target.alias), automatic: true });
     if (launch.error) {
-      state.retry = { source, failures: failures + 1, at: Math.min(now + Math.min(5 * 2 ** failures, 60) * 60_000, windowEnd > now ? windowEnd : Infinity), ...until };
+      state.retry = { source, failures: failures + 1, at: Math.min(now + Math.min(5 * 2 ** failures, 60) * 60_000, until > now ? until : Infinity), ...kept };
       const line = `coordinator handover to ${publicName(target.alias) ?? 'unknown'} failed, retry at ${new Date(state.retry.at).toISOString()}`;
       ev({ type: 'coordinator-launch-failed', account: target.alias, detail: launch.error }, line);
       return false;
@@ -139,19 +140,20 @@ export function automaticHandover(ctx) {
     const since = line => { try { return Date.parse(JSON.parse(line).timestamp) >= until; } catch { return false; } };
     const idle = text !== null && !text.split('\n').some(since);
     const { loggedIn, metered, authMethod } = accountStatus(alias, true);
-    if (idle && loggedIn && !metered && authMethod !== 'api_key') return transfer(account.dir, until, { alias });
+    if (idle && loggedIn && !metered && authMethod !== 'api_key') return transfer(account.dir, null, until, { alias });
     delete st.failover.retry;
     if (idle || text === null) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(until).toISOString()}, ${idle ? 'its account is not a logged-in Claude subscription' : 'its activity could not be read'}`);
   }
 
   if (claude) {
-    const retry = account && st.failover?.retry?.source === account.dir && st.failover.retry.until ? st.failover.retry : null;
-    // D9: only the usage snapshot moves a pending retry's window end. Cooling and a blocked coordinator's log (a stale "resets 2pm" reads as tomorrow) only start a retry, which takes the latest end of the three.
+    // D15: develop's detection decides a transfer before the end, and its result is the suppression a success stores. D9: a retry's end is the latest of cooling, a blocked coordinator's log, read behind live cooling too, and the snapshot; once recorded, only the snapshot moves it (a stale "resets 2pm" reads as tomorrow).
     const full = sourceWindow({ alias, account, now, st: { cooling: {} }, accountStatus });
-    const until = retry ? Math.max(retry.until, full) : Math.max(full, sourceWindow({ alias, account, now, st, cli, listed, accountStatus }));
+    const log = !retry && st.cooling[alias] > now && sourceWindow({ alias, account, now, st: { cooling: {} }, cli, listed, accountStatus });
+    const win = (!retry || Math.max(retry.until, full) > now) && sourceWindow({ alias, account, now, st, cli, listed, accountStatus });
+    const until = retry ? Math.max(retry.until, full) : Math.max(win, full, log);
     if (retry?.until < until) retry.at = now; // D6: a later full window comes before the transcript, whatever it shows; the pool is checked now and the retry keeps the new end
-    if (until > now) transfer(account.dir, until);
-    else if (retry?.at <= now) resume(retry);
+    if (win && until > now) transfer(account.dir, win, until);
+    else if (until <= now && retry?.at <= now) resume(retry);
   } else if (display.identity?.agent === 'codex') {
     withLimitedWake(dir, (binding) => transfer(binding.threadId, null));
   }
