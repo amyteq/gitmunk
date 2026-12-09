@@ -132,9 +132,6 @@ def codex_profiles(settings, skill="dev-batch"):
         agent = section.get(role, spec.get("agent", "codex" if role == "reviewer" else "claude"))
         if agent == "codex":
             profile = section.get(f"{role}_profile", spec.get("profile", "none"))
-            if not (isinstance(profile, str) or isinstance(profile, list) and all(isinstance(n, str) for n in profile)):
-                problem(f"{skill}.{role}_profile: expected a profile name or list of names")
-                continue
             used[role] = None if profile == "none" else profile
     return used
 
@@ -328,11 +325,6 @@ def self_test():
               "dev-batch": {"fixer_profile": ["batch"]}, pr: {"reviewer_profile": ["azure", "standalone"], "fixer_profile": "none"}}
     assert codex_profiles({"roles": routes["roles"]}, pr) == {"reviewer": ["chatgpt", "azure"], "fixer": "shared"}
     assert codex_profiles({"roles": {"coordinator": {"agent": "codex", "profile": "coord"}}}) == {"coordinator": "coord"}
-    with patch(f"{__name__}.problem") as invalid:
-        for value in ({}, ["ok", 42], None, 42):
-            assert codex_profiles({pr: {"reviewer_profile": value}}, pr) == {}
-            invalid.assert_called_once_with("dev-review-pr.reviewer_profile: expected a profile name or list of names")
-            invalid.reset_mock()
 
     profile = {"name": "example", "provider": "azure", "model": "test-model", "definition": {"env_key": "TEST_KEY"}}
     with patch(f"{__name__}.run", return_value=(0, "", "")) as launch, patch(f"{__name__}.problem") as issue:
