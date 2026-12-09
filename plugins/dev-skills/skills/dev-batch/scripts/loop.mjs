@@ -402,12 +402,11 @@ export function tick(ctx) {
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
     let until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
-    // #204: a worker the usage-limit grace note stopped stays listed `working`, and is limited while the transcript of the
-    // native session it is listed with shows that stop. One `limit` event and one reset per grace note, which the record keeps.
+    // #204: a grace-stopped worker stays listed `working`; limited while its listed native session's transcript shows the stop, with one `limit` event and reset per note.
     let grace = null;
     try { // no listed native session, or a transcript or `projects/` directory that cannot be found or read: not limited
       const path = agent?.state === 'working' && agent.sessionId && sessions.transcriptPath(account.get(rec.account).dir, agent.sessionId);
-      grace = path && graceStop(readFileSync(path, 'utf8'), now);
+      grace = path && graceStop(readFileSync(path), now);
     } catch { /* not limited */ }
     const graceAccount = grace && accountStatus(rec.account, true);
     const graceLimited = !!graceAccount?.loggedIn && !graceAccount.metered;
@@ -418,7 +417,7 @@ export function tick(ctx) {
     }
     if (until || graceLimited) {
       rec.state = 'limited';
-      rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
+      rec.limited = graceLimited ? 'grace' : true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12); 'grace' also from a row that needs input (#204)
       if (Number.isFinite(until)) rec.coolUntil = Math.max(rec.coolUntil ?? until, until); // kept once it has passed; recordCooling below applies only a future one
       if (graceLimited ? fresh : was !== 'limited') {
         ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
@@ -426,7 +425,7 @@ export function tick(ctx) {
         if (grace) graced.push([queued.at(-1), until]);
       }
     }
-    rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
+    rec.idleAt = rec.state === 'working' ? null : fresh ? iso(grace.idle) : rec.idleAt ?? iso(now); // I4: when it left `working` (a new grace stop: its turn end), for owner answers
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
   st.cooling = recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included
@@ -725,8 +724,7 @@ export function tick(ctx) {
     if (!onCodex && stage === 'review') st.reviewAtCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
-    // §12, R9: a blocked limited session can resume after its reset and a grace-stopped one never does (#204), so a
-    // limited session is stopped before its replacement launches.
+    // §12, R9: a limited session is stopped before its replacement launches: a blocked one can resume after its reset (#204: a grace-stopped one never does).
     // A failed stop is retried on the next tick; until then nothing launches for the row, and a lock it claimed stays
     // with it, since a limited merge session may still merge.
     for (const old of limited) stopSession(old, 'retried', d.next);

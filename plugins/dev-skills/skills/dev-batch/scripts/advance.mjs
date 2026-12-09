@@ -207,7 +207,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = refineWait ? goTo(want) : launch('refine', 1);
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
     const s = sessions.findLast((x) => x.name === row.session);
-    if (s?.state === 'working') out = inStage(s.stage, s);
+    if (s?.state === 'working' || s?.limited === 'grace') out = inStage(s.stage, s); // #204: a grace-stopped worker is listed working; its mark outlives its stop
     else if (s?.state === 'done' && q && !facts.ownerAnswer && Date.parse(q.at) > Date.parse(s.startedAt)) out = halt('owner', decision, 'owner-question');
     else out = to(row.status, row.next);
   } else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next);

@@ -732,7 +732,7 @@ function launchStage(dir, flags) {
         writeJson(join(dir, 'sessions.json'), records); // the ones already stopped
         refuse('stop-failed', { detail: `${r.name} is limited and could not be stopped; launch again once it is` });
       }
-      Object.assign(r, { state: 'stopped', limited: true }); // no endedAt yet: the next tick records its end and metrics
+      Object.assign(r, { state: 'stopped', limited: r.limited || true }); // no endedAt yet: the next tick records its end and metrics; a grace stop's mark stays (#204)
     }
     if (limited.length) writeJson(join(dir, 'sessions.json'), records);
     let nonStart;

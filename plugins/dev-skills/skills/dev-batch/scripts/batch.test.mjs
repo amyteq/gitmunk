@@ -1906,6 +1906,22 @@ test('#204 F022 launch chooses no account whose alias names an Object.prototype 
   }
 });
 
+test('#204 F025 launch keeps the grace mark of the limited session it stops, so the loop can still replace it after a failed launch', () => {
+  for (const limited of ['grace', true]) { // a grace stop, or a blocked limit (its mark as before)
+    const w = world({ accounts: ['A1', 'A2'] });
+    w.init();
+    w.cli('pause');
+    writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i41r', stage: 'refine', issue: 41, pr: null, attempt: 1, account: 'A1', id: 'er-i41r',
+      sessionId: 'session-er-i41r', startedAt: new Date(Date.now() - 3_600_000).toISOString(), endedAt: null, state: 'limited', limited,
+      coolUntil: Date.now() + 80 * 60_000, graceNotes: ['session-er-i41r line 2'] }]));
+    w.set((x) => { x.launchFails = true; });
+    const r = w.cli('launch', '--task', '41', '--stage', 'refine');
+    assert.deepEqual([r.code, r.out?.error], [1, 'launch-failed'], r.text);
+    assert.deepEqual(w.calls('claude', 'stop').map((c) => c.argv[1]), ['er-i41r'], String(limited));
+    assert.deepEqual(json(w.file('sessions.json')).map((x) => [x.name, x.state, x.limited]), [['er-i41r', 'stopped', limited]], String(limited));
+  }
+});
+
 test('init validates and persists the configured first-party provider', () => {
   const w = world();
   w.env.DEV_BATCH_FIRST_PARTY_PROVIDER = 'windowed';
