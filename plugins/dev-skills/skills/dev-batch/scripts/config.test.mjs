@@ -353,6 +353,7 @@ test('#201 role account lists resolve against the pool and agents after the edit
     [{ impl_accounts: 'default', reviewer_accounts: 'stored', fixer_accounts: 'default' }, []]);
   assert.equal(roleAccountSources(savedSettings({ ...created.values, sources: created.sources })).reviewer_accounts, 'shared');
   assert.equal(roleAccountSources({ roleAccounts: {}, sources: { reviewer_accounts: 'config' } }).reviewer_accounts, 'config'); // a cleared list keeps its source
+  assert.equal(roleAccountSources({ roleAccounts: { reviewer: ['A2'] }, sources: { reviewer_accounts: 'default' } }).reviewer_accounts, 'default'); // a recorded source wins
   const edit = (args) => resolveConfig(saved, args, {}, {});
   assert.deepEqual([edit({}).values.roleAccounts, edit({}).sources.reviewer_accounts], [{ reviewer: ['A2'] }, 'stored']);
   // AC-1, AC-2: none clears, a list replaces, both with source config.
@@ -384,6 +385,11 @@ test('#201 role account lists resolve against the pool and agents after the edit
   assert.deepEqual(parseInvocation('config reviewer_accounts=A1,A2').args, { reviewer_accounts: 'A1,A2' });
   // A role list's double quotes take a backslash escape; other keys' quotes stay as before #201 (D9).
   assert.deepEqual(parseInvocation(String.raw`config extra="x\" reviewer_accounts="y \"z\""`), { sub: 'config', args: { reviewer_accounts: 'y "z"' }, extra: 'x\\' });
+  // Only `\"` and `\\` are escapes, any other backslash stays; glued to other text, the word is read as before #201.
+  assert.deepEqual(parseInvocation(String.raw`config reviewer_accounts="ACME\Blue Team,a\\b\"c"`).args, { reviewer_accounts: String.raw`ACME\Blue Team,a\b"c` });
+  assert.deepEqual(parseInvocation('config fixer_accounts="a\\\n\\"b"').args, { fixer_accounts: 'a\\\n"b' });
+  assert.throws(() => parseInvocation(String.raw`config reviewer_accounts="Team \"Blue\""cap=7`), { message: String.raw`expected key=value, got "Blue\""cap=7"` });
+  assert.throws(() => parseInvocation(String.raw`config extra="note"reviewer_accounts="Team \"Blue\""`), { message: String.raw`expected key=value, got "Blue\"""` });
   for (const sub of ['init', 'add', 'setup']) assert.throws(() => parseInvocation(`${sub} reviewer_accounts=A1`), { message: 'unknown key "reviewer_accounts"' });
   assert.deepEqual(askQuestions('config', edit({ reviewer_accounts: 'A1' }), { args: { reviewer_accounts: 'A1' } }), []);
 });

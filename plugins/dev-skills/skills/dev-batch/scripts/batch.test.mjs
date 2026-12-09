@@ -3674,6 +3674,20 @@ test('#201 AC-2 and AC-4: config and its ask set role account lists from the poo
   assert.deepEqual([asked.code, asked.out.args?.reviewer_accounts, asked.out.settings?.roleAccounts], [0, 'A1,Team "Blue"', { reviewer: ['A1', 'Team "Blue"'] }]);
   const team = w.cli('config', `reviewer_accounts=${asked.out.args.reviewer_accounts}`);
   assert.deepEqual([team.code, team.out.settings.reviewer_accounts, lists()], [0, ['A1', 'Team "Blue"'], { reviewer: ['A1', 'Team "Blue"'] }]);
+  // Glued to other text, the quoted word is read as before #201, so ask refuses it as config does instead of also setting cap.
+  const glued = w.cli('ask', 'config', String.raw`reviewer_accounts="Team \"Blue\""cap=7`);
+  assert.deepEqual([glued.code, glued.out.detail, glued.out.args], [2, String.raw`expected key=value, got "Blue\""cap=7"`, undefined]);
+  assert.equal(w.cli('config', 'reviewer_accounts=Team "Blue"cap=7').code, 2);
+  // Only \" and \\ are escapes, so an alias with another backslash reaches both paths as written, beside one without it.
+  const acme = String.raw`ACME\Blue Team`;
+  assert.equal(w.cli('config', `accounts=${JSON.stringify([w.accts[0], { alias: acme, dir: w.accts[1].dir }, { alias: 'ACMEBlue Team', dir: added[2].dir }])}`, 'reviewer_accounts=none').code, 0);
+  for (const spelled of [String.raw`reviewer_accounts="ACME\Blue Team"`, String.raw`reviewer_accounts="ACME\\Blue Team"`]) {
+    const r = w.cli('ask', 'config', spelled);
+    assert.deepEqual([r.code, r.out.args?.reviewer_accounts], [0, acme], spelled);
+    assert.equal(w.cli('config', 'reviewer_accounts=none').code, 0);
+    assert.deepEqual([w.cli('config', `reviewer_accounts=${r.out.args.reviewer_accounts}`).out.settings?.reviewer_accounts, lists()], [[acme], { reviewer: [acme] }]);
+  }
+  assert.deepEqual(w.cli('config', `reviewer_accounts=${acme}`).out.settings.reviewer_accounts, [acme]);
 });
 
 test('#201 AC-5 D6: init refuses the role account keys and creates no batch', () => {
