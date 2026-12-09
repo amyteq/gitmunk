@@ -3580,6 +3580,29 @@ test('#201 AC-1, AC-3 and AC-5: a saved reviewer list narrows review launches un
   assert.equal(call.env.CLAUDE_CONFIG_DIR, w.accts[0].dir);
 });
 
+test('#201 AC-3 and AC-5: an unrelated config edit leaves the role lists and sources of a batch saved before #201 as they were', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  assert.equal(w.init().code, 0);
+  const path = w.file('settings.json');
+  const edit = (fn) => { const s = json(path); fn(s); writeFileSync(path, JSON.stringify(s)); };
+  const roleFields = () => { const s = json(path); return [s.roleAccounts, ROLE_LISTS.filter((key) => key in s.sources), s.sources.cap]; };
+  const unset = (key) => [key, null, 'default'];
+  // As saved before #201: no role sources, and either no roleAccounts or a hand-maintained list for one role.
+  for (const [roleAccounts, shown] of [[undefined, ROLE_LISTS.map(unset)],
+    [{ reviewer: ['A2'] }, [unset('impl_accounts'), ['reviewer_accounts', ['A2'], 'stored'], unset('fixer_accounts')]]]) {
+    edit((s) => { for (const key of ROLE_LISTS) delete s.sources[key]; s.roleAccounts = roleAccounts; });
+    const r = w.cli('config', 'cap=3');
+    assert.equal(r.code, 0, r.text);
+    assert.deepEqual(roleFields(), [roleAccounts, [], 'config']);
+    assert.deepEqual(roleLists(r.out), shown);
+    for (const sub of ['pause', 'resume']) assert.equal(w.cli(sub).code, 0); // other settings writes leave them too
+    assert.deepEqual(roleFields(), [roleAccounts, [], 'config']);
+    assert.deepEqual(roleLists(w.cli('config').out), shown);
+  }
+  edit((s) => { delete s.roleAccounts.reviewer; }); // a hand removal after the edit reads as one before it
+  assert.deepEqual(roleLists(w.cli('config').out)[1], unset('reviewer_accounts'));
+});
+
 test('#201 AC-2 and AC-4: config and its ask set role account lists from the pool after the edit and refuse anything else without a change', () => {
   const w = world({ accounts: ['A1', 'A2'] });
   assert.equal(w.init().code, 0);
@@ -3645,6 +3668,12 @@ test('#201 AC-2 and AC-4: config and its ask set role account lists from the poo
   assert.deepEqual(w.cli('ask', 'config', ...named).out.settings.roleAccounts, { reviewer: ['keep'] });
   assert.deepEqual(set(...named).settings.reviewer_accounts, ['keep']);
   assert.deepEqual(lists(), { reviewer: ['keep'] });
+  // An alias with a space and a double quote: config takes it as one argument, ask inside double quotes with \".
+  assert.equal(w.cli('config', `accounts=${JSON.stringify([w.accts[0], { alias: 'Team "Blue"', dir: w.accts[1].dir }])}`, 'reviewer_accounts=none').code, 0);
+  const asked = w.cli('ask', 'config', String.raw`reviewer_accounts="A1,Team \"Blue\""`);
+  assert.deepEqual([asked.code, asked.out.args?.reviewer_accounts, asked.out.settings?.roleAccounts], [0, 'A1,Team "Blue"', { reviewer: ['A1', 'Team "Blue"'] }]);
+  const team = w.cli('config', `reviewer_accounts=${asked.out.args.reviewer_accounts}`);
+  assert.deepEqual([team.code, team.out.settings.reviewer_accounts, lists()], [0, ['A1', 'Team "Blue"'], { reviewer: ['A1', 'Team "Blue"'] }]);
 });
 
 test('#201 AC-5 D6: init refuses the role account keys and creates no batch', () => {

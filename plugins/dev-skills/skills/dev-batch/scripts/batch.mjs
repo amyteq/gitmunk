@@ -17,7 +17,7 @@ import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
 import { BATCH_ALIASES, InputError, ROLE_ACCOUNT_KEYS, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
-  reviewEnvironment, roleAccountSettings, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
+  reviewEnvironment, roleAccountSettings, roleAccountSources, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import { decision, digest, marker, readReceipts, recheckName } from './decisions.mjs';
 import { hasInterview, interview } from './interviews.mjs';
 import * as events from './events.mjs';
@@ -1005,7 +1005,7 @@ function config(dir, flags, words) {
   const { src, session, extra, ...rest } = words;
   const args = settingArgs(rest);
   const show = () => ({ settings: { ...Object.fromEntries([...SETTINGS.map((x) => x.key), 'extra', 'authorization', 'paused'].map((k) => [k, s[k] ?? null])),
-    ...roleAccountSettings(s) }, sources: s.sources ?? {},
+    ...roleAccountSettings(s) }, sources: { ...s.sources, ...roleAccountSources(s) },
     ...(s.repos && { repos: s.repos }) });
   if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
@@ -1015,7 +1015,7 @@ function config(dir, flags, words) {
     if (!ROLE_ACCOUNT_KEYS.includes(k)) s[k] = values[k];
     s.sources[k] = k in args ? 'config' : sources[k];
   }
-  s.roleAccounts = values.roleAccounts;
+  if (ROLE_ACCOUNT_KEYS.some((key) => key in args)) s.roleAccounts = values.roleAccounts; // #201: an unrelated edit leaves them as saved
   if (extra !== undefined) s.extra = extra || null;
   if (flags.authorization !== undefined) s.authorization = authLine(flags.authorization);
   if (args.merge !== undefined || flags.authorization !== undefined) mergeGate(s);

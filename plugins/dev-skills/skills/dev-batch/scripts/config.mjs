@@ -80,6 +80,9 @@ export const BATCH_ALIASES = aliasesFor('dev-batch');
 export const ROLE_ACCOUNT_KEYS = ['impl_accounts', 'reviewer_accounts', 'fixer_accounts'];
 const roleOf = (key) => key.slice(0, -'_accounts'.length);
 export const roleAccountSettings = (s) => Object.fromEntries(ROLE_ACCOUNT_KEYS.map((key) => [key, s.roleAccounts?.[roleOf(key)] ?? null]));
+// #201 D1: inferred on read, so a write leaves a batch saved before #201 as it was; a list saved without its source is `stored`.
+const roleSource = (s, key, source = s.sources?.[key] ?? 'default') => s.roleAccounts?.[roleOf(key)] && source === 'default' ? 'stored' : source;
+export const roleAccountSources = (s) => Object.fromEntries(ROLE_ACCOUNT_KEYS.map((key) => [key, roleSource(s, key)]));
 const envName = (key) => `DEV_BATCH_${key.toUpperCase()}`;
 export const BATCH_ENV_ALIASES = Object.fromEntries(Object.entries(BATCH_ALIASES).map(([old, key]) => [envName(old), envName(key)]));
 
@@ -113,10 +116,6 @@ export function savedSettings(stored) {
       values[key] = typeof dflt === 'function' ? dflt({}, values) : dflt;
       values.sources[key] = 'default';
     }
-  }
-  for (const key of ROLE_ACCOUNT_KEYS) { // #201 D1: a list saved without its source is `stored`
-    if (!values.roleAccounts?.[roleOf(key)]) values.sources[key] ??= 'default';
-    else if ((values.sources[key] ?? 'default') === 'default') values.sources[key] = 'stored';
   }
   return values;
 }
@@ -196,8 +195,10 @@ const KEYS = new Set([...SETTINGS.map((s) => s.key), ...SUB_KEYS, ...Object.keys
 
 /** `<sub> key=value… extra="…"` → { sub, args, extra }. Unknown sub-commands and keys throw. */
 export function parseInvocation(input) {
-  const words = [...input.matchAll(/([^\s="]+)=(?:"([^"]*)"|(\S*))|(\S+)/g)]
-    .map((m) => m[1] === undefined ? { key: m[4], hasValue: false } : { key: m[1], value: m[2] ?? m[3], hasValue: true });
+  // #201: in a role list's double quotes a backslash keeps the next character, so an alias can hold a space and a `"`.
+  const words = [...input.matchAll(/((?:impl|reviewer|fixer)_accounts)="((?:[^"\\]|\\.)*)"|([^\s="]+)=(?:"([^"]*)"|(\S*))|(\S+)/g)]
+    .map((m) => m[1] ? { key: m[1], value: m[2].replace(/\\(.)/g, '$1'), hasValue: true }
+      : m[3] === undefined ? { key: m[6], hasValue: false } : { key: m[3], value: m[4] ?? m[5], hasValue: true });
   let sub = 'status';
   if (words.length && !words[0].hasValue) {
     sub = words.shift().key;
@@ -299,7 +300,7 @@ export function resolveConfig(saved, args, env, file, shared = {}) {
   resolved.values.roleAccounts = { ...saved.roleAccounts };
   for (const key of ROLE_ACCOUNT_KEYS) {
     const role = roleOf(key);
-    resolved.sources[key] = args[key] === undefined ? saved.sources?.[key] : 'config';
+    resolved.sources[key] = args[key] === undefined ? roleSource(saved, key) : 'config';
     if (args[key] === undefined) continue;
     const list = roleAccountList(args[key], key, resolved.values.accounts);
     if (!list) delete resolved.values.roleAccounts[role];

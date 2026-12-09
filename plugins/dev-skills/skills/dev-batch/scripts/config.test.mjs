@@ -4,8 +4,8 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { readSettings, roleDefaults } from '../../../scripts/settings.mjs';
-import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings, reviewEnvironment, savedSettings, stageCompaction, srcKey, stateDir,
-  validateStageAccounts } from './config.mjs';
+import { InputError, ROLE_ACCOUNT_KEYS, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings, reviewEnvironment, roleAccountSources,
+  savedSettings, stageCompaction, srcKey, stateDir, validateStageAccounts } from './config.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const pick = (obj, keys) => Object.fromEntries(keys.split(' ').map((k) => [k, obj[k]]));
@@ -347,10 +347,12 @@ test('#201 role account lists resolve against the pool and agents after the edit
   const only1 = JSON.stringify([pool[0]]);
   const created = resolveSettings({ reviewer: 'claude', accounts: JSON.stringify(pool) }, {}, {}, { reviewer_accounts: ['A2'] });
   assert.deepEqual([created.values.roleAccounts, created.sources.reviewer_accounts, created.sources.impl_accounts], [{ reviewer: ['A2'] }, 'shared', undefined]);
-  // AC-3, AC-5: a list saved before #201 has no source and shows `stored`; no list shows `default`.
+  // AC-3, AC-5: a list saved before #201 has no source and shows `stored`; no list shows `default`. Both are read, never saved.
   const saved = savedSettings({ ...created.values, sources: {} });
-  assert.deepEqual(['impl', 'reviewer', 'fixer'].map((role) => saved.sources[`${role}_accounts`]), ['default', 'stored', 'default']);
-  assert.equal(savedSettings({ ...created.values, sources: created.sources }).sources.reviewer_accounts, 'shared');
+  assert.deepEqual([roleAccountSources(saved), ROLE_ACCOUNT_KEYS.filter((key) => key in saved.sources)],
+    [{ impl_accounts: 'default', reviewer_accounts: 'stored', fixer_accounts: 'default' }, []]);
+  assert.equal(roleAccountSources(savedSettings({ ...created.values, sources: created.sources })).reviewer_accounts, 'shared');
+  assert.equal(roleAccountSources({ roleAccounts: {}, sources: { reviewer_accounts: 'config' } }).reviewer_accounts, 'config'); // a cleared list keeps its source
   const edit = (args) => resolveConfig(saved, args, {}, {});
   assert.deepEqual([edit({}).values.roleAccounts, edit({}).sources.reviewer_accounts], [{ reviewer: ['A2'] }, 'stored']);
   // AC-1, AC-2: none clears, a list replaces, both with source config.
@@ -380,6 +382,8 @@ test('#201 role account lists resolve against the pool and agents after the edit
   assert.deepEqual([fixed.accounts.map((a) => a.alias), fixed.roleAccounts], [['A1'], {}]);
   // D6: only config takes the keys, and giving one there asks nothing else.
   assert.deepEqual(parseInvocation('config reviewer_accounts=A1,A2').args, { reviewer_accounts: 'A1,A2' });
+  // A role list's double quotes take a backslash escape; other keys' quotes stay as before #201 (D9).
+  assert.deepEqual(parseInvocation(String.raw`config extra="x\" reviewer_accounts="y \"z\""`), { sub: 'config', args: { reviewer_accounts: 'y "z"' }, extra: 'x\\' });
   for (const sub of ['init', 'add', 'setup']) assert.throws(() => parseInvocation(`${sub} reviewer_accounts=A1`), { message: 'unknown key "reviewer_accounts"' });
   assert.deepEqual(askQuestions('config', edit({ reviewer_accounts: 'A1' }), { args: { reviewer_accounts: 'A1' } }), []);
 });
