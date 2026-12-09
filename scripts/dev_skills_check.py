@@ -25,7 +25,7 @@ from pathlib import Path
 PROBLEMS, WARNINGS = [], []
 OK, BAD, WARN = "✅", "⛔", "⚠️ "
 PROFILE_ROLES = {"dev-batch": ("coordinator", "impl", "fixer", "reviewer"), "dev-review-pr": ("reviewer", "fixer")}
-# shortcut: re-sync these keys when PROVIDER_SETTINGS in launch-phase.mjs changes.
+# shortcut: keep the allowed provider keys in sync with launch-phase.mjs and codex-worker.py.
 PROVIDER_SETTINGS = {"name", "base_url", "env_key", "env_key_instructions", "wire_api", "query_params", "env_http_headers",
                      "requires_openai_auth", "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms"}
 
@@ -136,7 +136,30 @@ def codex_profiles(settings, skill="dev-batch"):
     return used
 
 
-def check_profile(name, base, codex_home, launcher_reads_files, *, review_phase=False):
+def overlay(base, profile):
+    """Match the batch worker's recursive overlay of TOML tables."""
+    merged = dict(base)
+    for key, value in profile.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            value = overlay(base[key], value)
+        merged[key] = value
+    return merged
+
+
+def valid_provider(name, provider, definition, impl_phase=False):
+    allowed = PROVIDER_SETTINGS - {"env_key_instructions"} if impl_phase else PROVIDER_SETTINGS
+    if not isinstance(definition, dict):
+        problem(f"profile {name}: invalid provider definition")
+    elif unsupported := definition.keys() - allowed:
+        problem(f"profile {name}: unsupported provider settings: {', '.join(sorted(unsupported))}")
+    elif not re.fullmatch(r"[A-Za-z0-9_-]+", provider):
+        problem(f"profile {name}: invalid provider name")
+    else:
+        return True
+    return False
+
+
+def check_profile(name, base, codex_home, launcher_reads_files, *, review_phase=False, impl_phase=False):
     """Check the profile location, provider definition and key variable. Return route details for the test."""
     table = base.get("profiles", {}).get(name)
     file = codex_home / f"{name}.config.toml"
@@ -154,11 +177,13 @@ def check_profile(name, base, codex_home, launcher_reads_files, *, review_phase=
             return None
     cfg = {**base, **profile}
     provider = cfg.get("model_provider")
-    definition = {**base.get("model_providers", {}), **profile.get("model_providers", {})}.get(provider)
+    definition = overlay(base.get("model_providers", {}), profile.get("model_providers", {})).get(provider)
+    if definition is not None and not valid_provider(name, provider, definition, impl_phase):
+        return None
     key = (definition or {}).get("env_key")
     route = f"provider {provider or 'openai (ChatGPT login)'}, model {cfg.get('model', '?')}, effort {cfg.get('model_reasoning_effort', '-')}"
     print(f"    {name}: {' + '.join(places)}; {route}")
-    if provider and not definition and provider not in ("openai", "oss"):
+    if provider and definition is None and provider not in ("openai", "oss"):
         problem(f"profile {name}: provider {provider} has no [model_providers.{provider}]")
     if key:
         (print(f"      {OK} {key} is set") if os.environ.get(key) else problem(f"profile {name}: {key} is not set in this environment"))
@@ -179,12 +204,7 @@ def azure_test(profile):
     if not isinstance(profile["model"], str) or not profile["model"]:
         problem(f"{profile['name']}: no model is pinned for the Azure test")
         return
-    unsupported = profile["definition"].keys() - PROVIDER_SETTINGS
-    if unsupported:
-        problem(f"{profile['name']}: unsupported Azure test provider settings: {', '.join(sorted(unsupported))}")
-        return
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", profile["provider"]):
-        problem(f"{profile['name']}: invalid provider name for the Azure test")
+    if not valid_provider(profile["name"], profile["provider"], profile["definition"]):
         return
     cmd = ["codex", "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json",
            "-c", f"model={toml_value(profile['model'])}", "-c", f"model_provider={toml_value(profile['provider'])}",
@@ -294,7 +314,8 @@ def main():
                 roles_by_name.setdefault(name, set()).add(role)
         for name, roles in roles_by_name.items():
             review_phase = any(role.endswith((".reviewer", ".fixer")) for role in roles)
-            profile = check_profile(name, base, codex_home, launcher_reads_files, review_phase=review_phase)
+            profile = check_profile(name, base, codex_home, launcher_reads_files,
+                                    review_phase=review_phase, impl_phase="dev-batch.impl" in roles)
             if profile:
                 profiles.append(profile)
     else:
@@ -318,6 +339,7 @@ def main():
 def self_test():
     from unittest.mock import patch
 
+    assert overlay({"a": {}}, {"a": 1, "b": {}}) == {"a": 1, "b": {}}
     assert toml_value({"name": "A (b)", "query_params": {"api-version": "preview", "a.b": 1}, "b": True}) == \
         '{name = "A (b)", query_params = {api-version = "preview", "a.b" = 1}, b = true}'
     assert codex_profiles({"roles": {"impl": {"agent": "codex", "profile": "azure"}, "reviewer": {"agent": "claude"}},
@@ -346,9 +368,9 @@ def self_test():
             azure_test({**profile, "model": model})
             issue.assert_called_with("example: no model is pinned for the Azure test")
         azure_test({**profile, "definition": {"http_headers": {"test": "literal"}}})
-        issue.assert_called_with("example: unsupported Azure test provider settings: http_headers")
+        issue.assert_called_with("profile example: unsupported provider settings: http_headers")
         azure_test({**profile, "provider": "example.invalid"})
-        issue.assert_called_with("example: invalid provider name for the Azure test")
+        issue.assert_called_with("profile example: invalid provider name")
         launch.assert_not_called()
         azure_test(profile)
         assert 'model_providers.azure={env_key = "TEST_KEY"}' in launch.call_args.args[0]
@@ -382,25 +404,35 @@ def self_test():
                                    "Migrate remaining legacy tables and remove the profile selector for `codex --profile test`")
             (home / "test.config.toml").write_text('model = "file"')
             output.reset_mock()
-            assert check_profile("test", {}, home, True)["model"] == "file"
+            result = check_profile("test", {}, home, True)
+            assert result["model"] == "file" and result["definition"] is None
             assert output.call_count == 1  # Only the file and route are reported.
+            for provider in ("openai", "oss", "Azure-2_test"):
+                cfg = {"model_provider": provider, "model_providers": {"Azure-2_test": {}}}
+                assert check_profile("test", cfg, home, True)["definition"] == cfg["model_providers"].get(provider)
             location.assert_not_called()
             check_profile("test", {}, home, False)
             location.assert_called_once_with("profile test: upgrade dev-skills to read test.config.toml")
             assert check_profile("test", table, home, True)["model"] == "file"
             location.assert_called_with("profile test: both forms exist. File-capable launchers prefer test.config.toml. "
                                         "Migrate legacy profile tables and remove the profile selector for `codex --profile test`")
+            check_profile("test", {"model_provider": "custom"}, home, True)
+            location.assert_called_with("profile test: provider custom has no [model_providers.custom]")
 
-        providers = {"azure": {"name": "Base"}}
+        providers = {"azure": {"name": "Base", "base_url": "base", "env_key": "TEST_KEY", "query_params": {"a": "1", "b": "2"}}}
+        os.environ["TEST_KEY"] = "set"
         file = home / "review.config.toml"
         settings = 'model = "test"\nmodel_provider = "azure"\nmodel_providers_extra = true\n'
         file.write_text(settings)
         with patch(f"{__name__}.problem") as issue:
             review = check_profile("review", {"model_providers": providers}, home, True, review_phase=True)
             assert review and review["definition"] == providers["azure"]
-            file.write_text(settings + '[model_providers.azure]\nname = "File"')
-            impl = check_profile("review", {}, home, True)
-            assert impl and impl["definition"] == {"name": "File"}
+            file.write_text(settings + '[model_providers.azure]\nbase_url = "override"\nquery_params.b = "3"')
+            assert check_profile("review", {}, home, True)["definition"] == {"base_url": "override", "query_params": {"b": "3"}}
+            impl = check_profile("review", {"model_providers": providers}, home, True, impl_phase=True)
+            assert impl["key"] == "TEST_KEY" and impl["definition"] == {**providers["azure"], "base_url": "override",
+                                                                       "query_params": {"a": "1", "b": "3"}}
+            assert providers["azure"]["query_params"]["b"] == "2"
             issue.assert_not_called()
             assert check_profile("review", {}, home, True, review_phase=True) is None
             issue.assert_called_once_with("profile review also sets model_providers (review and fix phases accept only model settings)")
@@ -409,6 +441,19 @@ def self_test():
                 base = {"profiles": {"legacy": legacy}, "model_providers": providers}
                 assert check_profile("legacy", base, home, True, review_phase=True) is None
                 issue.assert_called_with(f"profile legacy also sets {', '.join(keys)} (review and fix phases accept only model settings)")
+
+            for provider, entry, error in (("azure", {"http_headers": {"test": "literal"}}, "unsupported provider settings: http_headers"),
+                                           ("bad.name", {}, "invalid provider name"), ("azure", "scalar", "invalid provider definition")):
+                base = {"model_provider": provider, "model_providers": {provider: entry}}
+                for review_phase in (False, True):
+                    assert check_profile("test", base, home, True, review_phase=review_phase) is None
+                    issue.assert_called_with(f"profile test: {error}")
+            base = {"model_provider": "azure", "model_providers": {"azure": {"env_key_instructions": "Set the key"}}}
+            issue.reset_mock()
+            assert check_profile("test", base, home, True, review_phase=True)["definition"] == base["model_providers"]["azure"]
+            issue.assert_not_called()
+            assert check_profile("test", base, home, True, review_phase=True, impl_phase=True) is None
+            issue.assert_called_once_with("profile test: unsupported provider settings: env_key_instructions")
 
         plugin = home / "plugins/cache/test/dev-skills/1.0.0"
         launcher = plugin / "skills/dev-review-pr/scripts/launch-phase.mjs"
@@ -423,8 +468,8 @@ def self_test():
                 source_file.write_text(content)
                 checked.reset_mock()
                 assert main() == 0
-                assert [(c.args[0], c.args[3], c.kwargs["review_phase"]) for c in checked.call_args_list] == [
-                    (name, reads_files, name not in ("coord", "build"))
+                assert [(c.args[0], c.args[3], c.kwargs["review_phase"], c.kwargs["impl_phase"]) for c in checked.call_args_list] == [
+                    (name, reads_files, name not in ("coord", "build"), name in ("build", "batch"))
                     for name in ("coord", "build", "batch", "chatgpt", "azure", "standalone")]
             output.assert_any_call("    roles in Codex: dev-batch.coordinator=coord, dev-batch.impl=['build', 'batch'], "
                                    "dev-batch.fixer=['batch'], dev-batch.reviewer=['chatgpt', 'azure'], "
