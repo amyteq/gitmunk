@@ -239,14 +239,19 @@ def main():
 
     path, source = settings_path()
     print(f"dev-skills settings: {path or 'discovery disabled'} ({source})")
+    reader_path = path
     if path is not None and not path.exists():
-        warn("the file does not exist: every skill uses its defaults")
+        if source == "default":
+            warn("the file does not exist: every skill uses its defaults")
+            reader_path = None  # the plugin reader would take this path as an explicit selector and stop
+        else:
+            problem(f"{path}: DEV_SKILLS_CONFIG names a settings file that does not exist; the helpers stop with exit 2")
 
     # Claude
     active_dir = expand(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
     print(f"\nClaude Code ({run(['claude', '--version'])[1] or 'not found'}), active account CLAUDE_CONFIG_DIR={active_dir}")
     _, claude_dir, where = claude_plugin(active_dir)
-    settings, error = read_settings(claude_dir, path) if claude_dir else (None, where)
+    settings, error = read_settings(claude_dir, reader_path) if claude_dir else (None, where)
     if error:
         problem(f"settings via Claude's dev-skills: {error}")
     claude_settings = active_dir / "settings.json"
@@ -295,7 +300,7 @@ def main():
         launcher = plugin / "skills" / "dev-review-pr" / "scripts" / "launch-phase.mjs"
         launcher_reads_files = (plugin / "scripts/codex-profiles.mjs").is_file() or (
             launcher.is_file() and ".config.toml" in launcher.read_text())
-        codex_settings, error = read_settings(plugin, path)
+        codex_settings, error = read_settings(plugin, reader_path)
         if error:
             problem(f"settings via Codex's dev-skills: {error}")
     settings = settings or codex_settings or {}
@@ -377,7 +382,7 @@ def self_test():
 
     with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {
             "DEV_SKILLS_CONFIG": "", "CODEX_HOME": scratch, "CLAUDE_CONFIG_DIR": scratch}, clear=True), \
-            patch(f"{__name__}.run", return_value=(0, "", "")), patch(f"{__name__}.problem"), \
+            patch(f"{__name__}.run", return_value=(0, "", "")), patch(f"{__name__}.problem") as issue, \
             patch(f"{__name__}.warn") as warning, patch("builtins.print") as output, patch.object(sys, "argv", ["check", "-n"]):
         path, source = settings_path()
         assert (path, source) == (None, "DEV_SKILLS_CONFIG") and read_settings(scratch, path) == ({}, None)
@@ -388,14 +393,30 @@ def self_test():
         warning.assert_not_called()
         del os.environ["DEV_SKILLS_CONFIG"]
         os.environ["XDG_CONFIG_HOME"] = scratch
-        assert settings_path() == (Path(scratch) / "gitmunk" / "dev-skills.json", "default")
+        default = Path(scratch) / "gitmunk" / "dev-skills.json"
+        assert settings_path() == (default, "default")
         selected = Path(scratch) / "missing.json"
         os.environ["DEV_SKILLS_CONFIG"] = str(selected)
         assert settings_path() == (selected, "DEV_SKILLS_CONFIG")
         assert read_settings(scratch, selected) == (None, f"no settings reader in {scratch}")
-        main()
-        warning.assert_any_call("the file does not exist: every skill uses its defaults")
-        warning.assert_any_call(f"{local} env.DEV_SKILLS_CONFIG='' overrides this shell's value inside Claude sessions")
+        defaults = "the file does not exist: every skill uses its defaults"
+        with patch(f"{__name__}.claude_plugin", return_value=("1.0", scratch, "test")), \
+                patch(f"{__name__}.read_settings", return_value=({}, None)) as reader:
+            # A missing explicit file is a problem that names it; the plugin reader still checks that path.
+            main()
+            issue.assert_any_call(f"{selected}: DEV_SKILLS_CONFIG names a settings file that does not exist; "
+                                  "the helpers stop with exit 2")
+            assert defaults not in [c.args[0] for c in warning.call_args_list]
+            reader.assert_called_with(scratch, selected)
+            warning.assert_any_call(f"{local} env.DEV_SKILLS_CONFIG='' overrides this shell's value inside Claude sessions")
+            # A missing default file is only the defaults warning, and the reader gets no explicit selector.
+            issue.reset_mock()
+            warning.reset_mock()
+            del os.environ["DEV_SKILLS_CONFIG"]
+            main()
+            warning.assert_any_call(defaults)
+            assert not [c for c in issue.call_args_list if str(default) in str(c) or "DEV_SKILLS_CONFIG names" in str(c)]
+            reader.assert_called_with(scratch, None)
         home = Path(scratch)
         table = {"profiles": {"test": {"model": "table"}}}
         with patch(f"{__name__}.problem") as location:

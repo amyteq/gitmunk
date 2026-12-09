@@ -841,7 +841,10 @@ def read_settings_document(path, env):
         with open(path, encoding="utf-8") as f:
             settings = json.loads(strip_comments(f.read()), parse_constant=reject_constant)
     except FileNotFoundError:
-        return {}
+        # Only the discovered default may be absent; an explicit selector that names no file is a mistake.
+        if env.get("DEV_SKILLS_CONFIG") is None:
+            return {}
+        raise ValueError(f"{path}: DEV_SKILLS_CONFIG names a settings file that does not exist") from None
     except (ValueError, UnicodeError) as exc:
         raise ValueError(f"{path}: invalid JSON ({exc})") from exc
     except OSError as exc:

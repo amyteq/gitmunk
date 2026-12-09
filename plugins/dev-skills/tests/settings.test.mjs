@@ -104,10 +104,10 @@ function checkPrecedence(t) {
   copyFileSync(fixture, join(dir, 'dev-skills.json'));
   const other = join(dir, 'other.json');
   writeFileSync(other, '{"dev-reply":{"since":"2d"}}');
-  const missing = [undefined, join(dir, 'missing.json'), other];
+  const noValues = [undefined, '', other];
   for (const [path, env, arg, source, cap, age] of [
     [fixture, '7', '8', 'argument', 8, 8], [fixture, '7', null, 'environment', 7, 7],
-    [fixture, null, null, 'file', 3, 12.5], ...missing.flatMap((path) => [
+    [fixture, null, null, 'file', 3, 12.5], ...noValues.flatMap((path) => [
       [path, null, null, 'default', 4, 72], [path, '7', null, 'environment', 7, 7], [path, '7', '8', 'argument', 8, 8],
     ]),
   ]) {
@@ -144,6 +144,7 @@ test('both readers reject the whole document before touching state or calling ex
   const sentinel = join(root, 'sample-1');
   writeFileSync(sentinel, 'keep');
   for (const [raw, problem] of [
+    [null, /DEV_SKILLS_CONFIG names a settings file that does not exist/],
     ['{', /JSON/i], ['[]', /object/], ['{"dev-clean":[]}', /dev-clean/],
     ['{} /* unfinished', /invalid JSON \(unterminated block comment\)/], ['{"dev-clean":{}, /* comment */}', /invalid JSON/],
     ['{"dev-batch":{"cap":1/**/2}}', /invalid JSON/], ['{"dev-clean":{"docker":tr/**/ue}}', /invalid JSON/],
@@ -162,7 +163,8 @@ test('both readers reject the whole document before touching state or calling ex
     ['{"dev-clean":{"docker":1}}', /dev-clean\.docker/],
     ['{"dev-track":{"tracker":1}}', /dev-track\.tracker/],
   ]) {
-    writeFileSync(config, raw);
+    if (raw === null) rmSync(config, { force: true });
+    else writeFileSync(config, raw);
     for (const [cmd, args] of [
       [process.execPath, [batch, 'init', '--src', '1', '--tasks', tasks, '--settings', '{"cap":"4"}']],
       ['python3', [cleaner, '--root', root, '--proc', join(dir, 'proc'), '--min-age-hours', '0', '--tmp-names', 'sample-1']],
@@ -327,13 +329,42 @@ test('JavaScript and standalone Python discover, override and disable the same f
   const explicit = join(dir, 'explicit.json');
   write(explicit, 5);
   check({ ...env, DEV_SKILLS_CONFIG: explicit }, 5);
-  for (const selector of ['', join(dir, 'absent')]) check({ ...env, DEV_SKILLS_CONFIG: selector }, 4, 72);
+  check({ ...env, DEV_SKILLS_CONFIG: '' }, 4, 72);
+  // An explicit selector that names no file, even through a dangling link, stops both readers instead of falling back.
+  const absent = join(dir, 'absent'), dangling = join(dir, 'dangling');
+  symlinkSync(join(dir, 'nowhere'), dangling);
   writeFileSync(config(xdg), '{');
-  for (const [cmd, args] of [[process.execPath, js], ['python3', py]]) {
-    const result = exec(cmd, args, env);
-    assert.equal(result.status, 2);
-    assert.ok((result.stdout + result.stderr).includes(config(xdg)));
+  for (const [vars, path] of [[{ ...env, DEV_SKILLS_CONFIG: absent }, absent], [{ ...env, DEV_SKILLS_CONFIG: dangling }, dangling], [env, config(xdg)]]) {
+    for (const [cmd, args] of [[process.execPath, js], ['python3', py]]) {
+      const result = exec(cmd, args, vars);
+      assert.equal(result.status, 2);
+      assert.ok((result.stdout + result.stderr).includes(path), result.stdout + result.stderr);
+    }
   }
+});
+
+test('#209 AC-1 and AC-2: only a nonempty selector naming no file stops; an absent default or an empty selector means no settings', (t) => {
+  const { dir, run, exec } = workspace(t);
+  const plugin = fileURLToPath(new URL('..', import.meta.url));
+  assert.equal(existsSync('/no/such.json'), false);
+  const stopped = exec(process.execPath, ['scripts/check-settings.mjs'], { DEV_SKILLS_CONFIG: '/no/such.json' }, plugin);
+  assert.deepEqual([stopped.status, stopped.stdout], [2, '']);
+  assert.match(stopped.stderr, /^[^\n]*\/no\/such\.json[^\n]*\n?$/);
+
+  const xdg = join(dir, 'xdg');
+  mkdirSync(xdg);
+  const defaults = (vars) => {
+    const checked = exec(process.execPath, [checker], vars);
+    assert.deepEqual([checked.status, checked.stdout, checked.stderr], [0, '', '']);
+    assert.deepEqual(readSettings({ HOME: dir, ...vars }), {});
+    assert.equal(JSON.parse(run(process.execPath, [batch, 'ask', 'init'], vars)).settings.cap, 4);
+    assert.equal(JSON.parse(run('python3', [...parseClean, cleaner], vars))[0], 72);
+  };
+  defaults({ XDG_CONFIG_HOME: xdg, DEV_SKILLS_CONFIG: undefined });
+  mkdirSync(join(xdg, 'gitmunk'));
+  writeFileSync(join(xdg, 'gitmunk', 'dev-skills.json'), JSON.stringify({ 'dev-batch': { cap: 2 }, 'dev-clean': { min_age_hours: 2 } }));
+  assert.equal(readSettings({ XDG_CONFIG_HOME: xdg })['dev-batch'].cap, 2);
+  defaults({ XDG_CONFIG_HOME: xdg, DEV_SKILLS_CONFIG: '' });
 });
 
 function assertAccountError(message, location, entry) {

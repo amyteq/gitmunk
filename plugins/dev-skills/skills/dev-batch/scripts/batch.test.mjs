@@ -4489,3 +4489,34 @@ test('manual handover leaves the old listed Claude coordinator running with fail
   assert.equal(w.cli('tick', '--batch', w.dir).code, 0);
   assert.ok(!w.calls('claude', 'stop').some(c => c.argv[1] === 'c0000001'));
 });
+
+test('#209 AC-3: a missing explicit settings file stops init, config, takeover and their previews before any state or gh call', () => {
+  const w = world();
+  const state = join(w.root, 'state');
+  const missing = join(w.root, 'no-such.json');
+  const snapshot = () => (existsSync(state) ? readdirSync(state, { recursive: true }).sort()
+    .map(p => [p, statSync(join(state, p)).isFile() ? readFileSync(join(state, p), 'base64') : 'dir']) : null);
+  const refused = (...args) => {
+    const before = snapshot(), gh = w.calls('gh').length;
+    const r = w.cli(...args);
+    assert.deepEqual([r.code, r.out?.error], [2, 'usage'], r.text);
+    assert.ok(r.out.detail.startsWith(missing + ':'), r.text);
+    assert.equal(w.calls('gh').length, gh, args.join(' '));
+    assert.deepEqual(snapshot(), before, args.join(' '));
+  };
+  w.env.DEV_SKILLS_CONFIG = missing;
+  refused('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--authorization', AUTH);
+  refused('ask', 'init');
+  assert.equal(existsSync(state), false);
+
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'valid.json');
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, '{"dev-batch":{"cap":3}}');
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  w.env.DEV_SKILLS_CONFIG = missing;
+  refused('config', 'cap=5');
+  refused('takeover', '--coordinator', 'claude', '--session-label', 'next-lead');
+  refused('ask', 'config cap=5');
+  refused('ask', 'takeover');
+  assert.equal(json(w.file('settings.json')).cap, 2); // init's argument, never config's 5
+});
