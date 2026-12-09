@@ -447,6 +447,19 @@ const unbumped = (t) => {
   return { ...fixture, main, head: fixture.commit({ 'plugins/dev-skills/a.md': 'a\n' }, 'head without a bump') };
 };
 const UNBUMPED_DETAIL = 'dev-skills: head 0.10.23, base 0.10.23, next free 0.10.24';
+/** A plain git read in `repo` that sees replacement refs, grafts and the shallow file whatever the user's Git config or environment says, plus `env`. */
+const plain = (repo, args, env = {}) => {
+  const inherited = Object.entries(process.env).filter(([key]) => !['GIT_NO_REPLACE_OBJECTS', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE'].includes(key));
+  return spawnSync('git', ['-C', repo, '-c', 'core.useReplaceRefs=true', ...args], { encoding: 'utf8', env: { ...Object.fromEntries(inherited), ...env } });
+};
+/** Whether a plain read exits 0 with exactly the expected output. */
+const reads = (expected, ...read) => { const result = plain(...read); return result.status === 0 && result.stdout === expected; };
+/** `collect()` with `env` added to the environment the collector inherits. */
+const inheriting = (env, collect) => {
+  const saved = Object.keys(env).map((key) => [key, process.env[key]]);
+  Object.assign(process.env, env);
+  try { return collect(); } finally { for (const [key, value] of saved) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
+};
 
 test('#200 AC-3a a base that moves to the PR\'s version after a passing gate stops the fresh snapshot', (t) => {
   const { root, repo, run, commit } = pluginRepo(t);
@@ -497,30 +510,40 @@ test('#200 F001 a changed gitlink under a plugin counts, whatever submodule chan
 });
 
 test('#200 F001 replacement refs and a graft file change neither the manifests nor the merge base the collection reads', (t) => {
-  const { repo, run, commit, head, main, current } = unbumped(t);
+  const { root, repo, run, commit, current } = pluginRepo(t);
+  const file = 'plugins/dev-skills/.claude-plugin/plugin.json';
+  const fork = commit({ '.claude-plugin/marketplace.json': MARKETPLACE, [file]: manifest('0.10.23') }, 'fork');
+  run('switch', '-qc', 'topic');
+  const head = commit({ 'plugins/dev-skills/a.md': 'a\n' }, 'head without a bump');
+  // Main moves on too, so grafting it onto the head below stays acyclic and no read depends on commit times.
+  run('switch', '-q', 'main');
+  const main = commit({ 'docs.md': 'docs\n' }, 'main after the fork');
   const facts = collectPlugins({ head, main }, repo);
   assert.deepEqual(facts.changed, ['plugins/dev-skills/a.md']);
-  const file = 'plugins/dev-skills/.claude-plugin/plugin.json';
   // Stand-ins a plain read would pass: a head at 0.10.24, a base without the plugin, and main grafted onto the head.
-  run('switch', '-q', '--detach', main);
+  run('switch', '-q', '--detach', fork);
   const bumped = commit({ 'plugins/dev-skills/a.md': 'a\n', [file]: manifest('0.10.24') }, 'bumped head stand-in');
-  const bare = run('commit-tree', run('rev-parse', `${main}^^{tree}`), '-p', `${main}^`, '-m', 'base stand-in without the plugin');
+  const bare = run('commit-tree', run('rev-parse', `${fork}^^{tree}`), '-p', `${fork}^`, '-m', 'base stand-in without the plugin');
+  const graft = `${main} ${fork} ${head}\n`;
   const grafts = join(repo, '.git', 'info', 'grafts');
+  const inherited = join(root, 'grafts');
+  const grafted = (env) => reads('', repo, ['diff', '--name-only', `${main}...${head}`], env);
   const states = [
-    ['head replaced', () => run('replace', head, bumped), () => run('show', `${head}:${file}`) === manifest('0.10.24'), () => run('replace', '-d', head)],
-    ['base replaced', () => run('replace', main, bare), () => run('ls-tree', main, '--', file) === '', () => run('replace', '-d', main)],
-    ['main grafted onto the head', () => { mkdirSync(join(repo, '.git', 'info'), { recursive: true }); writeFileSync(grafts, `${main} ${run('rev-parse', `${main}^`)} ${head}\n`); },
-      () => run('diff', '--name-only', `${main}...${head}`) === '', () => rmSync(grafts)],
+    ['head replaced', () => run('replace', head, bumped), () => reads(manifest('0.10.24'), repo, ['show', `${head}:${file}`]), () => run('replace', '-d', head)],
+    ['base replaced', () => run('replace', main, bare), () => reads('', repo, ['ls-tree', main, '--', file]), () => run('replace', '-d', main)],
+    ['main grafted onto the head', () => { mkdirSync(join(repo, '.git', 'info'), { recursive: true }); writeFileSync(grafts, graft); }, () => grafted(), () => rmSync(grafts)],
+    ['the same graft in an inherited GIT_GRAFT_FILE', () => writeFileSync(inherited, graft), () => grafted({ GIT_GRAFT_FILE: inherited }), () => {}, { GIT_GRAFT_FILE: inherited }],
   ];
-  for (const [name, apply, seen, undo] of states) {
+  for (const [name, apply, seen, undo, env = {}] of states) {
     apply();
     assert.ok(seen(), `${name}: a plain git read sees the stand-in`);
-    assert.deepEqual(collectPlugins({ head, main }, repo), facts, name);
+    assert.deepEqual(inheriting(env, () => collectPlugins({ head, main }, repo)), facts, name);
     undo();
   }
   assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, UNBUMPED_DETAIL]);
-  // The empty graft file's deprecation advice stays out of a failed read's message.
-  assert.throws(() => collectPlugins({ head, main: B }, repo), /^Error: git diff [^\n]*: fatal: [^\n]*$/);
+  // A failed read names its command and range and returns no facts; the message is Git's own, as the same Git prints it in the same locale.
+  const read = ['diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', `${B}...${head}`, '--'];
+  assert.throws(() => collectPlugins({ head, main: B }, repo), { message: `git ${read.join(' ')}: ${plain(repo, read).stderr.trim()}` });
 });
 
 test('#200 F002 a marketplace or a changed plugin\'s manifest that is not UTF-8 stops collection with exit 2', (t) => {
@@ -600,6 +623,37 @@ test('#200 F007 a source directory whose name starts with ":" is read as that li
   const facts = collectPlugins({ head, main }, repo);
   assert.deepEqual(facts.manifests, { ':demo': { head: manifest('1.2.3'), base: manifest('1.2.3') } });
   assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, 'demo: head 1.2.3, base 1.2.3, next free 1.2.4']);
+});
+
+test('#200 F008 a shallow boundary below the real merge base moves neither it nor the changed paths the collection reads', (t) => {
+  const { root, repo, run, commit, current } = pluginRepo(t);
+  const old = commit({ '.claude-plugin/marketplace.json': JSON.stringify({ plugins: [{ name: 'p', source: './p' }] }),
+    'p/.claude-plugin/plugin.json': manifest('1.2.3'), 'p/f.md': 'v1\n' }, 'old');
+  const fork = commit({ 'p/f.md': 'v2\n' }, 'fork, the real merge base');
+  const docs = commit({ 'docs.md': 'docs\n' }, 'main after the fork');
+  run('switch', '-qc', 'topic', fork);
+  const back = commit({ 'p/f.md': 'v1\n' }, 'head puts f.md back, version kept');
+  // Each tip also merges a side branch from the older commit, their only common history once a shallow boundary cuts both below the fork.
+  const merge = (tip, side) => run('commit-tree', `${tip}^{tree}`, '-p', tip, '-p', run('commit-tree', `${old}^{tree}`, '-p', old, '-m', side), '-m', `merge ${side}`);
+  const main = merge(docs, 'main side');
+  const head = merge(back, 'head side');
+  const facts = collectPlugins({ head, main }, repo);
+  assert.deepEqual(facts.changed, ['p/f.md']);
+  assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, 'p: head 1.2.3, base 1.2.3, next free 1.2.4']);
+  const cut = `${docs}\n${back}\n`;
+  const inherited = join(root, 'shallow');
+  writeFileSync(inherited, cut);
+  const hidden = (env) => reads('', repo, ['diff', '--name-only', `${main}...${head}`], env);
+  // Present ancestry: the cut, inherited or the repository's own, hides p/f.md from a plain diff but not from the collection.
+  assert.ok(hidden({ GIT_SHALLOW_FILE: inherited }), 'an inherited shallow file: a plain diff misses p/f.md');
+  assert.deepEqual(inheriting({ GIT_SHALLOW_FILE: inherited }, () => collectPlugins({ head, main }, repo)), facts, 'an inherited shallow file');
+  writeFileSync(join(repo, '.git', 'shallow'), cut);
+  assert.ok(hidden(), 'the repository\'s shallow file: a plain diff misses p/f.md');
+  assert.deepEqual(collectPlugins({ head, main }, repo), facts, 'the repository\'s shallow file');
+  // Missing ancestry, as in a clone cut at that boundary (a fresh fixture keeps loose objects): a plain diff still misses p/f.md, and the collection fails closed.
+  rmSync(join(repo, '.git', 'objects', fork.slice(0, 2), fork.slice(2)));
+  assert.ok(hidden(), 'without the fork commit a plain diff still misses p/f.md');
+  assert.throws(() => collectPlugins({ head, main }, repo), ({ message }) => message.startsWith(`git diff --no-renames --ignore-submodules=none --name-only -z ${main}...${head} --: `));
 });
 
 // ---------- AC-4 ----------
