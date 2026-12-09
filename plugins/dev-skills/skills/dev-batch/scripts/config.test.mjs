@@ -4,7 +4,8 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { readSettings, roleDefaults } from '../../../scripts/settings.mjs';
-import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings, reviewEnvironment, savedSettings, stageCompaction, srcKey, stateDir } from './config.mjs';
+import { InputError, askQuestions, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings, reviewEnvironment, savedSettings, stageCompaction, srcKey, stateDir,
+  validateStageAccounts } from './config.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const pick = (obj, keys) => Object.fromEntries(keys.split(' ').map((k) => [k, obj[k]]));
@@ -339,4 +340,46 @@ test('coordinator failover defaults off and resolves argument, environment and f
     assert.deepEqual([values.coordinator_failover, sources.coordinator_failover], [value, source]);
   }
   assert.equal(savedSettings({}).coordinator_failover, 'off');
+});
+
+test('#201 role account lists resolve against the pool and agents after the edit, and the refusal names the config keys', () => {
+  const pool = [{ alias: 'A1', dir: '/a1' }, { alias: 'A2', dir: '/a2' }];
+  const only1 = JSON.stringify([pool[0]]);
+  const created = resolveSettings({ reviewer: 'claude', accounts: JSON.stringify(pool) }, {}, {}, { reviewer_accounts: ['A2'] });
+  assert.deepEqual([created.values.roleAccounts, created.sources.reviewer_accounts, created.sources.impl_accounts], [{ reviewer: ['A2'] }, 'shared', undefined]);
+  // AC-3, AC-5: a list saved before #201 has no source and shows `stored`; no list shows `default`.
+  const saved = savedSettings({ ...created.values, sources: {} });
+  assert.deepEqual(['impl', 'reviewer', 'fixer'].map((role) => saved.sources[`${role}_accounts`]), ['default', 'stored', 'default']);
+  assert.equal(savedSettings({ ...created.values, sources: created.sources }).sources.reviewer_accounts, 'shared');
+  const edit = (args) => resolveConfig(saved, args, {}, {});
+  assert.deepEqual([edit({}).values.roleAccounts, edit({}).sources.reviewer_accounts], [{ reviewer: ['A2'] }, 'stored']);
+  // AC-1, AC-2: none clears, a list replaces, both with source config.
+  assert.deepEqual([edit({ reviewer_accounts: 'none' }).values.roleAccounts, edit({ reviewer_accounts: 'none' }).sources.reviewer_accounts], [{}, 'config']);
+  assert.deepEqual(edit({ reviewer_accounts: 'A1' }).values.roleAccounts, { reviewer: ['A1'] });
+  assert.deepEqual(edit({ reviewer_accounts: 'A1,A2', impl_accounts: 'A2', fixer_accounts: 'A2,A1' }).values.roleAccounts,
+    { reviewer: ['A1', 'A2'], impl: ['A2'], fixer: ['A2', 'A1'] });
+  assert.deepEqual(edit({ fixer: 'codex', fixer_accounts: 'none' }).values.roleAccounts, { reviewer: ['A2'] }); // D2: none for any role
+  assert.deepEqual(edit({ reviewer: 'codex' }).values.roleAccounts, { reviewer: ['A2'] }); // a kept list stays inert
+  for (const [args, message] of [
+    [{ reviewer_accounts: 'A3' }, 'reviewer_accounts must be none or aliases of the batch pool (A1, A2) separated by commas: A3'],
+    [{ reviewer_accounts: '' }, 'reviewer_accounts must be none or aliases of the batch pool (A1, A2) separated by commas: '],
+    [{ reviewer_accounts: 'A1,' }, 'reviewer_accounts must be none or aliases of the batch pool (A1, A2) separated by commas: A1,'],
+    [{ reviewer_accounts: 'A1,A1' }, 'reviewer_accounts repeats an alias: A1,A1'],
+    [{ fixer: 'codex', fixer_accounts: 'A1' }, 'fixer_accounts requires fixer=claude: fixer is codex'], // D2
+    [{ accounts: only1, reviewer_accounts: 'A2' }, 'reviewer_accounts must be none or aliases of the batch pool (A1) separated by commas: A2'], // D3
+  ]) assert.throws(() => edit(args), { message }, JSON.stringify(args));
+  assert.throws(() => edit({ reviewer_accounts: 'A3' }), InputError);
+  // AC-4, D5: config names its keys, init the shared file's.
+  const narrowed = edit({ accounts: only1 }).values;
+  assert.throws(() => validateStageAccounts(narrowed, true), { message: 'review: no batch account satisfies reviewer_accounts' });
+  assert.throws(() => validateStageAccounts(narrowed), { message: 'review: no batch account satisfies roles.reviewer.accounts' });
+  const both = resolveConfig(savedSettings({ ...created.values, roleAccounts: { reviewer: ['A2'], fixer: ['A2'] } }), { accounts: only1 }, {}, {}).values;
+  assert.throws(() => validateStageAccounts(both, true), { message: 'review: no batch account satisfies reviewer_accounts and fixer_accounts' });
+  const fixed = edit({ accounts: only1, reviewer_accounts: 'none' }).values;
+  validateStageAccounts(fixed, true);
+  assert.deepEqual([fixed.accounts.map((a) => a.alias), fixed.roleAccounts], [['A1'], {}]);
+  // D6: only config takes the keys, and giving one there asks nothing else.
+  assert.deepEqual(parseInvocation('config reviewer_accounts=A1,A2').args, { reviewer_accounts: 'A1,A2' });
+  for (const sub of ['init', 'add', 'setup']) assert.throws(() => parseInvocation(`${sub} reviewer_accounts=A1`), { message: 'unknown key "reviewer_accounts"' });
+  assert.deepEqual(askQuestions('config', edit({ reviewer_accounts: 'A1' }), { args: { reviewer_accounts: 'A1' } }), []);
 });

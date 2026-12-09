@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.25 lets `/dev-batch config` show, set and clear a batch's Claude role account lists after `init` as `impl_accounts`, `reviewer_accounts` and `fixer_accounts`: `none`, or distinct aliases of the batch pool for a role on `claude`. `config` with no keys shows each list and its source, and a pool change that leaves a stage without an account names these keys (#201).
+
 - `dev-skills` 0.10.24 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Claude Code installs the locked package automatically. After updating in Codex, rerun the `npm ci --prefix` step in the [Codex install guide](docs/install.md#codex) (#186).
 
 - `dev-skills` 0.10.23 alerts the `dev-batch` coordinator when an interview edits a pending question. Pickup checks every requested decision and reserves the asking stage once (#180). Stop the old loop and run takeover with the updated helper before resuming an existing batch.
