@@ -1,5 +1,6 @@
 import { parse } from '../../../scripts/target.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
+import { GOAL_LIMIT, goalConditionLength } from '../../../scripts/session.mjs';
 import { readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { fromMarkdown } from 'mdast-util-from-markdown';
@@ -17,11 +18,7 @@ const ACS_END = '<!-- acs:end -->';
 const EXECUTION = '## Execution';
 const POINTER = '**Current task:**';
 const COMMENT_LINK = /https:\/\/github\.com\/[^/\s()]+\/[^/\s()]+\/issues\/\d+#issuecomment-(\d+)/g;
-export const GOAL_LIMIT = 4000;
-
-export function goalConditionLength(line) {
-  return line.slice('/goal '.length).trim().length;
-}
+export { GOAL_LIMIT, goalConditionLength };
 
 const stop = (reason, detail) => ({ action: 'stop', reason, detail });
 const lines = (text) => text.split(/\r\n|\n|\r/);
