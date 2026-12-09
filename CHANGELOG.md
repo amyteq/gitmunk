@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.26 makes the `dev-batch` loop log `ledger-unreadable-row` once per problem (its row and reason) instead of on every tick. A changed reason or a problem that returns after a fix is logged again. The first tick after updating logs each current problem once (#206).
+
 - `dev-skills` 0.10.25 makes `session.mjs launch` refuse, before any `claude` call, a prompt whose `/goal` condition is over 4,000 characters (the limit `dev-batch` already applies) and a prompt of 131,072 bytes or more, which Linux would reject as one command-line argument (#205).
 
 - `dev-skills` 0.10.24 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Claude Code installs the locked package automatically. After updating in Codex, rerun the `npm ci --prefix` step in the [Codex install guide](docs/install.md#codex) (#186).

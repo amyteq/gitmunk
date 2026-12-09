@@ -1367,6 +1367,60 @@ test('a hand-edited CRLF table with an unknown emoji keeps the row and is rewrit
   assert.equal(w.tick(T(10, 5)).wrote, false);
 });
 
+// ---- #206: each unreadable-row problem is logged once, until it changes or clears ----
+
+const unreadableOf = (events) => events.filter((e) => e.type === 'ledger-unreadable-row').map((e) => e.detail);
+const UNREADABLE = ['row 1: unreadable task cell (pull request)', 'row 2: unreadable task cell'];
+const OTHER_PR = '[#65](https://github.com/example-org/other-repo/pull/65) Inspect'; // outside the source: no inspection read
+// Rows 1 and 2 have Task cells the parser cannot read, so every tick keeps their lines as they are and reads them again.
+function unreadableWorld(rows = []) {
+  const w = world({ rows: [row(1, 41, { status: 'hold' }), row(2, 43, { status: 'hold' }), ...rows],
+    render: (l) => renderLedger(l).replace('#41 Task 41', 'PR #50 Inspect').replace('#43 Task 43', 'Inspect 43') });
+  w.prs[`${REPO}#50`] = issueNode(41, { pr: { number: 50 } }).closedByPullRequestsReferences.nodes[0];
+  return w;
+}
+
+test('#206 AC-1 and AC-2 an unreadable row is logged once, and again only when its reason changes or it returns after a fix', () => {
+  const w = unreadableWorld();
+  assert.deepEqual(unreadableOf(w.tick(T(10)).events), UNREADABLE);
+  for (let i = 1; i < 10; i++) w.tick(T(10, i * 5));
+  assert.deepEqual(unreadableOf(w.events()), UNREADABLE); // AC-1: ten ticks, both events from the first
+  w.body = w.body.replace('| Inspect 43 |', `| ${OTHER_PR} |`); // AC-2 (a): row 2's reason changes
+  assert.deepEqual(unreadableOf(w.tick(T(11)).events), ['row 2: unreadable task cell (pull request)']);
+  assert.deepEqual(unreadableOf(w.tick(T(11, 5)).events), []);
+  w.body = w.body.replace(`| ${OTHER_PR} |`, '| #43 Task 43 |'); // AC-2 (b): fixed, then broken the same way again
+  assert.deepEqual(unreadableOf(w.tick(T(11, 10)).events), []);
+  w.body = w.body.replace('| #43 Task 43 |', `| ${OTHER_PR} |`);
+  assert.deepEqual(unreadableOf(w.tick(T(11, 15)).events), ['row 2: unreadable task cell (pull request)']);
+  assert.equal(unreadableOf(w.events()).length, 4);
+});
+
+test('#206 AC-4 a row with an unknown status and an unreadable PR cell logs two problems, both once', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold' })] });
+  w.body = w.body.replace('| ⏸️ | — |', '| 🟣 | PR? |');
+  assert.deepEqual(unreadableOf(w.tick(T(10)).events), ['row 1: unknown status 🟣', 'row 1: unreadable PR cell: PR?']);
+  w.tick(T(10, 5));
+  w.tick(T(10, 10));
+  assert.equal(unreadableOf(w.events()).length, 2);
+});
+
+test('#206 AC-5 a tick GitHub aborts before its events are written leaves the reported set as it was', () => {
+  const w = unreadableWorld([row(3, 42, { status: 'hold' })]); // an active row, so the facts query runs
+  w.onRead = () => { w.ghDown = true; }; // the facts query fails after the source was read
+  assert.ok(w.tick(T(10)).githubDown);
+  assert.deepEqual(unreadableOf(w.events()), []);
+  Object.assign(w, { ghDown: false, onRead: null });
+  assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), UNREADABLE);
+  assert.deepEqual(unreadableOf(w.tick(T(10, 10)).events), []);
+  // A failed ledger write aborts the tick after its events were written, so those stay reported.
+  w.body = w.body.replace('| Inspect 43 |', `| ${OTHER_PR} |`);
+  w.writeFails = true;
+  const failed = w.tick(T(10, 15));
+  assert.deepEqual([failed.githubDown, unreadableOf(failed.events)], [true, ['row 2: unreadable task cell (pull request)']]);
+  w.writeFails = false;
+  assert.deepEqual(unreadableOf(w.tick(T(10, 20)).events), []);
+});
+
 test('a failed ledger write does not raise the same judgment twice', () => {
   const w = world({ rows: [row(1, 41, { status: 'refining', session: 'er-i41r' })] });
   w.issues[41] = { refined: true, verdict: 'not-ready' };

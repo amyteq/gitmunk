@@ -213,7 +213,7 @@ export function tick(ctx) {
   const s = savedSettings(ctx.settings);
   const key = basename(dir);
   const at = (name) => join(dir, name);
-  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
+  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], unreadableRows: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
   st.codexCooling = activeCooling(st.codexCooling ?? {}, now);
   const reader = ctx.readCodexUsage ?? codex.usageReader(dir, now);
   let reading;
@@ -223,7 +223,11 @@ export function tick(ctx) {
   const logLines = [];
   // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
   const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
-  const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
+  let rowProblems; // #206: this tick's unreadable-row problems, reported once their events are written
+  const flush = () => {
+    for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now));
+    if (rowProblems) st.unreadableRows = rowProblems;
+  };
   let pickupError;
   const finish = () => {
     flush(); writeJson(at('loop.json'), st);
@@ -233,6 +237,7 @@ export function tick(ctx) {
   // Review Focus 5: one event per failed tick, the third in a row a judgment; nothing decided this tick is kept.
   const githubDown = (error) => {
     queued.length = 0;
+    rowProblems = undefined; // #206 AC-5: problems whose events were dropped stay unreported
     out.githubDown = true;
     st.githubFailures++;
     ev({ type: 'github-unavailable', detail: `${error.message} (${st.githubFailures} in a row)`, judgment: st.githubFailures === 3 });
@@ -268,7 +273,9 @@ export function tick(ctx) {
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
-  for (const p of parsed.problems) ev({ type: 'ledger-unreadable-row', detail: `row ${p.row}: ${p.reason}` });
+  // #206: a problem is its row and reason; it is logged when it first appears and again only after it cleared.
+  rowProblems = [...new Set(parsed.problems.map((p) => `row ${p.row}: ${p.reason}`))];
+  for (const detail of rowProblems) if (!st.unreadableRows.includes(detail)) ev({ type: 'ledger-unreadable-row', detail });
 
   // #56: a `v=2` batch keys rows, records, events and locks by repository and issue; a record or event that names no
   // repository is the source's (D9). A `v=1` batch keys them by issue number and writes the base's fields only.
