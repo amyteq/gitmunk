@@ -289,6 +289,17 @@ test('owner answer: only an unmarked comment outside every session window counts
   assert.deepEqual(idle.ownerAnswer, { at: '2026-01-02T05:00:00Z' });
 });
 
+test('#204 owner answer: a grace-limited worker that the loop stopped later ran until its cutoff; any other stopped session until its stop', () => {
+  const question = comment(`<!-- dev-batch:owner issue=41 -->\nWhich one?`, { databaseId: 10, createdAt: '2026-01-02T00:00:00Z' });
+  const answer = comment('Take option B.', { databaseId: 11, createdAt: '2026-01-02T05:00:00Z' });
+  const raw = build((n) => { n.comments.nodes.push(question, answer); n.comments.totalCount = 4; });
+  const stopped = { stage: 'implement', startedAt: '2026-01-02T04:00:00Z', endedAt: '2026-01-02T06:00:00Z', idleAt: '2026-01-02T04:30:00Z' };
+  assert.deepEqual(facts(raw, { sessions: [{ ...stopped, limited: 'grace' }] }).ownerAnswer, { at: '2026-01-02T05:00:00Z' });
+  assert.equal(facts(raw, { sessions: [{ ...stopped, limited: 'grace', idleAt: '2026-01-02T05:00:00Z' }] }).ownerAnswer, null);
+  assert.equal(facts(raw, { sessions: [{ ...stopped, limited: true }] }).ownerAnswer, null); // a blocked limit, as before
+  assert.equal(facts(raw, { sessions: [stopped] }).ownerAnswer, null);
+});
+
 test('lastActivity is the newest of issue comments, PR comments, reviews and the head commit', () => {
   assert.equal(facts(build()).lastActivity, '2026-01-02T09:00:00Z');
   const f = facts(build((n) => { pr(n).reviews.nodes.push({ state: 'COMMENTED', submittedAt: '2026-01-05T00:00:00Z', authorAssociation: 'OWNER', author: { login: 'r' }, commit: { oid: SHA1 } }); }));

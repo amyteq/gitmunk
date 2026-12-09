@@ -425,7 +425,10 @@ export function tick(ctx) {
         if (grace) graced.push([queued.at(-1), until]);
       }
     }
-    rec.idleAt = rec.state === 'working' ? null : fresh ? iso(grace.idle) : rec.idleAt ?? iso(now); // I4: when it left `working` (a new grace stop: its turn end), for owner answers
+    const prior = rec.idleAt ? Date.parse(rec.idleAt) : rec.graceCutoff, cut = fresh ? Math.max(grace.idle, prior ?? -Infinity) : prior; // #204 (decision 14): a grace stop's latest observed turn end, moved forward only
+    if (graceLimited) rec.graceCutoff = cut === undefined || (rec.workingIn?.[0] !== agent.sessionId && cut < rec.workingIn?.[1]) ? now : cut; // kept across ticks that lose the stop (no native session ID, transcript or intact suffix); this tick once another native session was listed working after it
+    rec.idleAt = rec.state === 'working' ? null : graceLimited ? iso(rec.graceCutoff) : rec.idleAt ?? iso(now); // I4: when it left `working` (grace-limited: that cutoff), for owner answers
+    if (rec.state === 'working' && agent?.sessionId) rec.workingIn = [agent.sessionId, now]; // #204: the native session last listed working, and when
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
   st.cooling = recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included

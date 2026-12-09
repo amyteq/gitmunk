@@ -371,3 +371,33 @@ for (const [name, input, expected] of cases) {
     assert.deepEqual(Object.fromEntries(Object.keys(want).map((k) => [k, k === 'actions' ? actions : got[k]])), want);
   });
 }
+
+// #204: a row that needed input (`<session> needs input`) whose worker the loop then found grace-stopped (`limited: 'grace'`).
+const afterInput = ({ name, facts, sessions, mergeLock = 'free' }) => advance({ row: row(1, 41, NEEDS(name)), sessions, mergeLock, now: T(12),
+  facts: { task: { action: 'publish-revision-1' }, goal: null, verdict: null, ownerQuestion: null, ownerAnswer: null, pr: null, lastActivity: T(11), ...facts },
+  settings: { merge: 'auto', rounds: 10 }, authorized: true });
+
+test('#204 F025 a needs-input row of a grace-stopped worker follows the newest record of its stage and names it, in every stage', () => {
+  for (const [name, stage, facts, status, mergeLock] of [['er-i41r', 'refine', {}, 'refining'], ['er-i41a', 'implement', READY, 'implementing'],
+    ['er-pr55', 'review', prFacts(), 'reviewing'], ['er-pr55m', 'merge', APPROVED, 'merging', 'mine']]) {
+    const stopped = ses(name, stage, 'stopped', { limited: 'grace', endedAt: T(11) });
+    const launches = (got) => got.actions.filter((a) => a.type === 'launch');
+    for (const replacement of [ses(`${name}2`, stage, 'working', { startedAt: T(11) }), ses(`${name}2`, stage, 'working', { id: null, startedAt: T(11) })]) {
+      const got = afterInput({ name, facts, mergeLock, sessions: [stopped, replacement] }); // a restart before the ledger named the replacement
+      assert.deepEqual([got.status, got.next, got.session, launches(got)], [status, '', `${name}2`, []], stage);
+    }
+    const alone = afterInput({ name, facts, mergeLock, sessions: [stopped] }); // no replacement yet: one launches at the same attempt
+    assert.deepEqual([alone.status, alone.session, launches(alone)], [status, undefined, [launch(stage)]], stage);
+  }
+});
+
+test('#204 F028 a closed issue ends a needs-input row of a grace-stopped worker at issue-closed, before its stage or a question', () => {
+  const closed = { ...READY, closedAs: 'not planned' };
+  for (const state of ['limited', 'stopped']) {
+    for (const facts of [closed, { ...closed, ...QUESTION }]) { // a question the worker asked after it started
+      const got = afterInput({ name: 'er-i41a', facts, sessions: [ses('er-i41a', 'implement', state, { limited: 'grace' })] });
+      assert.deepEqual([got.status, got.next, got.actions.map(({ detail, ...a }) => a)],
+        ['blocked', 'issue closed (not planned) without a merged PR of this batch', [event('issue-closed', true)]], `${state}, question: ${!!facts.ownerQuestion}`);
+    }
+  }
+});
