@@ -27,8 +27,8 @@ import { coordinatorHeader, isHeld, findRegion, foldEarlierList, handWrittenLine
 import * as loop from './loop.mjs';
 import { coordinators, coordinatorsText } from './coordinators.mjs';
 import { launchSuccessor } from './handover.mjs';
-import { coordinatorIdentity, publicAccount, stageSummary } from './summary.mjs';
-import { coordinatorName, currentAccountDir, nextFreeName, parseAccounts, sessionName } from '../../../scripts/session.mjs';
+import { coordinatorIdentity, publicAccount, publicName, stageSummary } from './summary.mjs';
+import { coordinatorName, nextFreeName, parseAccounts, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
@@ -94,6 +94,7 @@ const gh = (args) => {
   const r = spawnSync('gh', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 }); // the facts of a large batch exceed 1 MB
   return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.error ? r.error.message : (r.stderr ?? '') };
 };
+const boundedRun = (cmd, args, o) => { const r = spawnSync(cmd, args, { ...o, encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL' }); return { ...r, code: r.error ? null : r.status }; }; // #202 F012: SIGTERM can be handled
 function ghJson(args) {
   const r = gh(args);
   let value = null;
@@ -108,11 +109,11 @@ function checkoutRoot() {
   const r = git(['rev-parse', '--show-toplevel']);
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : refuse('checkout-missing', { detail: "run this command inside a checkout of the batch's repository" });
 }
-const invokingDir = currentAccountDir(env); // #202: a relative CLAUDE_CONFIG_DIR resolves before enter() changes directory
-const currentDir = () => invokingDir;
+const invokedIn = process.cwd(); // #202: a relative CLAUDE_CONFIG_DIR resolves where the helper ran (F007), and only when it is needed (F023)
+const currentDir = () => resolve(invokedIn, expandHome(env.CLAUDE_CONFIG_DIR || '~/.claude', env));
 const accountInDir = (accounts, dir) => accounts.find(a => resolve(a.dir) === dir);
 // #202 D3: after the pool, a coordinator's alias comes from the settings file's `dev-batch.accounts`, then its `accounts`.
-const identityOf = (flags, pool, locator) => coordinatorIdentity(flags, { env, accountDir: currentDir(), pool, locator,
+const identityOf = (flags, pool, locator, src) => coordinatorIdentity(flags, { env, accountDir: flags.coordinator === 'claude' ? currentDir() : null, pool, locator, src, run: boundedRun,
   declared: [batchFile?.accounts, sharedDefaults.accounts].filter((list) => list?.length).flatMap((list) => parseAccounts(JSON.stringify(list), env)) });
 const cli = (account) => ({ configDir: account.dir });
 const loopCtx = (dir) => ({ dir, settings: settingsOf(dir), gh, now: Date.now(), host: HOST, pid: process.pid });
@@ -470,14 +471,14 @@ function init(flags) {
   const coordinator = accountInDir(values.accounts, currentDir());
   const locator = coordinatorName({ abbr, src });
   // D7: the session's own name and account are displayed; the route keeps the batch locator.
-  const resolved = identityOf(flags, values.accounts, locator);
+  const resolved = identityOf(flags, values.accounts, locator, src);
   warnings.push(...resolved.warnings);
   const { locator: session, ...rest } = resolved.identity;
   const identity = session && session === locator ? resolved.identity : { ...rest, label: session };
   const metered = new Set();
   for (const a of values.accounts) {
     const auth = sessions.authStatus(cli(a));
-    if (!auth.loggedIn) warnings.push(`account ${a.alias} (${a.dir}) is not logged in`);
+    if (!auth.loggedIn) warnings.push(`account ${publicName(a.alias) ?? 'unknown'} is not logged in: no session launches in it until it is (config shows its directory)`);
     if (isMetered(auth, values.first_party_provider)) metered.add(a.alias);
   }
   const refineOwner = flags['refine-owner'] ?? 'native';
@@ -810,7 +811,8 @@ async function handover(dir, flags) {
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     const old = loop.coordinatorDisplay(dir, s);
     const pausedTick = tickNow(dir);
-    if (pausedTick.githubDown) refuse('github-unavailable', { detail: 'the ledger cannot name a successor; the batch is paused and its loop stopped', tick: pausedTick });
+    const unwritten = pausedTick.githubDown || existsSync(join(dir, 'ledger.next.md')) || readJson(join(dir, 'loop.json'), {}).regionProblem; // #202 F003: unread or unwritten
+    if (unwritten) refuse(pausedTick.githubDown ? 'github-unavailable' : 'ledger-region', { detail: 'the ledger cannot name a successor; the batch is paused and its loop stopped', tick: pausedTick });
     const agents = Object.fromEntries(s.accounts.map(a => [a.alias, sessions.listAgents(cli(a))]));
     const launch = launchSuccessor({ dir, settings: s, route: ledgerOf(dir).header, display: old, agents, target,
       metered: target.metered, cli: cli(target) });
@@ -881,7 +883,7 @@ async function takeover(flags, words) {
     const route = ledgerOf(dir).header;
     const old = loop.coordinatorDisplay(dir, s);
     // #202: never a previous locator or alias, for any --coordinator value; the route only vouches for a key-shaped own name. D4: pool aliases only.
-    const resolved = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s));
+    const resolved = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s), s.src);
     const { identity } = resolved;
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
     const account = accountInDir(s.accounts, identity.accountDir);
@@ -917,7 +919,7 @@ async function takeover(flags, words) {
   if (out.loop) return { ...out, warnings };
   // §12: every account is checked here; the loop's hourly check keeps one that is not logged in from launching.
   warnings.push(...settingsOf(dir).accounts.filter((a) => !sessions.authStatus(cli(a)).loggedIn)
-    .map((a) => `account ${a.alias} (${a.dir}) is not logged in: no session launches in it until it is`));
+    .map((a) => `account ${publicName(a.alias) ?? 'unknown'} is not logged in: no session launches in it until it is (config shows its directory)`));
   return { ...rebuilt, ...out, selection, warnings, loop: startLoop(dir) };
 }
 
@@ -1111,7 +1113,9 @@ function decisionLedger(s) {
   const save = (next, updateHeader = region => region) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     if (read() !== body) refuse('decision-deferred');
-    writeSource({ ...target, body: spliceLedger(body, updateHeader(updated)) });
+    const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header, summary, decisions, ...rest }) => JSON.stringify(rest); // #202 F019
+    if (at?.start !== 0 || at.end !== edited.length || kept(regionOf(edited, s.repo).ledger) !== kept(ledger)) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header: nothing changed' });
+    writeSource({ ...target, body: spliceLedger(body, edited) });
     if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');
   };
   return { ledger, receipts, save, body, found };

@@ -29,10 +29,10 @@ export const publicLocator = (value, src) => publicName(value) ?? generatedLocat
 // invoked), else the latest `agent-name` entry of its transcript. Its account is that directory's alias in the pool, else in the
 // settings file (`declared`, the alias kept as `account`). Flags only cross-check; each mismatch is a warning. Codex reads no Claude
 // variables. A key-shaped name shows only as the batch's own routing `locator`. → { identity: { agent, locator, accountDir?, account?, profile? }, warnings }
-export function coordinatorIdentity(flags, { env, accountDir, pool, declared = [], locator }) {
+export function coordinatorIdentity(flags, { env, accountDir, pool, declared = [], locator, src, run }) {
   const agent = flags.coordinator ?? null;
   const label = flags['session-label'];
-  const own = (name) => publicName(name) ?? (name && name === locator ? name : null);
+  const own = (name) => publicName(name) ?? (name && name === locator ? generatedLocator(name, src) : null); // F008: a legacy route is raw
   if (agent !== 'claude') {
     return { identity: { agent, locator: agent ? own(label) : null,
       ...(agent === 'codex' && { profile: publicName(flags['codex-profile']) }) }, warnings: [] };
@@ -41,7 +41,7 @@ export function coordinatorIdentity(flags, { env, accountDir, pool, declared = [
   const id = env.CLAUDE_CODE_SESSION_ID;
   let recorded = null;
   if (isUuid(id)) {
-    const listing = sessions.listAgents({ configDir: accountDir, timeout: 10_000 }); // a stalled listing would hold the lease lock
+    const listing = sessions.listAgents({ configDir: accountDir, run }); // a stalled listing would hold the lease lock: `run` bounds it (F012)
     const names = new Set(Array.isArray(listing) ? listing.filter((a) => a.sessionId === id).map((a) => a.name) : []);
     recorded = (names.size === 1 && [...names][0]) || sessions.transcriptName(accountDir, id);
   }
@@ -52,15 +52,15 @@ export function coordinatorIdentity(flags, { env, accountDir, pool, declared = [
   }
   const byDir = (list) => list.find((a) => resolve(a.dir) === accountDir)?.alias ?? null;
   const accounts = [...pool, ...declared];
-  const account = byDir(pool) ?? byDir(declared);
-  if (!account) warnings.push('coordinator-identity: CLAUDE_CONFIG_DIR is declared in neither the batch pool nor the settings file, so the Claude account shows as unknown');
+  const identity = { agent, locator: name, accountDir, account: byDir(declared) };
+  if (!byDir(pool) && !identity.account) warnings.push('coordinator-identity: CLAUDE_CONFIG_DIR is declared in neither the batch pool nor the settings file, so the Claude account shows as unknown');
   for (const alias of flags['claude-account'] ?? []) {
     const named = accounts.find((a) => a.alias === alias);
     const shown = publicName(alias) ?? 'its value';
     if (!named) warnings.push(`coordinator-identity: --claude-account ${shown} is declared in neither the batch pool nor the settings file`);
-    else if (resolve(named.dir) !== accountDir) warnings.push(`coordinator-identity: --claude-account ${shown} is not this session's CLAUDE_CONFIG_DIR, so the records name ${publicName(account) ?? 'unknown'}`);
+    else if (resolve(named.dir) !== accountDir) warnings.push(`coordinator-identity: --claude-account ${shown} is not this session's CLAUDE_CONFIG_DIR, so the records name ${publicAccount(identity, pool) ?? 'unknown'}`);
   }
-  return { identity: { agent, locator: name, accountDir, account: byDir(declared) }, warnings };
+  return { identity, warnings };
 }
 
 // The pool can be reconfigured after the invocation. A renamed account still has its directory; an account outside

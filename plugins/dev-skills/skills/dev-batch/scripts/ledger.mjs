@@ -355,7 +355,7 @@ const routingLine = h => `<!-- dev-batch:routing locator=${publicLocator(h.coord
 // edit and in local ledger copies, preserving rows and any owner edits awaiting the loop.
 export function coordinatorHeader(region, route, summary) {
   const eol = region.includes('\r\n') ? '\r\n' : '\n';
-  const lines = region.split(eol);
+  const lines = region.split(/\r?\n/); // #202 F019: whatever each line's ending, written back with the region's one ending, as a tick does
   const active = lines.findIndex(l => l.startsWith('Active coordinator:'));
   const legacy = lines.findIndex(l => l.startsWith('Coordinator:'));
   if (active >= 0) {
@@ -365,7 +365,7 @@ export function coordinatorHeader(region, route, summary) {
   } else if (legacy >= 0) {
     const batch = lines[legacy].replace(/^Coordinator: .*? · (?:metered · )?[^·]+ · /, 'Batch: ');
     lines.splice(legacy, 1, summary[0], '', ...summary.slice(1), '', batch);
-  }
+  } else if (lines.some(l => l.startsWith('- Refine:'))) lines.splice(lines.findIndex(l => l.startsWith('- Refine:')), 1, summary[0], '', summary[1]); // #202 F020: a deleted line
   const routing = lines.findIndex(l => l.startsWith('<!-- dev-batch:routing '));
   if (routing >= 0) lines[routing] = routingLine(route);
   else lines.splice(lines.findIndex(l => l.startsWith('Roll call:')) + 1, 0, routingLine(route));

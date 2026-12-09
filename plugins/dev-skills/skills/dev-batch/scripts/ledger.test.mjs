@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STATUS, findRegion, foldEarlierList, handWrittenLines, ownerEdits, parseLedger, renderLedger, spliceLedger } from './ledger.mjs';
+import { STATUS, coordinatorHeader, findRegion, foldEarlierList, handWrittenLines, ownerEdits, parseLedger, renderLedger, spliceLedger } from './ledger.mjs';
 import { noTable } from './test-helpers.mjs';
 
 const row = (n, issue, over = {}) => ({ n, issue, title: `Task ${issue}`, deps: [], batch: 1, status: 'queued', pr: null, head: null, session: null, next: '', ...over });
@@ -781,5 +781,33 @@ test('#202 D6 finds hand-written coordinator lines and Batch ledger headings onl
     assert.deepEqual(handWrittenLines(body, findRegion(body)), [2, 3, 4, 5, after + 2], eol);
     const alone = region.replaceAll('\n', eol);
     assert.deepEqual(handWrittenLines(alone, findRegion(alone)), []);
+  }
+});
+
+test('#202 F019, F020: coordinatorHeader edits only the header lines, whatever each line ends with', () => {
+  const route = { coordinator: 'er-i40b', alias: null };
+  const summary = ['Active coordinator: Claude · session er-i40b · Claude account A1', '- Refine: native Claude · model CLI default'];
+  const region = renderLedger({ ...example(), summary: ['Active coordinator: Claude · session old-lead · Claude account A2', '- Refine: coordinator (Claude)', '- Implement: Claude'] });
+  const lines = region.split('\n');
+  const at = (prefix) => lines.findIndex((l) => l.startsWith(prefix));
+  const mixed = (crlf) => lines.map((l, i) => l + (i === lines.length - 1 ? '' : crlf.includes(i) ? '\r\n' : '\n')).join('');
+  const kept = (text) => { const { rows, authorization, log } = parseLedger(text).ledger; return { rows, authorization, log }; };
+  for (const text of [region, region.replaceAll('\n', '\r\n'), mixed([at('Active coordinator:') - 1, at('<details>') - 1]), mixed([at('| 2 |')])]) {
+    const out = coordinatorHeader(text, route, summary);
+    assert.deepEqual(findRegion(out), { start: 0, end: out.length });
+    assert.deepEqual(kept(out), kept(text));
+    assert.deepEqual(kept(out).rows.length, 3);
+    assert.deepEqual(parseLedger(out).ledger.summary, [...summary, '- Implement: Claude']);
+    assert.deepEqual(out.match(/<!-- dev-batch:routing .* -->/g), ['<!-- dev-batch:routing locator=er-i40b preferred-account=- -->']);
+    assert.equal(out.includes('\r\n'), text.includes('\r\n')); // one ending, the region's, as a tick writes it
+    assert.doesNotMatch(out.replaceAll('\r\n', ''), /\r/);
+  }
+  // F020: a deleted Active coordinator line comes back above the stage lines; the other lines stay.
+  for (const eol of ['\n', '\r\n']) {
+    const deleted = region.replace(/^Active coordinator: .*\n/m, '').replaceAll('\n', eol);
+    const out = coordinatorHeader(deleted, route, summary);
+    assert.deepEqual(parseLedger(out).ledger.summary, [...summary, '- Implement: Claude']);
+    assert.ok(out.includes(`${summary[0]}${eol}${eol}${summary[1]}${eol}- Implement: Claude${eol}`));
+    assert.deepEqual(kept(out), kept(deleted));
   }
 });
