@@ -76,7 +76,7 @@ export function goalConditionLength(line) {
   return line.slice('/goal '.length).trim().length;
 }
 
-// Linux refuses one argument of 131,072 bytes or more, its NUL included, with E2BIG.
+// Linux takes one argument of at most 131,072 bytes including its NUL, so 131,071 bytes of text; more fails with E2BIG.
 const ARGUMENT_LIMIT = 131071;
 
 export function readPrompt(file) {
@@ -183,16 +183,17 @@ function manualLaunch({ name, account, cwd, model, effort, 'prompt-file': file }
     throw new Error('Use a canonical batch session name.');
   }
   if (!account || !cwd || !file) throw new Error('Provide --account, --cwd and --prompt-file.');
-  const ctx = { configDir: directory(resolveAccountDir(account)), cwd: directory(cwd) };
-  const settings = readSettings();
-  const stage = settings['dev-batch'];
-  const compaction = claudeCompaction((process.env.DEV_BATCH_AUTOCOMPACT || process.env.DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT)
-    || (stage?.autocompact ?? stage?.[LIMIT] ?? settings[LIMIT]));
+  // Refuse before account and settings reads, which can print warnings, so a refusal is the only output.
   const prompt = readPrompt(file);
   const goal = prompt.startsWith('/goal ') ? goalConditionLength(prompt) : 0;
   if (goal > GOAL_LIMIT) throw new Error(`the /goal condition is ${goal} characters; Claude Code takes at most ${GOAL_LIMIT}`);
   const bytes = Buffer.byteLength(prompt);
   if (bytes > ARGUMENT_LIMIT) throw new Error(`the prompt is ${bytes} bytes; one command-line argument takes at most ${ARGUMENT_LIMIT}`);
+  const ctx = { configDir: directory(resolveAccountDir(account)), cwd: directory(cwd) };
+  const settings = readSettings();
+  const stage = settings['dev-batch'];
+  const compaction = claudeCompaction((process.env.DEV_BATCH_AUTOCOMPACT || process.env.DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT)
+    || (stage?.autocompact ?? stage?.[LIMIT] ?? settings[LIMIT]));
   if (!accountLogin(ctx).loggedIn) throw new Error(`${account} is not logged in.`);
   const result = launchReceipt(launchClaude(ctx, { name, model, effort, compaction, remoteControl: true, prompt }));
   if (result.error) throw new Error(result.error);

@@ -46,6 +46,8 @@ if (argv.join(' ') === 'auth status --json') {
 
 // The first text is refused with the exact one-line message and no Claude call; the second launches unchanged.
 function refusesThenLaunches(f, refused, message, accepted) {
+  // A deprecated alias makes every settings read print a warning, so a late refusal would not be alone on stderr.
+  writeFileSync(f.env.DEV_SKILLS_CONFIG, JSON.stringify({ 'dev-batch': { accounts: [f.root, { alias: 'review', dir: f.account }], implement: 'claude' } }));
   writeFileSync(f.promptFile, refused);
   const r = f.launch();
   assert.equal(r.status, 1);
