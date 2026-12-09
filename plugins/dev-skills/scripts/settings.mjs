@@ -76,6 +76,22 @@ export function sharedSetting(defaults, key, agents) {
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonempty = (v) => typeof v === 'string' && v.length > 0;
 
+const profileName = (name) => typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name);
+const profileList = (value) => Array.isArray(value) && value.length > 0 && value.every(profileName) && new Set(value).size === value.length;
+
+// An encoded singleton preserves the difference between a list and a fixed route across a CLI or environment boundary.
+export function parseProfile(value, key, single = profileName) {
+  if (typeof value === 'string' && value.startsWith('[')) {
+    try { value = JSON.parse(value); } catch { value = null; }
+  } else if (typeof value === 'string' && value.includes(',')) value = value.split(',');
+  if (profileList(value) || (typeof value === 'string' && single(value))) return value;
+  throw new Error(`${key} must be none or 1-64 letters, digits, _ or - per profile, with distinct names in a nonempty list`);
+}
+
+export function profileArgument(value) {
+  return Array.isArray(value) ? (value.length === 1 ? JSON.stringify(value) : value.join(',')) : value;
+}
+
 export function declaredAliases(pool = []) {
   return new Set(pool.map((a, i) => a.alias ?? `A${i + 1}`));
 }
@@ -114,6 +130,7 @@ function accounts(value) {
 }
 
 function valid(rule, value) {
+  if (rule.type === 'profile') return profileName(value) || profileList(value);
   if (rule.enum) return rule.enum.includes(value);
   if (rule.pattern) return typeof value === 'string' && new RegExp(rule.pattern).test(value);
   if (rule.type === 'claudeWindow') {

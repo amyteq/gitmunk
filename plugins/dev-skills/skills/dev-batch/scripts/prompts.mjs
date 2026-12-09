@@ -1,5 +1,6 @@
 // Stage prompts and scope (spec §9, §11). Pure functions.
 import { resolveSettings } from './config.mjs';
+import { profileArgument } from '../../../scripts/settings.mjs';
 import { GOAL_LIMIT, goalConditionLength } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { randomUUID } from 'node:crypto';
@@ -73,7 +74,10 @@ export function appendedScope({ stage, issue, settings = {}, authorization, extr
   if (stage === 'refine') parts.push(`As your last step post exactly one verdict comment whose first line is <!-- dev-batch:verdict issue=${issue} revision=<R> state=ready|owner|not-ready --> (R is the revision of the task comment you refined), followed by one plain sentence.`);
   if (stage === 'review') {
     if (runId) parts.push(`Use ${runId} as the run ID for this review and its published report markers.`);
-    const c = (k) => ['profile', 'model', 'effort'].map((f) => settings[`${k}_${f}`] && `${f} ${settings[`${k}_${f}`]}`).filter(Boolean).join(', ') || 'the CLI defaults';
+    const c = (role) => ['profile', 'model', 'effort'].map(field => {
+      const value = settings[`${role}_${field}`];
+      return value && `${field} ${field === 'profile' ? profileArgument(value) : value}`;
+    }).filter(Boolean).join(', ') || 'the CLI defaults';
     parts.push(`The owner's choice for the review phases: reviewer ${settings.reviewer}: ${c('reviewer')}; fixer ${settings.fixer}: ${c('fixer')}.`);
   }
   if (extra) parts.push(extra);

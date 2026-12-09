@@ -37,6 +37,10 @@ Fields that do not apply are absent.
 | `owner-question` | A 👤 decision wait. A trusted, unanswered question with a source link on an unheld row is a judgment. Generic waits without a source stay in the log |
 | `owner-interview` | An edit to a current decision needs reconciliation. `detail.url` identifies the original question and `detail.fingerprint` identifies the observed version. The coordinator checks the live record before acting |
 | `authorization-missing` | A launch waits for the owner's authorization line; the row is 👤. In a `v=2` batch, a recorded line that does not name the row's repository makes it a judgment |
+| `coordinator-handover` | Automatic handover launched the named successor in the target account |
+| `coordinator-failover-deferred` | No eligible target. The detail gives the next check time |
+| `coordinator-launch-failed` | The successor launch failed. The ledger records the retry time |
+| `coordinator-stopped` | The loop stopped the uniquely identified old background coordinator |
 | `account-unreadable` | `claude agents` failed for an account |
 | `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value |
 | `github-unavailable` | A GitHub call failed and aborted the tick; the third in a row is a judgment |

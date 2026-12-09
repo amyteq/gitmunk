@@ -159,7 +159,7 @@ def birth(pid):
     return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
 
 
-def supervise(child, path, record):
+def supervise(child, path, record, limit_patterns):
     stop = path.with_suffix(".stop")
     stream = child.stdout
     poll = selectors.DefaultSelector()
@@ -189,6 +189,11 @@ def supervise(child, path, record):
                         if not oversized and not record.get("identityError"):
                             try:
                                 event = json.loads(pending)
+                                if limit_patterns and event.get("type") in ("error", "turn.failed"):
+                                    error = event.get("error") if event["type"] == "turn.failed" else event
+                                    message = error.get("message") if isinstance(error, dict) else None
+                                    if isinstance(message, str) and re.search(limit_patterns["event"], message, re.I):
+                                        record["rateLimitSign"] = True
                                 if event.get("type") == "thread.started":
                                     thread = event.get("thread_id")
                                     if record.get("sessionId") and thread != record["sessionId"]:
@@ -233,6 +238,11 @@ def supervise(child, path, record):
                 continue
             code = child.wait()
             record.update(exitCode=code if code >= 0 else None, signal=-code if code < 0 else None, endedAt=now())
+            if code > 0 and limit_patterns and not record.get("rateLimitSign"):
+                with path.with_suffix(".stderr").open("rb") as log:
+                    log.seek(max(0, log.seek(0, os.SEEK_END) - 65536))
+                    if re.search(limit_patterns["stderr"], log.read().decode("utf8", errors="replace"), re.I | re.M):
+                        record["rateLimitSign"] = True
             if stop_at is not None:
                 record["stopRequested"] = True
             if code == 0 and stop_at is None:
@@ -292,7 +302,7 @@ def launch(request):
         with open(os.devnull, "rb+") as null:
             for fd in (0, 1, 2):
                 os.dup2(null.fileno(), fd)
-        supervise(child, path, record)
+        supervise(child, path, record, request.get("limitPatterns"))
     finally:
         if child.returncode is None:
             os.killpg(child.pid, signal.SIGKILL)

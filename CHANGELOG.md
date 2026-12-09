@@ -2,7 +2,18 @@
 
 ## Unreleased
 
+<<<<<<< HEAD
 - `dev-skills` 0.10.22 alerts the `dev-batch` coordinator when an interview edits a pending question. Pickup checks every requested decision and reserves the asking stage once (#180). Stop the old loop and run takeover with the updated helper before resuming an existing batch.
+||||||| d9649f3
+=======
+- `scripts/coordinators.mjs` lists unfinished batches' recorded coordinators and conflicts in `dev-batch/coordinators.json`. `switch <alias>` moves Claude coordinators from other known accounts if the target is in the pool. It skips owner-paused batches. Use `--batch <batch>` for an unknown Claude account and `--from codex` for Codex. `add` starts a coordinator when the recorded one is gone. `remove` stops the batch like `stop` and moves its state to `dev-batch-removed/`. Move it back into `dev-batch/` to restore the batch.
+
+- `dev-skills` 0.10.23 adds opt-in `dev-batch` coordinator failover on usage limits, synchronizes takeover records, and lets each coordinator guard its event waits with its selection. `B coordinators` lists unfinished batches on the host (#193).
+
+- `dev-skills` 0.10.23 accepts ordered Codex profiles for batch implementation and PR review and fix phases. With a list, `codex_usage_cap` controls when to fall back to a metered provider. Rate-limited profiles cool before the next attempt (#184).
+
+- `dev-skills` 0.10.23 keeps a task's linked PR and head when `dev-batch` rewrites a ledger. An unreadable PR cell now raises `ledger-unreadable-row` and keeps the previous copy's PR and head for that task (#197).
+>>>>>>> bdae5490fd10b121488417621eed679f804f806a
 
 - `dev-skills` 0.10.22 chooses Claude accounts by usage for standalone PR reviews and batch handovers. A standalone role account list now needs dev-batch's status line (`/dev-batch setup`) for its subscription usage readings. Manual and scheduled launches accept an account alias or directory and check the login before launch. In dev-schedule, `--profile name` now selects an alias and `--profile ./name` selects the local directory (#185).
 

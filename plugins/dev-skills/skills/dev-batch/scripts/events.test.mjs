@@ -105,6 +105,26 @@ test('lease: a stale lock directory left by a crashed taker is removed', () => {
   assert.equal(existsSync(join(dir, 'lease.lock')), false);
 });
 
+test('an aged lease lock protects a live pid but can be reclaimed after a reboot', { skip: process.platform !== 'linux' }, () => {
+  const dir = tempDir();
+  const lock = join(dir, 'lease.lock');
+  const me = { pid: process.pid, host: 'h1' };
+  const old = new Date(Date.now() - 60_000);
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'pid'), String(me.pid));
+  utimesSync(lock, old, old);
+  assert.deepEqual(takeLease(dir, me), { busy: true }); // A lock from before boot IDs were recorded.
+
+  writeFileSync(join(lock, 'boot'), '00000000-0000-0000-0000-000000000000');
+  utimesSync(lock, old, old);
+  const result = takeLease(dir, { ...me, insideLock() {
+    assert.equal(readFileSync(join(lock, 'boot'), 'utf8'), readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim());
+    utimesSync(lock, old, old);
+    assert.deepEqual(takeLease(dir, me), { busy: true });
+  } });
+  assert.equal(result.ok, true);
+});
+
 test('wait skips an unreadable pending file and still delivers the others', async () => {
   const dir = tempDir();
   mkdirSync(join(dir, 'pending'));
@@ -142,4 +162,16 @@ test('wait raises one loop-not-running judgment when no live loop holds the leas
   }
   // Without a host, wait never checks the lease.
   assert.deepEqual(await wait(batch({}), { timeoutSeconds: 0.2, pollMs: 10 }), { code: 3 });
+});
+
+test('wait checks its selection again before claiming newly pending events', async () => {
+  const dir = tempDir();
+  const select = selection => writeFileSync(join(dir, 'coordinator-display.json'), JSON.stringify({ selection }));
+  select('first');
+  const waiting = wait(dir, { selection: 'first', timeoutSeconds: 1, pollMs: 10 });
+  select('second');
+  queueJudgment(dir, { type: 'stall' }, 1000);
+  assert.deepEqual(await waiting, { code: 1, error: 'inactive-coordinator' });
+  assert.equal(pendingCount(dir), 1);
+  assert.deepEqual(await wait(dir, { selection: 'second', timeoutSeconds: 0 }), { code: 0, events: [{ type: 'stall', at: '1970-01-01T00:00:01.000Z' }] });
 });

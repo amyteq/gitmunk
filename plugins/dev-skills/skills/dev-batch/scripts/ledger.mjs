@@ -67,7 +67,7 @@ const dash = (s) => (s === '—' || s === '' ? '' : s);
 export const rowKey = (r) => (r.repo ? `${r.repo}#${r.issue}` : r.issue);
 const REPO = '[\\w.-]+/[\\w.-]+';
 const QUALIFIED = new RegExp(`^(${REPO})#(\\d+)$`);
-const PR_LINK = new RegExp(`^\\[(${REPO})#(\\d+)\\]\\(https://github\\.com/(${REPO})/(?:issues|pull)/(\\d+)\\)(?:\\s*·\\s*\`([^\`]*)\`)?`);
+const PR_LINK = new RegExp(`^\\[(${REPO})?#(\\d+)\\]\\(https://github\\.com/(${REPO})/(?:issues|pull)/(\\d+)\\)(?:\\s*·\\s*\`([^\`]*)\`)?`);
 const LEGEND_ENTRY = new RegExp(`^([a-z0-9]{1,8}) (${REPO})( \\(source\\))?$`, 'i');
 // D3: `Repositories: er example-org/example-repo (source) · el example-org/example-lib` → [{ abbr, repo, source? }], or null.
 function parseRepos(line) {
@@ -98,19 +98,26 @@ export function refOf(text, repos) {
   return repo ? { repo, issue: target.number } : null;
 }
 
-// #128: a bare PR number belongs to the row, and both sides of a v=2 link must name that row's repository.
+function numberedPr(digits, head = null) {
+  const pr = Number(digits);
+  return Number.isSafeInteger(pr) ? { pr, head } : null;
+}
+
+// A bare number names a PR in the row's repository. A link's target and any repository in its label must match that repository (#128).
+// Return null for an unreadable cell so parseLedger can report it and recover the previous PR and head (#197).
 function readPr(cell, repo) {
+  if (!dash(cell)) return { pr: null, head: null };
   const bare = /^#(\d+)(?:\s*·\s*`([^`]*)`)?/.exec(cell);
-  if (bare) return { pr: Number(bare[1]), head: bare[2] ?? null };
+  if (bare) return numberedPr(bare[1], bare[2]);
   const link = repo && PR_LINK.exec(cell);
   if (link) {
-    const [, labelRepo, labelNumber, targetRepo, targetNumber, head] = link;
+    const [, labelRepo = repo, labelNumber, targetRepo, targetNumber, head] = link;
     const rowRepo = repo.toLowerCase();
     if (labelRepo.toLowerCase() === rowRepo && targetRepo.toLowerCase() === rowRepo && labelNumber === targetNumber) {
-      return { pr: Number(labelNumber), head: head ?? null };
+      return numberedPr(labelNumber, head);
     }
   }
-  return { pr: null, head: null };
+  return null;
 }
 
 // #128: GitHub resolves a bare #N in the source repository, so link a PR in any other repository explicitly.
@@ -279,8 +286,14 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
         status = was?.status ?? null;
         held = was?.held === true;
       }
-      const { pr, head } = readPr(col('PR · head'), v2 ? id.repo : null);
-      const reviewProgress = pr && col('PR · head').match(/ · (round \d+\/(?:\d+|\?) · max reopens (?:\d+|unknown))$/)?.[1];
+      const prText = col('PR · head');
+      let prRef = readPr(prText, id.repo ?? repo);
+      const reviewProgress = prRef?.pr && prText.match(/ · (round \d+\/(?:\d+|\?) · max reopens (?:\d+|unknown))$/)?.[1];
+      if (!prRef) {
+        problems.push({ row: n, reason: `unreadable PR cell: ${prText}` });
+        prRef = previous?.rows.find((r) => rowKey(r) === rowKey(id));
+      }
+      const { pr = null, head = null } = prRef ?? {};
       const batchCell = col('Batch');
       const priorityToken = /\bP(\d)\b/g;
       const priority = priorityToken.exec(batchCell); // shown from the issue's label; the loop sets it again every tick
@@ -323,6 +336,29 @@ export function tableRows(ledger) {
   return rows.map((r, i) => r.line ? r : { ...r, n: i + 1 });
 }
 
+const routingLine = h => `<!-- dev-batch:routing locator=${publicLocator(h.coordinator) ?? '-'} preferred-account=${publicName(h.alias) ?? '-'} -->`;
+
+// A join already edits the decision receipt on GitHub. Include the new identity in that
+// edit and in local ledger copies, preserving rows and any owner edits awaiting the loop.
+export function coordinatorHeader(region, route, summary) {
+  const eol = region.includes('\r\n') ? '\r\n' : '\n';
+  const lines = region.split(eol);
+  const active = lines.findIndex(l => l.startsWith('Active coordinator:'));
+  const legacy = lines.findIndex(l => l.startsWith('Coordinator:'));
+  if (active >= 0) {
+    lines[active] = summary[0];
+    const refine = lines.findIndex(l => l.startsWith('- Refine:'));
+    if (refine >= 0) lines[refine] = summary[1];
+  } else if (legacy >= 0) {
+    const batch = lines[legacy].replace(/^Coordinator: .*? · (?:metered · )?[^·]+ · /, 'Batch: ');
+    lines.splice(legacy, 1, summary[0], '', ...summary.slice(1), '', batch);
+  }
+  const routing = lines.findIndex(l => l.startsWith('<!-- dev-batch:routing '));
+  if (routing >= 0) lines[routing] = routingLine(route);
+  else lines.splice(lines.findIndex(l => l.startsWith('Roll call:')) + 1, 0, routingLine(route));
+  return lines.join(eol);
+}
+
 export function renderLedger(ledger, { eol = '\n' } = {}) {
   const { header: h, rows } = ledger;
   const table = tableRows(ledger);
@@ -332,7 +368,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const fixed = (r) => ({ '#': r.n, Task: `${v2 ? rowKey(r) : `#${r.issue}`} ${escapeCell(r.title)}`, Deps: r.deps.map((d) => (v2 ? d : `#${d}`)).join(', ') || '—',
     Batch: `${Number.isFinite(r.batch) ? `B${r.batch}` : '—'}${r.priority == null ? '' : ` · P${r.priority}`}`,
     Status: r.held && ['reviewing', 'owner', 'merging'].includes(r.status) ? `${STATUS[r.status]} ⏸️` : STATUS[r.status],
-    'PR · head': prCell(r, source),
+    'PR · head': escapeCell(prCell(r, source)),
     Session: r.session ?? '—', Next: escapeCell([holdNote(r), r.next].filter(Boolean).join(' · ')) || '—' });
   // An extra cell keeps the bytes it was read with (D12), unless its value has changed since.
   const extra = (r, x) => { const v = r.extra?.[x] ?? '—'; const raw = r.raw?.[x]; return raw != null && cellText(raw) === v ? raw : ` ${escapeCell(v)} `; };
@@ -350,7 +386,7 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
     ...(ledger.decisions ? [ledger.decisions] : []),
     ...(ledger.authorization == null ? [] : [ledger.authorization]),
     `Roll call: ${roll}`, ...(v2 ? [`Repositories: ${ledger.repos.map((r) => `${r.abbr} ${r.repo}${r.source ? ' (source)' : ''}`).join(' · ')}`] : []),
-    ...(ledger.summary ? [`<!-- dev-batch:routing locator=${publicLocator(h.coordinator) ?? '-'} preferred-account=${publicName(h.alias) ?? '-'} -->`] : []), '', LEGEND, '',
+    ...(ledger.summary ? [routingLine(h)] : []), '', LEGEND, '',
     `| ${columns.map(escapeCell).join(' | ')} |`, `|${columns.map(() => '---').join('|')}|`,
     ...table.map((r) => r.line ?? row(r)),
     ...(ledger.preserved?.length ? ['', ...ledger.preserved.map((r) => `- Inspect row ${r.n}: ${[r.reason, holdNote(r)].filter(Boolean).join('. ')}.`)] : []),

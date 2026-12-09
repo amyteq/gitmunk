@@ -1,20 +1,31 @@
+import { automaticHandover } from './handover.mjs';
+import { read, readJson, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
 import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stageModels } from './config.mjs';
+import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-profiles.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
 // advances each row, stops and launches sessions, writes events and metrics, and splices the ledger back. `run`
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
+<<<<<<< HEAD
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
 import { editKey, hasInterview, questionKey } from './interviews.mjs';
 import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
+||||||| d9649f3
+import { recheckName } from './decisions.mjs';
+import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
+=======
+import { recheckName } from './decisions.mjs';
+import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease, tryLeaseLock, waitForLock } from './events.mjs';
+>>>>>>> bdae5490fd10b121488417621eed679f804f806a
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
-import { generatedLocator, publicAccount, publicLocator, stageSummary } from './summary.mjs';
+import { generatedLocator, publicAccount, publicLocator, publicProfileNames, stageSummary } from './summary.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
@@ -54,22 +65,13 @@ export const abbrOf = (s, repo) => (repo === s.repo ? s.abbr ?? deriveAbbr(s.rep
 
 const iso = (ms) => new Date(ms).toISOString();
 const registering = (rec, now) => now - Date.parse(rec.startedAt) < GRACE_MS;
-const read = (path) => { try { return readFileSync(path, 'utf8'); } catch { return null; } };
-const readJson = (path, fallback) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
 const readLines = (path) => (read(path) ?? '').split('\n').flatMap((l) => { try { return l ? [JSON.parse(l)] : []; } catch { return []; } });
-function writeAtomic(path, text) {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, path);
-}
-const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
-
 // Older batches kept the worker account preference and session= locator in their Coordinator line.
 // Neither field identifies the invoking agent. Keep them locally when upgrading the header.
 export const coordinatorOf = (dir, { alias, coordinator, metered = false }) =>
   readJson(join(dir, 'coordinator.json'), { alias, coordinator, metered, fromLedger: true });
-export const saveCoordinator = (dir, record) => writeJson(join(dir, 'coordinator.json'), record);
-// Only coordinator commands write display evidence. A metered refresh may span a local join.
+export { saveCoordinator };
+// Old handover receipts may hold a masked label. Recover the generated locator only from its local route.
 export function coordinatorDisplay(dir, s) {
   const route = readJson(join(dir, 'coordinator.json'), {});
   const display = readJson(join(dir, 'coordinator-display.json')) ?? route;
@@ -220,6 +222,10 @@ export function tick(ctx) {
   const key = basename(dir);
   const at = (name) => join(dir, name);
   const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
+  st.codexCooling = activeCooling(st.codexCooling ?? {}, now);
+  const reader = ctx.readCodexUsage ?? codex.usageReader(dir, now);
+  let reading;
+  const usage = checkout => st.codexUsage = reading ??= reader(checkout);
   const out = { wrote: false, launched: [], stopped: [], events: [], complete: false };
   const queued = [];
   const logLines = [];
@@ -266,7 +272,7 @@ export function tick(ctx) {
   const last = lift(lastRaw);
   const current = lift(parsed.ledger);
   const base = next || last || current;
-  const coordinator = coordinatorOf(dir, base.header);
+  let coordinator = coordinatorOf(dir, base.header);
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
@@ -291,9 +297,6 @@ export function tick(ctx) {
   const covered = coveredRepos(s.authorization, v2 ? base.repos.map((r) => r.repo) : [s.repo], s.repo); // D7
   const authorizedFor = (row) => lineOk && covered.has(repoOf(row));
   const decide = grantsMerge(s.authorization) ? s : { ...s, merge: 'off' }; // I1: merge=auto only under the line's merge clause
-  const display = coordinatorDisplay(dir, s);
-  const judgments = readJudgments(dir);
-  const assignments = refinements(rows, judgments, s.repo, display);
 
   // 3. Facts of every active row, one query (D6: an error anywhere aborts the tick for every repository).
   const records = codex.records(dir);
@@ -353,6 +356,21 @@ export function tick(ctx) {
     if (rec.transport === 'codex') {
       const was = rec.state;
       Object.assign(rec, codex.observe(dir, rec));
+      if (rec.endedAt && rec.exitCode > 0 && rec.codex_usage && !rec.limitChecked) {
+        const metered = rec.codex_usage.reason === 'metered';
+        const after = metered ? null : usage(home(repoOf(rec)));
+        const until = coolUntil(rec.rateLimitSign, metered, after, s.codex_usage_cap, Date.parse(rec.endedAt));
+        if (until !== null) {
+          rec.limited = true;
+          rec.coolUntil = until;
+          ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, detail: { profile: rec.profile, until: iso(until) } });
+        }
+        rec.limitChecked = true;
+      }
+      // The session index may have reached disk before loop.json on an interrupted tick.
+      if (rec.coolUntil > now && (!Object.hasOwn(st.codexCooling, rec.profile) || st.codexCooling[rec.profile] < rec.coolUntil)) {
+        st.codexCooling = { ...st.codexCooling, [rec.profile]: rec.coolUntil };
+      }
       if (ENDED.has(rec.state) && !rec.metrics) ended.push(rec);
       if (rec.state === 'unknown' && was !== 'unknown') ev({ type: 'session-unknown', ...tag(rec), stage: rec.stage,
         session: rec.name, detail: `${rec.name}: cannot verify the Codex attempt`, judgment: true });
@@ -422,6 +440,12 @@ export function tick(ctx) {
     sessions: records.filter((x) => keyOf(x) === keyOf(r)) })])));
   if (checked.down) return checked.down;
   const facts = checked.value;
+  if (s.coordinator_failover === 'on' && !s.paused) {
+    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev });
+  }
+  const display = coordinatorDisplay(dir, s);
+  const judgments = readJudgments(dir);
+  const assignments = refinements(rows, judgments, s.repo, display);
   // #58: a session adopted at takeover gets the slots its stage needs once its issue's labels are read.
   for (const x of records) if (x.slots === null && facts.has(keyOf(x))) x.slots = slotsNeeded(s, facts.get(keyOf(x)).labels, x.stage);
   const merged = new Set(rows.filter((r) => {
@@ -666,6 +690,25 @@ export function tick(ctx) {
       continue;
     }
     if (stage === 'refine' && display.selection !== coordinatorDisplay(dir, s).selection) { keep(); continue; }
+    let selection;
+    if (onCodex) {
+      try { selection = codex.chooseImplementation(s, () => usage(home(repo)), st.codexCooling, now); }
+      catch (error) {
+        d.next = { ...d.next, status: 'blocked', next: 'Could not select impl_profile (see local launch-refused event)' };
+        ev({ type: 'launch-refused', ...tag(d.row), stage, detail: error.message, judgment: true });
+        continue;
+      }
+      if (selection.waitUntil !== undefined) {
+        const detail = profileWait(publicProfileNames(s.impl_profile), s.codex_usage_cap, selection.waitUntil);
+        const status = d.row.status === 'refining' ? 'refining'
+          : d.row.status === 'implementing' || attempt > 1 ? 'implementing' : 'queued';
+        Object.assign(d.next, { status, next: detail });
+        if (!st.codexAtCap) ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
+        st.codexAtCap = true;
+        continue;
+      }
+      st.codexAtCap = false;
+    }
     if (!onCodex && stage === 'review') st.reviewAtCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
@@ -695,11 +738,11 @@ export function tick(ctx) {
       scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
       ...run, effort: opts.effort, autocompact: compaction.window ?? null, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
-    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
+    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, selection));
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded
     let launched;
-    try { launched = onCodex ? codex.launch(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), env: reviewEnvironment(s, stage), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
+    try { launched = onCodex ? (ctx.launchCodex ?? codex.launch)(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), env: reviewEnvironment(s, stage), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
     const route = onCodex ? 'codex' : choice.alias;
     if (launched.error) {
       records.splice(records.indexOf(rec), 1);
@@ -811,7 +854,8 @@ export function tick(ctx) {
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
   // one still working, one whose account is unreadable, one whose stop failed. A session only another machine's
   // accounts list (takeover, no account here) has no metrics this machine can collect, so it does not.
-  const complete = !waitForArchive && !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
+  const retiringCoordinator = s.coordinator_failover === 'on' && st.failover?.retired.length;
+  const complete = !retiringCoordinator && !waitForArchive && !preserved?.length && newRows.length > 0 && newRows.every((r) => FINISHED.has(r.status))
     && records.every((x) => ENDED.has(x.state) || (!x.account && x.transport !== 'codex'));
   let summary = null;
   let headline = null;
@@ -870,7 +914,13 @@ export function tick(ctx) {
       const original = body.slice(found.start, found.end);
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
+<<<<<<< HEAD
       ledger.decisions = withObservations(line);
+||||||| d9649f3
+      ledger.decisions = line; // A joined takeover can update just this marker mid-tick, so keep its latest selection and presentation receipts.
+=======
+      ledger.decisions = line; // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
+>>>>>>> bdae5490fd10b121488417621eed679f804f806a
       writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
       return true;
     });
@@ -931,10 +981,14 @@ export async function run(ctx) {
     // Survives lease release and distinguishes outages even if a whole run fell between timer ticks.
     writeJson(join(dir, 'loop-generation.json'), lease.nonce);
     for (;;) {
-      if (readJson(join(dir, 'lease.json'), {}).nonce !== lease.nonce) return { lost: true };
-      const text = read(join(dir, 'settings.json'));
-      const settings = JSON.parse(text);
-      const result = tick({ ...ctx, settings, now: clock() });
+      const pass = await waitForLock(() => tryLeaseLock(dir, () => {
+        if (readJson(join(dir, 'lease.json'), {}).nonce !== lease.nonce) return { lost: true };
+        const text = read(join(dir, 'settings.json'));
+        const settings = JSON.parse(text);
+        return { text, settings, result: tick({ ...ctx, settings, now: clock() }) };
+      }));
+      if (pass.lost) return pass;
+      const { text, settings, result } = pass;
       ctx.log?.(result);
       if (result.complete) return { complete: true };
       for (let waited = 0; waited < TICK_MS; waited += CHECK_MS) {

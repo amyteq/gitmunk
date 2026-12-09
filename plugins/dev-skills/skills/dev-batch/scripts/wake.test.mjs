@@ -377,3 +377,46 @@ linux('wake defers when a registered socket directory becomes group-writable wit
   try { await assertEndpointDeferred(server, 'socket directory permits another user to replace the endpoint'); }
   finally { chmodSync(server.socketDir, 0o700); }
 });
+
+linux('a submitted wake distinguishes turns in the same second, including a thread in systemError', async () => {
+  const f = fixture();
+  const a = await f.batch();
+  put(a.dir, 'settings.json', { cwd: a.cwd, paused: false, coordinator_failover: 'on' });
+  put(a.dir, 'coordinator-display.json', { identity: { agent: 'codex' }, selection: randomUUID() });
+  const last = { id: 'before', status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded' }, startedAt: 1 };
+  const rpc = a.host.rpc;
+  a.host.rpc = (method, params) => method === 'thread/turns/list' ? { data: [last] } : rpc(method, params);
+  f.setTime(1234);
+  queueJudgment(a.dir, { type: 'stall' });
+  assert.equal((await f.scan()).batches[0].status, 'submitted');
+  await wait(a.dir, { timeoutSeconds: 0 });
+  f.setTime(301234);
+  assert.equal((await f.scan()).batches[0].status, 'empty');
+  last.id = 'woken';
+  a.thread.status.type = 'systemError';
+  assert.equal((await f.scan()).batches[0].status, 'usage-limited');
+  assert.equal(a.submissions().length, 1);
+});
+
+linux('a turn that failed during the pre-submit checks cannot trigger handover', async () => {
+  const f = fixture();
+  const a = await f.batch();
+  put(a.dir, 'settings.json', { cwd: a.cwd, coordinator_failover: 'on' });
+  put(a.dir, 'coordinator-display.json', { identity: { agent: 'codex' }, selection: randomUUID() });
+  let turns = [];
+  const rpc = a.host.rpc;
+  a.host.rpc = (method, params) => {
+    if (method !== 'thread/turns/list') return rpc(method, params);
+    const data = turns;
+    // Another turn starts while this read is in flight. The queued input is submitted at 5s.
+    turns = [{ id: 'intervening', status: 'failed', startedAt: 3, error: { codexErrorInfo: 'usageLimitExceeded' } }];
+    f.setTime(5000);
+    return { data };
+  };
+  queueJudgment(a.dir, { type: 'stall' });
+  assert.equal((await f.scan()).batches[0].status, 'submitted');
+  await wait(a.dir, { timeoutSeconds: 0 });
+  f.setTime(301000);
+  assert.equal((await f.scan()).batches[0].status, 'empty');
+  assert.equal(json(a.dir, 'wake-binding.json').limitedTurn, undefined);
+});

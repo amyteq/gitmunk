@@ -27,7 +27,7 @@ Reading a snapshot: a window whose `resets_at` has passed counts as 0%. Otherwis
 
 ## Account choice
 
-A Codex implement attempt uses the batch cap and any named slots assigned to the issue. Its eligibility is independent of Claude account usage and login. The batch does not collect Codex usage.
+A Codex implement attempt uses the batch cap and any named slots assigned to the issue. Its eligibility is independent of Claude account usage and login.
 
 For Claude workers, the loop and explicit stage launches skip logged-out and unreadable accounts. Both choose an account in the following order.
 
@@ -46,7 +46,11 @@ With no `acct=`, `/dev-batch handover` applies the batch's `usage_cap` and cooli
 
 `B status` labels a metered account, for example `A3 metered`. The ledger places `metered` beside the coordinator alias.
 
-Codex usage is not read in v1. A review blocked by a Codex limit surfaces as a judgment event.
+## Codex profile choice
+
+An ordered list in `impl_profile` enables usage selection. All subscription profiles share the `CODEX_HOME` login. The batch reads its usage at most once per tick and only when needed. The first subscription outside cooldown is eligible if every window is below `codex_usage_cap` and the login reports no limit. It is also eligible when the reading fails. Otherwise the batch tries the first available metered profile, identified by an `env_key` on its effective provider. A single profile name keeps its fixed route.
+
+A nonzero exit with a usage-limit message, HTTP 429, or a limit reported by the subscription reading raises a `limit` event. The profile cools until the latest reset of the exceeded windows, or one hour from the exit when no reset is available. A metered profile cools for one hour. The next launch keeps its attempt number. If every profile is unavailable, the row shows the earliest free time and the loop raises one `accounts-at-cap` judgment for the wait. `B status` shows saved Codex windows or the read error, the observation time and profile cooldowns. An explicit launch consults saved cooling and takes its own reading.
 
 ## Usage limits
 
@@ -63,6 +67,18 @@ The shapes seen in real transcripts, normalized: `<T>` is a clock time such as `
 - `You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets <D>, <T> (<TZ>)`
 - `You've hit your individual spend limit · … · your weekly limit resets <T> (<TZ>)`
 - `You've hit your monthly spend limit. /model to switch models.` (no reset time, so one hour)
+
+## Coordinator usage limits
+
+`coordinator_failover` defaults to `off`, including for saved batches. Set it to `on` with `config` to enable handover on each unpaused tick. A Claude coordinator qualifies when its account is cooling or a five-hour or seven-day window reaches 100% with a future reset. A uniquely listed, blocked coordinator can establish cooling through the same log check as a worker.
+
+The target is another logged-in, non-cooling Claude subscription with readings in both windows below `usage_cap`. The lowest maximum of the two percentages wins, with ties resolved in pool order. If no target qualifies, the loop logs the reason and one event and checks again at the earliest known reset or in one hour. Launch failures back off from five minutes, doubling to a maximum of one hour. A successful transfer suppresses another from the source until its cooling period or triggering window ends.
+
+The loop keeps dispatching workers. It stops the old background coordinator by ID when exactly one matching session is listed and idle. A working session is checked on later ticks. The owner handles missing, ambiguous or unreadable listings. A wait using the retired selection exits 1 with `inactive-coordinator`. Manual handovers leave the old session to end itself.
+
+For a wake-bound Codex coordinator only the newest app-server turn counts. A failure with `usageLimitExceeded` on a turn started at or after the last submitted wake requests handover on the next tick. The loop uses the same Claude eligibility and retry rules. On success it retires the binding and leaves the thread unarchived. Rate-limit and spend-limit errors leave the coordinator in place.
+
+Use `B coordinators` or `B coordinators --text` to inspect local coordinator identities, accounts, loop and pause state, and discrepancies across records for every unfinished batch.
 
 ## Setup
 
