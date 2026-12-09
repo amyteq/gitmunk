@@ -698,7 +698,7 @@ function launchStage(dir, flags) {
     const choice = onCodex ? { alias: null } : chooseAccount({
       accounts: stageAccounts(s, stage, accounts),
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
-      cooling: new Map(Object.entries(loop.recordCooling({ ...readJson(join(dir, 'loop.json'), {}).cooling }, records, now))), usageCap: s.usage_cap,
+      cooling: new Map(Object.entries(loop.recordCooling(readJson(join(dir, 'loop.json'), {}).cooling, records, now))), usageCap: s.usage_cap,
       reviewUsageCap: stage === 'review' ? s.review_usage_cap : null, coordinatorAlias: base.header.alias, now,
       occupied: new Set(running.map((r) => r.account)),
     });

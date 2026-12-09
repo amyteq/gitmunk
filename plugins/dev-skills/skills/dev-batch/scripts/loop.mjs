@@ -35,8 +35,8 @@ const PIPELINE = ['refining', 'implementing', 'reviewing', 'merging', 'merged'];
 // Holds a cap slot. A limited session holds its slot until the loop stops it for its replacement (§12).
 export const RUNNING = new Set(['working', 'blocked', 'unknown', 'limited']);
 const LIVE = RUNNING; // may still merge
-// #204: `cooling` (alias → ms, loop.json's) with the unexpired `coolUntil` of the Claude session records on top, which it may lag.
-export function recordCooling(cooling, records, now) { for (const r of records) if (r.transport !== 'codex' && r.coolUntil > now) cooling[r.account] = Math.max(cooling[r.account] ?? 0, r.coolUntil); return cooling; }
+// #204: `cooling` (alias → ms, loop.json's) with the unexpired `coolUntil` of the Claude session records on top, which it may lag, in a null-prototype copy: an alias may be `constructor`.
+export function recordCooling(cooling, records, now) { cooling = Object.assign(Object.create(null), cooling); for (const r of records) if (r.transport !== 'codex' && r.coolUntil > now) cooling[r.account] = Math.max(cooling[r.account] ?? 0, r.coolUntil); return cooling; }
 // #58: the named slots a row's stage needs: configured, labelled `slot:<name>` on its issue, and its stage in the list.
 export const slotsNeeded = (settings, labels, stage) => (Array.isArray(settings.slots) ? settings.slots : [])
   .filter((x) => x.stages.includes(stage) && labels.some((l) => l.toLowerCase() === `slot:${x.name}`)).map((x) => x.name);
@@ -429,7 +429,7 @@ export function tick(ctx) {
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
-  recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included
+  st.cooling = recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included
 
   // 5. advance every active row. The merge lock is followed in memory while deciding, so two rows never both take
   //    it (R9); a lock left by a merged row of this batch, by a removed row whose merge session ended, or by a batch

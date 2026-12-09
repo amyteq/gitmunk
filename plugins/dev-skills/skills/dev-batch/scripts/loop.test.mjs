@@ -1167,11 +1167,11 @@ const graceTranscript = ({ reset = true, end = true, after = [], note = null, ti
 const userEntry = { type: 'user', message: { content: 'Go on.' } };
 const assistantEntry = { type: 'assistant', message: { content: [{ type: 'text', text: 'Continuing.' }] } };
 
-// #41's implement worker er-i41a on A1, launched at 13:00 and listed `working`, wrote `transcript` (null: no file).
+// #41's implement worker er-i41a on the first account (A1), launched at 13:00 and listed `working`, wrote `transcript` (null: no file).
 function graceWorker(transcript, { accounts = ['A1'], rows = [row(1, 41, { status: 'implementing', session: 'er-i41a' })], cap = 4 } = {}) {
   const w = world({ rows, accounts, cap });
   w.issues[41] = { refined: true };
-  const id = w.agent('er-i41a', { alias: 'A1', state: 'working', stage: 'implement', issue: 41 });
+  const id = w.agent('er-i41a', { alias: accounts[0], state: 'working', stage: 'implement', issue: 41 });
   w.records[0].startedAt = new Date(T(13)).toISOString(); // the 4-hour stall clock stays out of these timelines
   writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
   const project = join(w.accts[0].dir, 'projects', 'fixture');
@@ -1526,6 +1526,19 @@ test('#204 F016 a grace stop whose stated reset is at or before the Unix epoch k
     assert.deepEqual([w.worker().coolUntil, w.loop().cooling, w.limits().map((e) => e.detail)],
       [until, {}, [`usage-limit grace stop; A1 cools until ${new Date(until).toISOString()}`]], timestamp);
     assert.deepEqual([r.stopped, r.launched], [['er-i41a'], ['er-i41a2']], timestamp);
+  }
+});
+
+test('#204 F022 an account alias that names an Object.prototype key cools until its own reset, and its grace event names it', () => {
+  for (const alias of ['constructor', '__proto__']) {
+    const pending = graceWorker(graceTranscript(), { accounts: [alias] });
+    let r = pending.tick(T(13, 45));
+    assert.deepEqual([r.stopped, r.launched, pending.loop().cooling, pending.limits().map((e) => e.detail)],
+      [[], [], { [alias]: T(15, 10) }, [`usage-limit grace stop; ${alias} cools until 2026-11-19T15:10:00.000Z`]], alias);
+    const passed = graceWorker(graceTranscript({ timestamp: '2026-11-19T13:44:00.000Z' }), { accounts: [alias] }); // first read after its reset
+    r = passed.tick(T(15, 11));
+    assert.deepEqual([r.stopped, r.launched, passed.loop().cooling, passed.limits().map((e) => e.detail)],
+      [['er-i41a'], ['er-i41a2'], {}, [`usage-limit grace stop; ${alias} cools until 2026-11-19T15:10:00.000Z`]], alias);
   }
 });
 

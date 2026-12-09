@@ -1891,6 +1891,21 @@ test('#204 F014 launch chooses no account that a limited record\'s unexpired res
   }
 });
 
+test('#204 F022 launch chooses no account whose alias names an Object.prototype key while a limited record\'s reset cools it', () => {
+  for (const alias of ['constructor', '__proto__']) {
+    const w = world();
+    w.env.DEV_BATCH_ACCOUNTS = JSON.stringify([{ alias, dir: w.accts[0].dir }]);
+    assert.equal(w.init().code, 0, alias);
+    writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i41r', stage: 'refine', issue: 41, pr: null, attempt: 1, account: alias, id: 'er-i41r',
+      sessionId: 'session-er-i41r', startedAt: new Date(Date.now() - 3_600_000).toISOString(), endedAt: null, state: 'limited', limited: true,
+      coolUntil: Date.now() + 80 * 60_000, graceNotes: ['session-er-i41r line 2'] }]));
+    writeFileSync(w.file('loop.json'), JSON.stringify({ cooling: {} }));
+    const r = w.cli('launch', '--task', '41', '--stage', 'refine');
+    assert.deepEqual([r.code, r.out?.error], [1, 'no-account'], r.text);
+    assert.deepEqual([w.calls('claude', 'stop'), w.calls('claude', '--bg')], [[], []], alias);
+  }
+});
+
 test('init validates and persists the configured first-party provider', () => {
   const w = world();
   w.env.DEV_BATCH_FIRST_PARTY_PROVIDER = 'windowed';
