@@ -650,7 +650,7 @@ SETTINGS_SCHEMA = {
       "agent": {"enum":["codex","claude"]},
       "model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
       "effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
-      "profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+      "profile": {"type":"profile"},
       "accounts": {"type":"aliases"}
     }
   },
@@ -658,6 +658,8 @@ SETTINGS_SCHEMA = {
     "model_auto_compact_token_limit": {"type":"integer"},
     "cap": {"type":"integer","min":1},
     "usage_cap": {"type":"integer","min":1,"max":100},
+    "coordinator_failover": {"enum":["off","on"]},
+    "codex_usage_cap": {"type":"integer","min":1,"max":100},
     "review_usage_cap": {"type":"integer","min":1,"max":100},
     "review_long_round": {"type":"integer","min":1,"max":9007199254740991},
     "review_long_reopens": {"type":"integer","min":1,"max":9007199254740991},
@@ -675,7 +677,7 @@ SETTINGS_SCHEMA = {
     "writer_model": {"aliasFor":"fixer_model"},
     "writer_effort": {"aliasFor":"fixer_effort"},
     "implement_profile": {"aliasFor":"impl_profile"},
-    "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "reviewer_profile": {"type":"profile"},
     "writer_profile": {"aliasFor":"fixer_profile"},
     "autocompact": {"type":"claudeWindow"},
     "abbr": {"pattern":"^[A-Za-z0-9]{1,8}$"},
@@ -683,9 +685,9 @@ SETTINGS_SCHEMA = {
     "slots": {"type":"string"},
     "cost_alert": {"type":"cost"},
     "impl": {"enum":["codex","claude"]},
-    "impl_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "impl_profile": {"type":"profile"},
     "fixer": {"enum":["codex","claude"]},
-    "fixer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "fixer_profile": {"type":"profile"},
     "fixer_model": {"pattern":"\\S"},
     "fixer_effort": {"pattern":"\\S"},
     "impl_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
@@ -715,14 +717,16 @@ SETTINGS_SCHEMA = {
   "dev-export": {"out":{"type":"string"}, "labels":{"type":"string"}},
   "dev-eval": {"accounts":{"type":"accounts"}},
   "dev-review-pr": {
+    "usage_cap": {"type":"integer","min":1,"max":100},
+    "codex_usage_cap": {"type":"integer","min":1,"max":100},
     "model_auto_compact_token_limit": {"type":"integer"},
     "run_dir_helper": {"type":"boolean"},
     "reviewer": {"enum":["codex","claude"]},
-    "reviewer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "reviewer_profile": {"type":"profile"},
     "reviewer_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
     "reviewer_effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
     "fixer": {"enum":["codex","claude"]},
-    "fixer_profile": {"pattern":"^[A-Za-z0-9_-]{1,64}$"},
+    "fixer_profile": {"type":"profile"},
     "fixer_model": {"pattern":"^(?!.*://)[A-Za-z0-9][A-Za-z0-9._:/\\[\\]-]{0,127}$"},
     "fixer_effort": {"pattern":"^[a-z][a-z0-9-]{0,31}$"},
     "rounds": {"type":"integer","min":1}
@@ -771,6 +775,9 @@ def valid_setting(rule, value):
             except ValueError:
                 return False
         return valid_setting({"type": "integer"}, value)
+    if kind == "profile":
+        names = value if isinstance(value, list) else [value]
+        return bool(names) and all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", v) for v in names) and len(set(names)) == len(names)
     if kind == "aliases":
         return isinstance(value, list) and bool(value) and all(isinstance(v, str) and v for v in value) and len(set(value)) == len(value)
     if kind == "accounts":
@@ -842,6 +849,22 @@ def read_settings_document(path, env):
     if not isinstance(settings, dict):
         raise ValueError(f"{path}: expected a JSON object")
 
+    def check_account_directories(location, items):
+        base = os.path.dirname(path)
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            alias = item in declared
+            if not alias and ("/" in item or item.startswith("~") or os.path.isdir(os.path.join(base, item))):
+                continue
+            entry = json.dumps(item, ensure_ascii=False)
+            hint = f'Use {{ "alias": {entry}, "dir": "<config dir>" }} to name an account'
+            if alias:
+                if location == "dev-batch.accounts":
+                    hint += ", or select this alias in a role's accounts list"
+                raise ValueError(f"{path}: {location}: {entry} is a declared account alias. {hint}")
+            raise ValueError(f"{path}: {location}: no directory named {entry} in {base}. {hint}")
+
     def check_fields(location, fields, rules):
         if not isinstance(fields, dict):
             raise ValueError(f"{path}: {location} must be an object")
@@ -855,6 +878,8 @@ def read_settings_document(path, env):
                     raise ValueError(f"{path}: {location}: specify only one of {key} and {new}")
                 print(f"{path}: {location}.{key} is deprecated for one release. Use {new}.", file=sys.stderr)
                 rule = rules[new]
+            if rule.get("type") == "accounts" and isinstance(value, list):
+                check_account_directories(f"{location}.{key}", value)
             if not valid_setting(rule, value):
                 raise ValueError(f"{path}: {location}.{key}: expected {rule.get('type') or rule.get('enum') or rule['pattern']}")
 

@@ -1,9 +1,11 @@
 // Settings, invocation parsing, state paths and the ask round of /dev-batch (spec §6, §8).
-import { aliasesFor, normalizeAliases, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
+import { aliasesFor, declaredAliases, normalizeAliases, parseProfile, profileArgument, settingsPath, sharedSetting } from '../../../scripts/settings.mjs';
 import { DEFAULT_LIMIT, LIMIT, claudeCompaction, integerLimit } from '../../../scripts/compaction.mjs';
+import { isDeepStrictEqual } from 'node:util';
 import { homedir } from 'node:os';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { FIRST_PARTY_PROVIDER } from '../../../scripts/account-usage.mjs';
 import { defaultAccounts, parseAccounts } from '../../../scripts/session.mjs';
 
 export class InputError extends Error {}
@@ -36,9 +38,8 @@ const costAlert = (v) => (v === 'off' ? v : /^\d+(\.\d+)?$/.test(v) && Number(v)
 
 const home = (env) => env.HOME || homedir();
 
-export const FIRST_PARTY_PROVIDER = 'firstParty';
-
 const reviewSettings = [
+  { key: 'codex_usage_cap', env: 'DEV_BATCH_CODEX_USAGE_CAP', default: (_env, values) => values.usage_cap ?? 80, parse: int('codex_usage_cap', 1, 100) },
   { key: 'review_usage_cap', env: 'DEV_BATCH_REVIEW_USAGE_CAP', default: (_env, values) => values.usage_cap, parse: int('review_usage_cap', 1, 100) },
   { key: 'review_long_round', env: 'DEV_BATCH_REVIEW_LONG_ROUND', default: 5, parse: int('review_long_round', 1, Number.MAX_SAFE_INTEGER) },
   { key: 'review_long_reopens', env: 'DEV_BATCH_REVIEW_LONG_REOPENS', default: 2, parse: int('review_long_reopens', 1, Number.MAX_SAFE_INTEGER) },
@@ -49,6 +50,7 @@ export const SETTINGS = [
   { key: 'first_party_provider', env: 'DEV_BATCH_FIRST_PARTY_PROVIDER', default: FIRST_PARTY_PROVIDER, parse: text('first_party_provider') },
   { key: 'cap', env: 'DEV_BATCH_CAP', default: 4, parse: int('cap', 1) },
   { key: 'usage_cap', env: 'DEV_BATCH_USAGE_CAP', default: 80, parse: int('usage_cap', 1, 100) },
+  { key: 'coordinator_failover', env: 'DEV_BATCH_COORDINATOR_FAILOVER', default: 'off', parse: oneOf('coordinator_failover', 'off', 'on') },
   ...reviewSettings,
   { key: 'accounts', env: 'DEV_BATCH_ACCOUNTS', default: defaultAccounts, parse: parseAccounts },
   { key: 'merge', env: 'DEV_BATCH_MERGE', default: 'auto', parse: oneOf('merge', 'auto', 'off') },
@@ -62,7 +64,7 @@ export const SETTINGS = [
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null, parse: text(key) })),
   ...['impl_profile', 'reviewer_profile', 'fixer_profile'] // A Codex profile for the role. `none` clears it.
     .map((key) => ({ key, env: `DEV_BATCH_${key.toUpperCase()}`, default: null,
-      parse: (v) => v === 'none' ? null : /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : fail(`${key} must be none or 1-64 letters, digits, _ or -: ${v}`) })),
+      parse: (v) => v === 'none' ? null : parseProfile(v, key) })),
   { key: LIMIT, env: 'DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT', default: DEFAULT_LIMIT, parse: integerLimit },
   { key: 'autocompact', env: 'DEV_BATCH_AUTOCOMPACT', default: claudeCompaction().window,
     parse: (v) => { claudeCompaction(v); return v; } },
@@ -82,13 +84,17 @@ export function savedSettings(stored) {
     const result = { ...input };
     for (const [old, key] of Object.entries(BATCH_ALIASES)) {
       if (!Object.hasOwn(input, old)) continue;
-      if (Object.hasOwn(input, key) && input[old] !== input[key]) fail(`saved batch: conflicting values for ${old} and ${key}`);
+      if (Object.hasOwn(input, key) && !isDeepStrictEqual(input[old], input[key])) fail(`saved batch: conflicting values for ${old} and ${key}`);
       result[key] = input[old];
       delete result[old];
     }
     return result;
   }
   const values = { impl: 'claude', ...migrate(stored), sources: migrate(stored.sources ?? {}) };
+  if (stored.coordinator_failover === undefined) {
+    values.coordinator_failover = 'off';
+    values.sources.coordinator_failover = 'default';
+  }
   if (values[LIMIT] == null) {
     values[LIMIT] = DEFAULT_LIMIT;
     values.sources[LIMIT] = 'default';
@@ -144,7 +150,7 @@ export function stageCompaction(s, onCodex) {
 export function reviewEnvironment(s, stage) {
   if (stage !== 'review') return {};
   const codex = stageCompaction(s, true);
-  const env = { DEV_REVIEW_PR_BATCH_PRESET: String(codex.preset ?? '') };
+  const env = { DEV_REVIEW_PR_CODEX_USAGE_CAP: String(s.codex_usage_cap ?? s.usage_cap ?? 80), DEV_REVIEW_PR_BATCH_PRESET: String(codex.preset ?? '') };
   if (codex.stage != null) env.DEV_REVIEW_PR_MODEL_AUTO_COMPACT_TOKEN_LIMIT = String(codex.stage);
   if (codex.stage != null || (s.autocompact != null && s.sources?.autocompact !== 'default')) {
     env.DEV_REVIEW_PR_CLAUDE_AUTOCOMPACT = String(stageCompaction(s, false).requested);
@@ -152,7 +158,7 @@ export function reviewEnvironment(s, stage) {
   for (const role of ['fixer', 'reviewer']) {
     for (const field of ['model', 'effort', 'profile']) {
       const key = `${role}_${field}`;
-      env[`DEV_REVIEW_PR_${key.toUpperCase()}`] = s[key] ?? '';
+      env[`DEV_REVIEW_PR_${key.toUpperCase()}`] = profileArgument(s[key]) ?? '';
     }
   }
   return env;
@@ -208,7 +214,7 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
     const configured = fileSource === 'file' ? file[key] : sharedSetting(shared, key, values);
     let fileValue;
     if (configured !== undefined) {
-      try { fileValue = parse(key === 'accounts' ? JSON.stringify(configured) : String(configured), env); }
+      try { fileValue = parse(key === 'accounts' ? JSON.stringify(configured) : key.endsWith('_profile') ? configured : String(configured), env); }
       catch (error) { fail(`${settingsPath(env)}: dev-batch.${key}: ${error.message}`); }
     }
     const [raw, source] = args[key] !== undefined ? [args[key], 'argument']
@@ -216,7 +222,9 @@ export function resolveSettings(args, env, file = {}, shared = {}) {
       : fileValue !== undefined ? [undefined, fileSource] : [undefined, 'default'];
     try {
       if (source === 'file' || source === 'shared') values[key] = fileValue;
-      else if (raw !== undefined) values[key] = parse(String(raw), env);
+      else if (source === 'environment' && key === 'accounts') {
+        values[key] = parseAccounts(raw, env, declaredAliases(shared.accounts), 'dev-batch');
+      } else if (raw !== undefined) values[key] = parse(key.endsWith('_profile') ? raw : String(raw), env);
       else values[key] = typeof dflt === 'function' ? dflt(env, values) : dflt;
     } catch (error) {
       fail(source === 'environment' ? `${name}: ${error.message}` : error.message);
@@ -254,17 +262,21 @@ export function resolveConfig(saved, args, env, file, shared = {}) {
       }
     }
   }
-  const resolved = resolveSettings({ ...stored, ...args }, env, file, shared);
+  // An existing batch keeps its saved account pool unless this edit supplies accounts.
+  const configEnv = { ...env, DEV_BATCH_ACCOUNTS: undefined };
+  const resolved = resolveSettings({ ...stored, ...args }, configEnv, file, shared);
   resolved.values.roleAccounts = saved.roleAccounts ?? {};
   for (const { key } of SETTINGS) {
     if (changed.includes(key)) continue;
     if (!(key in stored)) resolved.values[key] = saved[key] ?? null;
     resolved.sources[key] = key in stored ? 'stored' : saved.sources?.[key] ?? 'stored';
   }
-  if (changed.includes('usage_cap') && !changed.includes('review_usage_cap') && saved.sources?.review_usage_cap === 'default') {
-    resolved.values.review_usage_cap = resolved.values.usage_cap;
-    resolved.sources.review_usage_cap = 'default';
-    changed.push('review_usage_cap');
+  for (const key of ['review_usage_cap', 'codex_usage_cap']) {
+    if (changed.includes('usage_cap') && !changed.includes(key) && saved.sources?.[key] === 'default') {
+      resolved.values[key] = resolved.values.usage_cap;
+      resolved.sources[key] = 'default';
+      changed.push(key);
+    }
   }
   return { ...resolved, changed };
 }
@@ -335,8 +347,6 @@ export function askQuestions(sub, resolved, context = {}) {
       q.push(keep('cap', ['2', '6']), keep('usage_cap', ['70', '90']), keep('merge', [values.merge === 'auto' ? 'off' : 'auto']),
         { key: 'model_effort', question: `model · effort (now ${values.model} · ${values.effort})?`, options: [opt('keep', 'keep'), ...modelEffort(resolved)] });
     }
-  } else if (sub === 'handover') {
-    if (missing('acct')) q.push({ key: 'acct', question: 'Hand over to which account?', options: context.accounts ?? [] });
   } else if (sub === 'takeover') {
     if (missing('src', 'session') && (context.batches?.length ?? 0) > 1) q.push({ key: 'src', question: 'Take over which batch?', options: context.batches });
     if (missing('force') && context.foreignLease) q.push({ key: 'force', question: 'The lease belongs to another host. Take it anyway?', options: [opt('no'), opt('yes')] });

@@ -1,8 +1,13 @@
+import { LIMIT_DIAGNOSTIC, PROFILE_NAME, activeCooling, codexHome, coolUntil, loadCodexProfile, profileRoutes, profileWait, rateLimitSign,
+  readCodexUsage, resolveCodex, selectProfile } from '../../../scripts/codex-profiles.mjs';
+export { readToml, resolveCodex } from '../../../scripts/codex-profiles.mjs';
 import { LIMIT, claudeCompaction, claudeEnvironment, codexCompaction, integerLimit } from '../../../scripts/compaction.mjs';
-import { readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
+import { chooseAccount, isMetered, readSnapshot } from '../../../scripts/account-usage.mjs';
+import { accountLogin, currentAccountDir } from '../../../scripts/session.mjs';
+import { parseProfile, readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
 import { spawn } from 'node:child_process';
 import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+  readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -135,19 +140,6 @@ export function toolchainDirs(path, env) {
   return [...dirs];
 }
 
-// The first executable `codex` on PATH after symlinks, and its release directory when it sits where Codex's standalone
-// installer puts it, inside the login directory. Codex's sandbox runs its own binary again for every command, so that one
-// directory is mounted read-only; only this exact layout qualifies, so no other part of the login is ever exposed.
-// As in toolchainDirs, relative and empty PATH components are skipped: they resolve against a working directory that may
-// hold PR content, so they never select the CLI that runs outside the worker.
-export function resolveCodex(path, env) {
-  const exe = path.split(':').filter(isAbsolute).map((dir) => real(join(dir, 'codex')))
-    .find((file) => { try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch { return false; } }) ?? null;
-  const login = real(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'));
-  const release = exe && dirname(dirname(exe));
-  return { exe, release: login && exe?.endsWith('/bin/codex') && dirname(release) === join(login, 'packages/standalone/releases') ? release : null };
-}
-
 // The worktree's `.git` entry locates the repository every later Git command trusts, so a phase may not change it.
 const gitLink = (worktree) => { const path = join(worktree, '.git');
   try { return lstatSync(path).isFile() ? readFileSync(path, 'utf8') : lstatSync(path).isDirectory() ? 'directory' : 'other'; } catch { return 'missing'; } };
@@ -155,58 +147,6 @@ const gitLink = (worktree) => { const path = join(worktree, '.git');
 const isTable = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const toml = (value) => (isTable(value) ? `{${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}=${toml(item)}`).join(', ')}}`
   : JSON.stringify(value));
-
-// Reads the TOML that config.toml holds into null-prototype tables: tables and arrays of tables, dotted and quoted keys,
-// strings, numbers, booleans, arrays and inline tables, across lines and comments. A multi-line string or any other value
-// kept only as text reads as null and is never passed on; anything unreadable throws, so the phase refuses, not guesses.
-export function readToml(text) {
-  let at = 0;
-  const fail = () => { throw new Error(`unreadable TOML at offset ${at}`); };
-  const eat = (pattern) => { pattern.lastIndex = at; const match = pattern.exec(text); if (match) at = pattern.lastIndex; return match; };
-  const must = (pattern) => eat(pattern) ?? fail();
-  const gap = () => eat(/(?:[ \t\r\n]|#[^\n]*)*/y);
-  const space = () => eat(/[ \t]*/y);
-  const table = () => Object.create(null);
-  const string = () => {
-    if (eat(/"""(?:[^"\\]|\\[\s\S]|"(?!""))*"""|'''[\s\S]*?'''/y)) return null;
-    const basic = eat(/"((?:[^"\\\n]|\\.)*)"/y);
-    if (basic) { try { return JSON.parse(`"${basic[1].replace(/\t/g, '\\t')}"`); } catch { return fail(); } }
-    return eat(/'([^'\n]*)'/y)?.[1];
-  };
-  const key = () => { const parts = []; do {
-    space(); let part = string(); if (part === undefined) part = eat(/[A-Za-z0-9_-]+/y)?.[0];
-    parts.push(typeof part === 'string' ? part : fail()); space(); } while (eat(/\./y)); return parts; };
-  const walk = (from, path) => path.reduce((node, part) => {
-    if (!Object.hasOwn(node, part)) node[part] = table();
-    const next = Array.isArray(node[part]) ? node[part].at(-1) : node[part];
-    return isTable(next) ? next : fail(); }, from);
-  const assign = (target, path) => { must(/=/y); space(); walk(target, path.slice(0, -1))[path.at(-1)] = value(); };
-  const sequence = (close, item) => { for (;;) { gap(); if (eat(close)) return; item(); gap(); if (!eat(/,/y)) { gap(); must(close); return; } } };
-  const value = () => {
-    const quoted = string();
-    if (quoted !== undefined) return quoted;
-    if (eat(/\[/y)) { const list = []; sequence(/\]/y, () => list.push(value())); return list; }
-    if (eat(/\{/y)) { const inline = table(); sequence(/\}/y, () => assign(inline, key())); return inline; }
-    const word = must(/[^\s,\]}#"']+/y)[0];
-    return word === 'true' || word === 'false' ? word === 'true'
-      : /^[+-]?\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?$/.test(word) ? Number(word.replace(/_/g, '')) : null;
-  };
-  const root = table();
-  let current = root;
-  for (;;) {
-    gap();
-    if (at >= text.length) return root;
-    if (eat(/\[\[/y)) {
-      const path = key(); must(/\]\]/y);
-      const parent = walk(root, path.slice(0, -1));
-      if (!Object.hasOwn(parent, path.at(-1))) parent[path.at(-1)] = [];
-      if (!Array.isArray(parent[path.at(-1)])) fail();
-      parent[path.at(-1)].push(current = table());
-    } else if (eat(/\[/y)) { const path = key(); must(/\]/y); current = walk(root, path); } else assign(current, key());
-    space(); eat(/#[^\n]*/y);
-    if (at < text.length) must(/\r?\n/y);
-  }
-}
 
 // A Codex role session never loads config.toml, whose MCP servers, apps, hooks and project trust would run beside the CLI,
 // outside the sandbox. It inherits only the model settings, the selected provider's definition and where the login is
@@ -218,13 +158,9 @@ const PROVIDER_SETTINGS = new Set(['name', 'base_url', 'env_key', 'env_key_instr
 const plain = (value) => ['string', 'number', 'boolean'].includes(typeof value) || (isTable(value) && Object.values(value).every(plain));
 
 function codexSettings(home, request) {
-  const path = join(home, 'config.toml');
-  let config;
-  try { config = existsSync(path) ? readToml(readFileSync(path, 'utf8')) : {}; } catch (error) {
-    return { blocker: `codex-config: ${path} cannot be read (${error.message}), so its model settings cannot be honoured` }; }
-  const name = request.profile ?? config.profile;
-  const profile = name === undefined ? {} : config.profiles?.[name];
-  if (!isTable(profile)) return { blocker: `codex-profile: ${JSON.stringify(name)} is not a profile in ${path}` };
+  const loaded = loadCodexProfile(home, request.profile);
+  if (loaded.blocker) return loaded;
+  const { path, name, profileFile, config, profile } = loaded;
   const extra = Object.keys(profile).filter((key) => !MODEL_SETTING.test(key));
   if (extra.length) return { blocker: `codex-profile: ${name} also sets ${extra.join(', ')}; a role session honours only model settings` };
   const settings = { ...Object.fromEntries(Object.entries(config).filter(([key]) => MODEL_SETTING.test(key) || key === 'cli_auth_credentials_store')),
@@ -235,8 +171,9 @@ function codexSettings(home, request) {
   if (request.model) delete settings.model;
   if (request.effort) delete settings.model_reasoning_effort;
   const named = (value) => typeof value === 'string' && value !== '';
+  const source = (key) => profileFile && Object.hasOwn(profile, key) ? profileFile : path;
   const provider = settings.model_provider;
-  if (provider !== undefined && !named(provider)) return { blocker: `codex-provider: model_provider in ${path} is not a provider name` };
+  if (provider !== undefined && !named(provider)) return { blocker: `codex-provider: model_provider in ${source('model_provider')} is not a provider name` };
   const definition = typeof provider === 'string' ? config.model_providers?.[provider] : undefined;
   if (definition !== undefined) {
     const unsafe = isTable(definition) ? Object.keys(definition).filter((key) => !PROVIDER_SETTINGS.has(key)) : ['its definition'];
@@ -245,12 +182,14 @@ function codexSettings(home, request) {
     settings[`model_providers.${provider}`] = definition;
   }
   const unreadable = Object.keys(settings).filter((key) => !plain(settings[key]));
-  if (unreadable.length) return { blocker: `codex-config: ${unreadable.join(', ')} in ${path} cannot be passed on as a literal value` };
+  const locations = Array.from(new Set(unreadable.map(source)), (file) =>
+    `${unreadable.filter((key) => source(key) === file).join(', ')} in ${file}`);
+  if (unreadable.length) return { blocker: `codex-config: ${locations.join(' and ')} cannot be passed on as a literal value` };
   // Under --json the CLI reports no model, provider or effort, so the phase records the values passed here.
   const model = request.model ?? settings.model;
   const effort = request.effort ?? settings.model_reasoning_effort;
   if (!named(model)) return { blocker: `codex-model: no model is pinned; pass --model, or set model in ${path} or the selected profile` };
-  if (effort !== undefined && !named(effort)) return { blocker: `codex-config: model_reasoning_effort in ${path} is not an effort name` };
+  if (effort !== undefined && !named(effort)) return { blocker: `codex-config: model_reasoning_effort in ${source('model_reasoning_effort')} is not an effort name` };
   const sizing = { base: config, profile, model, provider, stage: request.limit, preset: request.preset,
     customProvider: definition !== undefined || !!process.env.OPENAI_BASE_URL || !!settings.model_catalog_json };
   const credentialNames = [definition?.env_key, ...Object.values(definition?.env_http_headers ?? {})];
@@ -356,6 +295,7 @@ function codexEvents() {
     else if (event.type === 'turn.completed') events.turns.push(isTable(event.usage) ? event.usage : {});
     else if (event.type === 'error' || event.type === 'turn.failed') {
       const message = event.type === 'error' ? event.message : event.error?.message;
+      if (rateLimitSign(message)) events.limited = true;
       if (typeof message === 'string' && events.errors.length < 3) events.errors.push(message.slice(0, 240));
     }
   };
@@ -504,7 +444,8 @@ async function runPhase(request) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !SESSION_VARIABLE.test(name) || (route.cli === 'claude' && CLAUDE_ROUTE.test(name))));
   const record = { run_id: request.runId, round: request.round, phase: request.phase, attempt: request.attempt,
-    role: request.role, provider: route.cli, route: request.profile ? `profile:${request.profile}` : 'cli-configured', worktree: request.worktree,
+    role: request.role, provider: route.cli, route: Array.isArray(request.profile) ? null : request.profile ? `profile:${request.profile}` : 'cli-configured',
+    worktree: request.worktree,
     requested: { model: request.model ?? null, effort: request.effort ?? null, profile: request.profile ?? null },
     started_at: new Date().toISOString(), blockers: [], coordinator: [], usage: null, usage_reason: 'not-run' };
   const secrets = Object.entries(env).filter(([name, value]) => /(?:API_KEY|TOKEN|SECRET|PASSWORD)$/.test(name) && value.length >= 8).map(([, value]) => value);
@@ -513,7 +454,7 @@ async function runPhase(request) {
   const finish = (status, fields = {}) => {
     for (const dir of [scratch, lastDir]) if (dir) rmSync(dir, { recursive: true, force: true });
     if (timeouts.length) { status = 'timeout'; fields = { timeouts, transport_failure: timeouts[0], ...fields }; }
-    Object.assign(record, fields, { status, ended_at: new Date().toISOString() });
+    Object.assign(record, fields, { status, ended_at: record.ended_at ?? new Date().toISOString() });
     return { status, record, secrets }; };
 
   record.head_before = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
@@ -524,7 +465,29 @@ async function runPhase(request) {
   }
   // The bounded worker is built on Linux namespaces, bubblewrap for Claude and Codex's Linux sandbox; elsewhere no role runs.
   if (process.platform !== 'linux') record.blockers.push(`bounded-tools: role tools run only in the Linux bounded worker, not on ${process.platform}`);
-  const codex = route.cli === 'codex' ? codexSettings(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), request) : {};
+  const home = codexHome(env);
+  const resolved = route.cli === 'codex' ? resolveCodex(env.PATH ?? '', env) : {};
+  const readUsage = () => readCodexUsage(resolved.exe, env, Date.now(), Math.min(5000, probeSeconds * 1000));
+  const coolingFile = join(dirname(request.record), 'codex-cooling.json');
+  let cooling, metered;
+  if (Array.isArray(request.profile)) {
+    if (timeouts.length || record.blockers.length) return finish('refused');
+    try {
+      const now = Date.now();
+      cooling = existsSync(coolingFile) ? JSON.parse(readFileSync(coolingFile, 'utf8')) : {};
+      const routes = profileRoutes(request.profile, home);
+      const choice = selectProfile(routes, request.cap, readUsage, cooling, now);
+      record.codex_usage = { ...choice.usage, reason: choice.reason ?? 'wait' };
+      if (!choice.profile) throw new Error(profileWait(request.profile, request.cap, choice.waitUntil));
+      request.profile = choice.profile;
+      record.route = 'profile:' + choice.profile;
+      metered = choice.reason === 'metered';
+    } catch (error) {
+      record.blockers.push('codex-usage: ' + error.message);
+      return finish('refused');
+    }
+  }
+  const codex = route.cli === 'codex' ? codexSettings(home, request) : {};
   if (codex.blocker) record.blockers.push(codex.blocker);
   for (const name of codex.credentialNames ?? []) if (typeof env[name] === 'string' && env[name]) secrets.push(env[name]);
   if (route.cli === 'claude') {
@@ -536,7 +499,6 @@ async function runPhase(request) {
   if (timeouts.length || record.blockers.length) return finish('refused');
 
   // Every Codex call starts the binary resolved here, so an update that switches releases mid-launch cannot swap it.
-  const resolved = route.cli === 'codex' ? resolveCodex(env.PATH ?? '', env) : {};
   // Without one, a PATH lookup of `codex` would search the relative components resolveCodex skips.
   if (resolved.exe === null) { record.blockers.push('codex: no executable codex in an absolute PATH directory; check the installed CLI'); return finish('refused'); }
   const cli = resolved.exe ?? route.cli;
@@ -621,6 +583,16 @@ async function runPhase(request) {
 
   if (phase.timedOut) return { ...finish('timeout', { transport_failure: `timeout after ${record.elapsed_seconds}s` }), output };
   if (phase.spawnError || phase.code !== 0 || !observed.completed) {
+    if (cooling && phase.code > 0) {
+      const reading = metered ? null : readUsage();
+      const until = coolUntil(events.limited || LIMIT_DIAGNOSTIC.test(phase.stderr), metered, reading, request.cap, Date.parse(record.ended_at));
+      if (until !== null) {
+        record.rate_limit = { profile: request.profile, until: new Date(until).toISOString() };
+        const temp = coolingFile + '.' + process.pid + '.tmp';
+        writeFileSync(temp, JSON.stringify({ ...activeCooling(cooling, Date.parse(record.ended_at)), [request.profile]: until }) + '\n', { mode: 0o600, flag: 'wx' });
+        renameSync(temp, coolingFile);
+      }
+    }
     return { ...finish('failed', { transport_failure: record.errors[0] ?? phase.spawnError ?? `exit ${phase.code}${phase.signal ? ` (${phase.signal})` : ''}` }), output };
   }
   record.blockers.push(...verify(request, record.requested, observed));
@@ -683,6 +655,7 @@ async function runDir(args, file) {
 // ---- One input boundary: every flag is checked here and nothing downstream re-checks. ----
 
 class InputError extends Error {}
+class AccountUnavailable extends Error {}
 const fail = (message) => { throw new InputError(message); };
 const FLAGS = {
   run: ['provider', 'role', 'phase', 'run-id', 'round', 'attempt', 'worktree', 'expected-head', 'prompt', 'output', 'meta', 'record', 'report', 'timeout'],
@@ -697,6 +670,24 @@ const destination = (value, flag) => { const path = absolute(value, flag);
   try { accessSync(exists ? path : dirname(path), constants.W_OK); } catch { fail(`--${flag} must name a writable file in an existing directory`); }
   return value; };
 
+function reviewAccount(pool, role, usageCap, env) {
+  const now = Date.now();
+  const accounts = pool.map((a) => {
+    const auth = accountLogin({ configDir: a.dir, env, timeout: PROBE_SECONDS * 1000 });
+    return { ...a, loggedIn: auth.loggedIn, metered: isMetered(auth) };
+  });
+  const choice = chooseAccount({
+    accounts, snapshots: Object.fromEntries(pool.map((a) => [a.alias, readSnapshot(a.dir, now)])),
+    usageCap, reviewUsageCap: usageCap, coordinatorAlias: pool.find((a) => a.dir === currentAccountDir(env))?.alias, now,
+  });
+  if (choice.alias) return pool.find((a) => a.alias === choice.alias);
+  const reasons = accounts.filter((a) => !a.loggedIn).map((a) => `${a.alias} is not logged in`);
+  if (accounts.some((a) => a.loggedIn)) {
+    reasons.unshift(choice.detail ?? `no logged-in account is below the ${usageCap}% usage cap`);
+  }
+  throw new AccountUnavailable(`${role}: ${reasons.join('. ')}`);
+}
+
 // Resolve the public positional arguments once, before choosing worktrees or launching a phase.
 function reviewSettings(argv, file, env) {
   const args = [...argv];
@@ -710,6 +701,8 @@ function reviewSettings(argv, file, env) {
     return variable || section[key] || shared[key] || fallback;
   }
   const rounds = positive(args[0] ?? value('rounds', 10), 'rounds');
+  const usageCap = positive(value('usage_cap', 80), 'usage_cap');
+  if (usageCap > 100) fail('usage_cap must be an integer from 1 to 100');
   function phase(role, position, fallback) {
     const provider = args[position] ?? value(role, fallback);
     if (!Object.hasOwn(ROUTES, provider)) fail(`${role} must be codex or claude`);
@@ -719,22 +712,37 @@ function reviewSettings(argv, file, env) {
       const selected = env[`DEV_REVIEW_PR_${key.toUpperCase()}`] ?? section[key] ?? sharedSetting(shared, key, { [role]: provider });
       if (selected && !(field === 'profile' && selected === 'none')) route[field] = selected;
     }
-    checkRoute(route);
+    checkRoute(route, role + '_profile');
     const aliases = shared[`${role}_accounts`];
-    if (provider === 'claude' && aliases) {
+    if (env.DEV_REVIEW_PR_BATCH_PRESET === undefined && provider === 'claude' && aliases) {
       const pool = file.accounts.map((a, i) => typeof a === 'string' ? { alias: `A${i + 1}`, dir: a } : { alias: `A${i + 1}`, ...a });
-      route.accounts = pool.filter((a) => aliases.includes(a.alias));
+      route.account = reviewAccount(pool.filter((a) => aliases.includes(a.alias)), role, usageCap, env);
     }
     return route;
   }
-  return { pr: target === undefined ? null : Number(target), rounds,
+  return { pr: target === undefined ? null : Number(target), rounds, usage_cap: usageCap,
     reviewer: phase('reviewer', 1, 'codex'), fixer: phase('fixer', 2, 'claude') };
 }
 
-function checkRoute(given) {
+function usageCap(file, env) {
+  const codexCap = env.DEV_REVIEW_PR_CODEX_USAGE_CAP || file?.codex_usage_cap;
+  const value = codexCap || env.DEV_REVIEW_PR_USAGE_CAP || file?.usage_cap || 80;
+  if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 100) {
+    const key = codexCap ? 'codex_usage_cap' : 'usage_cap';
+    fail(`${key} must be an integer from 1 to 100`);
+  }
+  return Number(value);
+}
+
+function checkRoute(given, key = '--profile') {
   if (given.model !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/.test(given.model)) fail('--model must be one installed CLI model identifier');
   if (given.effort !== undefined && !/^[a-z][a-z0-9-]{0,31}$/.test(given.effort)) fail('--effort must be one installed CLI effort value');
-  if (given.profile !== undefined && (given.provider !== 'codex' || !/^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}|[A-Za-z0-9_-]{1,64})$/.test(given.profile))) fail('--profile names one existing Codex configuration profile');
+  if (given.profile !== undefined) {
+    try {
+      if (given.provider !== 'codex') throw new Error();
+      given.profile = parseProfile(given.profile, key, value => PROFILE_NAME.test(value));
+    } catch { fail(`${key} names one existing Codex configuration profile or an ordered list of distinct profile names`); }
+  }
 }
 
 function readInput(argv) {
@@ -778,11 +786,12 @@ async function main(argv) {
   let request;
   try {
     const settings = readSettings();
+    const file = settings['dev-review-pr'];
     if (argv[0] === 'settings') {
+      usageCap(file, process.env);
       console.log(JSON.stringify(reviewSettings(argv.slice(1), settings, process.env)));
       return 0;
     }
-    const file = settings['dev-review-pr'];
     if (argv[0] === 'run-dir') {
       const [code, line] = await runDir(argv.slice(1), file);
       if (code === 0) console.log(line); else console.error(`launch-phase: ${line}`);
@@ -795,6 +804,7 @@ async function main(argv) {
       return ok ? 0 : 1;
     }
     const env = process.env;
+    request.cap = usageCap(file, env);
     const flag = request.limit;
     const stage = flag ?? (env.DEV_REVIEW_PR_MODEL_AUTO_COMPACT_TOKEN_LIMIT || undefined) ?? file?.[LIMIT];
     request.limit = stage == null ? undefined : integerLimit(stage);
@@ -815,6 +825,7 @@ async function main(argv) {
   } catch (error) {
     // A usage, read or write failure is a phase that did not run, never a pass.
     console.error(`launch-phase: ${error.message}`);
+    if (error instanceof AccountUnavailable) return 1;
     if (error instanceof InputError) {
       console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE]`);
       console.error('       node launch-phase.mjs attribute --record PATH --operation commit|push --sha SHA');

@@ -2,7 +2,21 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.22 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Claude Code installs the locked package automatically. After updating in Codex, rerun the `npm ci --prefix` step in the [Codex install guide](docs/install.md#codex) (#186).
+- `dev-skills` 0.10.24 upgrades `ws` to 8.23.1 for the `dev-batch` wake server, fixing a high-severity memory exhaustion issue from automatic pong responses (GHSA-37g9-w4hg-h9qr). Claude Code installs the locked package automatically. After updating in Codex, rerun the `npm ci --prefix` step in the [Codex install guide](docs/install.md#codex) (#186).
+
+- `scripts/coordinators.mjs` lists unfinished batches' recorded coordinators and conflicts in `dev-batch/coordinators.json`. `switch <alias>` moves Claude coordinators from other known accounts if the target is in the pool. It skips owner-paused batches. Use `--batch <batch>` for an unknown Claude account and `--from codex` for Codex. `add` starts a coordinator when the recorded one is gone. `remove` stops the batch like `stop` and moves its state to `dev-batch-removed/`. Move it back into `dev-batch/` to restore the batch.
+
+- `dev-skills` 0.10.23 adds opt-in `dev-batch` coordinator failover on usage limits, synchronizes takeover records, and lets each coordinator guard its event waits with its selection. `B coordinators` lists unfinished batches on the host (#193).
+
+- `dev-skills` 0.10.23 accepts ordered Codex profiles for batch implementation and PR review and fix phases. With a list, `codex_usage_cap` controls when to fall back to a metered provider. Rate-limited profiles cool before the next attempt (#184).
+
+- `dev-skills` 0.10.23 keeps a task's linked PR and head when `dev-batch` rewrites a ledger. An unreadable PR cell now raises `ledger-unreadable-row` and keeps the previous copy's PR and head for that task (#197).
+
+- `dev-skills` 0.10.22 chooses Claude accounts by usage for standalone PR reviews and batch handovers. A standalone role account list now needs dev-batch's status line (`/dev-batch setup`) for its subscription usage readings. Manual and scheduled launches accept an account alias or directory and check the login before launch. In dev-schedule, `--profile name` now selects an alias and `--profile ./name` selects the local directory (#185).
+
+- `dev-skills` 0.10.22 rejects declared account aliases and missing bare directory names in batch and evaluation account settings. The error names the entry and shows how to specify its alias and directory (#183). Before updating, replace affected strings with objects such as `{ "alias": "A1", "dir": "acct" }`. To select declared aliases for a batch role, remove the batch account override and use that role's `accounts` list.
+
+- `dev-skills` 0.10.22 keeps `—` in the `dev-batch` ledger for rows without a batch layer and repairs existing `BNaN` cells on rewrite. Rows with a priority label keep their ` · P<n>` suffix, and the helper dispatches rows without a layer after all rows with a layer of the same priority (#188). `dev-review-pr` reviewers and fixers resolve named Codex profiles from `$CODEX_HOME/NAME.config.toml` first, then from `[profiles.NAME]` in `config.toml`, matching batch implementation (#182).
 
 - `dev-skills` 0.10.21 brings pending worker questions into the `dev-batch` coordinator chat and guards against duplicate prompts and answer records (#173). For an existing batch, first stop any verified local loop running the old version with `B stop --batch <dir>` and confirm it has exited. The old loop can erase decision receipts. Then run `/dev-batch takeover src=<source>` with the updated helper to obtain the coordinator selection required for decision checks.
 

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { resolveSettings } from './config.mjs';
-import { takeLease, wait } from './events.mjs';
+import { queueJudgment, takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { reconcile, run, tick } from './loop.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
+import { scan } from './wake.mjs';
 
 const REPO = 'example-org/example-repo';
 const LOGIN = 'bot-user';
@@ -603,6 +605,23 @@ test('no write when nothing changed', () => {
   assert.equal(w.edits.length, 1);
   assert.equal(w.events().filter((e) => e.type === 'ledger-write').length, 1); // I10: one event per write of the region
 });
+
+for (const [labels, expected] of [[[], '—'], [['P1'], '— · P1']]) {
+  test(`the first write after takeover and a later status change keep Batch "${expected}"`, () => {
+    const w = world({
+      rows: [row(1, 41, { status: 'hold' }), row(2, 42)],
+      render: (ledger) => renderLedger(ledger).replace('| B1 | ⏸️ |', '| — | ⏸️ |'),
+    });
+    w.issues[41] = { labels };
+    assert.equal(w.tick(T(10)).wrote, true);
+    assert.equal(cellsOf(rowLine(w.body, 1))[3], expected);
+
+    w.issues[42] = { closed: 'COMPLETED', pr: { number: 50, merged: true } };
+    assert.equal(w.tick(T(11)).wrote, true);
+    assert.equal(w.status()[42], 'merged');
+    assert.equal(cellsOf(rowLine(w.body, 1))[3], expected);
+  });
+}
 
 test('concurrent body edit survives (Review Focus 2)', () => {
   const w = world({ rows: [row(1, 41)] });
@@ -2328,6 +2347,17 @@ test('#128 AC-4 case 3 keeps qualified PR cells after losing the local ledger', 
   kept128(w);
 });
 
+test('#197 the first tick after takeover keeps a finished v=1 row\'s linked PR and head', () => {
+  const w = world({
+    rows: [row(1, 41, { status: 'merged' })],
+    render: (ledger) => withPrCell(renderLedger(ledger), 1, '[#147](https://github.com/example-org/example-repo/pull/147) · `c5fd623`'),
+  });
+  assert.equal(w.tick(T(10)).wrote, true);
+  for (const text of [w.body, readFileSync(join(w.dir, 'ledger.last.md'), 'utf8')]) {
+    assert.equal(prCellOf(text, 1), '#147 · `c5fd623`');
+  }
+});
+
 // ---- #56 AC5 (D12): the owner's extra columns ----
 
 const COLUMNS = ['#', 'Task', 'Owner', 'Deps', 'Batch', 'Status', 'PR · head', 'Session', 'Next', 'Notes'];
@@ -3663,4 +3693,555 @@ test('#74 AC-3 releasing a PR label preserves the batch pause, authorization and
   assert.equal(w.ledger().rows[0].next, 'waiting for the merge lock');
   rmSync(w.lock);
   assert.deepEqual(w.tick(T(14)).launched, ['er-pr50m']);
+});
+
+function codexProfileWorld(count = 1) {
+  const w = world({ rows: Array.from({ length: count }, (_, i) => row(i + 1, i + 41)) });
+  for (let i = 0; i < count; i++) w.issues[41 + i] = { refined: true };
+  const home = join(w.root, '.codex');
+  mkdirSync(home);
+  writeFileSync(join(home, 'config.toml'), [
+    '[profiles.chatgpt]', 'model="plan"', '[profiles.azure]', 'model_provider="deployment"',
+    '[profiles.azure2]', 'model_provider="deployment"', '[model_providers.deployment]', 'env_key="EXAMPLE_KEY"',
+  ].join('\n'));
+  let calls = 0;
+  const run = (now, usage, names = ['chatgpt', 'azure']) => {
+    const ctx = w.ctx(now);
+    Object.assign(ctx.settings, { impl: 'codex', impl_profile: names, codex_usage_cap: 70 });
+    const previous = process.env.CODEX_HOME;
+    try {
+      process.env.CODEX_HOME = home;
+      return tick({ ...ctx, readCodexUsage: () => { calls++; return { at: new Date(now).toISOString(), ...usage }; },
+        launchCodex: (dir, checkout, rec) => {
+          mkdirSync(join(dir, 'codex'), { recursive: true });
+          writeFileSync(join(dir, 'codex', rec.id + '.json'), JSON.stringify({ id: rec.id, attempt: rec, endedAt: new Date(now).toISOString(), exitCode: 1 }));
+          return { id: rec.id };
+        } });
+    } finally { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; }
+  };
+  return { w, run, calls: () => calls, records: () => JSON.parse(readFileSync(join(w.dir, 'sessions.json'))),
+    state: () => JSON.parse(readFileSync(join(w.dir, 'loop.json'))) };
+}
+const codexReading = (percent, at = T(13)) => ({ windows: [{ name: 'primary', usedPercent: percent, resetsAt: at / 1000 }] });
+
+test('a missing implementation profile keeps its path in the local refusal', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), codexReading(65), ['chatgpt', 'missing']);
+  const refusal = w.pending().find(event => event.type === 'launch-refused');
+  assert.ok(refusal.detail.includes(join(w.root, '.codex', 'missing.config.toml')));
+  const [row] = w.ledger().rows;
+  assert.equal(row.status, 'blocked');
+  assert.ok(!w.body.includes(w.root), 'the published ledger contains the profile path');
+  assert.match(row.next, /impl_profile/);
+});
+
+test('a profile wait hides private names in both Next and Log', () => {
+  const { w, run } = codexProfileWorld();
+  const privateName = 'sk-example-profile';
+  writeFileSync(join(w.root, '.codex', privateName + '.config.toml'), 'model="plan"');
+  run(T(10), codexReading(75), ['chatgpt', privateName]);
+  const { rows, log } = w.ledger();
+  assert.match(rows[0].next, /Codex profiles chatgpt, unknown at cap 70%/);
+  assert.ok(log.some(entry => entry.event === rows[0].next));
+  assert.ok(!w.body.includes(privateName));
+});
+
+test('the stage summary renders each public profile in list order', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), codexReading(65), ['azure', 'sk-example-profile', 'chatgpt']);
+  const implement = w.ledger().summary.find(line => line.startsWith('- Implement:'));
+  assert.match(implement, /profile azure, unknown, chatgpt$/);
+});
+
+test('two implementation launches share a reading and record the route in session, journal and launch event', () => {
+  for (const [usage, profile, reason] of [[codexReading(65), 'chatgpt', 'under-cap'], [codexReading(75), 'azure', 'metered'],
+    [codexReading(70), 'azure', 'metered'], ...['timeout', 'app-server read failed', 'malformed answer'].map(error => [{ error }, 'chatgpt', 'no-reading'])]) {
+    const { w, run, calls, records, state } = codexProfileWorld(2);
+    const result = run(T(10), usage);
+    assert.equal(result.launched.length, 2, JSON.stringify(result.events));
+    assert.equal(calls(), 1);
+    assert.equal(state().codexUsage.at, new Date(T(10)).toISOString());
+    for (const rec of records()) {
+      assert.equal(rec.profile, profile);
+      assert.equal(rec.codex_usage.reason, reason);
+      assert.equal(JSON.parse(readFileSync(join(w.dir, 'codex', rec.id + '.json'))).attempt.profile, profile);
+      assert.equal(result.events.find(e => e.type === 'launch' && e.session === rec.name).detail.profile, profile);
+    }
+    assert.equal(w.launches().length, 0);
+  }
+});
+
+test('a limit end and retry share a reading, retain the attempt and expire cooling', () => {
+  for (const [usage, sign, until] of [[codexReading(100), true, T(13)], [{ error: 'exit' }, true, T(11)],
+    [{ ...codexReading(100), rateLimitReachedType: 'weekly' }, false, T(13)]]) {
+    const { w, run, calls, records, state } = codexProfileWorld();
+    run(T(10), codexReading(65));
+    const [rec] = records();
+    const file = join(w.dir, 'codex', rec.id + '.json');
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), rateLimitSign: sign }));
+    const retry = run(T(10, 1), usage);
+    assert.equal(calls(), 2);
+    assert.equal(state().codexCooling.chatgpt, until);
+    assert.deepEqual(records().map(r => [r.profile, r.attempt]), [['chatgpt', 1], ['azure', 1]]);
+    const limit = retry.events.filter(e => e.type === 'limit');
+    assert.equal(limit.length, 1);
+    assert.deepEqual(limit[0].detail, { profile: 'chatgpt', until: new Date(until).toISOString() });
+    assert.ok(!retry.events.some(e => e.type === 'stage-failed'));
+    run(until + 1, codexReading(65));
+    assert.equal(state().codexCooling.chatgpt, undefined);
+    assert.equal(records().at(-1).profile, 'chatgpt');
+  }
+});
+
+test('no eligible profile waits without an attempt and raises one judgment across repeated ticks', () => {
+  for (const list of [['chatgpt', 'azure'], ['chatgpt']]) {
+    const { w, run, records, state, calls } = codexProfileWorld();
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ codexCooling: { azure: T(12) } }));
+    const wait = run(T(10), codexReading(75), list);
+    const until = list.length === 2 ? T(12) : T(13);
+    assert.equal(wait.events.filter(e => e.type === 'accounts-at-cap').length, 1);
+    assert.ok(w.body.includes(new Date(until).toISOString()));
+    assert.deepEqual(records(), []);
+    assert.ok(!run(T(11), codexReading(75), list).events.some(e => e.type === 'accounts-at-cap'));
+    run(until + 1, codexReading(list.length === 2 ? 75 : 65), list);
+    assert.deepEqual(records().map(r => [r.profile, r.attempt]), [[list.at(-1), 1]]);
+    assert.equal(state().codexCooling.azure, undefined);
+    assert.equal(calls(), 3);
+    assert.deepEqual(w.launches(), []);
+  }
+});
+
+test('a profile wait records refine completion once when implementation launches', () => {
+  const { w, run } = codexProfileWorld();
+  w.issues[41].refined = false;
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  w.set('er-i41r', 'done');
+  w.issues[41].refined = true;
+
+  const wait = run(T(11), codexReading(75), ['chatgpt']);
+  assert.deepEqual(wait.launched, []);
+  assert.ok(!wait.events.some(e => e.type === 'stage-done'));
+
+  assert.deepEqual(run(T(13), codexReading(65), ['chatgpt']).launched, ['er-i41a']);
+  assert.deepEqual(w.events().filter(e => e.type === 'stage-done').map(e => [e.task, e.stage]), [[41, 'refine']]);
+});
+
+test('a re-refined task stays refining until implementation attempt 2 launches', () => {
+  const { w, run, records } = codexProfileWorld();
+  assert.deepEqual(run(T(9), codexReading(65), ['chatgpt']).launched, ['er-i41a']);
+  const [first] = records();
+  writeFileSync(join(w.dir, 'codex', first.id + '.json'), JSON.stringify({ id: first.id,
+    attempt: { ...first, commentId: 1, revision: 1 }, endedAt: new Date(T(9, 30)).toISOString(), exitCode: 0, handoff: true, named: true }));
+
+  w.issues[41].refined = false;
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  w.set('er-i41r', 'done');
+  const revised = issueNode(41, { refined: true });
+  revised.body = revised.body.replace('revision 1', 'revision 2');
+  for (const comment of revised.comments.nodes) comment.body = comment.body.replace('revision=1', 'revision=2');
+  w.targets[`${REPO}#41`] = revised;
+
+  const wait = run(T(11), codexReading(75), ['chatgpt']);
+  assert.deepEqual(wait.launched, []);
+  assert.equal(w.status()[41], 'refining');
+  assert.ok(!wait.events.some(e => e.type === 'stage-done'));
+
+  assert.deepEqual(run(T(13, 1), codexReading(65), ['chatgpt']).launched, ['er-i41a2']);
+  assert.deepEqual(records().filter(r => r.stage === 'implement').map(r => r.attempt), [1, 2]);
+  assert.deepEqual(w.events().filter(e => e.type === 'stage-done' && e.stage === 'refine').map(e => e.at), [new Date(T(13, 1)).toISOString()]);
+});
+
+for (const limited of [false, true]) {
+  const cause = limited ? 'a rate-limited second attempt' : 'a failed first attempt';
+  test(`a profile wait and pause preserve attempt 2 after ${cause}`, () => {
+    const { w, run, records } = codexProfileWorld();
+    const tick = (now, usage) => run(now, usage, ['chatgpt']);
+    tick(T(9), codexReading(65));
+    if (limited) tick(T(10), codexReading(65));
+    const usage = limited ? { ...codexReading(100), rateLimitReachedType: 'weekly' } : codexReading(75);
+    assert.deepEqual(tick(T(11), usage).launched, []);
+    assert.ok(w.ledger().rows[0].next.includes(new Date(T(13)).toISOString()));
+
+    const settings = join(w.dir, 'settings.json');
+    const original = readFileSync(settings);
+    writeFileSync(settings, JSON.stringify({ ...JSON.parse(original), paused: true }));
+    assert.deepEqual(tick(T(13), codexReading(65)).launched, []);
+    writeFileSync(settings, original);
+
+    tick(T(13, 1), codexReading(65));
+    assert.deepEqual(records().map(r => r.attempt), limited ? [1, 2, 2] : [1, 2]);
+    const end = tick(T(13, 2), codexReading(65));
+    assert.deepEqual(end.launched, []);
+    assert.equal(end.events.filter(e => e.type === 'stage-failed').length, 1);
+  });
+}
+
+test('fixed and metered-only routes skip the reader, and an ordinary failure spends an attempt', () => {
+  for (const list of ['chatgpt', ['azure'], ['chatgpt', 'azure']]) {
+    const { run, calls, records, state } = codexProfileWorld();
+    run(T(10), codexReading(65), list);
+    run(T(11), codexReading(65), list);
+    const failed = run(T(12), codexReading(65), list);
+    assert.equal(failed.events.filter(e => e.type === 'stage-failed').length, 1);
+    assert.deepEqual(records().map(r => r.attempt), [1, 2]);
+    assert.deepEqual(state().codexCooling, {});
+    const previous = calls();
+    const last = state().codexUsage;
+    run(T(13), {}, list);
+    assert.equal(calls(), previous);
+    assert.deepEqual(state().codexUsage, last);
+    if (!Array.isArray(list) || list.length === 1) assert.equal(previous, 0);
+  }
+});
+
+test('a metered-only implementation list advances past a cooling profile without reading the login', () => {
+  const { w, run, calls, records } = codexProfileWorld();
+  const list = ['azure', 'azure2'];
+  run(T(10), {}, list);
+  const [rec] = records();
+  const file = join(w.dir, 'codex', rec.id + '.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), rateLimitSign: true }));
+  run(T(10, 1), {}, list);
+  assert.deepEqual(records().map(r => [r.profile, r.attempt]), [['azure', 1], ['azure2', 1]]);
+  assert.equal(calls(), 0);
+});
+
+test('a malformed saved cooldown stops dispatch before the loop can discard it', () => {
+  const { w, run, calls, records } = codexProfileWorld();
+  const file = join(w.dir, 'loop.json');
+  const cooling = { azure: 'later' };
+  writeFileSync(join(w.dir, 'sessions.json'), '[]');
+  writeFileSync(file, JSON.stringify({ codexCooling: cooling }));
+  assert.throws(() => run(T(10), codexReading(75)), /cooling/);
+  assert.deepEqual(JSON.parse(readFileSync(file)).codexCooling, cooling);
+  assert.deepEqual(records(), []);
+  assert.equal(calls(), 0);
+});
+
+function failoverWorld({ setting = 'on', rows = [], paused = false } = {}) {
+  const w = world({ rows, accounts: ['A1', 'A2', 'A3'] });
+  w.put = (file, value) => writeFileSync(join(w.dir, file), JSON.stringify(value));
+  w.get = file => JSON.parse(readFileSync(join(w.dir, file)));
+  const settings = w.get('settings.json');
+  if (setting === 'legacy') delete settings.coordinator_failover;
+  else settings.coordinator_failover = setting;
+  w.put('settings.json', { ...settings, paused });
+  w.source = () => {
+    w.put('coordinator.json', { coordinator: 'er-i40c', alias: 'A1', metered: false });
+    w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[0].dir }, selection: 'old' });
+  };
+  w.source();
+  w.put('lease.json', { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c', alias: 'A1' });
+  w.usage = (index, five, seven, reset) => writeFileSync(join(w.accts[index].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: five, resets_at: reset && reset / 1000 }, seven_day: { used_percentage: seven, resets_at: reset && reset / 1000 } }));
+  w.usage(1, 40, 40);
+  w.usage(2, 20, 20);
+  w.handoffs = () => w.launches().filter(c => c.args.at(-1).startsWith('/dev-batch takeover '));
+  return w;
+}
+
+for (const setting of ['legacy', 'off']) {
+  test('a limited coordinator leaves no failover traces with ' + setting + ' settings', () => {
+    const w = failoverWorld({ setting });
+    w.put('loop.json', { cooling: { A1: T(13) } });
+    w.usage(0, 100, 100, T(13));
+    w.tick(T(10));
+    assert.deepEqual(w.handoffs(), []);
+    assert.equal(w.loop().failover, undefined);
+    assert.ok(!w.events().some(e => /failover|handover/.test(e.type)));
+    assert.ok(!w.ledger().log.some(e => /failover|handover/.test(e.event)));
+  });
+}
+
+for (const trigger of ['worker limit', 'coordinator limit', '5h', '7d']) {
+  test('automatic coordinator handover within the tick of a ' + trigger, () => {
+    const w = failoverWorld({ rows: [row(1, 41)] });
+    const id = w.agent('er-i40c', { record: false, state: trigger === 'coordinator limit' ? 'blocked' : 'done' });
+    if (trigger === 'worker limit') {
+      const worker = w.agent('er-i42r', { issue: 42, stage: 'refine', state: 'blocked' });
+      w.logs[worker] = "You've hit your session limit · resets 2pm (UTC)";
+    } else if (trigger === 'coordinator limit') w.logs[id] = "You've hit your session limit · resets 2pm (UTC)";
+    else w.usage(0, trigger === '5h' ? 100 : 3, trigger === '7d' ? 100 : 3, T(14));
+    w.tick(T(10));
+    const handoffs = w.handoffs();
+    assert.equal(handoffs.length, 1);
+    assert.equal(handoffs[0].cfg, w.accts[2].dir);
+    assert.equal(handoffs[0].args.at(-1), '/dev-batch takeover src=https://github.com/example-org/example-repo/issues/40');
+    assert.match(handoffs[0].args.join(' '), /--name er-i40c2 .*--remote-control er-i40c2 .*--session-label er-i40c2/s);
+    assert.equal(w.launches().length, 2, 'the queued worker also launched');
+    assert.deepEqual(w.get('coordinator.json'), { alias: 'A3', coordinator: 'er-i40c2', metered: false });
+    const display = w.get('coordinator-display.json');
+    assert.deepEqual([display.handedOver, display.identity.locator, display.identity.accountDir], [true, 'er-i40c2', w.accts[2].dir]);
+    assert.deepEqual(w.get('lease.json'), { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c2', alias: 'A3' });
+    assert.equal(w.get('settings.json').paused, false);
+    assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session er-i40c2 · Claude account A3');
+    assert.equal(w.ledger().log.filter(l => l.event === 'handover: A1 → A3, coordinator er-i40c2 (automatic)').length, 1);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 1);
+    assert.ok(w.claudeCalls.some(c => c.cfg === w.accts[0].dir && c.args.join(' ') === 'stop ' + id));
+    if (trigger.endsWith('limit')) assert.equal(w.loop().cooling.A1, T(14));
+    w.source(); // manual takeover back into the limited account
+    w.tick(T(11));
+    assert.equal(w.handoffs().length, 1);
+  });
+}
+
+test('only a future reset on a saturated window triggers failover, after an owner pause lifts', () => {
+  const w = failoverWorld({ paused: true });
+  for (const [pct, reset, paused] of [[100, T(13), true], [99, T(13), false], [100, T(9), false], [100, null, false]]) {
+    w.put('settings.json', { ...w.get('settings.json'), paused });
+    w.usage(0, pct, 0, reset);
+    w.tick(T(10));
+    assert.equal(w.handoffs().length, 0);
+  }
+  w.usage(0, 100, 0, T(13));
+  w.tick(T(10));
+  assert.equal(w.handoffs().length, 1);
+});
+
+test('no target reports once and retries at the earliest reset, or in one hour', () => {
+  for (const target of ['cooling', 'metered', 'capped']) {
+    const w = failoverWorld();
+    w.put('loop.json', { cooling: { A1: T(14), ...(target === 'cooling' && { A2: T(10, 20) }) } });
+    if (target === 'cooling') w.auth[w.accts[2].dir] = ok({ loggedIn: false });
+    else {
+      w.usage(1, null, null);
+      if (target === 'metered') w.auth[w.accts[2].dir] = ok({ loggedIn: true, apiProvider: 'metered' });
+      else w.usage(2, 10, 85);
+    }
+    w.tick(T(10));
+    assert.equal(w.handoffs().length, 0);
+    const reports = () => w.events().filter(e => e.type === 'coordinator-failover-deferred');
+    assert.equal(reports().length, 1);
+    assert.equal(w.ledger().log.filter(l => /no eligible/i.test(l.event)).length, 1);
+    w.usage(1, 10, 10);
+    const due = target === 'cooling' ? T(10, 20) : T(11);
+    w.tick(due - 1);
+    assert.equal(w.handoffs().length, 0);
+    assert.equal(reports().length, 1);
+    w.tick(due);
+    assert.equal(w.handoffs().length, 1);
+  }
+});
+
+test('renaming the source account during its limit window does not allow a second handover', () => {
+  const w = failoverWorld();
+  w.usage(0, 100, 10, T(14));
+  w.tick(T(10));
+  assert.equal(w.handoffs().length, 1);
+  const settings = w.get('settings.json');
+  settings.accounts[0].alias = 'renamed';
+  w.put('settings.json', settings);
+  w.source();
+  w.put('coordinator.json', { ...w.get('coordinator.json'), alias: 'renamed' });
+  w.tick(T(11));
+  assert.equal(w.handoffs().length, 1);
+});
+
+test('failed coordinator launches keep all identities and back off to sixty minutes', () => {
+  const w = failoverWorld();
+  w.put('loop.json', { cooling: { A1: T(23) } });
+  w.launchFails = true;
+  const files = ['coordinator.json', 'coordinator-display.json', 'lease.json'];
+  const before = files.map(w.get);
+  let now = T(10);
+  for (const [i, delay] of [5, 10, 20, 40, 60, 60].entries()) {
+    w.tick(now);
+    assert.equal(w.handoffs().length, i + 1);
+    assert.deepEqual(files.map(w.get), before);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-launch-failed').length, i + 1);
+    assert.equal(w.ledger().log.filter(l => /handover.*failed/i.test(l.event)).length, i + 1);
+    now += delay * 60_000;
+    w.tick(now - 1);
+    assert.equal(w.handoffs().length, i + 1);
+  }
+  w.launchFails = false;
+  w.tick(now);
+  assert.equal(w.get('coordinator.json').alias, 'A3');
+});
+
+test('automatic handover stops only one listed old session and waits while it works', () => {
+  for (const state of ['working', 'missing', 'ambiguous', 'unreadable', 'manual']) {
+    const w = failoverWorld();
+    const old = w.agent('er-i40c', { record: false, state: state === 'working' ? 'working' : 'done' });
+    if (state === 'missing') w.agents[w.accts[0].dir] = [];
+    if (state === 'ambiguous') w.agent('er-i40c', { record: false });
+    if (state === 'unreadable') w.unreadable.add(w.accts[0].dir);
+    if (state !== 'manual') w.put('loop.json', { cooling: { A1: T(14) } });
+    else {
+      w.put('coordinator.json', { alias: 'A2', coordinator: 'er-i40c2' });
+      w.put('coordinator-display.json', { handedOver: true, identity: { agent: 'claude', locator: 'er-i40c2', accountDir: w.accts[1].dir } });
+    }
+    w.tick(T(10));
+    assert.equal(w.handoffs().length, state === 'manual' ? 0 : 1);
+    const stops = () => w.claudeCalls.filter(c => c.args[0] === 'stop');
+    assert.deepEqual(stops(), []);
+    if (state === 'working') w.set('er-i40c', 'done');
+    w.tick(T(10, 5));
+    w.tick(T(10, 10));
+    assert.deepEqual(stops().map(c => c.args[1]), state === 'working' ? [old] : []);
+  }
+});
+
+test('a coordinator that resumes during the successor launch is stopped only after it finishes', () => {
+  const w = failoverWorld();
+  const id = w.agent('er-i40c', { record: false, state: 'blocked' });
+  w.put('loop.json', { cooling: { A1: T(14) } });
+  w.onLaunch = () => w.set('er-i40c', 'working');
+  w.tick(T(10));
+  const stops = () => w.claudeCalls.filter(c => c.args[0] === 'stop').map(c => c.args[1]);
+  assert.equal(w.handoffs().length, 1);
+  assert.deepEqual(stops(), []);
+  w.set('er-i40c', 'done');
+  w.tick(T(10, 5));
+  assert.deepEqual(stops(), [id]);
+});
+
+test('a reassigned account alias cannot identify a same-named session for retirement', () => {
+  const w = failoverWorld();
+  w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: join(w.root, 'previous-dir') } });
+  const unrelated = w.agent('er-i40c', { state: 'done', record: false });
+  w.put('loop.json', { cooling: { A1: T(14) } });
+  w.tick(T(10));
+  assert.equal(w.handoffs().length, 1);
+  assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop' && c.args[1] === unrelated));
+});
+
+test('a same-named coordinator in another checkout stays outside retirement', () => {
+  const w = failoverWorld();
+  const id = w.agent('er-i40c', { record: false, state: 'blocked', cwd: '/other' });
+  w.logs[id] = "You've hit your session limit · resets 2pm (UTC)";
+  w.tick(T(10));
+  assert.equal(w.handoffs().length, 0);
+  w.put('loop.json', { cooling: { A1: T(14) } });
+  w.tick(T(10, 5));
+  assert.equal(w.handoffs().length, 1);
+  assert.deepEqual(w.loop().failover.retired, []);
+  assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop'), []);
+});
+
+test('retirement rechecks the checkout before stopping a previously listed coordinator', () => {
+  const w = failoverWorld();
+  const id = w.agent('er-i40c', { record: false, state: 'working' });
+  w.put('loop.json', { cooling: { A1: T(14) } });
+  w.tick(T(10));
+  assert.deepEqual(w.loop().failover.retired.map(s => s.id), [id]);
+  Object.assign(w.agents[w.accts[0].dir][0], { cwd: '/other', state: 'done' });
+  w.tick(T(10, 5));
+  assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop'), []);
+  assert.deepEqual(w.loop().failover.retired, []);
+});
+
+function codexFailoverWorld(setting) {
+  const w = failoverWorld({ setting });
+  const threadId = '00000000-0000-4000-8000-000000000001';
+  w.put('coordinator-display.json', { identity: { agent: 'codex', label: 'lead' }, selection: 'codex' });
+  w.put('settings.json', { ...w.get('settings.json'), cwd: w.root });
+  w.put('lease.json', { ...w.get('lease.json'), host: hostname() });
+  w.put('wake-binding.json', { host: hostname(), cwd: w.root, threadId, socket: join(w.root, 'socket') });
+  w.put('wake-attempt.json', { status: 'submitted', startedAt: T(10), threadId });
+  return { w, threadId };
+}
+
+test('wake scan hands only a failed usage-limited wake to the loop, even after the queue was drained', async () => {
+  for (const [code, start, status, setting, eligible, expected] of [
+    ['usageLimitExceeded', 0, 'failed', 'on', true, 'handed'],
+    ['usageLimitExceeded', 0, 'failed', 'on', false, 'deferred'],
+    ['usageLimitExceeded', -1, 'failed', 'on', true, 'unchanged'],
+    ['usageLimitExceeded', 0, 'completed', 'on', true, 'unchanged'],
+    ['usageLimitExceeded', 0, 'failed', 'off', true, 'unchanged'],
+    ...['rateLimitExceeded', 'apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded', 'other', null]
+      .map(error => [error, 0, 'failed', 'on', true, 'unchanged']),
+  ]) {
+    const { w, threadId } = codexFailoverWorld(setting);
+    for (const [i] of w.accts.entries()) w.usage(i, eligible && i === 2 ? 20 : 90, 10);
+    const calls = [];
+    const server = (binding, action) => action((method, params) => {
+      calls.push(method);
+      assert.equal(params.threadId, threadId);
+      if (method === 'thread/read') return { thread: { id: threadId, cwd: w.root, status: { type: 'idle' } } };
+      assert.equal(method, 'thread/turns/list');
+      assert.equal(params.limit, 1);
+      return { data: [{ id: 'latest', status, startedAt: T(10) / 1000 + start, error: { codexErrorInfo: code } }] };
+    });
+    await scan(join(w.root, 'state'), { clock: () => T(10, 5), server });
+    w.tick(T(10, 5));
+    w.tick(T(10, 10));
+    assert.equal(w.handoffs().length, expected === 'handed' ? 1 : 0, JSON.stringify({ code, start, status, setting, expected }));
+    assert.equal(w.events().filter(e => e.type === 'coordinator-failover-deferred').length, expected === 'deferred' ? 1 : 0);
+    assert.equal(existsSync(join(w.dir, 'wake-binding.json')), expected !== 'handed');
+    assert.ok(!calls.includes('thread/archive'));
+    if (setting === 'off') assert.deepEqual(calls, []);
+    if (expected === 'handed') assert.equal(w.get('coordinator.json').alias, 'A3');
+  }
+});
+
+function scanWake(w, threadId, now, turn, onSubmit) {
+  const server = (binding, action) => action((method, params) => {
+    if (method === 'thread/read') return { thread: { id: threadId, cwd: w.root, status: { type: 'idle' } } };
+    if (method === 'thread/turns/list') return { data: [turn] };
+    if (method === 'thread/queue/list') return { data: [] };
+    assert.equal(method, 'thread/queue/add');
+    onSubmit?.();
+    return { queuedSubmission: { id: 'retry', clientUserMessageId: params.clientUserMessageId } };
+  });
+  return scan(join(w.root, 'state'), { clock: () => now, server });
+}
+
+test('five-minute wake scans hand over on the first failed turn without another submission', async () => {
+  const { w, threadId } = codexFailoverWorld('on');
+  w.usage(0, 90, 90);
+  rmSync(join(w.dir, 'wake-attempt.json'));
+  queueJudgment(w.dir, { type: 'stall' }, T(10));
+  const submissions = [];
+  let turn = null;
+  for (const now of [T(10), T(10, 5)]) {
+    await scanWake(w, threadId, now, turn, () => {
+      submissions.push(now);
+      turn = { id: 'failed-' + now, status: 'failed', startedAt: now / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } };
+    });
+    w.tick(now);
+  }
+  assert.deepEqual(submissions, [T(10)]);
+  assert.equal(w.handoffs().length, 1);
+  assert.equal(w.get('coordinator.json').alias, 'A3');
+  assert.equal(existsSync(join(w.dir, 'wake-binding.json')), false);
+});
+
+test('Codex wakes resume after the cooldown when no Claude target is eligible', async () => {
+  const { w, threadId } = codexFailoverWorld('on');
+  for (const [i] of w.accts.entries()) w.usage(i, 90, 90, T(14));
+  let turn = { id: 'limited', status: 'failed', startedAt: T(10) / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } };
+  let submissions = 0;
+  const scanAt = now => scanWake(w, threadId, now, turn, () => submissions++);
+  queueJudgment(w.dir, { type: 'stall' }, T(10));
+  await scanAt(T(10, 1));
+  w.tick(T(10, 1));
+  assert.equal(w.events().filter(e => e.type === 'coordinator-failover-deferred').length, 1);
+  await scanAt(T(10, 4));
+  assert.equal(submissions, 0);
+  assert.equal((await scanAt(T(10, 5))).batches[0].status, 'submitted');
+  assert.equal(submissions, 1);
+  assert.equal(w.get('wake-binding.json').limitedTurn, undefined);
+  turn = { id: 'recovered', status: 'completed', startedAt: T(10, 5) / 1000 };
+  await scanAt(T(10, 6));
+  assert.equal(w.get('wake-binding.json').limitedTurn, undefined);
+  assert.equal(w.handoffs().length, 0);
+});
+
+test('a submitted wake supersedes the failed turn before the next loop tick', async () => {
+  const { w, threadId } = codexFailoverWorld('on');
+  const limited = { id: 'limited', status: 'failed', startedAt: T(10) / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } };
+  queueJudgment(w.dir, { type: 'stall' }, T(10));
+  assert.equal((await scanWake(w, threadId, T(10, 1), limited)).batches[0].status, 'usage-limited');
+  assert.equal(w.get('wake-binding.json').limitedTurn, 'limited');
+  assert.equal((await scanWake(w, threadId, T(10, 5), limited)).batches[0].status, 'submitted');
+  w.tick(T(10, 6));
+  assert.equal(w.handoffs().length, 0);
+  assert.equal(w.get('coordinator-display.json').identity.agent, 'codex');
+
+  const newer = { ...limited, id: 'limited-again', startedAt: T(10, 5) / 1000 };
+  assert.equal((await scanWake(w, threadId, T(10, 7), newer)).batches[0].status, 'usage-limited');
+  assert.equal(w.get('wake-binding.json').limitedTurn, 'limited-again');
+  w.tick(T(10, 7));
+  assert.equal(w.handoffs().length, 1);
 });

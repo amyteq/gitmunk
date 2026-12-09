@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { LIMIT, claudeCompaction, claudeEnvironment } from './compaction.mjs';
-import { expandHome, readSettings } from './settings.mjs';
+import { accountDirectoryError, expandHome, readSettings } from './settings.mjs';
 
 const SUFFIX = { refine: (n) => `i${n}r`, implement: (n) => `i${n}a`, review: (_, m) => `pr${m}`, merge: (_, m) => `pr${m}m` };
 export const attemptName = (base, attempt) => attempt > 1 ? base + attempt : base;
@@ -32,12 +32,17 @@ export const currentAccountDir = (env) => resolve(expandHome(env.CLAUDE_CONFIG_D
 export const defaultAccounts = (env) => [{ alias: 'A1', dir: currentAccountDir(env) }];
 
 // The batch accepts a JSON array of directories or { alias, dir } objects, or a comma-separated list.
-export function parseAccounts(value, env = process.env) {
+// Environment overrides supply the shared pool's aliases to check strings before resolving them.
+export function parseAccounts(value, env = process.env, declared, skill) {
   let items;
   if (value.trim().startsWith('[')) {
     try { items = JSON.parse(value); } catch { throw new Error(`accounts is not valid JSON: ${value}`); }
   } else items = value.split(',').map((dir) => dir.trim());
   if (!Array.isArray(items) || items.length === 0) throw new Error('accounts needs at least one config directory');
+  if (declared) {
+    const problem = accountDirectoryError(items, declared, process.cwd(), skill);
+    if (problem) throw new Error(problem);
+  }
   const accounts = items.map((item, i) => {
     const entry = typeof item === 'string' ? { dir: item } : item;
     if (typeof entry?.dir !== 'string' || !entry.dir || (entry.alias !== undefined && (typeof entry.alias !== 'string' || !entry.alias)))
@@ -57,6 +62,13 @@ function configuredAccounts() {
   return fromFile ?? defaultAccounts(process.env);
 }
 
+export function resolveAccountDir(account) {
+  if (account.includes('/') || ['~', '.', '..'].includes(account)) return resolve(expandHome(account));
+  const entry = configuredAccounts().find((a) => a.alias === account);
+  if (!entry) throw new Error(`Unknown account alias: ${account}`);
+  return entry.dir;
+}
+
 export function readPrompt(file) {
   const prompt = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(file));
   if (!prompt.trim() || prompt.includes('\0')) throw new Error('Provide a nonempty UTF-8 prompt without NUL bytes.');
@@ -70,6 +82,17 @@ function runClaude(cmd, args, options) {
 
 export function callClaude({ configDir, cwd, env = process.env, timeout, run = runClaude }, args) {
   return run('claude', args, { cwd, timeout, env: { ...env, CLAUDE_CONFIG_DIR: configDir } });
+}
+
+export function accountLogin(ctx) {
+  const result = callClaude(ctx, ['auth', 'status', '--json']);
+  if (result.code === 0 && !result.error) {
+    try {
+      const { loggedIn, apiProvider } = JSON.parse(result.stdout);
+      return { loggedIn: loggedIn === true, apiProvider: typeof apiProvider === 'string' ? apiProvider.trim() : null };
+    } catch { /* The CLI did not report a login. */ }
+  }
+  return { loggedIn: false, apiProvider: null };
 }
 
 export function listAgents(ctx) {
@@ -150,15 +173,14 @@ function manualLaunch({ name, account, cwd, model, effort, 'prompt-file': file }
     throw new Error('Use a canonical batch session name.');
   }
   if (!account || !cwd || !file) throw new Error('Provide --account, --cwd and --prompt-file.');
-  const explicit = account.includes('/') || account === '~' || account === '.' || account === '..';
-  const dir = explicit ? expandHome(account) : configuredAccounts().find((a) => a.alias === account)?.dir;
-  if (!dir) throw new Error(`Unknown account alias: ${account}`);
-  const ctx = { configDir: directory(dir), cwd: directory(cwd) };
+  const ctx = { configDir: directory(resolveAccountDir(account)), cwd: directory(cwd) };
   const settings = readSettings();
   const stage = settings['dev-batch'];
   const compaction = claudeCompaction((process.env.DEV_BATCH_AUTOCOMPACT || process.env.DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT)
     || (stage?.autocompact ?? stage?.[LIMIT] ?? settings[LIMIT]));
-  const result = launchReceipt(launchClaude(ctx, { name, model, effort, compaction, remoteControl: true, prompt: readPrompt(file) }));
+  const prompt = readPrompt(file);
+  if (!accountLogin(ctx).loggedIn) throw new Error(`${account} is not logged in.`);
+  const result = launchReceipt(launchClaude(ctx, { name, model, effort, compaction, remoteControl: true, prompt }));
   if (result.error) throw new Error(result.error);
   return JSON.stringify({ name, session: result.id });
 }

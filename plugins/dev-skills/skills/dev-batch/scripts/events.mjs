@@ -2,6 +2,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { read, readJson } from './state.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let seq = 0; // monotonic per process, so names never collide
@@ -45,10 +46,13 @@ function claim(dir) {
 
 // With `host`, every `checkMs` it also checks that a live loop holds the lease (I7): a loop killed by the OOM killer,
 // a reboot or kill -9 writes no event, so wait raises one loop-not-running judgment for it, once per wait.
-export async function wait(dir, { timeoutSeconds, pollMs = 1000, host, checkMs = 60_000 }) {
+export async function wait(dir, { timeoutSeconds, pollMs = 1000, host, checkMs = 60_000, selection }) {
   const deadline = Date.now() + timeoutSeconds * 1000;
   let check = host ? Date.now() + checkMs : Infinity;
   for (;;) {
+    if (selection !== undefined && selection !== readJson(join(dir, 'coordinator-display.json'))?.selection) {
+      return { code: 1, error: 'inactive-coordinator' };
+    }
     const events = claim(dir);
     if (events.length) return { code: 0, events };
     if (Date.now() >= deadline) return { code: 3 };
@@ -65,7 +69,7 @@ export async function wait(dir, { timeoutSeconds, pollMs = 1000, host, checkMs =
 }
 
 const leasePath = (dir) => join(dir, 'lease.json');
-const readJson = (path) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; } };
+const bootId = read('/proc/sys/kernel/random/boot_id')?.trim();
 
 // The batch is active (no summary.json) and not paused, and no live process on this host holds its lease. Another
 // host's lease cannot be checked from here, so it counts as held.
@@ -80,27 +84,13 @@ export function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
-// Serialised by a short mutex (mkdir lease.lock is exclusive). Returns { ok, nonce }, { held: lease }, or
-// { busy: true } when another taker is inside its critical section (retry shortly). A verified join returns
-// { joined } after joinHeld records it under the same mutex. insideLock is a test hook.
+// The loop holds lease.lock for its entire tick. Returns { busy: true } while the lock is held.
+// Under the lock, returns { ok, nonce }, { held: lease }, or { joined } after joinHeld records
+// a verified join. insideLock is a test hook.
 // `holder: 'cli'` marks a short-lived batch.mjs command, which is never signalled to stop like the loop.
 export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Date.now(), force = false, insideLock, joinHeld }) {
-  mkdirSync(dir, { recursive: true });
-  const lock = join(dir, 'lease.lock');
-  for (let tries = 0; ; tries++) {
-    try { mkdirSync(lock); break; } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      // shortcut: a lock older than 30 s means a taker crashed mid-section; two reclaimers could race here, fine for a few-ms section.
-      let stale = false;
-      try { stale = Date.now() - statSync(lock).mtimeMs > 30_000; } catch { /* gone: retry */ }
-      if (stale) rmSync(lock, { recursive: true, force: true });
-      else return { busy: true };
-      if (tries) return { busy: true };
-    }
-  }
-  try {
-    let held = null;
-    try { held = JSON.parse(readFileSync(leasePath(dir), 'utf8')); } catch { /* absent or unreadable: free */ }
+  return tryLeaseLock(dir, () => {
+    const held = readJson(leasePath(dir));
     if (held && (held.host === host ? pidAlive(held.pid) : !force)) {
       const joined = joinHeld?.(held);
       return joined ? { joined } : { held };
@@ -111,7 +101,42 @@ export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Da
     writeFileSync(tmp, JSON.stringify({ pid, host, alias, coordinator, holder, nonce, startedAt: new Date(now).toISOString() }));
     renameSync(tmp, leasePath(dir));
     return { ok: true, nonce };
+  });
+}
+
+// Serialize a live tick with joined takeovers and settings edits. A slow live holder
+// keeps the mutex through its GitHub calls and any coordinator launch.
+export function tryLeaseLock(dir, work) {
+  mkdirSync(dir, { recursive: true });
+  const lock = join(dir, 'lease.lock');
+  for (let tries = 0; ; tries++) {
+    try { mkdirSync(lock); break; } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let stale = false;
+      try {
+        const owner = readJson(join(lock, 'pid'));
+        const ownerBoot = bootId && read(join(lock, 'boot'));
+        stale = Date.now() - statSync(lock).mtimeMs > 30_000 && ((ownerBoot && ownerBoot !== bootId) || !(owner && pidAlive(owner)));
+      } catch { /* gone: retry */ }
+      if (stale) rmSync(lock, { recursive: true, force: true });
+      else return { busy: true };
+      if (tries) return { busy: true };
+    }
+  }
+  try {
+    writeFileSync(join(lock, 'pid'), String(process.pid));
+    if (bootId) writeFileSync(join(lock, 'boot'), bootId);
+    return work();
   } finally { rmSync(lock, { recursive: true, force: true }); }
+}
+
+export async function waitForLock(work, timeoutMs = Infinity) {
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    const result = work();
+    if (!result?.busy || performance.now() >= deadline) return result;
+    await sleep(250);
+  }
 }
 
 // Removes the lease only while it is still ours.

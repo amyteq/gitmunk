@@ -103,6 +103,14 @@ test('accounts accept a JSON array or a comma list and default to CLAUDE_CONFIG_
   assert.throws(() => accounts({ accounts: '/a,/a' }, {}), InputError);
 });
 
+test('config keeps the stored account pool when an unused environment override names an alias', () => {
+  const pool = [{ alias: 'work', dir: '/accounts/work' }];
+  const { values, sources } = resolveSettings({}, {}, { accounts: pool });
+  const resolved = resolveConfig({ ...values, sources }, { cap: '2' }, { DEV_BATCH_ACCOUNTS: 'work' }, {}, { accounts: pool });
+  assert.deepEqual(resolved.values.accounts, pool);
+  assert.equal(resolved.sources.accounts, 'file');
+});
+
 test('invalid values are refused', () => {
   for (const bad of [{ cap: '0' }, { usage_cap: '101' }, { merge: 'maybe' }, { autocompact: '50k' }, { mcp: '../x.txt' }, { rounds: 'x' }, { reviewer: 'gpt' }])
     assert.throws(() => resolveSettings(bad, {}), InputError, JSON.stringify(bad));
@@ -151,8 +159,8 @@ test('ask round: init without src asks for it first; given values are not asked;
   for (const sub of ['init', 'add', 'rm', 'config', 'handover', 'takeover', 'setup']) assert.ok(ask(sub).length <= 4);
 });
 
-test('ask round: status, pause, resume and clear ask nothing', () => {
-  for (const sub of ['status', 'pause', 'resume', 'clear']) assert.deepEqual(ask(sub), []);
+test('ask round: status, pause, resume, clear and handover ask nothing', () => {
+  for (const sub of ['status', 'pause', 'resume', 'clear', 'handover']) assert.deepEqual(ask(sub), []);
   assert.deepEqual(ask('config', { cap: '3' }), []);
   assert.equal(ask('config').length, 4);
   assert.equal(ask('config')[0].options[0].value, 'keep');
@@ -291,4 +299,44 @@ test('the Claude stage accepts signed token counts and keeps auto distinct from 
     const { values, sources } = resolveSettings({ autocompact: setting }, {});
     assert.equal(stageCompaction({ ...values, sources }, false).window, expected);
   }
+});
+
+
+test('ordered Codex roles keep singleton arrays and inherit the batch cap on reconfiguration', () => {
+  const list = ['chatgpt', 'azure'];
+  for (const role of ['impl', 'reviewer', 'fixer']) {
+    const key = role + '_profile';
+    const agent = { [role]: 'codex' };
+    for (const inputs of [
+      [{ ...agent, [key]: 'chatgpt,azure' }, {}],
+      [agent, { ['DEV_BATCH_' + key.toUpperCase()]: 'chatgpt,azure' }],
+      [agent, {}, { [key]: list }],
+      [{}, {}, {}, { ...agent, [key]: list }],
+    ]) assert.deepEqual(resolveSettings(...inputs).values[key], list);
+    assert.deepEqual(resolveSettings(agent, {}, { [key]: ['chatgpt'] }).values[key], ['chatgpt']);
+    for (const value of [[], 'chatgpt,', 'chatgpt,chatgpt', 'chatgpt,bad.name'])
+      assert.throws(() => resolveSettings({ ...agent, [key]: value }, {}), new RegExp(key));
+  }
+  const { values, sources } = resolveSettings({ usage_cap: '70', reviewer_profile: 'chatgpt,azure' }, {});
+  assert.equal(values.codex_usage_cap, 70);
+  assert.equal(resolveConfig({ ...values, sources }, { usage_cap: '65' }, {}, {}).values.codex_usage_cap, 65);
+  const env = reviewEnvironment(values, 'review');
+  assert.equal(env.DEV_REVIEW_PR_CODEX_USAGE_CAP, '70');
+  assert.equal(env.DEV_REVIEW_PR_REVIEWER_PROFILE, 'chatgpt,azure');
+  const singleton = resolveSettings({ fixer: 'codex' }, {}, { fixer_profile: ['chatgpt'] }).values;
+  assert.equal(reviewEnvironment(singleton, 'review').DEV_REVIEW_PR_FIXER_PROFILE, '["chatgpt"]');
+  for (const value of ['0', '101', '70.5']) assert.throws(() => resolveSettings({}, { DEV_BATCH_CODEX_USAGE_CAP: value }), /codex_usage_cap/);
+});
+
+test('coordinator failover defaults off and resolves argument, environment and file settings', () => {
+  const file = { coordinator_failover: 'on' };
+  const env = { DEV_BATCH_COORDINATOR_FAILOVER: 'off' };
+  for (const [args, vars, config, value, source] of [
+    [{}, {}, {}, 'off', 'default'], [{}, {}, file, 'on', 'file'], [{}, env, file, 'off', 'environment'],
+    [file, env, {}, 'on', 'argument'],
+  ]) {
+    const { values, sources } = resolveSettings(args, vars, config);
+    assert.deepEqual([values.coordinator_failover, sources.coordinator_failover], [value, source]);
+  }
+  assert.equal(savedSettings({}).coordinator_failover, 'off');
 });

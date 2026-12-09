@@ -1,6 +1,6 @@
 // The timer's Python entry point consumes the same key and type inventory.
 // Keep comment parsing and path resolution in sync with read_settings_document in plugins/dev-skills/skills/dev-clean/scripts/dev_clean.py.
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { claudeCompaction } from './compaction.mjs';
@@ -75,6 +75,46 @@ export function sharedSetting(defaults, key, agents) {
 
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const nonempty = (v) => typeof v === 'string' && v.length > 0;
+
+const profileName = (name) => typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name);
+const profileList = (value) => Array.isArray(value) && value.length > 0 && value.every(profileName) && new Set(value).size === value.length;
+
+// An encoded singleton preserves the difference between a list and a fixed route across a CLI or environment boundary.
+export function parseProfile(value, key, single = profileName) {
+  if (typeof value === 'string' && value.startsWith('[')) {
+    try { value = JSON.parse(value); } catch { value = null; }
+  } else if (typeof value === 'string' && value.includes(',')) value = value.split(',');
+  if (profileList(value) || (typeof value === 'string' && single(value))) return value;
+  throw new Error(`${key} must be none or 1-64 letters, digits, _ or - per profile, with distinct names in a nonempty list`);
+}
+
+export function profileArgument(value) {
+  return Array.isArray(value) ? (value.length === 1 ? JSON.stringify(value) : value.join(',')) : value;
+}
+
+export function declaredAliases(pool = []) {
+  return new Set(pool.map((a, i) => a.alias ?? `A${i + 1}`));
+}
+
+function isDirectory(path) {
+  try { return statSync(path).isDirectory(); } catch { return false; }
+}
+
+export function accountDirectoryError(items, declared, base, skill) {
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const alias = declared.has(item);
+    if (!alias && (item.includes('/') || item.startsWith('~') || isDirectory(resolve(base, item)))) continue;
+    const entry = JSON.stringify(item);
+    const hint = `Use { "alias": ${entry}, "dir": "<config dir>" } to name an account`;
+    if (alias) {
+      const roleHint = skill === 'dev-batch' ? ", or select this alias in a role's accounts list" : '';
+      return `${entry} is a declared account alias. ${hint}${roleHint}`;
+    }
+    return `no directory named ${entry} in ${base}. ${hint}`;
+  }
+}
+
 function accounts(value) {
   if (!Array.isArray(value) || !value.length) return false;
   const aliases = new Set(), dirs = new Set();
@@ -90,6 +130,7 @@ function accounts(value) {
 }
 
 function valid(rule, value) {
+  if (rule.type === 'profile') return profileName(value) || profileList(value);
   if (rule.enum) return rule.enum.includes(value);
   if (rule.pattern) return typeof value === 'string' && new RegExp(rule.pattern).test(value);
   if (rule.type === 'claudeWindow') {
@@ -129,12 +170,16 @@ export function readSettings(env = process.env) {
     for (const [key, value] of Object.entries(fields)) {
       if (!Object.hasOwn(rules, key)) fail(`unknown setting ${location}.${key}`);
       const rule = rules[key];
+      if (rule.type === 'accounts' && Array.isArray(value)) {
+        const problem = accountDirectoryError(value, declared, dirname(path), location);
+        if (problem) fail(`${location}.${key}: ${problem}`);
+      }
       if (!valid(rule, value)) fail(`${location}.${key}: expected ${rule.type ?? rule.enum?.join(' or ') ?? rule.pattern}`);
     }
   }
 
   if ('accounts' in settings && !accounts(settings.accounts)) fail('accounts: expected distinct account aliases and directories');
-  const declared = new Set((settings.accounts ?? []).map((a, i) => a.alias ?? `A${i + 1}`));
+  const declared = declaredAliases(settings.accounts);
   for (const [skill, section] of Object.entries(settings)) {
     if (!Object.hasOwn(schema, skill)) fail(`unknown section ${skill}`);
     if (skill === 'model_auto_compact_token_limit') {

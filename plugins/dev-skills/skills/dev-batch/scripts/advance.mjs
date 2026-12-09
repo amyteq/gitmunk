@@ -30,10 +30,15 @@ export function dispatchable(row, rowsByIssue, mergedIssues) {
   return (row.status === 'queued' || row.status === 'waiting') && dependenciesMet(row, rowsByIssue, mergedIssues);
 }
 
-// The highest issue priority first (an issue without a priority label ranks as P2), then the lowest Batch, then row
-// order. Array.sort is stable, so ties keep the ledger's row order.
+// Highest issue priority first (unlabelled ranks as P2). Within a priority, numbered layers sort lowest first,
+// followed by rows without a finite layer. The stable sort keeps ledger order for ties.
 const rank = (priority) => priority ?? 2;
-export const dispatchOrder = (rows) => [...rows].sort((a, b) => rank(a.priority) - rank(b.priority) || a.batch - b.batch);
+function compareLayers(a, b) {
+  if (!Number.isFinite(a)) return Number.isFinite(b) ? 1 : 0;
+  if (!Number.isFinite(b)) return -1;
+  return a - b;
+}
+export const dispatchOrder = (rows) => [...rows].sort((a, b) => rank(a.priority) - rank(b.priority) || compareLayers(a.batch, b.batch));
 
 // ---- The stage state machine ----
 

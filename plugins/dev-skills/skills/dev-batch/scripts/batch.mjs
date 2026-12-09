@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 // The dev-batch CLI (spec §6, §10, §11, §13, §14): the one entry point the skill drives. Every sub-command prints
-// exactly one JSON object on stdout; diagnostics go to stderr. Exit codes: 0 ok, 1 refused ({ error } or { warning }),
+// one JSON object on stdout (coordinators --text prints lines); diagnostics go to stderr. Exit codes: 0 ok, 1 refused ({ error } or { warning }),
 // 2 bad flags or input, 3 a `wait` timeout. The decisions live in the modules; this file wires them to gh, claude
 // and the batch's state directory.
+import { read, readJson, writeAtomic, writeJson, saveDisplay, recordRoute } from './state.mjs';
 import { parseParts, positiveNumber } from '../../../scripts/target.mjs';
 import { LIMIT } from '../../../scripts/compaction.mjs';
 import { expandHome, readSettings, roleDefaults, normalizeAliases, SettingsError } from '../../../scripts/settings.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,13 +22,16 @@ import { decision, digest, recheckName } from './decisions.mjs';
 import * as events from './events.mjs';
 import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
-import { isHeld, findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
+import { coordinatorHeader, isHeld, findRegion, foldEarlierList, parseLedger, qualifiedRef, renderLedger, rowKey, spliceLedger, tableRows, upgradeLedger } from './ledger.mjs';
 import * as loop from './loop.mjs';
+import { coordinators, coordinatorsText } from './coordinators.mjs';
+import { launchSuccessor } from './handover.mjs';
 import { invocationIdentity, publicAccount, publicName, stageSummary } from './summary.mjs';
 import { coordinatorName, currentAccountDir, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
+import { profileWait } from '../../../scripts/codex-profiles.mjs';
 import { applySetup, planSetup } from './setup.mjs';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -51,15 +55,6 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 // ---- Files of the batch's state directory ----
 
-const read = (path) => { try { return readFileSync(path, 'utf8'); } catch { return null; } };
-const readJson = (path, fallback = null) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return fallback; } };
-function writeAtomic(path, text) {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, path);
-}
-const writeJson = (path, value) => writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
-const saveDisplay = (dir, display) => writeJson(join(dir, 'coordinator-display.json'), { selection: randomUUID(), ...display });
 function settingsOf(dir) {
   const path = join(dir, 'settings.json');
   const stored = readJson(path) ?? refuse('bad-settings', { detail: `${path} is unreadable` });
@@ -113,8 +108,8 @@ function checkoutRoot() {
   return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : refuse('checkout-missing', { detail: "run this command inside a checkout of the batch's repository" });
 }
 const currentDir = () => currentAccountDir(env);
+const accountInDir = (accounts, dir) => accounts.find(a => resolve(a.dir) === dir);
 const cli = (account) => ({ configDir: account.dir });
-const usageText = (dir) => { const s = readSnapshot(dir, Date.now()); return s ? `5h ${s.five ?? '?'}% · 7d ${s.seven ?? '?'}%` : 'usage unknown'; };
 const loopCtx = (dir) => ({ dir, settings: settingsOf(dir), gh, now: Date.now(), host: HOST, pid: process.pid });
 const brief = (t) => ({ wrote: t.wrote, launched: t.launched, stopped: t.stopped, ...(t.githubDown && { githubDown: true }) });
 const tickNow = (dir) => brief(loop.tick(loopCtx(dir)));
@@ -203,7 +198,7 @@ const busyCommand = (lease) => (aliveHere(lease) && lease.holder === 'cli' ? ref
 // The lease's pid is still this batch's loop. A pid can be recycled after a restart: nothing else is ever signalled.
 const localCommand = (lease) => aliveHere(lease) && lease.holder !== 'cli'
   ? (spawnSync('ps', ['-ww', '-p', String(lease.pid), '-o', 'args='], { encoding: 'utf8' }).stdout ?? '').trimEnd() : '';
-const loopHere = (lease, dir) => localCommand(lease).includes(` run --batch ${dir}`);
+const loopHere = (lease, dir) => localCommand(lease).endsWith(` run --batch ${dir}`);
 
 function startLoop(dir) {
   const fd = openSync(join(dir, 'loop.log'), 'a');
@@ -230,8 +225,7 @@ async function underLease(dir, work, { restart = true, force = false, joinHeld }
     refuse('loop-busy', { detail: `the loop (pid ${was.pid}) stops after its current tick and keeps the lease until then: run this command again${restart ? ', then start' : ''}` });
   }
   const { alias, coordinator } = ledgerOf(dir).header;
-  let lease;
-  for (let tries = 0; (lease = events.takeLease(dir, { pid: process.pid, host: HOST, alias, coordinator, holder: 'cli', force, joinHeld })).busy && tries < 20; tries++) await sleep(250);
+  const lease = await waitForCommandLock(dir, () => events.takeLease(dir, { pid: process.pid, host: HOST, alias, coordinator, holder: 'cli', force, joinHeld }));
   if (lease.joined) return lease.joined;
   if (!lease.ok) {
     if (lease.held && lease.held.host !== HOST) foreign(lease.held);
@@ -239,11 +233,17 @@ async function underLease(dir, work, { restart = true, force = false, joinHeld }
   }
   let restarted = null;
   let out;
-  try { out = work(); } finally {
+  try { out = await waitForCommandLock(dir, () => events.tryLeaseLock(dir, work)); } finally {
     events.releaseLease(dir, lease.nonce);
     if (running && restart) restarted = startLoop(dir);
   }
   return restarted ? { ...out, loop: restarted } : out;
+}
+
+async function waitForCommandLock(dir, work) {
+  const result = await events.waitForLock(work, 60_000);
+  if (result?.busy) refuse('lease-lock-busy', { lock: join(dir, 'lease.lock') });
+  return result;
 }
 
 // ---- Tasks and settings from the coordinator ----
@@ -376,6 +376,7 @@ const coversTask = (s, base, repo) => base.version !== 2 || coveredRepos(s.autho
 function settingArgs(args) {
   const out = {};
   for (const [key, value] of Object.entries(normalizeAliases(args, BATCH_ALIASES, 'invocation'))) {
+    if (key.endsWith('_profile') && Array.isArray(value)) { out[key] = value; continue; }
     const namedTransport = key.endsWith('_profile') || key === 'first_party_provider';
     const text = typeof value === 'string' ? value : namedTransport ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
     if (text === 'keep' && !namedTransport) continue; // Providers and profiles can be named `keep`.
@@ -406,9 +407,6 @@ function ask(words, flags = {}) {
   const resolved = saved ? resolveConfig(saved, args, env, batchFile, sharedDefaults) : resolveSettings(args, env, batchFile, sharedDefaults);
   if (sub === 'init' || sub === 'config') validateStageAccounts(resolved.values);
   const context = { args };
-  if (sub === 'handover') {
-    context.accounts = resolved.values.accounts.filter((a) => resolve(a.dir) !== currentDir()).map((a) => ({ value: a.alias, label: `${a.alias} (${usageText(a.dir)})` }));
-  }
   if (sub === 'takeover') {
     try {
       const lease = leaseOf(locate({}, args));
@@ -464,7 +462,7 @@ function init(flags) {
   if (existing.length) refuse('batch-exists', { detail: 'this source already has a batch: use takeover or add', candidates: existing.map(describe) });
   const login = ghJson(['api', 'user']).login;
   warnings.push(...joined.warnings);
-  const coordinator = values.accounts.find((a) => resolve(a.dir) === currentDir());
+  const coordinator = accountInDir(values.accounts, currentDir());
   const locator = coordinatorName({ abbr, src });
   const identity = invocationIdentity(flags, values.accounts, locator);
   const metered = new Set();
@@ -694,6 +692,14 @@ function launchStage(dir, flags) {
     const lockRepo = repo === s.repo ? undefined : repo;
     const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
     if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
+    const reader = codex.usageReader(dir, now);
+    let selection;
+    if (onCodex) {
+      const cooling = readJson(join(dir, 'loop.json'), {}).codexCooling ?? {};
+      try { selection = codex.chooseImplementation(s, () => reader(checkout), cooling, now); }
+      catch (error) { refuse('launch-refused', { detail: error.message }); }
+      if (selection.waitUntil !== undefined) refuse('no-account', { detail: profileWait(s.impl_profile, s.codex_usage_cap, selection.waitUntil) });
+    }
     const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const startedAt = new Date(now).toISOString();
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
@@ -709,7 +715,7 @@ function launchStage(dir, flags) {
     const { model, effort } = stageModels(s, stage);
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact: compaction.window ?? null };
     Object.assign(rec, reviewRun(stage, s));
-    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, s.impl_profile));
+    if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, selection));
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
     const opts = { name, model, effort, compaction,
@@ -724,45 +730,57 @@ function launchStage(dir, flags) {
       { ...rec, id: launched.id, compaction: onCodex ? launched.compaction : compaction }]);
     changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '',
       ...(stage === 'review' && { reviewProgress: null }) }));
-    events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias, detail: 'relaunched by the coordinator' }, now);
-    return { launched: name, account: choice.alias, compaction: onCodex ? launched.compaction : compaction, tick: tickNow(dir) };
+    events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias,
+      detail: rec.codex_usage ? { transport: 'codex', profile: rec.profile } : 'relaunched by the coordinator' }, now);
+    return { launched: name, account: choice.alias, compaction: onCodex ? launched.compaction : compaction,
+      tick: brief(loop.tick({ ...loopCtx(dir), readCodexUsage: reader })) };
   });
 }
 
-// §13: pause, stop the loop, record the new coordinator in the region, then launch it in the target account.
+function handoverTarget(dir, s, requested) {
+  const now = Date.now();
+  const current = currentDir();
+  const withLogin = (account) => {
+    const auth = sessions.authStatus(cli(account));
+    return { ...account, loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
+  };
+  if (requested !== undefined) {
+    if (!requested) warn('handover needs a target account; nothing changed');
+    const account = s.accounts.find((a) => a.alias === requested || resolve(a.dir) === resolve(expandHome(requested)));
+    if (!account) warn(`${requested} is not a configured account (${s.accounts.map((a) => a.alias).join(', ')}); nothing changed`);
+    if (resolve(account.dir) === current) warn(`${account.alias} is the current account; nothing changed`);
+    const target = withLogin(account);
+    if (!target.loggedIn) warn(`${target.alias} is not logged in; nothing changed`);
+    const reading = !target.metered && readSnapshot(target.dir, now);
+    if (reading && Math.max(reading.five ?? 0, reading.seven ?? 0) >= s.usage_cap) {
+      target.warning = `${target.alias} usage (5h ${reading.five ?? '?'}%, 7d ${reading.seven ?? '?'}%) reached the ${s.usage_cap}% cap`;
+    }
+    return target;
+  }
+  const accounts = s.accounts.filter((a) => resolve(a.dir) !== current).map(withLogin);
+  const choice = chooseAccount({ accounts, snapshots: Object.fromEntries(accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
+    cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap, now });
+  return accounts.find((a) => a.alias === choice.alias)
+    ?? warn("no eligible handover account. Check the other accounts' login, usage and cooling state");
+}
+
+// §13: choose before taking the lease so a refusal leaves the loop and ledger alone.
 async function handover(dir, flags) {
   const s = settingsOf(dir);
-  const target = flags.acct ? s.accounts.find((a) => a.alias === flags.acct || resolve(a.dir) === resolve(expandHome(flags.acct))) : null;
-  if (!flags.acct) warn('handover needs a target account; nothing changed');
-  if (!target) warn(`${flags.acct} is not a configured account (${s.accounts.map((a) => a.alias).join(', ')}); nothing changed`);
-  if (resolve(target.dir) === currentDir()) warn(`${target.alias} is the current account; nothing changed`);
-  const auth = sessions.authStatus(cli(target));
-  if (!auth.loggedIn) warn(`${target.alias} is not logged in; nothing changed`);
-  const listed = new Set(s.accounts.flatMap((a) => { const l = sessions.listAgents(cli(a)); return Array.isArray(l) ? l.map((x) => x.name) : []; }));
-  const first = coordinatorName({ abbr: s.abbr, src: s.src });
-  const current = ledgerOf(dir).header.coordinator ?? '';
-  const k = current.startsWith(first) && /^\d*$/.test(current.slice(first.length)) ? Number(current.slice(first.length) || 1) : 0;
-  const name = nextFreeName(first, listed, k + 1);
-
+  const target = handoverTarget(dir, s, flags.acct);
   return underLease(dir, () => {
     const cur = settingsOf(dir);
     invalidateWake(dir);
     if (!cur.paused) saveSettings(dir, { ...cur, paused: 'handover' }); // takeover lifts a handover's pause, never the owner's
     const old = loop.coordinatorDisplay(dir, s);
     const pausedTick = tickNow(dir);
-    const compaction = stageCompaction(s, false);
-    const launched = sessions.launch(cli(target), { name, model: s.model, effort: s.effort, compaction, mcp: 'inherit',
-      scope: appendedScope({ settings: s, authorization: s.authorization, extra: s.extra, coordinator: true })
-        + `\n\nFor this named handover, pass --coordinator claude --session-label ${name} to the takeover helper.`,
-      prompt: `/dev-batch takeover src=${sourceUrl(s.repo, s.src)}` });
-    if (launched.error) refuse('launch-failed', { detail: `${launched.error}; the batch is paused and its loop stopped`, tick: pausedTick });
-    const identity = { agent: 'claude', locator: name, accountDir: resolve(target.dir) };
-    loop.saveCoordinator(dir, { alias: target.alias, coordinator: name, metered: isMetered(auth, s.first_party_provider) });
-    saveDisplay(dir, { identity, handedOver: true, refineOwner: old.refineOwner === 'coordinator' ? 'unknown' : old.refineOwner });
-    changeLedger(dir, (l) => {
-      l.log.push({ time: utc().slice(5), event: `handover: ${publicAccount(old.identity, s.accounts) ?? 'unknown'} → ${publicAccount(identity, s.accounts) ?? 'unknown'}, coordinator ${name}` });
-    });
-    return { handedOver: target.alias, session: name, id: launched.id, compaction, tick: tickNow(dir) };
+    const agents = Object.fromEntries(s.accounts.map(a => [a.alias, sessions.listAgents(cli(a))]));
+    const launch = launchSuccessor({ dir, settings: s, route: ledgerOf(dir).header, display: old, agents, target,
+      metered: target.metered, cli: cli(target) });
+    if (launch.error) refuse('launch-failed', { detail: `${launch.error}; the batch is paused and its loop stopped`, tick: pausedTick });
+    changeLedger(dir, l => l.log.push({ time: utc().slice(5), event: launch.line }));
+    return { handedOver: target.alias, session: launch.name, id: launch.id, compaction: launch.compaction,
+      ...(target.warning && { warning: target.warning }), tick: tickNow(dir) };
   }, { restart: false });
 }
 
@@ -820,33 +838,46 @@ async function takeover(flags, words) {
   if (!rebuilt.rebuilt && Object.keys(settingWords).length) bad('key=value settings apply only when takeover rebuilds a batch: change them with config');
   enter(dir, 'takeover');
   const selection = randomUUID();
-  const recordTakeover = () => {
+  const recordTakeover = (joined = false) => {
     const s = settingsOf(dir);
     const route = ledgerOf(dir).header;
     const old = loop.coordinatorDisplay(dir, s);
     const locator = old.identity?.locator ?? (old.handedOver ? publicName(old.identity?.label) : coordinatorName(s));
     const identity = invocationIdentity(flags, s.accounts, locator);
-    if (old.handedOver && identity.agent === 'claude' && identity.locator && identity.locator === route.coordinator
-      && currentDir() === old.identity?.accountDir && !flags['claude-account']) {
-      identity.accountDir = old.identity.accountDir;
-    }
+    const handedOver = old.handedOver && identity.agent === 'claude' && identity.locator === route.coordinator
+      && identity.locator && currentDir() === old.identity?.accountDir
+      && (!flags['claude-account'] || identity.accountDir === old.identity.accountDir);
+    if (handedOver) identity.accountDir = old.identity.accountDir;
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
+    const next = { alias: route.alias, metered: route.metered, coordinator: route.coordinator ?? coordinatorName(s) };
+    if (identity.agent === 'claude') {
+      const account = accountInDir(s.accounts, identity.accountDir ?? currentDir());
+      next.coordinator = identity.locator ?? identity.label ?? next.coordinator;
+      next.alias = account?.alias ?? null;
+      next.metered = !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider);
+    }
+    const summary = stageSummary(s, identity, refineOwner, !!identity.accountDir && next.metered);
+    const header = region => coordinatorHeader(region, next, summary);
     invalidateWake(dir); // Retire the old thread's drain authority before publishing the new identity.
     const { receipts, save } = decisionLedger(s);
-    save({ ...receipts, active: digest(selection) });
-    saveDisplay(dir, { identity, refineOwner, selection });
-    return { s, route };
+    save({ ...receipts, active: digest(selection) }, joined ? header : undefined);
+    recordRoute(dir, next);
+    saveDisplay(dir, { identity, refineOwner, selection, ...(handedOver && { handedOver: true }) });
+    if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
+    if (joined) for (const name of ['ledger.last.md', 'ledger.next.md']) {
+      const path = join(dir, name);
+      const text = read(path);
+      if (text) writeAtomic(path, header(text));
+    }
   };
   const joinHeld = (lease) => {
-    if (lease.holder != null || localCommand(lease) !== `${process.execPath} ${SELF} run --batch ${dir}`
+    if (lease.holder != null || !loopHere(lease, dir)
       || !lease.nonce || readJson(join(dir, 'loop-generation.json')) !== lease.nonce) return;
-    recordTakeover();
+    recordTakeover(true);
     return { selection, loop: { started: false, pid: lease.pid } };
   };
   const out = await underLease(dir, () => {
-    const { s, route } = recordTakeover();
-    loop.saveCoordinator(dir, { alias: route.alias, coordinator: route.coordinator ?? coordinatorName(s), metered: route.metered });
-    if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
+    recordTakeover();
     const r = loop.reconcile(loopCtx(dir));
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };
   }, { restart: false, force: !!flags.force, joinHeld });
@@ -882,7 +913,11 @@ function status(dir) {
   const s = settingsOf(dir);
   const l = ledgerOf(dir);
   const lease = leaseOf(dir);
-  const login = readJson(join(dir, 'loop.json'), {}).login ?? {};
+  const state = readJson(join(dir, 'loop.json'), {});
+  const login = state.login ?? {};
+  const usage = state.codexUsage;
+  const reading = !usage ? 'none taken' : usage.error ? `no reading (${usage.error})`
+    : usage.windows.map(w => `${w.name} ${w.usedPercent}%`).concat(usage.rateLimitReachedType || []).join(', ');
   const accountLabel = (alias) => {
     if (alias == null) return alias;
     const metered = alias === l.header.alias ? l.header.metered : isMetered(login[alias], s.first_party_provider);
@@ -895,6 +930,7 @@ function status(dir) {
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
     dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall,
+    codexUsage: `Codex usage: ${reading}${usage ? ' at ' + usage.at : ''}`, codexCooling: state.codexCooling ?? {},
     rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason, labelHolds }) =>
       line ? { n, line, reason, ...(labelHolds && { labelHolds }) } : { n, ...(labelHolds && { labelHolds }), ...(repo && { repo }), issue, title, status: st, pr, session, next }),
     sessions: codex.observedRecords(dir)
@@ -1040,10 +1076,10 @@ function decisionLedger(s) {
   const region = body.slice(found.start, found.end);
   const line = ledger.decisions;
   const receipts = line ? JSON.parse(line.slice('<!-- dev-batch:decisions '.length, -4)) : {};
-  const save = next => {
+  const save = (next, updateHeader = region => region) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     if (read() !== body) refuse('decision-deferred');
-    writeSource({ ...target, body: spliceLedger(body, updated) });
+    writeSource({ ...target, body: spliceLedger(body, updateHeader(updated)) });
     if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');
   };
   return { ledger, receipts, save };
@@ -1098,8 +1134,13 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
 async function waitEvents(dir, flags) {
   const timeoutSeconds = flags.timeout === undefined ? Infinity : /^\d+$/.test(flags.timeout) ? Number(flags.timeout) : bad('--timeout must be a whole number of seconds');
   if (flags.wake && timeoutSeconds !== 0) bad('--wake requires --timeout 0');
-  const r = flags.wake ? await drainWake(dir, env.CODEX_THREAD_ID) : await events.wait(dir, { timeoutSeconds, host: HOST });
-  if (!r) refuse('stale-wake');
+  const { selection } = flags;
+  const r = flags.wake ? await drainWake(dir, env.CODEX_THREAD_ID, selection) : await events.wait(dir, { timeoutSeconds, host: HOST, selection });
+  if (!r) {
+    if (selection !== undefined && selection !== readJson(join(dir, 'coordinator-display.json'))?.selection) refuse('inactive-coordinator');
+    refuse('stale-wake');
+  }
+  if (r.error) refuse(r.error);
   if (r.code === 3) throw new Exit(3, { timeout: true });
   events.appendEvent(dir, { type: 'wake', detail: r.events.map((e) => e.type).join(', ') });
   return { events: r.events };
@@ -1114,9 +1155,9 @@ const IDENTITY_FLAGS = { coordinator: S, 'session-label': S, 'claude-account': S
 const FLAGS = {
   ask: {}, init: { ...IDENTITY_FLAGS, src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
-  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B },
+  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B, selection: S },
   decision: { selection: S, task: S, comment: S, action: S, fingerprint: S, 'body-file': S },
-  wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
+  coordinators: { text: B }, wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), ...Object.keys(BATCH_ALIASES), 'model_effort'];
 const WORDS = { config: [...SETTING_WORDS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };
@@ -1136,6 +1177,13 @@ const HANDLERS = {
 };
 
 async function main([sub, ...argv]) {
+  if (sub === 'coordinators') {
+    if (argv.length && (argv.length !== 1 || argv[0] !== '--text')) bad('coordinators takes only --text');
+    const result = coordinators(batchStateRoot(env));
+    if (!argv.length) return result;
+    if (result.batches.length) process.stdout.write(coordinatorsText(result) + '\n');
+    return;
+  }
   if (sub === 'wake') {
     if (argv.length) bad('wake scans host-local state and takes no arguments');
     return scan(batchStateRoot(env));
@@ -1165,11 +1213,15 @@ async function main([sub, ...argv]) {
   if (sub === 'init') return init(flags);
   if (sub === 'setup') return setup(flags, words);
   if (sub === 'takeover') return takeover(flags, words); // it may rebuild a batch that is not here yet
-  return HANDLERS[sub](enter(locate(flags, words), sub), flags, words);
+  const dir = enter(locate(flags, words), sub);
+  const invoke = () => HANDLERS[sub](dir, flags, words);
+  if (['config', 'pause', 'resume'].includes(sub)) return waitForCommandLock(dir, () => events.tryLeaseLock(dir, invoke));
+  return invoke();
 }
 
 try {
-  print(await main(process.argv.slice(2)));
+  const result = await main(process.argv.slice(2));
+  if (result !== undefined) print(result);
 } catch (error) {
   const known = error instanceof Exit ? error
     : error instanceof InputError || error instanceof SettingsError ? new Exit(2, { error: 'usage', detail: error.message })

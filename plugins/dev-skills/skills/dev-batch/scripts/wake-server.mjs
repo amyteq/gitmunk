@@ -63,11 +63,11 @@ export async function withServer(binding, action) {
   } finally { ws.terminate(); }
 }
 
-export async function readCoordinator(request, { threadId, cwd }) {
+export async function readCoordinator(request, { threadId, cwd }, { requireLoaded = true } = {}) {
   const { thread } = await request('thread/read', { threadId, includeTurns: false });
   if (!isUuid(threadId) || thread?.id !== threadId) throw new Error('thread identity mismatch');
   if (!isAbsolute(cwd) || thread.cwd !== cwd || !statSync(cwd).isDirectory()) throw new Error('thread checkout mismatch');
   const status = thread.status?.type;
-  if (status !== 'idle' && status !== 'active') throw new Error('thread is not loaded on this server');
+  if (requireLoaded && status !== 'idle' && status !== 'active') throw new Error('thread is not loaded on this server');
   return status;
 }
