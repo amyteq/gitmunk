@@ -1153,11 +1153,11 @@ test('a limited session keeps its cap slot until it is stopped for its replaceme
 // #204: the transcript of a worker that Claude Code stopped with its usage-limit grace note, still listed `working`.
 // `reset`: the turn quotes "hit your … limit" in a tool result; `end`: the turn ended (`turn_duration`); `after`: later entries.
 const GRACE_LIMIT = "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)"; // 15:10 UTC on 2026-11-19
-const graceTranscript = ({ reset = true, end = true, after = [] } = {}) => [
+const graceTranscript = ({ reset = true, end = true, after = [], note = 'note-1', limit = GRACE_LIMIT } = {}) => [
   { type: 'assistant', message: { content: [{ type: 'text', text: 'Reviewing the diff.' }] } },
-  { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', message: { content: '[Usage limit reached; a short grace allowance remains, then this turn is cut off without warning.]' } },
+  { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', uuid: note, message: { content: '[Usage limit reached; a short grace allowance remains, then this turn is cut off without warning.]' } },
   { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'gh pr view 50' } }] } },
-  { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: reset ? `Error: ${GRACE_LIMIT}` : 'PR 50 open' }] } },
+  { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: reset ? `Error: ${limit}` : 'PR 50 open' }] } },
   { type: 'assistant', message: { content: [{ type: 'text', text: 'Stopping here.' }] } },
   ...(end ? [{ type: 'system', subtype: 'turn_duration', durationMs: 34000 }] : []),
   ...after,
@@ -1256,6 +1256,8 @@ const notLimited = {
   '(d) a metered account': (w) => { w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'vertex' }); },
   '(e) a transcript that cannot be found': (w) => rmSync(w.transcript),
   '(e) a transcript that cannot be read': (w) => { rmSync(w.transcript); mkdirSync(w.transcript); },
+  '(e) a projects directory that cannot be read': (w) => { rmSync(join(w.accts[0].dir, 'projects'), { recursive: true }); writeFileSync(join(w.accts[0].dir, 'projects'), ''); },
+  '(a) a user entry still being written after the grace turn ended': (w) => writeFileSync(w.transcript, `${graceTranscript()}{"type":"user","message":{"con`),
 };
 for (const [shape, setUp] of Object.entries(notLimited)) {
   test(`#204 AC-3 ${shape} is not a grace stop`, () => {
@@ -1278,6 +1280,81 @@ test('#204 AC-3 (f) a limited worker that writes again is working, is not relaun
   assert.deepEqual(w.loop().cooling, { A1: T(15, 10) });
   const r = w.tick(T(15, 10));
   assert.deepEqual([r.stopped, r.launched, w.worker().state], [[], [], 'working']);
+});
+
+test('#204 F002 a grace stop seen again after its account could not be listed logs no second limit and keeps its reset', () => {
+  const w = graceWorker(graceTranscript());
+  w.tick(T(13, 45));
+  w.unreadable.add(w.accts[0].dir);
+  w.tick(T(15, 5));
+  assert.equal(w.worker().state, 'unknown');
+  w.unreadable.clear();
+  const r = w.tick(T(15, 10)); // the stated reset has passed: read again, it would roll to the next day
+  assert.deepEqual([r.stopped, r.launched, w.limits().length], [['er-i41a'], ['er-i41a2'], 1]);
+  assert.deepEqual(w.loop().cooling, {});
+});
+
+test('#204 F002 a newer grace stop of the same worker logs a limit and cools until its own reset', () => {
+  const later = "You've hit your session limit · resets 4pm (UTC)";
+  const w = graceWorker(graceTranscript());
+  w.tick(T(13, 45));
+  writeFileSync(w.transcript, graceTranscript({ note: 'note-2', limit: later }), { flag: 'a' }); // resumed, and stopped again
+  assert.deepEqual(w.tick(T(13, 50)).launched, []);
+  assert.deepEqual([w.worker().state, w.limits().length], ['limited', 2]);
+  assert.deepEqual(w.loop().cooling, { A1: T(16) });
+  assert.deepEqual(w.tick(T(15, 10)).launched, []);
+  assert.deepEqual(w.tick(T(16)).launched, ['er-i41a2']);
+});
+
+test('#204 F002 a grace stop in a new native session of the same worker counts as a new stop', () => {
+  const w = graceWorker(graceTranscript());
+  w.tick(T(13, 45));
+  const agent = w.agents[w.accts[0].dir][0];
+  agent.sessionId = 'session-native-2';
+  writeFileSync(join(dirname(w.transcript), 'session-native-2.jsonl'), graceTranscript({ note: 'note-2', limit: "You've hit your session limit · resets 4pm (UTC)" }));
+  assert.deepEqual(w.tick(T(13, 50)).launched, []);
+  assert.deepEqual([w.worker().state, w.limits().length], ['limited', 2]);
+  assert.deepEqual(w.loop().cooling, { A1: T(16) });
+});
+
+test('#204 F003 a grace stop recorded before its cooling reached loop.json still cools the account after a restart', () => {
+  const w = graceWorker(graceTranscript());
+  w.tick(T(13, 45));
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ ...w.loop(), cooling: {} })); // the tick stopped before loop.json
+  const r = w.tick(T(13, 50));
+  assert.deepEqual([r.stopped, r.launched, w.limits().length], [[], [], 1]);
+  assert.deepEqual(w.loop().cooling, { A1: T(15, 10) });
+});
+
+test('#204 F004 a reset stated before the newest grace note in its turn is the stated reset', () => {
+  const said = { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't0', content: `Error: ${GRACE_LIMIT}` }] } };
+  const w = graceWorker(`${JSON.stringify(said)}\n${graceTranscript({ reset: false })}`);
+  w.tick(T(13, 45));
+  assert.deepEqual(w.loop().cooling, { A1: T(15, 10) });
+  const control = graceWorker(`${JSON.stringify(said)}\n${JSON.stringify({ type: 'system', subtype: 'turn_duration' })}\n${graceTranscript({ reset: false })}`);
+  control.tick(T(13, 45));
+  assert.deepEqual(control.loop().cooling, { A1: T(14, 45) }); // a reset stated in an earlier turn is history
+});
+
+test('#204 F006 a blocked limit, then a grace stop with a later reset: the account cools until the later reset', () => {
+  const w = graceWorker(graceTranscript());
+  w.set('er-i41a', 'blocked');
+  w.logs[w.worker().id] = "You've hit your session limit · resets 2pm (UTC)\n";
+  w.tick(T(13, 45));
+  assert.deepEqual([w.worker().state, w.loop().cooling], ['limited', { A1: T(14) }]);
+  w.set('er-i41a', 'working');
+  w.tick(T(13, 50));
+  assert.deepEqual([w.worker().state, w.limits().length, w.loop().cooling], ['limited', 2, { A1: T(15, 10) }]);
+  assert.deepEqual(w.tick(T(14)).launched, []);
+  assert.deepEqual(w.tick(T(15, 10)).launched, ['er-i41a2']);
+});
+
+test('#204 a worker found grace-stopped at reconciliation is replaced in that tick, even if it writes before the stop', () => {
+  const w = graceWorker(graceTranscript(), { accounts: ['A1', 'A2'] });
+  Object.defineProperty(w.auth, w.accts[1].dir, { get: () => { writeFileSync(w.transcript, `${JSON.stringify(userEntry)}\n`, { flag: 'a' }); return ok({ loggedIn: true }); } });
+  const r = w.tick(T(13, 45));
+  assert.deepEqual([r.stopped, r.launched], [['er-i41a'], ['er-i41a2']]);
+  assert.ok(readFileSync(w.transcript, 'utf8').endsWith(`${JSON.stringify(userEntry)}\n`)); // it wrote after reconciliation
 });
 
 test('metrics report the effort and autocompact a session launched with, not later settings (§16)', () => {

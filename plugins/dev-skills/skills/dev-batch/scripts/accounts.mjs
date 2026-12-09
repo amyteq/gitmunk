@@ -62,14 +62,16 @@ export const fullWindowReset = (s, now) => Math.max(0, ...[['five', 'fiveResetsA
 const strings = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : []);
 
 // #204: a transcript (JSONL) whose newest usage-limit grace note ended its turn (`turn_duration`) with no `user` or
-// `assistant` entry since → { reset }: the reset a "hit your … limit" line in that turn states (ms), or null.
-// Any other transcript → null.
+// `assistant` entry, nor an undecodable line, since → { note: its uuid, reset: the reset a "hit your … limit" line in
+// that turn (from the previous turn end) states (ms), or null }. Any other transcript, or a note without a uuid → null.
 export function graceStop(jsonl, now) {
   if (!jsonl.includes('usageLimitNote')) return null; // almost every transcript: nothing to parse
-  const entries = jsonl.split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } });
-  const note = entries.findLastIndex((e) => e?.type === 'user' && e.isMeta && e.usageLimitNote);
-  const end = note < 0 ? -1 : entries.findIndex((e, i) => i > note && e?.type === 'system' && e.subtype === 'turn_duration');
-  if (end < 0 || entries.slice(end + 1).some((e) => e?.type === 'user' || e?.type === 'assistant')) return null;
-  const said = entries.slice(note + 1, end).flatMap(strings).join('\n').split(/\r\n|\n|\r/).filter((l) => /hit your [^\n]*limit/i.test(l));
-  return { reset: statedReset(said.join('\n'), now) };
+  const entries = jsonl.split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  const ends = (e) => e?.type === 'system' && e.subtype === 'turn_duration';
+  const note = entries.findLastIndex((e) => e?.type === 'user' && e.isMeta === true && e.usageLimitNote);
+  const end = typeof entries[note]?.uuid === 'string' && entries[note].uuid ? entries.findIndex((e, i) => i > note && ends(e)) : -1;
+  if (end < 0 || entries.slice(end + 1).some((e) => !e || e.type === 'user' || e.type === 'assistant')) return null; // a line still being written may be either
+  const turn = entries.slice(entries.slice(0, note).findLastIndex(ends) + 1, end);
+  const said = turn.flatMap(strings).join('\n').split(/\r\n|\n|\r/).filter((l) => /hit your [^\n]*limit/i.test(l));
+  return { note: entries[note].uuid, reset: statedReset(said.join('\n'), now) };
 }

@@ -112,18 +112,47 @@ test('limitCooling takes the last stated reset, and only a limit message in the 
 test('graceStop reads a usage-limit grace stop and the reset its turn states from a transcript (#204)', () => {
   const at = Date.parse('2026-11-19T13:45:00Z');
   const jsonl = (...entries) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
-  const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', message: { content: '[Usage limit reached; a short grace allowance remains…]' } };
+  const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', uuid: 'n1', message: { content: '[Usage limit reached; a short grace allowance remains…]' } };
   const said = { type: 'user', message: { content: [{ type: 'tool_result', content: [{ type: 'text', text: "log\nYou've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)" }] }] } };
   const end = { type: 'system', subtype: 'turn_duration' };
   const work = { type: 'assistant', message: { content: [{ type: 'text', text: 'Next step.' }] } };
-  assert.deepEqual(graceStop(jsonl(note, said, end), at), { reset: Date.parse('2026-11-19T15:10:00Z') });
-  assert.deepEqual(graceStop(`not json\n${jsonl(note, work, end, { type: 'pr-link' })}`, at), { reset: null });
-  assert.deepEqual(graceStop(jsonl(said, note, end), at), { reset: null }); // a limit line before the note is history
+  assert.deepEqual(graceStop(jsonl(note, said, end), at), { note: 'n1', reset: Date.parse('2026-11-19T15:10:00Z') });
+  assert.deepEqual(graceStop(`not json\n${jsonl(note, work, end, { type: 'pr-link' })}`, at), { note: 'n1', reset: null });
+  assert.deepEqual(graceStop(jsonl(said, end, note, end), at), { note: 'n1', reset: null }); // a limit line in an earlier turn is history
   assert.equal(graceStop(jsonl(note, said, end, work), at), null);
   assert.equal(graceStop(jsonl(note, said), at), null); // still inside its grace allowance
   assert.equal(graceStop(jsonl(said, end), at), null); // no grace note
   assert.equal(graceStop(jsonl(note, end, { type: 'user', message: { content: 'Go on.' } }, note, said), at), null); // the newest note counts
   assert.equal(graceStop(jsonl({ ...note, isMeta: false }, end), at), null);
+});
+
+test('graceStop takes the reset from the whole turn of the newest note, before or after it (#204 F004)', () => {
+  const at = Date.parse('2026-11-19T13:45:00Z');
+  const jsonl = (...entries) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
+  const note = (uuid) => ({ type: 'user', isMeta: true, usageLimitNote: 'wrap_up', uuid, message: { content: '[Usage limit reached…]' } });
+  const said = { type: 'user', message: { content: [{ type: 'tool_result', content: "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)" }] } };
+  const end = { type: 'system', subtype: 'turn_duration' };
+  const reset = Date.parse('2026-11-19T15:10:00Z');
+  assert.deepEqual(graceStop(jsonl(said, note('n1'), end), at), { note: 'n1', reset }); // the turn starts at the transcript start
+  assert.deepEqual(graceStop(jsonl(note('n1'), said, note('n2'), end), at), { note: 'n2', reset }); // between two notes of one turn
+  assert.deepEqual(graceStop(jsonl(end, said, note('n1'), end), at), { note: 'n1', reset }); // after the previous turn end
+});
+
+test('graceStop needs a decodable suffix, a boolean isMeta and a note uuid (#204 F005, F009, F003)', () => {
+  const at = Date.parse('2026-11-19T13:45:00Z');
+  const jsonl = (...entries) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
+  const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', uuid: 'n1', message: { content: '[Usage limit reached…]' } };
+  const end = { type: 'system', subtype: 'turn_duration' };
+  const stop = { note: 'n1', reset: null };
+  assert.equal(graceStop(`${jsonl(note, end)}{"type":"user","message":{"con`, at), null); // an entry still being written
+  assert.equal(graceStop(`${jsonl(note, end)}not json\n${jsonl({ type: 'pr-link' })}`, at), null);
+  assert.deepEqual(graceStop(jsonl(note, end, { type: 'pr-link' }).trimEnd(), at), stop); // a final record needs no newline
+  assert.deepEqual(graceStop(jsonl(note, end).replaceAll('\n', '\r\n\r\n  \n'), at), stop); // CRLF and blank lines
+  assert.equal(graceStop(jsonl({ ...note, isMeta: 'false' }, end), at), null);
+  const { uuid, ...anonymous } = note;
+  assert.equal(graceStop(jsonl(anonymous, end), at), null); // no identity: not a grace stop
+  assert.equal(graceStop(jsonl({ ...note, uuid: '' }, end), at), null);
+  assert.equal(graceStop(jsonl(note, end, { type: 'user', message: { content: 'Go on.' } }, anonymous, end), at), null); // the newest note counts
 });
 
 test('fullWindowReset is the latest future reset of a window at 100% (#204)', () => {
