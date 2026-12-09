@@ -223,11 +223,7 @@ export function tick(ctx) {
   const logLines = [];
   // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
   const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
-  let rowProblems; // #206: this tick's unreadable-row problems, reported once their events are written
-  const flush = () => {
-    for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now));
-    if (rowProblems) st.unreadableRows = rowProblems;
-  };
+  const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
   let pickupError;
   const finish = () => {
     flush(); writeJson(at('loop.json'), st);
@@ -237,7 +233,6 @@ export function tick(ctx) {
   // Review Focus 5: one event per failed tick, the third in a row a judgment; nothing decided this tick is kept.
   const githubDown = (error) => {
     queued.length = 0;
-    rowProblems = undefined; // #206 AC-5: problems whose events were dropped stay unreported
     out.githubDown = true;
     st.githubFailures++;
     ev({ type: 'github-unavailable', detail: `${error.message} (${st.githubFailures} in a row)`, judgment: st.githubFailures === 3 });
@@ -274,7 +269,8 @@ export function tick(ctx) {
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
   // #206: a problem is its row and reason; it is logged when it first appears and again only after it cleared.
-  rowProblems = [...new Set(parsed.problems.map((p) => `row ${p.row}: ${p.reason}`))];
+  const details = (problems) => [...new Set(problems.map((p) => `row ${p.row}: ${p.reason}`))];
+  const rowProblems = details(parsed.problems);
   for (const detail of rowProblems) if (!st.unreadableRows.includes(detail)) ev({ type: 'ledger-unreadable-row', detail });
 
   // #56: a `v=2` batch keys rows, records, events and locks by repository and issue; a record or event that names no
@@ -848,6 +844,8 @@ export function tick(ctx) {
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }
   flush();
+  // #206: the problems whose events were just written reach disk before anything later in the tick can fail or stop.
+  if (JSON.stringify(rowProblems) !== JSON.stringify(st.unreadableRows)) writeJson(at('loop.json'), Object.assign(st, { unreadableRows: rowProblems }));
   for (const d of decided) if (d.row.recheck && d.actions.some(a => a.kind === 'owner-question' && a.judgment)) rmSync(d.row.recheck);
   const newRows = decided.map((d) => d.next);
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
@@ -920,6 +918,8 @@ export function tick(ctx) {
     if (written.down) return written.down;
     if (written.value) {
       writeAtomic(at('ledger.last.md'), renderLedger(ledger));
+      const shown = details(parseLedger(renderLedger(ledger), { repo: s.repo }).problems);
+      st.unreadableRows = st.unreadableRows.filter((d) => shown.includes(d)); // #206: a problem the written region no longer shows can be logged again
       rmSync(at('ledger.next.md'), { force: true });
       rmSync(at('ledger.seen.md'), { force: true });
       out.wrote = true;

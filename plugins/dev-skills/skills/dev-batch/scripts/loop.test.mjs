@@ -1421,6 +1421,39 @@ test('#206 AC-5 a tick GitHub aborts before its events are written leaves the re
   assert.deepEqual(unreadableOf(w.tick(T(10, 20)).events), []);
 });
 
+test('#206 a tick stopped after writing its events has saved their problems, so they are not logged again', () => {
+  const w = unreadableWorld();
+  w.onRead = (n) => { if (n === 2) throw new Error('killed'); }; // the ledger write's fresh read, after step 8 wrote the events
+  assert.throws(() => w.tick(T(10)), /killed/);
+  assert.deepEqual([unreadableOf(w.events()), w.loop().unreadableRows], [UNREADABLE, UNREADABLE]);
+  w.onRead = null;
+  for (let i = 1; i < 10; i++) w.tick(T(10, i * 5));
+  assert.deepEqual(unreadableOf(w.events()), UNREADABLE);
+});
+
+test('#206 a tick whose event drain fails saves none of its problems, so the next tick logs them again rather than losing them', () => {
+  const w = unreadableWorld();
+  const log = join(w.dir, 'events.jsonl');
+  mkdirSync(log); // appending the tick's first event fails
+  assert.throws(() => w.tick(T(10)), /EISDIR/);
+  rmSync(log, { recursive: true });
+  assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), UNREADABLE);
+});
+
+test('#206 a problem the loop repaired is logged again when the owner puts it back before the next tick', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold' })] });
+  const purple = () => { w.body = w.body.replace('| ⏸️ |', '| 🟣 |'); };
+  purple();
+  w.writeFails = true;
+  assert.deepEqual(unreadableOf(w.tick(T(10)).events), ['row 1: unknown status 🟣']);
+  w.writeFails = false;
+  const repaired = w.tick(T(10, 5)); // still reported, so no event; the write restores the row's previous status
+  assert.deepEqual([unreadableOf(repaired.events), repaired.wrote, w.status()[41], w.loop().unreadableRows], [[], true, 'hold', []]);
+  purple();
+  assert.deepEqual(unreadableOf(w.tick(T(10, 10)).events), ['row 1: unknown status 🟣']);
+  assert.equal(unreadableOf(w.events()).length, 2);
+});
+
 test('a failed ledger write does not raise the same judgment twice', () => {
   const w = world({ rows: [row(1, 41, { status: 'refining', session: 'er-i41r' })] });
   w.issues[41] = { refined: true, verdict: 'not-ready' };
