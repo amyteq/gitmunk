@@ -3,8 +3,8 @@
 
 - Claude: the active account (CLAUDE_CONFIG_DIR), its login and dev-skills version, and every account
   in the settings file's pool.
-- Codex: CLI version, login, dev-skills version and npm dependencies, and each Codex profile the
-  settings' roles use: where it is defined, its provider and whether its API-key variable is set.
+- Codex: CLI version, login, dev-skills version and npm dependencies, and each Codex profile named
+  by the dev-batch or dev-review-pr file settings: its location, provider and API-key variable status.
 - The dev-skills settings file (DEV_SKILLS_CONFIG or ~/.config/gitmunk/dev-skills.json), checked by the
   installed plugin's own reader for both agents.
 - Optionally one small Azure call per API-key profile, after `Run a quick azure test [Y/n]?`.
@@ -24,6 +24,7 @@ from pathlib import Path
 
 PROBLEMS, WARNINGS = [], []
 OK, BAD, WARN = "✅", "⛔", "⚠️ "
+PROFILE_ROLES = {"dev-batch": ("coordinator", "impl", "fixer", "reviewer"), "dev-review-pr": ("reviewer", "fixer")}
 # shortcut: re-sync these keys when PROVIDER_SETTINGS in launch-phase.mjs changes.
 PROVIDER_SETTINGS = {"name", "base_url", "env_key", "env_key_instructions", "wire_api", "query_params", "env_http_headers",
                      "requires_openai_auth", "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms"}
@@ -119,20 +120,23 @@ def toml_value(value):
     return json.dumps(str(value))
 
 
-def codex_profiles(settings):
-    """{role: profile or None} for configured Codex roles (dev-batch's section beats the shared roles)."""
-    roles, batch = settings.get("roles", {}), settings.get("dev-batch", {})
+def codex_profiles(settings, skill="dev-batch"):
+    """Configured Codex roles for one skill, preserving fixed names, ordered lists and the default (None)."""
+    roles, section = settings.get("roles", {}), settings.get(skill, {})
     used = {}
-    configured = roles.keys() | {key.partition("_")[0] for key in batch}
-    for role in ("coordinator", "impl", "fixer", "reviewer"):
+    configured = roles.keys() | {key.partition("_")[0] for key in section}
+    for role in PROFILE_ROLES[skill]:
         if role not in configured:
             continue
         spec = roles.get(role, {})
-        agent = batch.get(role, spec.get("agent", "codex" if role == "reviewer" else "claude"))
-        profile = batch.get(f"{role}_profile", spec.get("profile"))
+        agent = section.get(role, spec.get("agent", "codex" if role == "reviewer" else "claude"))
         if agent == "codex":
-            used[role] = None if profile in (None, "none") else profile
-    return used  # shortcut: DEV_BATCH_* variables and dev-review-pr's own overrides are not read
+            profile = section.get(f"{role}_profile", spec.get("profile", "none"))
+            if not (isinstance(profile, str) or isinstance(profile, list) and all(isinstance(n, str) for n in profile)):
+                problem(f"{skill}.{role}_profile: expected a profile name or list of names")
+                continue
+            used[role] = None if profile == "none" else profile
+    return used
 
 
 def check_profile(name, base, codex_home, launcher_reads_files):
@@ -156,18 +160,13 @@ def check_profile(name, base, codex_home, launcher_reads_files):
     if key:
         (print(f"      {OK} {key} is set") if os.environ.get(key) else problem(f"profile {name}: {key} is not set in this environment"))
     if table is not None and layer is not None:
-        problem(f"profile {name}: in both config.toml and {file.name}; Codex refuses --profile {name}, and the launchers may read different copies")
+        problem(f"profile {name}: both forms exist. File-capable launchers prefer {file.name}. "
+                f"Migrate legacy profile tables and remove the profile selector for `codex --profile {name}`")
     elif layer is not None and not launcher_reads_files:
-        problem(f"profile {name}: only in {file.name}, but this dev-review-pr reads only [profiles.{name}] (\"is not a profile\")")
+        problem(f"profile {name}: upgrade dev-skills to read {file.name}")
     elif table is not None:
-        copy = codex_home / f"{name}-cli.config.toml"  # interactive copy until dev-review-pr reads NAME.config.toml (gitmunk#182)
-        if not copy.is_file():
-            print(f"      note: interactive `codex --profile {name}` is refused while the table is in config.toml; "
-                  f"use `codex -c model_provider=\"{provider or 'openai'}\"` or add {copy.name}")
-        elif tomllib.loads(copy.read_text()) != table:
-            warn(f"profile {name}: {copy.name} differs from [profiles.{name}]; `codex --profile {name}-cli` routes differently")
-        else:
-            print(f"      {OK} {copy.name} matches the table: `codex --profile {name}-cli` for interactive sessions")
+        print(f"      note: with file-capable dev-skills, move [profiles.{name}] to {file.name}. "
+              f"Migrate remaining legacy tables and remove the profile selector for `codex --profile {name}`")
     return {"name": name, "provider": provider, "definition": definition, "key": key,
             "model": cfg.get("model"), "effort": cfg.get("model_reasoning_effort")}
 
@@ -271,16 +270,21 @@ def main():
         if json.loads((plugin / "package.json").read_text()).get("dependencies") and not (plugin / "node_modules").is_dir():
             problem(f"Codex: npm dependencies missing; run: npm ci --prefix {plugin}")
         launcher = plugin / "skills" / "dev-review-pr" / "scripts" / "launch-phase.mjs"
-        launcher_reads_files = launcher.is_file() and ".config.toml" in launcher.read_text()
+        launcher_reads_files = (plugin / "scripts/codex-profiles.mjs").is_file() or (
+            launcher.is_file() and ".config.toml" in launcher.read_text())
         codex_settings, error = read_settings(plugin, path)
         if error:
             problem(f"settings via Codex's dev-skills: {error}")
     settings = settings or codex_settings or {}
-    used = codex_profiles(settings)
+    # shortcut: exclude config.toml's default selector, DEV_BATCH_* / DEV_REVIEW_PR_* variables and invocation arguments.
+    print("    checking profiles named in dev-skills.json (excludes config.toml's default selector, "
+          "DEV_BATCH_* / DEV_REVIEW_PR_* variables and invocation arguments)")
+    used = {f"{skill}.{role}": value for skill in PROFILE_ROLES for role, value in codex_profiles(settings, skill).items()}
     profiles = []
     if used:
         print("    roles in Codex: " + ", ".join(f"{r}={p or 'default'}" for r, p in used.items()))
-        for name in dict.fromkeys(p for p in used.values() if p):
+        names = (name for p in used.values() if p for name in (p if isinstance(p, list) else [p]))
+        for name in dict.fromkeys(names):
             profile = check_profile(name, base, codex_home, launcher_reads_files)
             if profile:
                 profiles.append(profile)
@@ -314,6 +318,21 @@ def self_test():
     assert codex_profiles({"dev-batch": {"reviewer_profile": "azure"}}) == {"reviewer": "azure"}
     assert codex_profiles({"roles": {"impl": {"profile": "azure"}, "fixer": {"profile": "azure"}}}) == {}
     assert codex_profiles({"roles": {"reviewer": {"profile": "azure"}}, "dev-batch": {"reviewer": "claude"}}) == {}
+    pr = "dev-review-pr"
+    assert codex_profiles({pr: {"reviewer_profile": "azure"}}, pr) == {"reviewer": "azure"}
+    assert codex_profiles({pr: {"fixer": "codex"}}, pr) == {"fixer": None}
+    assert codex_profiles({pr: {"reviewer_profile": ["none"]}}, pr) == {"reviewer": ["none"]}
+    assert codex_profiles({pr: {"reviewer": "claude", "fixer": "codex", "fixer_profile": ["fix"]}}, pr) == {"fixer": ["fix"]}
+    routes = {"roles": {"impl": {"agent": "codex", "profile": "build"}, "reviewer": {"profile": ["chatgpt", "azure"]},
+                        "fixer": {"agent": "codex", "profile": "shared"}},
+              "dev-batch": {"fixer_profile": ["batch"]}, pr: {"reviewer_profile": ["azure", "standalone"], "fixer_profile": "none"}}
+    assert codex_profiles({"roles": routes["roles"]}, pr) == {"reviewer": ["chatgpt", "azure"], "fixer": "shared"}
+    assert codex_profiles({"roles": {"coordinator": {"agent": "codex", "profile": "coord"}}}) == {"coordinator": "coord"}
+    with patch(f"{__name__}.problem") as invalid:
+        for value in ({}, ["ok", 42], None, 42):
+            assert codex_profiles({pr: {"reviewer_profile": value}}, pr) == {}
+            invalid.assert_called_once_with("dev-review-pr.reviewer_profile: expected a profile name or list of names")
+            invalid.reset_mock()
 
     profile = {"name": "example", "provider": "azure", "model": "test-model", "definition": {"env_key": "TEST_KEY"}}
     with patch(f"{__name__}.run", return_value=(0, "", "")) as launch, patch(f"{__name__}.problem") as issue:
@@ -349,6 +368,41 @@ def self_test():
         main()
         warning.assert_any_call("the file does not exist: every skill uses its defaults")
         warning.assert_any_call(f"{local} env.DEV_SKILLS_CONFIG='' overrides this shell's value inside Claude sessions")
+        home = Path(scratch)
+        table = {"profiles": {"test": {"model": "table"}}}
+        with patch(f"{__name__}.problem") as location:
+            assert check_profile("test", table, home, False)["model"] == "table"
+            output.assert_any_call("      note: with file-capable dev-skills, move [profiles.test] to test.config.toml. "
+                                   "Migrate remaining legacy tables and remove the profile selector for `codex --profile test`")
+            (home / "test.config.toml").write_text('model = "file"')
+            output.reset_mock()
+            assert check_profile("test", {}, home, True)["model"] == "file"
+            assert output.call_count == 1  # Only the file and route are reported.
+            location.assert_not_called()
+            check_profile("test", {}, home, False)
+            location.assert_called_once_with("profile test: upgrade dev-skills to read test.config.toml")
+            assert check_profile("test", table, home, True)["model"] == "file"
+            location.assert_called_with("profile test: both forms exist. File-capable launchers prefer test.config.toml. "
+                                        "Migrate legacy profile tables and remove the profile selector for `codex --profile test`")
+
+        plugin = home / "plugins/cache/test/dev-skills/1.0.0"
+        launcher = plugin / "skills/dev-review-pr/scripts/launch-phase.mjs"
+        reader = plugin / "scripts/codex-profiles.mjs"
+        launcher.parent.mkdir(parents=True)
+        reader.parent.mkdir()
+        (home / "config.toml").write_text('[plugins."dev-skills@test"]\nenabled = true')
+        with patch(f"{__name__}.read_settings", return_value=(routes, None)), \
+                patch(f"{__name__}.check_profile", return_value=None) as checked:
+            for source_file, content, reads_files in ((plugin / "package.json", "{}", False), (launcher, ".config.toml", True),
+                                                       (launcher, "import { loadCodexProfile }", False), (reader, "", True)):
+                source_file.write_text(content)
+                checked.reset_mock()
+                assert main() == 0
+                assert [(c.args[0], c.args[3]) for c in checked.call_args_list] == [
+                    (name, reads_files) for name in ("build", "batch", "chatgpt", "azure", "standalone")]
+            output.assert_any_call("    roles in Codex: dev-batch.impl=build, dev-batch.fixer=['batch'], "
+                                   "dev-batch.reviewer=['chatgpt', 'azure'], dev-review-pr.reviewer=['azure', 'standalone'], "
+                                   "dev-review-pr.fixer=default")
     print("self-test OK")
     return 0
 
