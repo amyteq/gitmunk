@@ -380,7 +380,7 @@ function settingArgs(args) {
     if (key.endsWith('_profile') && Array.isArray(value)) { out[key] = value; continue; }
     const namedTransport = key.endsWith('_profile') || key === 'first_party_provider';
     const text = typeof value === 'string' ? value : namedTransport ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
-    if (text === 'keep' && !namedTransport) continue; // Providers and profiles can be named `keep`.
+    if (text === 'keep' && !namedTransport && !ROLE_ACCOUNT_KEYS.includes(key)) continue; // Providers, profiles and account aliases can be named `keep`.
     if (key !== 'model_effort') out[key] = text;
     else {
       const [model, effort] = text.split(/\s+/);

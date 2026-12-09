@@ -31,7 +31,7 @@ A Codex implement attempt uses the batch cap and any named slots assigned to the
 
 For Claude workers, the loop and explicit stage launches skip logged-out and unreadable accounts. Both choose an account in the following order.
 
-1. The coordinator's subscription if it is in the stage's pool, both windows are below `usage_cap` and the account is available.
+1. The coordinator's subscription, matched by the alias the batch records for the coordinator, if it is in the stage's pool, both windows are below `usage_cap` and the account is available.
 2. The available subscription with the lowest usage below `usage_cap`.
 3. An available subscription with unknown usage, one exploratory worker at a time.
 4. The first free metered account in configured `accounts` order, one worker per account. The coordinator itself uses no worker slot.
