@@ -21,7 +21,10 @@ function batchOptions(options) {
 export const launchArgs = (options) => backgroundArgs(batchOptions(options));
 export function launch(ctx, options) {
   const env = { ...process.env, ...ctx.env };
-  return launchReceipt(launchClaude({ ...ctx, env }, batchOptions(options)));
+  const result = launchClaude({ ...ctx, env }, batchOptions(options));
+  const receipt = launchReceipt(result);
+  if (result.code === null && ['ENOENT', 'EACCES', 'E2BIG'].includes(result.error?.code)) receipt.notStarted = true;
+  return receipt;
 }
 
 export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;

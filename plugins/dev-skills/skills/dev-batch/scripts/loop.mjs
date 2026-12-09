@@ -11,7 +11,8 @@ import { basename, dirname, join } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
-import { recheckName } from './decisions.mjs';
+import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
+import { editKey, hasInterview, questionKey } from './interviews.mjs';
 import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease, tryLeaseLock, waitForLock } from './events.mjs';
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
@@ -28,6 +29,8 @@ const HOUR = 3_600_000;
 const GRACE_MS = 120_000; // a session `claude agents` does not list yet is still registering for this long after its launch
 const STATUS_OF = { refine: 'refining', implement: 'implementing', review: 'reviewing', merge: 'merging' };
 const STAGE_OF = Object.fromEntries(Object.entries(STATUS_OF).map(([stage, status]) => [status, stage]));
+export const askingStage = (row, receipt, records) => receipt?.stage ?? records.findLast(r => r.name === row.session)?.stage
+  ?? STAGE_OF[row.status] ?? (!row.session && !row.pr ? 'refine' : null);
 const PIPELINE = ['refining', 'implementing', 'reviewing', 'merging', 'merged'];
 // Holds a cap slot. A limited session resumes by itself after the reset, so it holds its slot until it is stopped (§12).
 export const RUNNING = new Set(['working', 'blocked', 'unknown', 'limited']);
@@ -221,7 +224,12 @@ export function tick(ctx) {
   // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
   const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
   const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
-  const finish = () => { flush(); writeJson(at('loop.json'), st); return out; };
+  let pickupError;
+  const finish = () => {
+    flush(); writeJson(at('loop.json'), st);
+    if (pickupError) throw pickupError;
+    return out;
+  };
   // Review Focus 5: one event per failed tick, the third in a row a judgment; nothing decided this tick is kept.
   const githubDown = (error) => {
     queued.length = 0;
@@ -704,6 +712,8 @@ export function tick(ctx) {
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
     if (coordinatorRefines) {
+      try { if (ctx.refine === keyOf(d.row)) ctx.claimPickup?.(); }
+      catch (error) { pickupError = error; keep(); continue; }
       Object.assign(d.next, { status: 'refining', session: null, next: checkpoint(iso(now)) });
       const command = `${display.identity?.agent === 'codex' ? '$' : '/'}dev-refine-issue ${issue}`;
       const detail = { command, selection: display.selection, ...refineBaseline(d.facts), slots };
@@ -764,6 +774,17 @@ export function tick(ctx) {
     st.checkoutMissing = [...raised];
   }
 
+  // Publish only observation fields over the latest receipts, even if takeover rotated the selection mid-tick.
+  const receipts = readReceipts(current.decisions);
+  const observations = new Map();
+  const withObservations = line => {
+    if (!observations.size) return line;
+    const latest = readReceipts(line);
+    if (!latest) return line;
+    for (const [key, fields] of observations) latest[key] = { ...latest[key], ...fields };
+    return marker(latest);
+  };
+
   // 8. Events: a stage-done for each stage the facts finished, then advance's own events.
   for (const d of decided) {
     const pr = d.facts?.pr;
@@ -782,6 +803,24 @@ export function tick(ctx) {
       if (trigger && !seenRun) ev({ type: 'review-long', repo, task: d.row.issue, stage: 'review', judgment: true,
         detail: { pr: pr.number, run: pr.run, ...trigger } });
     }
+    const q = d.facts?.ownerQuestion;
+    if (receipts && q && d.next.status === 'owner' && d.next.next.endsWith(`(${q.url})`)) {
+      const key = digest(q.url.toLowerCase());
+      const receipt = receipts[key];
+      const edited = hasInterview(q) || receipt?.seen;
+      const stage = askingStage(d.row, receipt, records.filter(r => keyOf(r) === keyOf(d.row)));
+      if (!edited && !receipt) observations.set(key, { question: questionKey(q.body), stage });
+      if (edited) {
+        d.actions = d.actions.filter(a => a.kind !== 'owner-question' && a.kind !== 'owner-reply');
+        const fingerprint = editKey(q);
+        if (!receipt?.picked && receipt?.seen !== fingerprint && !s.paused && !isHeld(d.next) && !d.next.labelHolds?.length) {
+          const detail = { url: q.url, fingerprint };
+          if (!judgments.some(e => e?.type === 'owner-interview' && e.detail?.fingerprint === fingerprint))
+            ev({ type: 'owner-interview', ...tag(d.row), stage, detail, judgment: true });
+          observations.set(key, { seen: fingerprint, stage });
+        }
+      }
+    }
     const from = PIPELINE.indexOf(d.row.status);
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
@@ -794,7 +833,9 @@ export function tick(ctx) {
       ev({ type: a.kind, ...tag(d.row), detail, judgment: a.judgment || gap }, detail);
     }
   }
-  const waits = Object.fromEntries(decided.filter(d => d.refineWait).map(d => [qualified(d.row), d.refineWait]));
+  // An unassigned interview must pass pickup checks again, even after a late hold or failed read.
+  const waits = Object.fromEntries(decided.filter(d => d.refineWait
+    && !(ctx.claimPickup && ctx.refine === keyOf(d.row) && d.next.status !== 'refining')).map(d => [qualified(d.row), d.refineWait]));
   if (JSON.stringify(waits) !== JSON.stringify(st.refineWaits ?? {})) {
     st.refineWaits = waits;
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
@@ -834,7 +875,7 @@ export function tick(ctx) {
   if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
-    preserved, decisions: current.decisions,
+    preserved, decisions: withObservations(current.decisions),
     ...(v2 && { version: 2 }),
     summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
     header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
@@ -865,7 +906,7 @@ export function tick(ctx) {
       const original = body.slice(found.start, found.end);
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
-      ledger.decisions = line; // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
+      ledger.decisions = withObservations(line); // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
       writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
       return true;
     });
