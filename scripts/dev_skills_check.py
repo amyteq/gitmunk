@@ -178,9 +178,9 @@ def check_profile(name, base, codex_home, launcher_reads_files, *, review_phase=
     cfg = {**base, **profile}
     provider = cfg.get("model_provider")
     definition = overlay(base.get("model_providers", {}), profile.get("model_providers", {})).get(provider)
-    if definition is not None and not valid_provider(name, provider, definition, impl_phase):
+    if (review_phase or impl_phase) and definition is not None and not valid_provider(name, provider, definition, impl_phase):
         return None
-    key = (definition or {}).get("env_key")
+    key = definition.get("env_key") if isinstance(definition, dict) else None
     route = f"provider {provider or 'openai (ChatGPT login)'}, model {cfg.get('model', '?')}, effort {cfg.get('model_reasoning_effort', '-')}"
     print(f"    {name}: {' + '.join(places)}; {route}")
     if provider and definition is None and provider not in ("openai", "oss"):
@@ -409,7 +409,7 @@ def self_test():
             assert output.call_count == 1  # Only the file and route are reported.
             for provider in ("openai", "oss", "Azure-2_test"):
                 cfg = {"model_provider": provider, "model_providers": {"Azure-2_test": {}}}
-                assert check_profile("test", cfg, home, True)["definition"] == cfg["model_providers"].get(provider)
+                assert (route := check_profile("test", cfg, home, True, review_phase=True)) and route["definition"] == cfg["model_providers"].get(provider)
             location.assert_not_called()
             check_profile("test", {}, home, False)
             location.assert_called_once_with("profile test: upgrade dev-skills to read test.config.toml")
@@ -441,12 +441,13 @@ def self_test():
                 base = {"profiles": {"legacy": legacy}, "model_providers": providers}
                 assert check_profile("legacy", base, home, True, review_phase=True) is None
                 issue.assert_called_with(f"profile legacy also sets {', '.join(keys)} (review and fix phases accept only model settings)")
-
-            for provider, entry, error in (("azure", {"http_headers": {"test": "literal"}}, "unsupported provider settings: http_headers"),
-                                           ("bad.name", {}, "invalid provider name"), ("azure", "scalar", "invalid provider definition")):
+            for provider, entry, key, error in (
+                    ("azure", {"http_headers": {"test": "literal"}, "env_key": "TEST_KEY"}, "TEST_KEY", "unsupported provider settings: http_headers"),
+                    ("bad.name", {}, None, "invalid provider name"), ("azure", "scalar", None, "invalid provider definition")):
                 base = {"model_provider": provider, "model_providers": {provider: entry}}
-                for review_phase in (False, True):
-                    assert check_profile("test", base, home, True, review_phase=review_phase) is None
+                assert (coord := check_profile("test", base, home, True)) and coord["definition"] == entry and coord["key"] == key
+                for phase in ({"review_phase": True}, {"impl_phase": True}):
+                    assert check_profile("test", base, home, True, **phase) is None
                     issue.assert_called_with(f"profile test: {error}")
             base = {"model_provider": "azure", "model_providers": {"azure": {"env_key_instructions": "Set the key"}}}
             issue.reset_mock()
@@ -454,7 +455,6 @@ def self_test():
             issue.assert_not_called()
             assert check_profile("test", base, home, True, review_phase=True, impl_phase=True) is None
             issue.assert_called_once_with("profile test: unsupported provider settings: env_key_instructions")
-
         plugin = home / "plugins/cache/test/dev-skills/1.0.0"
         launcher = plugin / "skills/dev-review-pr/scripts/launch-phase.mjs"
         reader = plugin / "scripts/codex-profiles.mjs"
