@@ -4355,8 +4355,8 @@ test('a submitted wake supersedes the failed turn before the next loop tick', as
 // #203: a pool [A1] whose coordinator er-i40c is listed in A1 with a transcript, and A1's five-hour window full until RESET.
 const RESET = T(14);
 const MINUTE = 60_000;
-function resetWorld({ setting = 'on', state = 'done' } = {}) {
-  const w = failoverWorld({ setting, accounts: ['A1'] });
+function resetWorld({ setting = 'on', state = 'done', accounts = ['A1'] } = {}) {
+  const w = failoverWorld({ setting, accounts });
   w.usage(0, 100, 10, RESET);
   const id = w.agent('er-i40c', { record: false, state });
   if (state === 'blocked') w.logs[id] = "You've hit your session limit · resets 2pm (UTC)";
@@ -4459,4 +4459,97 @@ test('#203 AC-6 unreadable coordinator activity at the reset launches nothing, c
       assert.ok(lines[0].event.includes(new Date(RESET).toISOString()), lines[0].event);
     }
   }
+});
+
+test('#203 a restart at the reset leaves an account that is no longer a logged-in subscription to the owner, once', () => {
+  for (const auth of [{ loggedIn: true, apiProvider: 'bedrock' }, { loggedIn: false }]) {
+    const w = resetWorld();
+    deferUntilReset(w);
+    w.auth[w.accts[0].dir] = ok(auth);
+    for (const now of [RESET, RESET + 5 * MINUTE, RESET + 60 * MINUTE]) {
+      w.tick(now);
+      assert.deepEqual(w.launches(), [], JSON.stringify(auth));
+      assert.equal(w.loop().failover.retry, undefined);
+      const lines = w.ledger().log.filter(l => /not a logged-in Claude subscription/.test(l.event));
+      assert.equal(lines.length, 1, JSON.stringify(auth));
+      assert.ok(lines[0].event.includes(new Date(RESET).toISOString()), lines[0].event);
+    }
+  }
+});
+
+test('#203 a transcript lookup that cannot list the projects directory is unreadable activity', () => {
+  const w = resetWorld();
+  deferUntilReset(w);
+  const projects = join(w.accts[0].dir, 'projects');
+  rmSync(projects, { recursive: true });
+  writeFileSync(projects, ''); // readdirSync fails (ENOTDIR) for any user, as EACCES does for an unreadable directory
+  for (const now of [RESET, RESET + 5 * MINUTE]) {
+    w.tick(now);
+    assert.deepEqual(w.launches(), []);
+    assert.equal(w.loop().failover.retry, undefined);
+    assert.equal(w.ledger().log.filter(l => /could not be read/.test(l.event)).length, 1);
+  }
+});
+
+test('#203 a retry written before the upgrade, with no window end, still restarts the coordinator at the reset', () => {
+  const w = resetWorld();
+  // develop's deferral at 13:30 in a one-account pool: one hour later, without the window's end.
+  w.put('loop.json', { failover: { windows: {}, retired: [], retry: { source: w.accts[0].dir, at: T(14, 30), failures: 0 } } });
+  w.tick(T(13, 55));
+  assert.deepEqual(w.launches(), []);
+  w.tick(RESET);
+  assert.equal(w.handoffs().length, 1);
+  assert.equal(w.handoffs()[0].cfg, w.accts[0].dir);
+  assert.deepEqual(w.get('coordinator.json'), { alias: 'A1', coordinator: 'er-i40c2', metered: false });
+  assert.equal(w.loop().failover.retry, undefined);
+});
+
+test('#203 a launch failing before the reset retries by the reset, and a restart failing at the reset backs off as before', () => {
+  // A2 frees up a minute before A1's reset, but the launch there fails; A3 stays full.
+  const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+  w.usage(1, 100, 100, RESET - MINUTE);
+  w.usage(2, 100, 100, T(20));
+  w.tick(T(12));
+  assert.equal(w.loop().failover.retry.at, RESET - MINUTE);
+  w.launchFails = true;
+  w.tick(RESET - MINUTE);
+  assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[1].dir]);
+  assert.equal(w.loop().failover.retry.at, RESET);
+  w.launchFails = false;
+  w.tick(RESET);
+  assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[1].dir, w.accts[0].dir]);
+  assert.deepEqual(w.get('coordinator.json'), { alias: 'A1', coordinator: 'er-i40c2', metered: false });
+
+  const one = resetWorld();
+  deferUntilReset(one);
+  one.launchFails = true;
+  one.tick(RESET);
+  assert.equal(one.loop().failover.retry.at, RESET + 5 * MINUTE);
+  one.launchFails = false;
+  one.tick(RESET + MINUTE);
+  assert.equal(one.handoffs().length, 1);
+  one.tick(RESET + 5 * MINUTE);
+  assert.deepEqual(one.handoffs().map(c => c.cfg), [one.accts[0].dir, one.accts[0].dir]);
+  assert.equal(one.get('coordinator.json').coordinator, 'er-i40c2');
+});
+
+test('#203 a window of the account still full at the reset moves the retry to its reset, where the restart follows', () => {
+  const w = resetWorld();
+  deferUntilReset(w);
+  const later = T(20);
+  const iso = new Date(later).toISOString();
+  writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'), JSON.stringify({
+    five_hour: { used_percentage: 100, resets_at: RESET / 1000 }, seven_day: { used_percentage: 100, resets_at: later / 1000 } }));
+  for (const now of [RESET, RESET + 5 * MINUTE, later - 1]) {
+    w.tick(now);
+    assert.deepEqual(w.launches(), []);
+    const deferred = w.events().filter(e => e.type === 'coordinator-failover-deferred');
+    assert.equal(deferred.length, 2);
+    assert.ok(deferred[1].detail.includes(iso), deferred[1].detail);
+    assert.equal(w.ledger().log.filter(l => l.event.includes(iso)).length, 1);
+  }
+  w.tick(later);
+  assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir]);
+  assert.equal(w.get('coordinator.json').coordinator, 'er-i40c2');
+  assert.equal(w.loop().failover.retry, undefined);
 });

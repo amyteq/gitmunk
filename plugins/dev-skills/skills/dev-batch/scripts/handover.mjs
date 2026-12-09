@@ -99,14 +99,16 @@ export function automaticHandover(ctx) {
   const listed = named?.length === 1 ? named[0] : null;
   let current = route;
 
-  // `same`: the successor starts in the source account itself (#203).
-  function transfer(source, windowEnd, same = false) {
+  // `fixed`: the choice once the window has ended, the source account itself or none (#203).
+  function transfer(source, windowEnd, fixed) {
     const state = st.failover ??= { windows: {}, retired: [] };
+    // A retry written before #203 has no window end: take the known one before the retry's own time can pass it.
+    if (windowEnd && state.retry?.source === source && !state.retry.until) Object.assign(state.retry, { until: windowEnd, at: Math.min(state.retry.at, windowEnd) });
     if (state.windows[source] > now || (state.retry?.source === source && state.retry.at > now)) return false;
     const failures = state.retry?.source === source ? state.retry.failures : 0;
-    // A Claude source keeps its window's end with the retry: from then on the same-account rule applies.
+    // A Claude source keeps its window's end with the retry, and a retry set before the end is due by then: from then on the same-account rule applies.
     const until = windowEnd && { until: windowEnd };
-    const choice = same ? { alias } : targetChoice(ctx, alias);
+    const choice = fixed ?? targetChoice(ctx, alias);
     if (!choice.alias) {
       let at = choice.waitUntil ?? now + HOUR;
       if (windowEnd) at = settings.accounts.length > 1 ? Math.min(at, windowEnd) : windowEnd;
@@ -118,7 +120,7 @@ export function automaticHandover(ctx) {
     const target = settings.accounts.find(a => a.alias === choice.alias);
     const launch = launchSuccessor({ dir, settings, route, display, agents, target, metered: false, cli: cli(target.alias), automatic: true });
     if (launch.error) {
-      state.retry = { source, failures: failures + 1, at: now + Math.min(5 * 2 ** failures, 60) * 60_000, ...until };
+      state.retry = { source, failures: failures + 1, at: Math.min(now + Math.min(5 * 2 ** failures, 60) * 60_000, windowEnd > now ? windowEnd : Infinity), ...until };
       const line = `coordinator handover to ${publicName(target.alias) ?? 'unknown'} failed, retry at ${new Date(state.retry.at).toISOString()}`;
       ev({ type: 'coordinator-launch-failed', account: target.alias, detail: launch.error }, line);
       return false;
@@ -131,15 +133,18 @@ export function automaticHandover(ctx) {
     return true;
   }
 
-  // #203: once the window of a deferred retry has ended, restart the coordinator in its own account unless its
-  // transcript has an entry since the reset. An unreadable listing or transcript is left to the owner.
+  // #203: once a deferred retry's window has ended, restart the coordinator in its own account unless its transcript has an entry since the reset
+  // or a window of the account is still full (D6: the retry moves to that reset). Unreadable activity or an ineligible account is left to the owner.
   function resume({ until }) {
-    const path = listed?.sessionId && sessions.transcriptPath(account.dir, listed.sessionId);
-    const text = path ? read(path) : null;
+    let text = null;
+    try { const path = listed?.sessionId && sessions.transcriptPath(account.dir, listed.sessionId); if (path) text = read(path); } catch { /* an unreadable `projects` directory */ }
     const since = line => { try { return Date.parse(JSON.parse(line).timestamp) >= until; } catch { return false; } };
-    if (text !== null && !text.split('\n').some(since)) return transfer(account.dir, until, true);
+    const idle = text !== null && !text.split('\n').some(since);
+    const { loggedIn, metered } = accountStatus(alias, true);
+    const later = sourceWindow({ alias, account, now, st: { cooling: {} }, accountStatus }); // the usage snapshot only, never a stale log
+    if (idle && loggedIn && !metered) return transfer(account.dir, later || until, later ? {} : { alias });
     delete st.failover.retry;
-    if (text === null) ev(null, `coordinator handover: the activity of coordinator ${name ?? 'unknown'} since ${new Date(until).toISOString()} could not be read, no restart`);
+    if (idle || text === null) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(until).toISOString()}, ${idle ? 'its account is not a logged-in Claude subscription' : 'its activity could not be read'}`);
   }
 
   if (claude) {
