@@ -2,7 +2,7 @@
 
 ## Accounts
 
-- **`accounts`** (`DEV_BATCH_ACCOUNTS`) lists Claude config directories: a JSON array of paths or of `{ "alias": "A1", "dir": "<config dir>" }` objects, or a comma-separated list of paths. They are shown as A1, A2, … in that order unless an entry names its alias. The per-skill account list overrides the shared JSON pool. Without either, the default is the current `CLAUDE_CONFIG_DIR`, else `~/.claude`. Claude implementation and review roles can limit eligible accounts to declared aliases. The list is fixed at `init` and changes only through `config`.
+- **`accounts`** (`DEV_BATCH_ACCOUNTS`) lists Claude config directories: a JSON array of paths or of `{ "alias": "A1", "dir": "<config dir>" }` objects, or a comma-separated list of paths. They are shown as A1, A2, … in that order unless an entry names its alias. The per-skill account list overrides the shared JSON pool. Without either, the default is the current `CLAUDE_CONFIG_DIR`, else `~/.claude`. The list is fixed at `init` and changes only through `config`. Claude implementation and review roles can limit eligible accounts to declared aliases: `init` copies `roles.<role>.accounts` from the shared file, and `config` shows and changes each list as `impl_accounts`, `reviewer_accounts` or `fixer_accounts` (`none` clears it). Worker accounts come from the batch pool and these lists, not from the coordinator's account.
 - Only aliases reach GitHub; directories stay in the local state.
 - **Validity** is `claude auth status --json` run with that `CLAUDE_CONFIG_DIR`, reading `loggedIn` and `apiProvider`. `init` warns about an account that is not logged in, `handover` refuses one, and the loop checks before choosing a launch or interpreting a blocked worker. It shares one probe per account within a tick and can reuse it for display for an hour. Failed probes and invalid JSON make the account ineligible.
 - An account whose `claude agents --json --all` fails is **unreadable**. Its sessions show as unknown until it answers, nothing relaunches over them, and one `account-unreadable` event is logged.
@@ -31,7 +31,7 @@ A Codex implement attempt uses the batch cap and any named slots assigned to the
 
 For Claude workers, the loop and explicit stage launches skip logged-out and unreadable accounts. Both choose an account in the following order.
 
-1. The coordinator's subscription if both windows are below `usage_cap` and the account is available.
+1. The coordinator's subscription, matched by the alias the batch records for the coordinator, if it is in the stage's pool, both windows are below `usage_cap` and the account is available.
 2. The available subscription with the lowest usage below `usage_cap`.
 3. An available subscription with unknown usage, one exploratory worker at a time.
 4. The first free metered account in configured `accounts` order, one worker per account. The coordinator itself uses no worker slot.

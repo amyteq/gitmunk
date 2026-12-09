@@ -3568,12 +3568,173 @@ test('init and config refuse an empty Claude account intersection before writing
   const path = w.file('settings.json');
   const before = readFileSync(path, 'utf8');
   writeFileSync(w.env.DEV_SKILLS_CONFIG, '{}');
-  refused(w.cli('ask', 'config reviewer=claude'), review);
-  refused(w.cli('config', 'reviewer=claude'), review);
+  // #201 D5: on config the refusal names the batch's config keys.
+  refused(w.cli('ask', 'config reviewer=claude'), /review:.*reviewer_accounts and fixer_accounts/);
+  refused(w.cli('config', 'reviewer=claude'), /review:.*reviewer_accounts and fixer_accounts/);
   const pool = `accounts=${JSON.stringify([w.accts[0]])}`;
-  refused(w.cli('config', pool), impl);
+  refused(w.cli('config', pool), /implement:.*impl_accounts/);
   assert.equal(readFileSync(path, 'utf8'), before);
   assert.equal(w.cli('config', pool, 'impl=codex').code, 0);
+});
+
+const ROLE_LISTS = ['impl_accounts', 'reviewer_accounts', 'fixer_accounts'];
+const roleLists = (out) => ROLE_LISTS.map((key) => [key, out.settings[key], out.sources[key]]);
+
+test('#201 AC-1, AC-3 and AC-5: a saved reviewer list narrows review launches until config reviewer_accounts=none clears it', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  delete w.env.DEV_BATCH_ACCOUNTS;
+  for (const a of w.accts) reviewSnapshot(a.dir, 10, 10);
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'roles.json');
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, JSON.stringify({ accounts: w.accts, roles: { reviewer: { agent: 'claude', accounts: ['A2'] } } }));
+  w.set((v) => { v.loggedOut = [w.accts[1].dir]; v.node = refinedNode(REPO, 41); }); // the only listed reviewer account is ineligible
+  assert.equal(w.init().code, 0);
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, '{}');
+  const path = w.file('settings.json');
+  assert.deepEqual([json(path).roleAccounts, json(path).sources.reviewer_accounts], [{ reviewer: ['A2'] }, 'shared']);
+  assert.deepEqual(roleLists(w.cli('config').out),
+    [['impl_accounts', null, 'default'], ['reviewer_accounts', ['A2'], 'shared'], ['fixer_accounts', null, 'default']]);
+  const saved = json(path); // as saved before #201: the list without its source
+  delete saved.sources.reviewer_accounts;
+  writeFileSync(path, JSON.stringify(saved));
+  assert.deepEqual(roleLists(w.cli('config').out)[1], ['reviewer_accounts', ['A2'], 'stored']);
+  assert.equal(w.cli('tick').code, 0);
+  assert.match(activeSummary(w.body()), /Review session: Claude .*Claude pool A2 \(/);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+
+  const before = lines(w.file('events.jsonl')).length;
+  const cleared = w.cli('config', 'reviewer_accounts=none');
+  assert.equal(cleared.code, 0, cleared.text);
+  assert.deepEqual(roleLists(cleared.out)[1], ['reviewer_accounts', null, 'config']);
+  assert.deepEqual([json(path).roleAccounts, json(path).sources.reviewer_accounts], [{}, 'config']);
+  assert.deepEqual(lines(w.file('events.jsonl')).slice(before).map((e) => [e.type, e.detail]), [['setting-change', 'config: reviewer_accounts']]);
+  assert.deepEqual(roleLists(w.cli('config').out)[1], ['reviewer_accounts', null, 'config']); // a new process reads the clear back
+  assert.equal(w.cli('tick').code, 0);
+  assert.match(activeSummary(w.body()), /Review session: Claude .*Claude pool A1, A2 \(/);
+  const [call] = w.calls('claude', '--bg');
+  assert.match(call.argv.at(-1), /10 claude claude$/);
+  assert.equal(call.env.CLAUDE_CONFIG_DIR, w.accts[0].dir);
+});
+
+test('#201 AC-3 and AC-5: an unrelated config edit leaves the role lists and sources of a batch saved before #201 as they were', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  assert.equal(w.init().code, 0);
+  const path = w.file('settings.json');
+  const edit = (fn) => { const s = json(path); fn(s); writeFileSync(path, JSON.stringify(s)); };
+  const roleFields = () => { const s = json(path); return [s.roleAccounts, ROLE_LISTS.filter((key) => key in s.sources), s.sources.cap]; };
+  const unset = (key) => [key, null, 'default'];
+  // As saved before #201: no role sources, and either no roleAccounts or a hand-maintained list for one role.
+  for (const [roleAccounts, shown] of [[undefined, ROLE_LISTS.map(unset)],
+    [{ reviewer: ['A2'] }, [unset('impl_accounts'), ['reviewer_accounts', ['A2'], 'stored'], unset('fixer_accounts')]]]) {
+    edit((s) => { for (const key of ROLE_LISTS) delete s.sources[key]; s.roleAccounts = roleAccounts; });
+    const r = w.cli('config', 'cap=3');
+    assert.equal(r.code, 0, r.text);
+    assert.deepEqual(roleFields(), [roleAccounts, [], 'config']);
+    assert.deepEqual(roleLists(r.out), shown);
+    for (const sub of ['pause', 'resume']) assert.equal(w.cli(sub).code, 0); // other settings writes leave them too
+    assert.deepEqual(roleFields(), [roleAccounts, [], 'config']);
+    assert.deepEqual(roleLists(w.cli('config').out), shown);
+  }
+  edit((s) => { delete s.roleAccounts.reviewer; }); // a hand removal after the edit reads as one before it
+  assert.deepEqual(roleLists(w.cli('config').out)[1], unset('reviewer_accounts'));
+});
+
+test('#201 AC-2 and AC-4: config and its ask set role account lists from the pool after the edit and refuse anything else without a change', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  assert.equal(w.init().code, 0);
+  const path = w.file('settings.json');
+  const log = w.file('events.jsonl');
+  const bytes = () => [readFileSync(path, 'utf8'), existsSync(log) && readFileSync(log, 'utf8')];
+  const lists = () => json(path).roleAccounts;
+  const set = (...args) => {
+    const asked = w.cli('ask', 'config', ...args);
+    assert.equal(asked.code, 0, asked.text);
+    const r = w.cli('config', ...args);
+    assert.equal(r.code, 0, r.text);
+    return r.out;
+  };
+  const refused = (args, detail, askArgs = args) => {
+    const before = bytes();
+    for (const r of [w.cli('ask', 'config', ...askArgs), w.cli('config', ...args)]) {
+      assert.equal(r.code, 2, r.text);
+      assert.equal(r.out.detail, detail);
+    }
+    assert.deepEqual(bytes(), before);
+  };
+  const pool = (aliases) => `reviewer_accounts must be none or aliases of the batch pool (${aliases}) separated by commas: `;
+  // D2: a list needs the role on claude after the edit; none is accepted for every role.
+  refused(['reviewer_accounts=A1'], 'reviewer_accounts requires reviewer=claude: reviewer is codex');
+  refused(['impl=codex', 'impl_accounts=A1'], 'impl_accounts requires impl=claude: impl is codex');
+  set('impl_accounts=none', 'reviewer_accounts=none', 'fixer_accounts=none');
+  assert.deepEqual(lists(), {});
+  const fresh = () => roleLists(w.cli('config').out); // AC-3: a new process reads each list and source back from disk
+  assert.deepEqual(fresh(), ROLE_LISTS.map((key) => [key, null, 'config']));
+  const one = set('reviewer=claude', 'reviewer_accounts=A1');
+  assert.deepEqual([lists(), json(path).sources.reviewer_accounts, one.settings.reviewer_accounts, one.sources.reviewer_accounts],
+    [{ reviewer: ['A1'] }, 'config', ['A1'], 'config']);
+  set('reviewer_accounts=A1,A2');
+  set('impl_accounts=A2', 'fixer_accounts=A2,A1');
+  assert.deepEqual(lists(), { reviewer: ['A1', 'A2'], impl: ['A2'], fixer: ['A2', 'A1'] });
+  assert.deepEqual(['impl_accounts', 'fixer_accounts'].map((k) => json(path).sources[k]), ['config', 'config']);
+  assert.deepEqual(fresh(), [['impl_accounts', ['A2'], 'config'], ['reviewer_accounts', ['A1', 'A2'], 'config'], ['fixer_accounts', ['A2', 'A1'], 'config']]);
+  // D4: anything but none or distinct pool aliases.
+  for (const value of ['A3', '', 'A1,', 'a1']) refused([`reviewer_accounts=${value}`], pool('A1, A2') + value);
+  refused(['reviewer_accounts=A1,A1'], 'reviewer_accounts repeats an alias: A1,A1');
+  // D9: `keep` is a role list value like any other, so the cap edit beside it is not written either.
+  for (const key of ROLE_LISTS) refused(['cap=3', `${key}=keep`], `${key} must be none or aliases of the batch pool (A1, A2) separated by commas: keep`);
+  refused(['reviewer_accounts=A1, A2'], pool('A1, A2') + 'A1, A2', ['reviewer_accounts="A1, A2"']); // ask's double quotes keep the space
+  // D3: aliases are checked against the pool after this invocation's accounts= edit.
+  const a1 = `accounts=${JSON.stringify([w.accts[0]])}`;
+  refused([a1, 'impl_accounts=none', 'fixer_accounts=none', 'reviewer_accounts=A2'], pool('A1') + 'A2');
+  const added = [...w.accts, { alias: 'A3', dir: join(w.root, 'A3') }]; // and an alias added by the same invocation is accepted
+  mkdirSync(added[2].dir);
+  set(`accounts=${JSON.stringify(added)}`, 'fixer_accounts=none', 'reviewer_accounts=A3');
+  assert.deepEqual([json(path).accounts.map((a) => a.alias), lists()], [['A1', 'A2', 'A3'], { reviewer: ['A3'], impl: ['A2'] }]);
+  // AC-4, D5: the refusal names the config keys that leave the stage without an account.
+  set('impl_accounts=none', 'reviewer_accounts=A2', 'fixer_accounts=A2');
+  refused([a1], 'review: no batch account satisfies reviewer_accounts and fixer_accounts');
+  set('fixer_accounts=none');
+  refused([a1], 'review: no batch account satisfies reviewer_accounts');
+  const before = lines(log).length;
+  const both = set(a1, 'reviewer_accounts=none');
+  assert.deepEqual([json(path).accounts.map((a) => a.alias), lists(), both.sources.accounts, both.sources.reviewer_accounts], [['A1'], {}, 'config', 'config']);
+  assert.deepEqual(lines(log).slice(before).map((e) => [e.type, e.detail]), [['setting-change', 'config: accounts, reviewer_accounts']]);
+  // D9: a pool alias named `keep` reaches both paths.
+  const named = [`accounts=${JSON.stringify([w.accts[0], { alias: 'keep', dir: w.accts[1].dir }])}`, 'reviewer_accounts=keep'];
+  assert.deepEqual(w.cli('ask', 'config', ...named).out.settings.roleAccounts, { reviewer: ['keep'] });
+  assert.deepEqual(set(...named).settings.reviewer_accounts, ['keep']);
+  assert.deepEqual(lists(), { reviewer: ['keep'] });
+  // An alias with a space and a double quote: config takes it as one argument, ask inside double quotes with \".
+  assert.equal(w.cli('config', `accounts=${JSON.stringify([w.accts[0], { alias: 'Team "Blue"', dir: w.accts[1].dir }])}`, 'reviewer_accounts=none').code, 0);
+  const asked = w.cli('ask', 'config', String.raw`reviewer_accounts="A1,Team \"Blue\""`);
+  assert.deepEqual([asked.code, asked.out.args?.reviewer_accounts, asked.out.settings?.roleAccounts], [0, 'A1,Team "Blue"', { reviewer: ['A1', 'Team "Blue"'] }]);
+  const team = w.cli('config', `reviewer_accounts=${asked.out.args.reviewer_accounts}`);
+  assert.deepEqual([team.code, team.out.settings.reviewer_accounts, lists()], [0, ['A1', 'Team "Blue"'], { reviewer: ['A1', 'Team "Blue"'] }]);
+  // Glued to other text, the quoted word is read as before #201, so ask refuses it as config does instead of also setting cap.
+  const glued = w.cli('ask', 'config', String.raw`reviewer_accounts="Team \"Blue\""cap=7`);
+  assert.deepEqual([glued.code, glued.out.detail, glued.out.args], [2, String.raw`expected key=value, got "Blue\""cap=7"`, undefined]);
+  assert.equal(w.cli('config', 'reviewer_accounts=Team "Blue"cap=7').code, 2);
+  // Only \" and \\ are escapes, so an alias with another backslash reaches both paths as written, beside one without it.
+  const acme = String.raw`ACME\Blue Team`;
+  assert.equal(w.cli('config', `accounts=${JSON.stringify([w.accts[0], { alias: acme, dir: w.accts[1].dir }, { alias: 'ACMEBlue Team', dir: added[2].dir }])}`, 'reviewer_accounts=none').code, 0);
+  for (const spelled of [String.raw`reviewer_accounts="ACME\Blue Team"`, String.raw`reviewer_accounts="ACME\\Blue Team"`]) {
+    const r = w.cli('ask', 'config', spelled);
+    assert.deepEqual([r.code, r.out.args?.reviewer_accounts], [0, acme], spelled);
+    assert.equal(w.cli('config', 'reviewer_accounts=none').code, 0);
+    assert.deepEqual([w.cli('config', `reviewer_accounts=${r.out.args.reviewer_accounts}`).out.settings?.reviewer_accounts, lists()], [[acme], { reviewer: [acme] }]);
+  }
+  assert.deepEqual(w.cli('config', `reviewer_accounts=${acme}`).out.settings.reviewer_accounts, [acme]);
+});
+
+test('#201 AC-5 D6: init refuses the role account keys and creates no batch', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  for (const key of ROLE_LISTS) {
+    const asked = w.cli('ask', `init src=40 ${key}=A1`);
+    assert.deepEqual([asked.code, asked.out.detail], [2, `unknown key "${key}"`]);
+    const r = w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings', JSON.stringify({ reviewer: 'claude', [key]: 'A1' }), '--authorization', AUTH);
+    assert.deepEqual([r.code, r.out.detail], [2, `unknown key "${key}"`]);
+    assert.equal(existsSync(w.dir), false);
+    assert.equal(w.body(), 'Intro text.\n');
+  }
 });
 
 test('config, pause and resume preserve the settings read by a pre-upgrade loop', () => {

@@ -16,8 +16,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
-import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
-  reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
+import { BATCH_ALIASES, InputError, ROLE_ACCOUNT_KEYS, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
+  reviewEnvironment, roleAccountSettings, roleAccountSources, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import { decision, digest, marker, readReceipts, recheckName } from './decisions.mjs';
 import { hasInterview, interview } from './interviews.mjs';
 import * as events from './events.mjs';
@@ -385,7 +385,7 @@ function settingArgs(args) {
     if (key.endsWith('_profile') && Array.isArray(value)) { out[key] = value; continue; }
     const namedTransport = key.endsWith('_profile') || key === 'first_party_provider';
     const text = typeof value === 'string' ? value : namedTransport ? bad(`${key} must be a string: ${JSON.stringify(value)}`) : JSON.stringify(value);
-    if (text === 'keep' && !namedTransport) continue; // Providers and profiles can be named `keep`.
+    if (text === 'keep' && !namedTransport && !ROLE_ACCOUNT_KEYS.includes(key)) continue; // Providers, profiles and account aliases can be named `keep`.
     if (key !== 'model_effort') out[key] = text;
     else {
       const [model, effort] = text.split(/\s+/);
@@ -411,7 +411,7 @@ function ask(words, flags = {}) {
   if (sub !== 'config' && flags.batch) bad('ask takes --batch <dir> only before a config invocation');
   const saved = sub === 'config' ? settingsOf(locate(flags, args)) : null;
   const resolved = saved ? resolveConfig(saved, args, env, batchFile, sharedDefaults) : resolveSettings(args, env, batchFile, sharedDefaults);
-  if (sub === 'init' || sub === 'config') validateStageAccounts(resolved.values);
+  if (sub === 'init' || sub === 'config') validateStageAccounts(resolved.values, sub === 'config');
   const context = { args };
   if (sub === 'takeover') {
     try {
@@ -450,6 +450,7 @@ function init(flags) {
   let args;
   try { args = JSON.parse(flags.settings); } catch (e) { bad(`--settings: ${e.message}`); }
   if (!args || typeof args !== 'object' || Array.isArray(args)) bad('--settings must be a JSON object of the key=value arguments');
+  for (const key of ROLE_ACCOUNT_KEYS) if (Object.hasOwn(args, key)) bad(`unknown key "${key}"`); // #201 D6: init reads roles.<role>.accounts
   const { values, sources, warnings } = resolveSettings(settingArgs(args), env, batchFile, sharedDefaults);
   validateStageAccounts(values);
   const extra = args.extra ? String(args.extra) : null;
@@ -1009,16 +1010,18 @@ function config(dir, flags, words) {
   const s = settingsOf(dir);
   const { src, session, extra, ...rest } = words;
   const args = settingArgs(rest);
-  const show = () => ({ settings: Object.fromEntries([...SETTINGS.map((x) => x.key), 'extra', 'authorization', 'paused'].map((k) => [k, s[k] ?? null])), sources: s.sources ?? {},
+  const show = () => ({ settings: { ...Object.fromEntries([...SETTINGS.map((x) => x.key), 'extra', 'authorization', 'paused'].map((k) => [k, s[k] ?? null])),
+    ...roleAccountSettings(s) }, sources: { ...s.sources, ...roleAccountSources(s) },
     ...(s.repos && { repos: s.repos }) });
   if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
   const { values, sources, changed } = resolveConfig(s, args, env, batchFile, sharedDefaults);
-  validateStageAccounts(values);
+  validateStageAccounts(values, true);
   for (const k of changed) {
-    s[k] = values[k];
+    if (!ROLE_ACCOUNT_KEYS.includes(k)) s[k] = values[k];
     s.sources[k] = k in args ? 'config' : sources[k];
   }
+  if (ROLE_ACCOUNT_KEYS.some((key) => key in args)) s.roleAccounts = values.roleAccounts; // #201: an unrelated edit leaves them as saved
   if (extra !== undefined) s.extra = extra || null;
   if (flags.authorization !== undefined) s.authorization = authLine(flags.authorization);
   if (args.merge !== undefined || flags.authorization !== undefined) mergeGate(s);
@@ -1219,7 +1222,7 @@ const FLAGS = {
   coordinators: { text: B }, wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), ...Object.keys(BATCH_ALIASES), 'model_effort'];
-const WORDS = { config: [...SETTING_WORDS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };
+const WORDS = { config: [...SETTING_WORDS, ...ROLE_ACCOUNT_KEYS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };
 function setPaused(dir, paused) {
   saveSettings(dir, { ...settingsOf(dir), paused });
   events.appendEvent(dir, { type: 'setting-change', detail: paused ? 'paused' : 'resumed' });
