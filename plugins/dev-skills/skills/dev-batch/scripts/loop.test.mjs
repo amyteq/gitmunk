@@ -4208,7 +4208,7 @@ test('a reassigned account alias cannot identify a same-named session for retire
   const unrelated = w.agent('er-i40c', { state: 'done', record: false });
   w.put('loop.json', { cooling: { A1: T(14) } });
   w.tick(T(10));
-  assert.equal(w.handoffs().length, 1);
+  assert.equal(w.handoffs().length, 0); // #203 revised D13: A1 no longer gives the recorded directory, so the coordinator is left to the owner
   assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop' && c.args[1] === unrelated));
 });
 
@@ -4665,7 +4665,7 @@ test('#203 a second full window seen before the reset, or with cooling at the fi
 // D13: the owner exchanges A1's and A2's aliases after the deferral, so A1's directory is A2 from then on.
 const swapAliases = w => w.put('settings.json', { ...w.get('settings.json'), accounts: [{ alias: 'A1', dir: w.accts[1].dir }, { alias: 'A2', dir: w.accts[0].dir }, w.accts[2]] });
 
-test('#203 a pending retry follows the coordinator’s directory when the pool exchanges its alias: listing, API-key check and target exclusion (D13)', () => {
+test('#203 an alias exchange after the deferral clears the retry once and leaves the coordinator to the owner, whatever its activity or login (revised D13)', () => {
   for (const condition of ['an entry at the reset', 'an API-key login', 'a subscription login']) {
     const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
     for (const i of [1, 2]) w.usage(i, 100, 100, T(20)); // the other directories stay full
@@ -4679,18 +4679,14 @@ test('#203 a pending retry follows the coordinator’s directory when the pool e
     const events = w.events().length;
     w.tick(RESET);
     assert.equal(w.loop().failover.retry, undefined, condition);
-    if (condition === 'a subscription login') {
-      assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir]);
-      assert.deepEqual(w.get('coordinator.json'), { alias: 'A2', coordinator: 'er-i40c2', metered: false });
-      continue;
-    }
     assert.deepEqual(w.launches(), [], condition);
-    if (condition === 'an entry at the reset') assert.equal(w.events().length, events);
-    else assert.equal(w.ledger().log.filter(l => /not a logged-in Claude subscription/.test(l.event)).length, 1);
+    assert.deepEqual(w.get('coordinator.json'), { coordinator: 'er-i40c', alias: 'A1', metered: false }, condition);
+    assert.equal(w.events().length, events, condition);
+    assert.equal(w.ledger().log.filter(l => /no longer the pool's A1/.test(l.event)).length, 1, condition);
   }
 });
 
-test('#203 a due retry whose directory left the pool is unreadable activity once, and the account’s return does not revive it (D13)', () => {
+test('#203 a retry whose directory left the pool clears once at the next tick, and the account’s return does not revive it (revised D13)', () => {
   const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
   w.usage(1, 100, 100, T(13));
   w.usage(2, 100, 100, T(21));
@@ -4701,13 +4697,10 @@ test('#203 a due retry whose directory left the pool is unreadable activity once
   for (const now of [T(13), RESET, RESET + 5 * MINUTE]) {
     w.tick(now);
     assert.deepEqual(w.launches(), []);
-    const lines = w.ledger().log.filter(l => /could not be read/.test(l.event));
-    assert.equal(lines.length, now < RESET ? 0 : 1, new Date(now).toISOString());
-    if (now < RESET) assert.equal(w.loop().failover.retry.until, RESET);
-    else {
-      assert.equal(w.loop().failover.retry, undefined);
-      assert.ok(lines[0].event.includes(new Date(RESET).toISOString()), lines[0].event);
-    }
+    const lines = w.ledger().log.filter(l => /no longer the pool's A1/.test(l.event));
+    assert.equal(lines.length, 1, new Date(now).toISOString());
+    assert.equal(w.loop().failover.retry, undefined);
+    assert.ok(lines[0].event.includes(new Date(RESET).toISOString()), lines[0].event);
   }
   w.put('settings.json', settings);
   w.tick(T(15));
@@ -4873,5 +4866,183 @@ test('#203 a retry written before the upgrade takes the end of a window a check 
     w.tick(end ?? T(14, 30));
     assert.deepEqual(w.handoffs().map(c => c.cfg), end ? [w.accts[0].dir] : [], seen);
     if (!end) assert.deepEqual(w.loop().failover.retry, { source: w.accts[0].dir, at: T(14, 30), failures: 0 });
+  }
+});
+
+// Revised D13: once the pool no longer gives the display's directory under the route alias, the loop leaves that coordinator to the owner.
+const d13Lines = w => w.ledger().log.filter(l => /no longer the pool's A1/.test(l.event));
+const noHandover = (w, label) => {
+  assert.deepEqual(w.launches(), [], label);
+  assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop'), label);
+  assert.equal(w.get('coordinator.json').coordinator, 'er-i40c', label);
+  assert.ok(!w.ledger().log.some(l => l.event.startsWith('handover:')), label); // F021: no handover line can name a stale alias
+};
+
+test('#203 after an alias exchange, neither a retry with an end nor one written by develop launches in the coordinator’s API-key directory (F001, F021, revised D13)', () => {
+  for (const shape of ['with an end', 'written by develop']) {
+    const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+    w.usage(1, 100, 100, T(16)); // A2's directory stays full until 16:00
+    w.usage(2, 100, 100, T(21));
+    const legacy = { source: w.accts[0].dir, at: T(21), failures: 0 };
+    if (shape === 'with an end') {
+      w.tick(T(12));
+      assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [RESET, RESET]);
+    } else {
+      w.usage(0, 10, 10); // develop deferred for another reason; the coordinator's directory is below the cap
+      w.put('loop.json', { failover: { windows: {}, retired: [], retry: legacy } });
+    }
+    swapAliases(w); // A1 now names the full directory, A2 the coordinator's
+    w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'firstParty', authMethod: 'api_key' });
+    for (const now of shape === 'with an end' ? [RESET, RESET + 5 * MINUTE] : [T(12, 55), RESET, RESET + 5 * MINUTE]) {
+      w.tick(now);
+      noHandover(w, `${shape} at ${new Date(now).toISOString()}`);
+    }
+    if (shape === 'with an end') {
+      assert.equal(w.loop().failover.retry, undefined);
+      assert.equal(d13Lines(w).length, 1);
+      assert.ok(d13Lines(w)[0].event.includes(new Date(RESET).toISOString()), d13Lines(w)[0].event);
+    } else {
+      assert.deepEqual(w.loop().failover.retry, legacy);
+      assert.deepEqual(d13Lines(w), []);
+      assert.deepEqual(deferrals(w), []);
+    }
+  }
+});
+
+test('#203 a one-account rename leaves a retry written by develop as on develop and the coordinator to the owner (F005, revised D13)', () => {
+  const w = resetWorld();
+  const legacy = { source: w.accts[0].dir, at: T(14, 30), failures: 0 }; // develop deferred at 13:30; the directory shows 100% until 14:00
+  w.put('loop.json', { failover: { windows: {}, retired: [], retry: legacy } });
+  w.put('settings.json', { ...w.get('settings.json'), accounts: [{ alias: 'A9', dir: w.accts[0].dir }] });
+  for (const now of [T(13, 55), RESET, T(14, 30), T(15)]) {
+    w.tick(now);
+    noHandover(w, new Date(now).toISOString());
+    assert.deepEqual(w.loop().failover.retry, legacy);
+  }
+  assert.deepEqual(deferrals(w), []);
+  assert.deepEqual(d13Lines(w), []);
+});
+
+test('#203 an account removed before its retry’s pool check clears the retry at that check, and its return before or after the reset launches nothing (F013, revised D13)', () => {
+  for (const back of ['before a 13:30 tick', 'before the 14:00 tick', 'after the 14:00 tick']) {
+    const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+    w.usage(1, 100, 100, T(13)); // A2 is free from 13:00
+    w.usage(2, 100, 100, T(21));
+    w.tick(T(12));
+    assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [T(13), RESET]);
+    const settings = w.get('settings.json');
+    w.put('settings.json', { ...settings, accounts: settings.accounts.slice(1) });
+    w.tick(T(13));
+    assert.equal(w.loop().failover.retry, undefined, back);
+    assert.equal(d13Lines(w).length, 1, back);
+    assert.ok(d13Lines(w)[0].event.includes(new Date(RESET).toISOString()), d13Lines(w)[0].event);
+    if (back !== 'after the 14:00 tick') w.put('settings.json', settings);
+    if (back === 'before a 13:30 tick') w.tick(T(13, 30)); // the window it canceled stays suppressed until its end
+    w.tick(RESET);
+    if (back === 'after the 14:00 tick') w.put('settings.json', settings);
+    for (const now of [RESET + 5 * MINUTE, T(15)]) w.tick(now);
+    noHandover(w, back);
+    assert.equal(deferrals(w).length, 1, back);
+    assert.equal(d13Lines(w).length, 1, back);
+  }
+});
+
+test('#203 an alias exchange with the other directory cooling transfers nothing into it (F018, F021, revised D13)', () => {
+  const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+  w.usage(1, 100, 100, T(13));
+  w.usage(2, 100, 100, T(21));
+  w.tick(T(12));
+  assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [T(13), RESET]);
+  w.put('loop.json', { ...w.loop(), cooling: { A2: T(16) } }); // a worker's limit cools A2's directory until 16:00
+  swapAliases(w); // the cooling stays under A2, which now names the coordinator's directory
+  for (const now of [T(13), RESET, RESET + 5 * MINUTE]) {
+    w.tick(now);
+    noHandover(w, new Date(now).toISOString());
+  }
+  assert.equal(w.loop().failover.retry, undefined);
+  assert.equal(w.loop().failover.windows[w.accts[0].dir], RESET);
+  assert.equal(d13Lines(w).length, 1);
+});
+
+test('#203 a rename after a same-account restart drops the retirement of a coordinator still working, as on develop (F019, revised D13)', () => {
+  const w = resetWorld({ state: 'working' });
+  deferUntilReset(w);
+  const old = w.agents[w.accts[0].dir][0].id;
+  w.tick(RESET);
+  assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir]);
+  assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old]);
+  w.put('settings.json', { ...w.get('settings.json'), accounts: [{ alias: 'A9', dir: w.accts[0].dir }] });
+  w.tick(RESET + 5 * MINUTE);
+  assert.deepEqual(w.loop().failover.retired, []);
+  w.set('er-i40c', 'done');
+  w.tick(RESET + 60 * MINUTE);
+  assert.equal(w.launches().length, 1);
+  assert.deepEqual(w.agents[w.accts[0].dir].filter(a => a.id === old).map(a => a.state), ['done']);
+  assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop'));
+});
+
+test('#203 a same-directory takeover before the reset keeps the canceled window suppressed to its end, and the next window defers again (F017, revised D14)', async () => {
+  const w = resetWorld();
+  w.tick(T(12));
+  ownerTakeover(w);
+  w.tick(T(13, 55));
+  assert.equal(w.loop().failover.retry, undefined);
+  assert.equal(w.loop().failover.windows[w.accts[0].dir], RESET);
+  for (const now of [RESET, RESET + 5 * MINUTE]) {
+    w.tick(now);
+    assert.deepEqual(w.launches(), []);
+    assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop'));
+  }
+  assert.equal(deferrals(w).length, 1);
+  assert.deepEqual(w.get('coordinator.json'), { coordinator: 'owner-session', alias: 'A1', metered: false });
+  assert.notEqual((await wait(w.dir, { timeoutSeconds: 0, selection: 'owner' })).error, 'inactive-coordinator');
+  fullWindows(w, RESET, T(20)); // after the end, develop's detection sees a later window
+  w.tick(T(14, 10));
+  assert.equal(deferrals(w).length, 2);
+  assert.deepEqual([w.loop().failover.retry.until, w.loop().failover.retry.selection], [T(20), 'owner']);
+});
+
+test('#203 a metered check still moves a pending retry to the snapshot’s later end, without a transfer, in either pool size (F020, clarified D9)', () => {
+  const later = new Date(T(16)).toISOString();
+  for (const accounts of [['A1'], ['A1', 'A2', 'A3']]) {
+    for (const gap of [false, true]) {
+      const label = `${accounts.length} account(s), gap ${gap}`;
+      const w = resetWorld({ accounts });
+      if (accounts.length > 1) for (const i of [1, 2]) w.usage(i, 100, 100, T(21));
+      w.tick(T(12));
+      w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'bedrock' }); // a metered login for a while
+      fullWindows(w, RESET, T(16));
+      w.tick(T(13, 55));
+      assert.equal(w.loop().failover.retry.until, T(16), label);
+      assert.equal(deferrals(w).filter(e => e.detail.includes(later)).length, 1, label);
+      assert.equal(w.ledger().log.filter(l => l.event.includes(later)).length, 1, label);
+      delete w.auth[w.accts[0].dir]; // the subscription is back
+      if (gap) w.lastEntry(T(14, 10)); // the coordinator worked after 14:00 and stopped at the 16:00 limit; the next tick is at 17:00
+      else {
+        w.usage(0, 10, 10); // the snapshot refreshes below the cap
+        for (const now of [RESET, T(15)]) w.tick(now);
+      }
+      assert.deepEqual(w.launches(), [], label);
+      assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop'), label);
+      w.tick(gap ? T(17) : T(16));
+      assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir], label);
+    }
+  }
+});
+
+test('#203 a Codex coordinator’s handover never reads a pool listing, even under an alias named undefined or null (F022)', async () => {
+  for (const alias of ['undefined', 'null']) {
+    const { w, threadId } = codexFailoverWorld('on');
+    const settings = w.get('settings.json');
+    w.put('settings.json', { ...settings, accounts: [{ ...settings.accounts[0], alias }, ...settings.accounts.slice(1)] });
+    w.agent('lead', { record: false, cwd: w.root }); // a Claude session with the Codex label, in the checkout
+    for (const [i] of w.accts.entries()) w.usage(i, i === 2 ? 20 : 90, 10);
+    const server = (binding, action) => action((method) => (method === 'thread/read' ? { thread: { id: threadId, cwd: w.root, status: { type: 'idle' } } }
+      : { data: [{ id: 'latest', status: 'failed', startedAt: T(10) / 1000, error: { codexErrorInfo: 'usageLimitExceeded' } }] }));
+    await scan(join(w.root, 'state'), { clock: () => T(10, 5), server });
+    w.tick(T(10, 5));
+    assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[2].dir], alias);
+    assert.equal(existsSync(join(w.dir, 'wake-binding.json')), false, alias);
+    assert.deepEqual(w.loop().failover.retired, [], alias);
   }
 });
