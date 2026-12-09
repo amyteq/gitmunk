@@ -136,7 +136,7 @@ def codex_profiles(settings, skill="dev-batch"):
     return used
 
 
-def check_profile(name, base, codex_home, launcher_reads_files):
+def check_profile(name, base, codex_home, launcher_reads_files, *, review_phase=False):
     """Check the profile location, provider definition and key variable. Return route details for the test."""
     table = base.get("profiles", {}).get(name)
     file = codex_home / f"{name}.config.toml"
@@ -146,6 +146,12 @@ def check_profile(name, base, codex_home, launcher_reads_files):
         problem(f"profile {name}: defined nowhere (config.toml table or {file.name})")
         return None
     profile = layer if layer is not None else table
+    if review_phase:
+        # shortcut: keep this pattern in sync with MODEL_SETTING in launch-phase.mjs.
+        extra = [key for key in profile if not re.fullmatch(r"model(?:_(?!providers$)[a-z_]+)?", key)]
+        if extra:
+            problem(f"profile {name} also sets {', '.join(extra)} (review and fix phases accept only model settings)")
+            return None
     cfg = {**base, **profile}
     provider = cfg.get("model_provider")
     definition = {**base.get("model_providers", {}), **profile.get("model_providers", {})}.get(provider)
@@ -280,9 +286,15 @@ def main():
     profiles = []
     if used:
         print("    roles in Codex: " + ", ".join(f"{r}={p or 'default'}" for r, p in used.items()))
-        names = (name for p in used.values() if p for name in (p if isinstance(p, list) else [p]))
-        for name in dict.fromkeys(names):
-            profile = check_profile(name, base, codex_home, launcher_reads_files)
+        roles_by_name = {}
+        for role, value in used.items():
+            if value is None:
+                continue
+            for name in value if isinstance(value, list) else [value]:
+                roles_by_name.setdefault(name, set()).add(role)
+        for name, roles in roles_by_name.items():
+            review_phase = any(role.endswith((".reviewer", ".fixer")) for role in roles)
+            profile = check_profile(name, base, codex_home, launcher_reads_files, review_phase=review_phase)
             if profile:
                 profiles.append(profile)
     else:
@@ -320,7 +332,9 @@ def self_test():
     assert codex_profiles({pr: {"fixer": "codex"}}, pr) == {"fixer": None}
     assert codex_profiles({pr: {"reviewer_profile": ["none"]}}, pr) == {"reviewer": ["none"]}
     assert codex_profiles({pr: {"reviewer": "claude", "fixer": "codex", "fixer_profile": ["fix"]}}, pr) == {"fixer": ["fix"]}
-    routes = {"roles": {"impl": {"agent": "codex", "profile": "build"}, "reviewer": {"profile": ["chatgpt", "azure"]},
+    routes = {"roles": {"coordinator": {"agent": "codex", "profile": "coord"},
+                        "impl": {"agent": "codex", "profile": ["build", "batch"]},
+                        "reviewer": {"profile": ["chatgpt", "azure"]},
                         "fixer": {"agent": "codex", "profile": "shared"}},
               "dev-batch": {"fixer_profile": ["batch"]}, pr: {"reviewer_profile": ["azure", "standalone"], "fixer_profile": "none"}}
     assert codex_profiles({"roles": routes["roles"]}, pr) == {"reviewer": ["chatgpt", "azure"], "fixer": "shared"}
@@ -377,6 +391,25 @@ def self_test():
             location.assert_called_with("profile test: both forms exist. File-capable launchers prefer test.config.toml. "
                                         "Migrate legacy profile tables and remove the profile selector for `codex --profile test`")
 
+        providers = {"azure": {"name": "Base"}}
+        file = home / "review.config.toml"
+        settings = 'model = "test"\nmodel_provider = "azure"\nmodel_providers_extra = true\n'
+        file.write_text(settings)
+        with patch(f"{__name__}.problem") as issue:
+            review = check_profile("review", {"model_providers": providers}, home, True, review_phase=True)
+            assert review and review["definition"] == providers["azure"]
+            file.write_text(settings + '[model_providers.azure]\nname = "File"')
+            impl = check_profile("review", {}, home, True)
+            assert impl and impl["definition"] == {"name": "File"}
+            issue.assert_not_called()
+            assert check_profile("review", {}, home, True, review_phase=True) is None
+            issue.assert_called_once_with("profile review also sets model_providers (review and fix phases accept only model settings)")
+            for keys in (("approval_policy",), ("model_", "model_v2", "model_X", "submodel_x")):
+                legacy = {"model": "test", "model_provider": "azure", **dict.fromkeys(keys, "on-request")}
+                base = {"profiles": {"legacy": legacy}, "model_providers": providers}
+                assert check_profile("legacy", base, home, True, review_phase=True) is None
+                issue.assert_called_with(f"profile legacy also sets {', '.join(keys)} (review and fix phases accept only model settings)")
+
         plugin = home / "plugins/cache/test/dev-skills/1.0.0"
         launcher = plugin / "skills/dev-review-pr/scripts/launch-phase.mjs"
         reader = plugin / "scripts/codex-profiles.mjs"
@@ -390,11 +423,17 @@ def self_test():
                 source_file.write_text(content)
                 checked.reset_mock()
                 assert main() == 0
-                assert [(c.args[0], c.args[3]) for c in checked.call_args_list] == [
-                    (name, reads_files) for name in ("build", "batch", "chatgpt", "azure", "standalone")]
-            output.assert_any_call("    roles in Codex: dev-batch.impl=build, dev-batch.fixer=['batch'], "
-                                   "dev-batch.reviewer=['chatgpt', 'azure'], dev-review-pr.reviewer=['azure', 'standalone'], "
+                assert [(c.args[0], c.args[3], c.kwargs["review_phase"]) for c in checked.call_args_list] == [
+                    (name, reads_files, name not in ("coord", "build"))
+                    for name in ("coord", "build", "batch", "chatgpt", "azure", "standalone")]
+            output.assert_any_call("    roles in Codex: dev-batch.coordinator=coord, dev-batch.impl=['build', 'batch'], "
+                                   "dev-batch.fixer=['batch'], dev-batch.reviewer=['chatgpt', 'azure'], "
+                                   "dev-review-pr.reviewer=['azure', 'standalone'], "
                                    "dev-review-pr.fixer=default")
+            routes[pr]["fixer_profile"] = ["none"]
+            checked.reset_mock()
+            assert main() == 0
+            assert checked.call_args.args[0] == "none" and checked.call_args.kwargs["review_phase"] is True
     print("self-test OK")
     return 0
 
