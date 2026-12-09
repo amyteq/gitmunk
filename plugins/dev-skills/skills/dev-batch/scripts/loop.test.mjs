@@ -1153,9 +1153,11 @@ test('a limited session keeps its cap slot until it is stopped for its replaceme
 // #204: the transcript of a worker that Claude Code stopped with its usage-limit grace note, still listed `working`.
 // `reset`: the turn quotes "hit your … limit" in a tool result; `end`: the turn ended (`turn_duration`); `after`: later entries.
 const GRACE_LIMIT = "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)"; // 15:10 UTC on 2026-11-19
-const graceTranscript = ({ reset = true, end = true, after = [], note = 'note-1', limit = GRACE_LIMIT } = {}) => [
+// The note has the AC-1 shape: no `uuid` (known by its line) and no `timestamp` (its reset is read after the tick), unless set.
+const graceTranscript = ({ reset = true, end = true, after = [], note = null, timestamp = null, limit = GRACE_LIMIT } = {}) => [
   { type: 'assistant', message: { content: [{ type: 'text', text: 'Reviewing the diff.' }] } },
-  { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', uuid: note, message: { content: '[Usage limit reached; a short grace allowance remains, then this turn is cut off without warning.]' } },
+  { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', ...(note && { uuid: note }), ...(timestamp && { timestamp }),
+    message: { content: '[Usage limit reached; a short grace allowance remains, then this turn is cut off without warning.]' } },
   { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'gh pr view 50' } }] } },
   { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: reset ? `Error: ${limit}` : 'PR 50 open' }] } },
   { type: 'assistant', message: { content: [{ type: 'text', text: 'Stopping here.' }] } },
@@ -1258,6 +1260,9 @@ const notLimited = {
   '(e) a transcript that cannot be read': (w) => { rmSync(w.transcript); mkdirSync(w.transcript); },
   '(e) a projects directory that cannot be read': (w) => { rmSync(join(w.accts[0].dir, 'projects'), { recursive: true }); writeFileSync(join(w.accts[0].dir, 'projects'), ''); },
   '(a) a user entry still being written after the grace turn ended': (w) => writeFileSync(w.transcript, `${graceTranscript()}{"type":"user","message":{"con`),
+  '(a) JSON that is not an entry (42) after the grace turn ended': (w) => writeFileSync(w.transcript, `${graceTranscript()}42\n`),
+  '(a) JSON that is not an entry ({}) after the grace turn ended': (w) => writeFileSync(w.transcript, `${graceTranscript()}{}\n`),
+  '(e) a working listing without a native session ID': (w) => { delete w.agents[w.accts[0].dir][0].sessionId; },
 };
 for (const [shape, setUp] of Object.entries(notLimited)) {
   test(`#204 AC-3 ${shape} is not a grace stop`, () => {
@@ -1347,6 +1352,109 @@ test('#204 F006 a blocked limit, then a grace stop with a later reset: the accou
   assert.deepEqual([w.worker().state, w.limits().length, w.loop().cooling], ['limited', 2, { A1: T(15, 10) }]);
   assert.deepEqual(w.tick(T(14)).launched, []);
   assert.deepEqual(w.tick(T(15, 10)).launched, ['er-i41a2']);
+});
+
+test('#204 F002 a worker listed with native sessions A, B, then A again logs one limit per note and relaunches at the reset', () => {
+  const w = graceWorker(graceTranscript({ timestamp: '2026-11-19T13:44:00.000Z' })); // native session A
+  const agent = w.agents[w.accts[0].dir][0];
+  const a = agent.sessionId;
+  writeFileSync(join(dirname(w.transcript), 'session-native-b.jsonl'), graceTranscript()); // B: its note is on the same line as A's
+  for (const [h, m, session] of [[13, 45, a], [13, 50, 'session-native-b'], [15, 5, a]]) {
+    agent.sessionId = session;
+    assert.deepEqual(w.tick(T(h, m)).launched, []);
+  }
+  assert.deepEqual([w.limits().length, w.loop().cooling], [2, { A1: T(15, 10) }]);
+  const r = w.tick(T(15, 10)); // still A: its handled note neither logs again nor rolls its reset to the next day
+  assert.deepEqual([r.stopped, r.launched, w.limits().length], [['er-i41a'], ['er-i41a2'], 2]);
+  assert.deepEqual(w.sessions().map((s) => [s.name, s.account, s.attempt, s.state]), [['er-i41a', 'A1', 1, 'stopped'], ['er-i41a2', 'A1', 1, 'working']]);
+});
+
+test('#204 F003 a restart after any session checkpoint of the handoff keeps the grace deadline', () => {
+  for (const at of ['stop', 'launch', 'end']) {
+    const w = graceWorker(graceTranscript(), { accounts: ['A1', 'A2'] });
+    const claude = w.claude;
+    let checkpoint;
+    w.claude = (cmd, args, opts) => { // killed right after the checkpoint before the stop or the launch: nothing else reaches disk
+      if (args[0] === { stop: 'stop', launch: '--bg' }[at]) checkpoint ??= readFileSync(join(w.dir, 'sessions.json'), 'utf8');
+      if (at === 'stop' && args[0] === 'stop') throw new Error('killed');
+      return claude(cmd, args, opts);
+    };
+    w.launchFails = at === 'launch';
+    if (at === 'stop') assert.throws(() => w.tick(T(13, 45)), /killed/);
+    else w.tick(T(13, 45));
+    writeFileSync(join(w.dir, 'sessions.json'), checkpoint ?? readFileSync(join(w.dir, 'sessions.json'), 'utf8'));
+    rmSync(join(w.dir, 'loop.json'), { force: true });
+    rmSync(join(w.dir, 'events.jsonl'), { force: true }); // the tick's limit event is lost with its stop and launch events
+    w.claude = claude;
+    w.launchFails = false;
+    w.tick(T(13, 50));
+    assert.deepEqual([w.loop().cooling.A1, w.limits().length], [T(15, 10), 0], at);
+    assert.equal(w.worker().graceNotes.length, 1, at);
+  }
+});
+
+test('#204 F003 a grace stop whose tick GitHub aborted, read again after its stated reset, cools nothing and relaunches', () => {
+  const w = graceWorker(graceTranscript({ timestamp: '2026-11-19T13:44:00.000Z' }));
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  const gh = w.gh;
+  w.gh = (args) => { // step 5's label read of PR 50 fails: the tick keeps loop.json's cooling, not its events or sessions.json
+    const r = gh(args);
+    const data = args[1] === 'graphql' && JSON.parse(r.stdout);
+    const pr = data && data.data.repository?.issue_41?.closedByPullRequestsReferences.nodes[0];
+    if (pr) pr.labels.totalCount = 1;
+    return pr ? ok(data) : r;
+  };
+  w.onLabels = () => ok([null]);
+  assert.equal(w.tick(T(13, 45)).githubDown, true);
+  assert.deepEqual([w.loop().cooling, w.worker().graceNotes, w.limits()], [{ A1: T(15, 10) }, undefined, []]);
+  w.gh = gh;
+  delete w.onLabels;
+  const r = w.tick(T(15, 10)); // after downtime: the same note gives the same reset, which has passed
+  assert.deepEqual(w.loop().cooling, {});
+  assert.deepEqual(w.limits().map((e) => e.detail), [`usage-limit grace stop; A1 cools until ${new Date(T(15, 10)).toISOString()}`]);
+  assert.deepEqual([r.stopped, r.launched.length, w.launches()[0]?.cfg], [['er-i41a'], 1, w.accts[0].dir]);
+});
+
+test('#204 F006 a blocked reset later than the grace reset survives a restart before loop.json', () => {
+  const w = graceWorker(graceTranscript(), { accounts: ['A1', 'A2'] });
+  w.auth[w.accts[1].dir] = ok({ loggedIn: false }); // A2 cannot take the replacement yet
+  w.tick(T(13, 45));
+  assert.deepEqual([w.worker().state, w.loop().cooling], ['limited', { A1: T(15, 10) }]);
+  const before = readFileSync(join(w.dir, 'loop.json'), 'utf8');
+  w.set('er-i41a', 'blocked');
+  w.logs[w.worker().id] = "You've hit your session limit · resets 4pm (UTC)\n";
+  delete w.auth[w.accts[1].dir];
+  assert.deepEqual(w.tick(T(13, 50)).launched, ['er-i41a2']); // replaced on A2; A1 cools until 16:00
+  assert.equal(w.loop().cooling.A1, T(16));
+  writeFileSync(join(w.dir, 'loop.json'), before); // the tick stopped before loop.json
+  w.tick(T(14));
+  assert.equal(w.loop().cooling.A1, T(16));
+});
+
+test('#204 F011 a working listing without a native session ID is not a grace stop of the session the record kept', () => {
+  const w = graceWorker(graceTranscript({ note: 'note-1' }), { accounts: ['A1', 'A2'] }); // the record keeps the native session of this transcript
+  delete w.agents[w.accts[0].dir][0].sessionId; // the same job now works in a native session the listing does not name
+  const r = w.tick(T(13, 45));
+  assert.deepEqual([r.stopped, r.launched, w.limits(), w.worker().state, w.loop().cooling], [[], [], [], 'working', {}]);
+});
+
+test('#204 F012 the grace limit event names the account\'s effective cooling end, a later blocked reset included', () => {
+  const w = graceWorker(graceTranscript());
+  w.set('er-i41a', 'blocked');
+  w.logs[w.worker().id] = "You've hit your session limit · resets 4pm (UTC)\n";
+  w.tick(T(13, 45));
+  w.set('er-i41a', 'working'); // resumed, then stopped by the grace note, whose turn states 15:10
+  w.tick(T(13, 50));
+  assert.deepEqual(w.limits().map((e) => e.detail), ['usage limit; A1 cools until 2026-11-19T16:00:00.000Z',
+    'usage-limit grace stop; A1 cools until 2026-11-19T16:00:00.000Z']);
+  assert.deepEqual(w.loop().cooling, { A1: T(16) });
+  // Another record's deadline that loop.json lost counts too, though that record comes later in sessions.json.
+  const other = graceWorker(graceTranscript(), { rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43, { status: 'implementing', session: 'er-i43a' })] });
+  other.records.push({ name: 'er-i43a', stage: 'implement', issue: 43, pr: null, attempt: 1, account: 'A1', id: 'c0000001', sessionId: 'session-c0000001',
+    startedAt: new Date(T(12)).toISOString(), endedAt: new Date(T(12, 30)).toISOString(), state: 'stopped', limited: true, coolUntil: T(16) });
+  writeFileSync(join(other.dir, 'sessions.json'), JSON.stringify(other.records));
+  other.tick(T(13, 45));
+  assert.deepEqual(other.limits().map((e) => e.detail), ['usage-limit grace stop; A1 cools until 2026-11-19T16:00:00.000Z']);
 });
 
 test('#204 a worker found grace-stopped at reconciliation is replaced in that tick, even if it writes before the stop', () => {

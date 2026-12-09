@@ -61,17 +61,17 @@ export const fullWindowReset = (s, now) => Math.max(0, ...[['five', 'fiveResetsA
 
 const strings = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : []);
 
-// #204: a transcript (JSONL) whose newest usage-limit grace note ended its turn (`turn_duration`) with no `user` or
-// `assistant` entry, nor an undecodable line, since → { note: its uuid, reset: the reset a "hit your … limit" line in
-// that turn (from the previous turn end) states (ms), or null }. Any other transcript, or a note without a uuid → null.
+// #204: a transcript whose newest usage-limit grace note ended its turn (`turn_duration`), and no `user` or `assistant`
+// entry nor a line that is no entry since → { note: its uuid, else `line <n>`; reset: the reset a "hit your … limit" line
+// in that turn (from the previous turn end) states, after the note's `timestamp`, else now (ms), or null }; else null.
 export function graceStop(jsonl, now) {
   if (!jsonl.includes('usageLimitNote')) return null; // almost every transcript: nothing to parse
-  const entries = jsonl.split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  const entries = jsonl.split('\n').map((l) => { try { return l.trim() ? JSON.parse(l) : undefined; } catch { return null; } }); // by line: append-only
   const ends = (e) => e?.type === 'system' && e.subtype === 'turn_duration';
   const note = entries.findLastIndex((e) => e?.type === 'user' && e.isMeta === true && e.usageLimitNote);
-  const end = typeof entries[note]?.uuid === 'string' && entries[note].uuid ? entries.findIndex((e, i) => i > note && ends(e)) : -1;
-  if (end < 0 || entries.slice(end + 1).some((e) => !e || e.type === 'user' || e.type === 'assistant')) return null; // a line still being written may be either
-  const turn = entries.slice(entries.slice(0, note).findLastIndex(ends) + 1, end);
-  const said = turn.flatMap(strings).join('\n').split(/\r\n|\n|\r/).filter((l) => /hit your [^\n]*limit/i.test(l));
-  return { note: entries[note].uuid, reset: statedReset(said.join('\n'), now) };
+  const end = note < 0 ? -1 : entries.findIndex((e, i) => i > note && ends(e));
+  if (end < 0 || entries.slice(end + 1).some((e) => e !== undefined && (typeof e?.type !== 'string' || e.type === 'user' || e.type === 'assistant'))) return null; // a line still being written may be either
+  const said = entries.slice(entries.slice(0, note).findLastIndex(ends) + 1, end).flatMap(strings).join('\n').split(/\r\n|\n|\r/).filter((l) => /hit your [^\n]*limit/i.test(l)); // that turn
+  const { uuid, timestamp } = entries[note];
+  return { note: typeof uuid === 'string' && uuid ? uuid : `line ${note + 1}`, reset: statedReset(said.join('\n'), (typeof timestamp === 'string' && Date.parse(timestamp)) || now) };
 }

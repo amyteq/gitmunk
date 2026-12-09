@@ -330,6 +330,7 @@ export function tick(ctx) {
   }
   st.unreadable = unreadable;
   for (const [alias, until] of Object.entries(st.cooling)) if (until <= now) delete st.cooling[alias];
+  for (const r of records) if (r.transport !== 'codex' && r.coolUntil > now) st.cooling[r.account] = Math.max(st.cooling[r.account] ?? 0, r.coolUntil); // #204: loop.json may lag
   const probed = new Set();
   const accountStatus = (alias, fresh) => {
     if (!account.has(alias) || !agents[alias]) return { loggedIn: false, metered: false };
@@ -368,7 +369,6 @@ export function tick(ctx) {
         session: rec.name, detail: `${rec.name}: cannot verify the Codex attempt`, judgment: true });
       continue;
     }
-    if (rec.coolUntil > now) st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, rec.coolUntil); // #204: as for Codex, loop.json may lag
     if (!rec.account && !ENDED.has(rec.state)) { // reconcile found it on no readable account: match it by name once one lists it
       const alias = Object.keys(agents).find((a) => agents[a]?.some((x) => x.name === rec.name && inRepo(repoOf(rec), x)));
       if (alias) Object.assign(rec, { account: alias, id: agents[alias].find((x) => x.name === rec.name && inRepo(repoOf(rec), x)).id });
@@ -400,27 +400,27 @@ export function tick(ctx) {
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
     let until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
-    // #204: a worker the usage-limit grace note stopped stays listed `working`, and is limited while its transcript shows
-    // that stop. One `limit` event and one reset per grace note, kept on the record (applied above): a reset read again rolls.
+    // #204: a worker the usage-limit grace note stopped stays listed `working`, and is limited while the transcript of the
+    // native session it is listed with shows that stop. One `limit` event and one reset per grace note, which the record keeps.
     let grace = null;
-    try { // a transcript, or `projects/` directory, that cannot be found or read: not limited
-      const path = agent?.state === 'working' && rec.sessionId && sessions.transcriptPath(account.get(rec.account).dir, rec.sessionId);
+    try { // no listed native session, or a transcript or `projects/` directory that cannot be found or read: not limited
+      const path = agent?.state === 'working' && agent.sessionId && sessions.transcriptPath(account.get(rec.account).dir, agent.sessionId);
       grace = path && graceStop(readFileSync(path, 'utf8'), now);
     } catch { /* not limited */ }
     const graceAccount = grace && accountStatus(rec.account, true);
     const graceLimited = !!graceAccount?.loggedIn && !graceAccount.metered;
-    const fresh = graceLimited && rec.graceNote !== grace.note; // a grace stop this record has not handled yet
+    const fresh = graceLimited && !rec.graceNotes?.includes(`${agent.sessionId} ${grace.note}`); // a grace stop it has not handled
     if (fresh) {
-      rec.graceNote = grace.note;
-      until = rec.coolUntil = grace.reset ?? (fullWindowReset(readSnapshot(account.get(rec.account).dir, now), now) || now + HOUR);
+      (rec.graceNotes ??= []).push(`${agent.sessionId} ${grace.note}`);
+      until = grace.reset ?? (fullWindowReset(readSnapshot(account.get(rec.account).dir, now), now) || now + HOUR);
     }
     if (until || graceLimited) {
       rec.state = 'limited';
       rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
-      if (until) st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, until);
+      if (until > now) st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, rec.coolUntil = Math.max(rec.coolUntil ?? 0, until)); // a passed reset cools nothing
       if (graceLimited ? fresh : was !== 'limited') {
         ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account,
-          detail: `${grace ? 'usage-limit grace stop' : 'usage limit'}; ${rec.account} cools until ${iso(until)}` }, `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
+          detail: `${grace ? 'usage-limit grace stop' : 'usage limit'}; ${rec.account} cools until ${iso(grace ? st.cooling[rec.account] ?? until : until)}` }, `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
       }
     }
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
