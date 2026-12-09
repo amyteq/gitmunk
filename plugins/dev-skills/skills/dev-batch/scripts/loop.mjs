@@ -11,17 +11,9 @@ import { basename, dirname, join } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
-<<<<<<< HEAD
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
 import { editKey, hasInterview, questionKey } from './interviews.mjs';
-import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
-||||||| d9649f3
-import { recheckName } from './decisions.mjs';
-import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease } from './events.mjs';
-=======
-import { recheckName } from './decisions.mjs';
 import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJudgment, releaseLease, takeLease, tryLeaseLock, waitForLock } from './events.mjs';
->>>>>>> bdae5490fd10b121488417621eed679f804f806a
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
@@ -914,13 +906,7 @@ export function tick(ctx) {
       const original = body.slice(found.start, found.end);
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
-<<<<<<< HEAD
-      ledger.decisions = withObservations(line);
-||||||| d9649f3
-      ledger.decisions = line; // A joined takeover can update just this marker mid-tick, so keep its latest selection and presentation receipts.
-=======
-      ledger.decisions = line; // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
->>>>>>> bdae5490fd10b121488417621eed679f804f806a
+      ledger.decisions = withObservations(line); // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
       writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
       return true;
     });

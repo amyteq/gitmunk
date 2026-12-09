@@ -24,7 +24,7 @@ export function requestedIds(text) {
       listed = list[2].match(/[A-Z]+\d+/gi);
     } else {
       const asked = content.replace(/https?:\/\/[^\s<>)`]*[^\s<>)`?？]/gi, 'URL').split(/[?？]/).slice(0, -1);
-      const id = content.match(/^([A-Z]+\d+)(?=[*_`]*\s*(?:[:：·]|[.—–-][*_`]*(?:\s|$))|[*_`]+(?:\s|$)|\*\*|`)/)?.[1];
+      const id = content.match(/^([A-Z]+\d+)(?=[*_`]*\s*(?:[:：·]|[.—–-][*_`]*(?:\s|$))|[*_`]+(?:\s|$)|\*\*|`)/)?.[1] ?? (asked.length ? undefined : content.match(/^[^\p{L}\p{N}]*([A-Z]+\d+)(?![\w-])[\]*_`)]*(?:\s*\([^)]*\))*\s*(?:[^\p{L}\p{N}\s]|$)/u)?.[1]);
       if (id) labels.push(id);
       if (id && asked.length) hasLabelledQuestion = true;
       questions.push(...asked.slice(id ? 1 : 0));

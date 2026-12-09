@@ -846,6 +846,11 @@ test('the question determines the same requested set at reservation and standalo
       '- *F005*: Encoding', '- *F005* Encoding', '- _F005_: Encoding', '- _F005_ Encoding',
       '- _F005_', '**F005.**', '`F005 —`',
     ].map(label => '- F004: Which format?\n' + label),
+    ...['- F004: Which format?', '**F004 · Which format?**'].flatMap(question => [
+      '**F005 (blocked until F004 is chosen) · Encoding**', '- F005 (P2): Encoding',
+      '[F005](https://example.org/f005): Encoding', '• F005: Encoding', '→ F005: Encoding',
+      '- F005/F006: Encoding and locale', '- F005',
+    ].map(label => question + '\n' + label)),
   ];
   const single = csv.replace('F004', 'Q1');
   const both = csv + '\n' + utf;
@@ -901,6 +906,9 @@ test('an unlabelled question beside an uppercase label waits on both routes', as
     'Which format?\n- **S3**: durable', 'S3 — uploads fail\nWhich store?',
     'S3: see https://example.org/schema?v=1\nWhich schema？',
     'Which store?\nS3 — uploads fail…', 'Which format?\n- [ ] ⏭️ _F005_: Encoding',
+    'Which store?\n- S3 (recommended): durable',
+    'Which format?\n**F005 (blocked until the format is chosen) · Encoding**',
+    'Which format?\n[F005](https://example.org/f005): Encoding', 'Which format?\n• F005: Encoding',
   ]) {
     const source = pair.split('\n')[0] + '\n' + text;
     await t.test('managed: ' + text, () => {

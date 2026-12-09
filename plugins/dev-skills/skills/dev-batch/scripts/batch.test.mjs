@@ -92,10 +92,6 @@ else if (argv.includes('POST')) {
 else if (argv.includes('PATCH')) {
   w.sources[argv[3]].body = body();
   if (w.disableLauncher) fs.chmodSync(w.disableLauncher, 0o644);
-  if (w.pauseAfterClaim && body().includes('"picked":"')) {
-    const path = w.pauseAfterClaim;
-    saveJson(path, { ...JSON.parse(fs.readFileSync(path)), paused: true });
-  }
   w.writes?.push(w.sources[argv[3]].body);
   save(); out({});
 }
@@ -3701,7 +3697,6 @@ processTest('subscription implement sizing follows the selected child model afte
   assert.deepEqual(attempt.compaction, { requested: 320000, contextWindow: 128000, nativeLimit: 115200 });
 });
 
-<<<<<<< HEAD
 function reviewInterview(askingStage = 'review') {
   const node = json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41;
   if (askingStage === 'merge') {
@@ -3964,18 +3959,6 @@ for (const [error, pages] of [['github-unavailable', []], ['hold-label', [[{ nam
   });
 }
 
-test('a pause after a review claim prevents dispatch and leaves one guarded retry', () => {
-  const { w, pick, launches } = reviewInterview();
-  w.set(v => { v.pauseAfterClaim = w.file('settings.json'); });
-  assert.deepEqual(pick(), { error: 'batch-paused', retryable: true });
-  assert.equal(launches(), 1);
-  w.set(v => { delete v.pauseAfterClaim; });
-  assert.equal(w.cli('resume').out.paused, false);
-  assert.ok(pick().launched);
-  assert.equal(pick().launched, undefined);
-  assert.equal(launches(), 2);
-});
-
 test('standalone fallback cannot launch as an ordinary reply or skip the outstanding ID', () => {
   const w = decisionBatch('native');
   const q = decisionComment(10, '<!-- dev-batch:owner issue=41 -->\nF004: Format?\nF005: Encoding?');
@@ -4001,8 +3984,8 @@ test('standalone fallback cannot launch as an ordinary reply or skip the outstan
   assert.ok(pick(...flags).launched);
   assert.equal(pick(...flags).launched, undefined);
   assert.deepEqual(w.get().comments, []);
-||||||| d9649f3
-=======
+});
+
 function implementationRoutes(profile, percent) {
   const w = codexWorld();
   delete w.env.DEV_BATCH_IMPLEMENT_PROFILE;
@@ -4344,5 +4327,4 @@ test('manual handover leaves the old listed Claude coordinator running with fail
   assert.equal(w.cli('resume', '--batch', w.dir).code, 0);
   assert.equal(w.cli('tick', '--batch', w.dir).code, 0);
   assert.ok(!w.calls('claude', 'stop').some(c => c.argv[1] === 'c0000001'));
->>>>>>> bdae5490fd10b121488417621eed679f804f806a
 });

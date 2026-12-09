@@ -3715,7 +3715,6 @@ test('#74 AC-3 releasing a PR label preserves the batch pause, authorization and
   assert.deepEqual(w.tick(T(14)).launched, ['er-pr50m']);
 });
 
-<<<<<<< HEAD
 test('an edited interview wakes the linked row once per change across ticks and ledger recovery', async () => {
   const w = asked();
   const [q] = w.issues[41].comments;
@@ -3798,8 +3797,8 @@ test('polling and pickup resolve the asking stage from the same evidence', () =>
   assert.equal(askingStage({ ...reviewing, status: 'reviewing' }, null, []), 'review');
   assert.equal(askingStage(reviewing, null, history), 'review');
   assert.equal(askingStage(reviewing, { stage: 'merge' }, history), 'merge');
-||||||| d9649f3
-=======
+});
+
 function codexProfileWorld(count = 1) {
   const w = world({ rows: Array.from({ length: count }, (_, i) => row(i + 1, i + 41)) });
   for (let i = 0; i < count; i++) w.issues[41 + i] = { refined: true };
@@ -4349,5 +4348,4 @@ test('a submitted wake supersedes the failed turn before the next loop tick', as
   assert.equal(w.get('wake-binding.json').limitedTurn, 'limited-again');
   w.tick(T(10, 7));
   assert.equal(w.handoffs().length, 1);
->>>>>>> bdae5490fd10b121488417621eed679f804f806a
 });

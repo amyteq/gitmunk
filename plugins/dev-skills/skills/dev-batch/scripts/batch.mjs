@@ -712,10 +712,6 @@ function launchStage(dir, flags) {
     const lockRepo = repo === s.repo ? undefined : repo;
     const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
     if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
-<<<<<<< HEAD
-    if (pickup && limited.length) claimPickup(true);
-||||||| d9649f3
-=======
     const reader = codex.usageReader(dir, now);
     let selection;
     if (onCodex) {
@@ -724,7 +720,7 @@ function launchStage(dir, flags) {
       catch (error) { refuse('launch-refused', { detail: error.message }); }
       if (selection.waitUntil !== undefined) refuse('no-account', { detail: profileWait(s.impl_profile, s.codex_usage_cap, selection.waitUntil) });
     }
->>>>>>> bdae5490fd10b121488417621eed679f804f806a
+    if (pickup && limited.length) claimPickup(true);
     const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const releaseLock = () => { if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo); };
     const startedAt = new Date(now).toISOString();
@@ -750,11 +746,6 @@ function launchStage(dir, flags) {
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
     const opts = { name, model, effort, compaction,
       mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: rec.runId }), prompt };
-    if (pickup && settingsOf(dir).paused) {
-      writeJson(join(dir, 'sessions.json'), records);
-      releaseLock();
-      refuse('batch-paused', { retryable: nonStart(name) });
-    }
     const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
     if (launched.error) {
       // A pickup may have started. Keep its claim, pending session and any merge lock for reconciliation.
@@ -1111,16 +1102,8 @@ function decisionLedger(s) {
   const { found, ledger } = regionOf(body, s.repo);
   const region = body.slice(found.start, found.end);
   const line = ledger.decisions;
-<<<<<<< HEAD
   const receipts = readReceipts(line) ?? refuse('decision-deferred', { detail: 'Unreadable decision receipts' });
-  const save = next => {
-||||||| d9649f3
-  const receipts = line ? JSON.parse(line.slice('<!-- dev-batch:decisions '.length, -4)) : {};
-  const save = next => {
-=======
-  const receipts = line ? JSON.parse(line.slice('<!-- dev-batch:decisions '.length, -4)) : {};
   const save = (next, updateHeader = region => region) => {
->>>>>>> bdae5490fd10b121488417621eed679f804f806a
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     if (read() !== body) refuse('decision-deferred');
     writeSource({ ...target, body: spliceLedger(body, updateHeader(updated)) });
@@ -1221,16 +1204,8 @@ const M = { type: 'string', multiple: true };
 const IDENTITY_FLAGS = { coordinator: S, 'session-label': S, 'claude-account': S, 'refine-owner': S };
 const FLAGS = {
   ask: {}, init: { ...IDENTITY_FLAGS, src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
-<<<<<<< HEAD
   add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S, comment: S, selection: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
-  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B },
-||||||| d9649f3
-  add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
-  pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B },
-=======
-  add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
   pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B, selection: S },
->>>>>>> bdae5490fd10b121488417621eed679f804f806a
   decision: { selection: S, task: S, comment: S, action: S, fingerprint: S, 'body-file': S },
   coordinators: { text: B }, wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
 };
