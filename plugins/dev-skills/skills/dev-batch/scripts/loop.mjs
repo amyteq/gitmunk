@@ -507,6 +507,7 @@ export function tick(ctx) {
 
   // 6. Stop sessions whose stage is finished; write the metrics of every session that stopped or ended.
   const stopSession = (rec, outcome, row) => {
+    if (rec.state === 'limited') writeJson(at('sessions.json'), records); // §12, #204: its `limited` mark and reset are on disk before it stops
     if (!agents[rec.account] || !sessions.stop(cli(rec.account), rec.id ?? rec.name)) {
       ev({ type: 'stop-failed', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
       return;
@@ -728,7 +729,6 @@ export function tick(ctx) {
     // limited session is stopped before its replacement launches.
     // A failed stop is retried on the next tick; until then nothing launches for the row, and a lock it claimed stays
     // with it, since a limited merge session may still merge.
-    if (limited.length) writeJson(at('sessions.json'), records); // their `limited` mark is on disk before they stop
     for (const old of limited) stopSession(old, 'retried', d.next);
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;

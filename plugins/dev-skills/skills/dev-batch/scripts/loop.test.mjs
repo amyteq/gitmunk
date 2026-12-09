@@ -1394,6 +1394,34 @@ test('#204 F003 a restart after any session checkpoint of the handoff keeps the 
   }
 });
 
+// Decision 11: the 13:45 tick stops the grace-limited worker for a reason other than its replacement; `killed`: the loop dies
+// right after that stop. In the one-account pool, nothing launches on A1 (#41's review or #43's refinement) before 15:10.
+const otherStops = {
+  'its stage is finished': () => [row(1, 41, { status: 'implementing', session: 'er-i41a' }), { refined: true, pr: { number: 50 } }],
+  'its row is on hold': () => [row(1, 41, { status: 'hold', session: 'er-i41a' }), { refined: true, pr: { number: 50 } }],
+  'it asked the owner': () => [row(1, 41, { status: 'implementing', session: 'er-i41a' }), { refined: true, comments: [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T13:30:00Z')] }],
+  'its row was removed': () => [row(1, 41, { status: 'removed', session: 'er-i41a' }), { refined: true }],
+  'its row is merged': () => [row(1, 41, { status: 'merged', pr: 50, session: 'er-i41a' }), { refined: true, pr: { number: 50, merged: true } }],
+};
+for (const [why, rowAndIssue] of Object.entries(otherStops)) {
+  test(`#204 F003 a grace-limited worker stopped because ${why} keeps its deadline when the loop dies right after the stop`, () => {
+    for (const killed of [false, true]) {
+      const [own, issue] = rowAndIssue(); // `ask` is declared further down
+      const w = graceWorker(graceTranscript(), { rows: [own, row(2, 43)] });
+      w.issues[41] = issue;
+      const claude = w.claude;
+      w.claude = (cmd, args, opts) => { const r = claude(cmd, args, opts); if (killed && args[0] === 'stop') throw new Error('killed'); return r; };
+      if (killed) assert.throws(() => w.tick(T(13, 45)), /killed/);
+      else assert.deepEqual(w.tick(T(13, 45)).launched, []);
+      w.claude = claude;
+      assert.deepEqual(w.claudeCalls.filter((c) => c.args[0] === 'stop').map((c) => c.args[1]), [w.worker().id], why);
+      const r = w.tick(T(13, 50));
+      assert.deepEqual([r.launched, w.loop().cooling, w.worker().coolUntil], [[], { A1: T(15, 10) }, T(15, 10)], `${why}, killed: ${killed}`);
+      assert.notDeepEqual(w.tick(T(15, 10)).launched, [], why);
+    }
+  });
+}
+
 test('#204 F003 a grace stop whose tick GitHub aborted, read again after its stated reset, cools nothing and relaunches', () => {
   const w = graceWorker(graceTranscript({ timestamp: '2026-11-19T13:44:00.000Z' }));
   w.issues[41] = { refined: true, pr: { number: 50 } };
