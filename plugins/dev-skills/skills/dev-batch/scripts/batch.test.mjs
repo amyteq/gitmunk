@@ -89,7 +89,12 @@ else if (argv.includes('POST')) {
   }
   save(); out({ id: 900 });
 }
-else if (argv.includes('PATCH')) { w.sources[argv[3]].body = body(); w.writes?.push(w.sources[argv[3]].body); save(); out({}); }
+else if (argv.includes('PATCH')) {
+  w.sources[argv[3]].body = body();
+  if (w.disableLauncher) fs.chmodSync(w.disableLauncher, 0o644);
+  w.writes?.push(w.sources[argv[3]].body);
+  save(); out({});
+}
 else if (w.sources[argv[1]]) out(w.sources[argv[1]]);
 else { process.stderr.write('unexpected gh ' + argv.join(' ')); process.exitCode = 1; }
 `;
@@ -108,8 +113,14 @@ const cfg = env.CLAUDE_CONFIG_DIR;
 if (argv[0] === 'auth') process.stdout.write(JSON.stringify({ loggedIn: !w.loggedOut.includes(cfg), apiProvider: w.providers?.[cfg] }));
 else if (argv[0] === 'agents') process.stdout.write(JSON.stringify(w.agents[cfg] ?? []));
 else if (argv[0] === 'stop' && w.stopFails) process.exit(1);
+else if (argv[0] === 'stop' && w.afterStop) {
+  w.agents[cfg].find(agent => agent.id === argv[1]).state = w.afterStop;
+  w.agents[cfg] = w.agents[cfg].filter(agent => agent.state !== 'gone');
+  fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(w));
+}
 else if (argv[0] === '--bg') {
   if (w.launchFails) process.exit(1);
+  if (w.noReceipt) process.exit(0);
   // what the batch had recorded when the launch ran
   try { fs.copyFileSync(env.XDG_STATE_HOME + '/dev-batch/example-org/example-repo/i40/sessions.json', env.STUB_FIXTURE + '.launch'); } catch {}
   try { fs.copyFileSync(env.XDG_STATE_HOME + '/dev-batch/example-org/example-repo/merge.lock', env.STUB_FIXTURE + '.lock'); } catch {}
@@ -1402,8 +1413,10 @@ const decisionComment = (databaseId, body, repo = REPO) => ({
 });
 const question = (id, repo) => decisionComment(id, '<!-- dev-batch:owner issue=41 -->\nWhich format? CSV or JSON?', repo);
 
-function decisionBatch(refineOwner = 'coordinator') {
+function decisionBatch(refineOwner = 'coordinator', node = PLAIN) {
   const w = world();
+  if (node !== PLAIN) reviewSnapshot(w.accts[0].dir, 10, 10);
+  w.set(v => { v.node = node; });
   const init = w.init('40', '--coordinator', 'codex', '--refine-owner', refineOwner);
   assert.equal(init.code, 0, init.text);
   w.selection = init.out.selection;
@@ -1698,7 +1711,7 @@ for (const interview of [false, true]) {
       const edit = runGuardedEdit({
         gh: {
           get: () => w.get().node.comments.nodes[0],
-          patch: body => w.comments({ ...question(10), body }),
+          patch: body => w.comments({ ...question(10), body, editor: { login: LOGIN }, lastEditedAt: '2026-01-02T00:00:00Z' }),
         },
         edits: [{ create: { heading: '### Decisions (dev-interview)', content: '| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n' + row } }],
       });
@@ -1716,7 +1729,8 @@ for (const interview of [false, true]) {
     assert.equal(w.get().node.comments.nodes.filter(c => c.body.includes('Use CSV')).length, 1);
     w.tick();
     assert.deepEqual(w.wait().out.events?.map(e => e.type) ?? [], interview ? [] : ['owner-reply']);
-    assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.assignment, 'coordinator-refine');
+    const pickup = interview ? ['--selection', w.selection, '--comment', '10'] : [];
+    assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine', ...pickup).out.assignment, 'coordinator-refine');
     assert.deepEqual(w.wait().out.events.map(e => e.detail.command), ['$dev-refine-issue 41']);
     assert.deepEqual(w.decision('check'), { status: 'stale' });
   });
@@ -3681,6 +3695,295 @@ processTest('subscription implement sizing follows the selected child model afte
   const [{ argv }] = w.calls('codex', 'exec');
   for (const arg of ['model="small"', 'model_context_window=128000', 'model_auto_compact_token_limit=320000']) assert.ok(argv.includes(arg));
   assert.deepEqual(attempt.compaction, { requested: 320000, contextWindow: 128000, nativeLimit: 115200 });
+});
+
+function reviewInterview(askingStage = 'review') {
+  const node = json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41;
+  if (askingStage === 'merge') {
+    const [pr] = node.closedByPullRequestsReferences.nodes;
+    const commit = `https://github.com/${REPO}/commit/`;
+    pr.comments.nodes.push(decisionComment(9, `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](${commit}${pr.headRefOid})\nBase: [y](${commit}${'b'.repeat(40)})\nVerdict: approval-eligible`));
+  }
+  const w = decisionBatch('native', node);
+  if (askingStage === 'merge') w.set(v => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(/(\| #42 Import \| #41 \| B2 \| )[^|]+( \|)/, '$1⏸️$2'); });
+  const q = decisionComment(10, '<!-- dev-batch:owner issue=41 -->\nF004: Format?\nF005: Encoding?');
+  w.comments(q);
+  w.tick();
+  assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-question']);
+  const launches = () => w.calls('claude', '--bg').length;
+  assert.equal(launches(), 1);
+  w.set(v => { v.agents[w.accts[0].dir] = []; });
+  const pick = (selection = w.selection, stage = askingStage) =>
+    w.cli('launch', '--task', '41', '--stage', stage, '--comment', '10', '--selection', selection).out;
+  q.body += '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-01-02 10:10 UTC | F004 | CSV | — | — |\n| 2026-01-02 10:10 UTC | F005 | UTF-8 | — | — |';
+  w.comments(q);
+  w.tick();
+  w.tick();
+  assert.deepEqual(w.wait().out.events.map(e => [e.type, e.detail.url]), [['owner-interview', q.url]]);
+  const check = w.decision('check');
+  assert.equal(check.status, 'reconcile');
+  assert.equal(pick().error, 'decision-deferred');
+  assert.equal(w.decision('confirm', '--fingerprint', check.fingerprint).status, 'verified');
+  return { w, pick, q, launches };
+}
+
+test('merge lock contention leaves the pickup available and a refused claim drops only a fresh lock', () => {
+  const { w, pick, launches } = reviewInterview('merge');
+  const lock = join(dirname(w.dir), 'merge.lock');
+  const receipts = w.ledger().decisions;
+  saveJson(lock, { key: 'i99', issue: 7 });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(pick().error, 'merge-lock-held');
+    assert.equal(w.ledger().decisions, receipts);
+  }
+  rmSync(lock);
+  assert.equal(pick('former').error, 'inactive-coordinator');
+  assert.equal(existsSync(lock), false);
+  saveJson(lock, { key: 'i40', issue: 41 });
+  assert.equal(pick('former').error, 'inactive-coordinator');
+  assert.equal(json(lock).key, 'i40');
+  assert.equal(launches(), 1);
+  assert.ok(pick().launched);
+  assert.equal(json(w.file('sessions.json')).at(-1).stage, 'merge');
+  assert.equal(launches(), 2);
+});
+
+test('repeated limited-session stop failures leave the review pickup available', () => {
+  const { w, pick, launches } = reviewInterview();
+  const file = w.file('sessions.json');
+  const [old] = json(file);
+  const receipts = w.ledger().decisions;
+  const limited = { ...old, state: 'limited', endedAt: null };
+  saveJson(file, [limited]);
+  const stops = w.calls('claude', 'stop').length;
+  const listing = (state, id = old.id) => w.set(v => { v.agents[w.accts[0].dir] = [{ ...old, state, id, cwd: w.checkout }]; });
+  listing('working');
+  assert.equal(pick().error, 'session-working');
+  listing('blocked', 'another-worker');
+  assert.equal(pick().error, 'session-working');
+  listing('blocked');
+  saveJson(file, [limited, { ...old, name: 'unobserved-worker', state: 'unknown' }]);
+  assert.equal(pick().error, 'decision-deferred');
+  saveJson(file, [limited]);
+  assert.equal(pick('former').error, 'inactive-coordinator');
+  assert.equal(w.calls('claude', 'stop').length, stops);
+  w.set(v => { v.stopFails = true; });
+  for (let i = 0; i < 2; i++) {
+    assert.equal(pick().error, 'stop-failed');
+    assert.equal(w.ledger().decisions, receipts);
+  }
+  assert.equal(w.calls('claude', 'stop').length, stops + 2);
+  assert.equal(launches(), 1);
+  w.set(v => { v.stopFails = false; v.afterStop = 'working'; });
+  assert.equal(pick().error, 'session-working');
+  assert.equal(w.ledger().decisions, receipts);
+  assert.equal(json(file)[0].state, 'stopped');
+  saveJson(file, [limited]);
+  listing('blocked');
+  w.set(v => { v.afterStop = 'gone'; });
+  assert.ok(pick().launched);
+  assert.equal(json(join(w.root, 'world.json.launch'))[0].state, 'stopped');
+  assert.equal(launches(), 2);
+});
+
+function preventSpawn(w, pick) {
+  const bin = join(w.root, 'bin');
+  const launcher = join(bin, 'claude');
+  if (!existsSync(join(bin, 'node'))) symlinkSync(process.execPath, join(bin, 'node'));
+  const path = w.env.PATH;
+  w.env.PATH = bin;
+  w.set(v => { v.disableLauncher = launcher; });
+  try { return pick(); }
+  finally {
+    fs.chmodSync(launcher, 0o755);
+    w.env.PATH = path;
+    w.set(v => { delete v.disableLauncher; });
+  }
+}
+
+test('only the current coordinator can retry a proven review non-start after rechecking every live gate', async () => {
+  const { w, pick, q, launches } = reviewInterview();
+  assert.equal(preventSpawn(w, pick).retryable, true);
+  assert.equal(launches(), 1);
+  const ledger = w.body();
+  const setBody = body => w.set(v => { v.sources[ISSUE].body = body; });
+  const records = json(w.file('sessions.json'));
+  const sessions = (...extra) => saveJson(w.file('sessions.json'), [...records, ...extra]);
+  const working = issue => ({ state: 'working', stage: 'implement', issue, name: 'worker' + issue });
+  assert.equal(pick('former').error, 'inactive-coordinator');
+  assert.equal(pick(w.selection, 'refine').error, 'decision-deferred');
+  assert.equal(w.cli('pause').out.paused, true);
+  assert.equal(pick().error, 'batch-paused');
+  assert.equal(w.cli('resume').out.paused, false);
+  w.set(v => { v.factsDown = true; });
+  assert.equal(pick().error, 'github-unavailable');
+  w.set(v => { v.factsDown = false; v.node.labels = { totalCount: 1, nodes: [{ name: 'hold' }] }; });
+  assert.equal(pick().error, 'hold-label');
+  w.set(v => { v.node.labels = PLAIN.labels; });
+  setBody(ledger.replace('| 👤 |', '| ⏸️ |'));
+  assert.equal(pick().error, 'row-inactive');
+  setBody(ledger.replace(AUTH, ''));
+  assert.equal(pick().error, 'not-authorized');
+  setBody(ledger.replace('#41 Export | —', '#41 Export | #42'));
+  assert.equal(pick().error, 'row-inactive');
+  setBody(ledger);
+  w.set(v => { v.agents[w.accts[0].dir] = [{ ...records[0], cwd: w.checkout, state: 'working' }]; });
+  assert.equal(pick().error, 'session-working');
+  w.set(v => { v.agents[w.accts[0].dir] = [{ name: records[0].name + '2', state: 'done' }]; });
+  assert.equal(pick().error, 'session-unknown');
+  w.set(v => { v.agents[w.accts[0].dir] = []; });
+  sessions(working(41));
+  assert.equal(pick().error, 'session-working');
+  sessions(working(43), working(44));
+  assert.equal(pick().error, 'at-cap');
+  sessions({ ...working(41), state: 'stopped', startedAt: '2026-01-03T00:00:00Z', endedAt: '2026-01-03T00:01:00Z' });
+  assert.equal(pick().error, 'decision-deferred');
+  sessions();
+  w.comments({ ...q, body: q.body.replace('UTF-8', 'ASCII') });
+  assert.equal(pick().error, 'decision-deferred');
+  w.comments(q, question(11));
+  assert.equal(pick().error, 'decision-deferred');
+  w.comments(q, { ...decisionComment(11, 'Use JSON.'), createdAt: new Date(Date.now() + 1000).toISOString() });
+  assert.equal(pick().error, 'decision-deferred');
+  w.comments(q);
+  assert.equal(launches(), 1);
+  assert.ok(pick().launched);
+  assert.equal(json(w.file('sessions.json')).at(-1).stage, 'review');
+  assert.equal(pick().launched, undefined);
+  const take = w.cli('takeover', '--coordinator', 'codex', '--refine-owner', 'native');
+  assert.equal(take.code, 0, take.text);
+  await stopLoopOf(w, w.dir, take);
+  assert.equal(pick(take.out.selection).launched, undefined);
+  w.selection = take.out.selection;
+  assert.equal(w.decision('check').status, 'stale');
+  assert.equal(launches(), 2);
+  assert.deepEqual(w.get().comments, []);
+});
+
+test('a tick between managed reservation and readback never authorizes a second edit or partial pickup', () => {
+  const w = decisionBatch('native');
+  const q = decisionComment(10, '<!-- dev-batch:owner issue=41 -->\nF004: Format?\nF005: Encoding?');
+  w.comments(q);
+  w.tick();
+  w.wait();
+  const check = () => w.decision('check');
+  assert.equal(w.decision('shown', '--fingerprint', check().fingerprint).status, 'shown');
+  const file = join(w.root, 'answer.md');
+  const reserve = () => w.decision('interview', '--body-file', file).status;
+  const first = '| {{now}} | F004 | CSV | — | — |';
+  const second = '| {{now}} | F005 | UTF-8 | — | — |';
+  writeFileSync(file, first + '\n' + second);
+  assert.equal(reserve(), 'reserved');
+  w.tick();
+  assert.equal(reserve(), 'reconcile');
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine', '--comment', '10', '--selection', w.selection).out.error, 'decision-deferred');
+  let writes = 0;
+  const edit = runGuardedEdit({
+    gh: {
+      get: () => w.get().node.comments.nodes[0],
+      patch: body => {
+        writes++;
+        w.comments({ ...q, body, editor: { login: LOGIN }, lastEditedAt: '2026-01-02T00:00:00Z' });
+        w.tick();
+      },
+    },
+    edits: [{ create: { heading: '### Decisions (dev-interview)', content: '| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n' + first + '\n' + second } }],
+  });
+  assert.equal(edit.status, 'written');
+  assert.equal(reserve(), 'verified');
+  assert.deepEqual(check().recorded, ['F004', 'F005']);
+  assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-interview']);
+  w.tick();
+  assert.equal(w.wait().code, 3);
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.error, 'decision-deferred');
+  assert.deepEqual([writes, w.calls('claude', '--bg').length, w.get().comments], [1, 1, []]);
+});
+
+test('a second proven review non-start exhausts the single retry across replay', () => {
+  const { w, pick, launches } = reviewInterview();
+  assert.equal(preventSpawn(w, pick).retryable, true);
+  const last = preventSpawn(w, pick);
+  assert.equal(last.error, 'launch-failed');
+  assert.ok(!last.retryable);
+  assert.equal(pick().error, 'decision-deferred');
+  assert.equal(launches(), 1);
+  assert.deepEqual(w.get().comments, []);
+});
+
+for (const failure of ['launchFails', 'noReceipt']) {
+  test('a sent review launch keeps its claim after ' + failure, () => {
+    const { w, pick, launches } = reviewInterview();
+    w.set(v => { v[failure] = true; });
+    assert.equal(pick().error, 'launch-failed');
+    w.set(v => { v[failure] = false; });
+    assert.equal(pick().error, 'session-working');
+    const records = json(w.file('sessions.json'));
+    const pending = records.at(-1);
+    assert.equal(pending.id, null);
+    w.set(v => { v.agents[w.accts[0].dir] = [{ name: pending.name, id: 'aabbccdd', cwd: w.checkout, state: 'working' }]; });
+    w.tick();
+    assert.equal(json(w.file('sessions.json')).at(-1).id, 'aabbccdd');
+    assert.equal(w.decision('check').status, 'stale');
+    assert.equal(pick().error, 'session-working');
+    assert.equal(launches(), 2);
+    assert.deepEqual(w.get().comments, []);
+  });
+}
+
+for (const [error, pages] of [['github-unavailable', []], ['hold-label', [[{ name: 'hold' }]]]]) {
+  test('coordinator refinement remains recoverable after a final ' + error, () => {
+    const w = decisionBatch();
+    w.wait();
+    w.show();
+    const file = join(w.root, 'answer.md');
+    const row = '| {{now}} | Q1 | CSV | — | — |';
+    writeFileSync(file, row);
+    assert.equal(w.decision('interview', '--body-file', file).status, 'reserved');
+    const q = question(10);
+    q.body += '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n' + row.replace('{{now}}', '2026-01-02 10:10 UTC');
+    w.comments({ ...q, lastEditedAt: '2026-01-02T10:10:00Z', editor: { login: LOGIN } });
+    assert.equal(w.decision('check').status, 'verified');
+    const pick = () => w.cli('launch', '--task', '41', '--stage', 'refine', '--comment', '10', '--selection', w.selection).out;
+    w.set(v => { v.labelPages = { [REPO + '#41']: pages }; });
+    assert.equal(pick().error, error);
+    w.set(v => { delete v.labelPages; });
+    w.tick();
+    assert.equal(w.wait().code, 3);
+    assert.equal(w.decision('check').status, 'verified');
+    assert.equal(pick().assignment, 'coordinator-refine');
+    assert.deepEqual(w.wait().out.events.map(e => e.type), ['coordinator-refine']);
+    assert.equal(pick().error, 'decision-deferred');
+    assert.equal(w.wait().code, 3);
+    assert.equal(w.decision('check').status, 'stale');
+    assert.deepEqual(w.get().comments, []);
+  });
+}
+
+test('standalone fallback cannot launch as an ordinary reply or skip the outstanding ID', () => {
+  const w = decisionBatch('native');
+  const q = decisionComment(10, '<!-- dev-batch:owner issue=41 -->\nF004: Format?\nF005: Encoding?');
+  w.comments(q);
+  w.tick();
+  w.wait();
+  w.set(v => { v.agents[w.accts[0].dir] = []; });
+  const reply = decisionComment(11, q.url + '\n| 2026-01-02 10:10 UTC | F004 | CSV | — | — |');
+  reply.createdAt = new Date(Date.now() + 1000).toISOString();
+  const pick = (...flags) => w.cli('launch', '--task', '41', '--stage', 'refine', ...flags).out;
+  const flags = ['--comment', '10', '--selection', w.selection];
+  w.comments(q, reply);
+  w.tick();
+  assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-interview']);
+  assert.deepEqual(w.decision('check').missing, ['F005']);
+  assert.equal(pick().error, 'decision-deferred');
+  assert.equal(pick(...flags).error, 'decision-deferred');
+  reply.body += '\n| 2026-01-02 10:12 UTC | F005 | UTF-8 | — | — |';
+  w.comments(q, reply);
+  w.tick();
+  assert.deepEqual(w.wait().out.events.map(e => e.type), ['owner-interview']);
+  assert.equal(w.decision('confirm', '--fingerprint', w.decision('check').fingerprint).status, 'verified');
+  assert.ok(pick(...flags).launched);
+  assert.equal(pick(...flags).launched, undefined);
+  assert.deepEqual(w.get().comments, []);
 });
 
 function implementationRoutes(profile, percent) {

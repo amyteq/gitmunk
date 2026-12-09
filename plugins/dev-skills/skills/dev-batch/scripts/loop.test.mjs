@@ -6,7 +6,7 @@ import test from 'node:test';
 import { resolveSettings } from './config.mjs';
 import { queueJudgment, takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
-import { reconcile, run, tick } from './loop.mjs';
+import { askingStage, reconcile, run, tick } from './loop.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 import { scan } from './wake.mjs';
 
@@ -258,6 +258,26 @@ test('a claimed coordinator refinement stalls once, frees capacity and accepts a
   tick({ ...w.ctx(T(18, 1)), refine: 41 });
   assert.deepEqual(w.events().filter(e => e.type === 'coordinator-refine').map(e => e.task), [41, 42, 41]);
   assert.deepEqual(w.status(), { 41: 'refining', 42: 'blocked' });
+});
+
+test('a refused refinement pickup preserves the other row’s stop, metrics and event across ticks', () => {
+  const q = question41();
+  const next = `[decision on #41](${q.url})`;
+  const w = world({ rows: [row(1, 41, { status: 'owner', next }), row(2, 42, { status: 'removed' })] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { comments: [q] };
+  w.agent('er-i42r', { stage: 'refine', issue: 42, state: 'done' });
+  const error = new Error('decision-deferred');
+  for (const minute of [1, 2]) {
+    const ctx = { ...w.ctx(T(11, minute)), refine: 41, claimPickup: () => { throw error; } };
+    assert.throws(() => tick(ctx), e => e === error);
+  }
+  const [stopped] = w.sessions();
+  assert.deepEqual([stopped.state, stopped.metrics, lines(join(w.dir, 'metrics.jsonl')).length], ['stopped', true, 1]);
+  assert.equal(w.events().filter(e => e.type === 'stop' && e.task === 42).length, 1);
+  assert.deepEqual([w.status()[41], w.ledger().rows[0].next], ['owner', next]);
+  assert.ok(!w.loop().refineWaits?.[REPO + '#41']);
+  assert.ok(!w.events().some(e => e.type === 'coordinator-refine'));
 });
 
 test('takeover releases a stale assignment while its new dependency waits', async () => {
@@ -3693,6 +3713,90 @@ test('#74 AC-3 releasing a PR label preserves the batch pause, authorization and
   assert.equal(w.ledger().rows[0].next, 'waiting for the merge lock');
   rmSync(w.lock);
   assert.deepEqual(w.tick(T(14)).launched, ['er-pr50m']);
+});
+
+test('an edited interview wakes the linked row once per change across ticks and ledger recovery', async () => {
+  const w = asked();
+  const [q] = w.issues[41].comments;
+  q.body += '\nF004: Format?\nF005: Encoding?';
+  w.tick(T(11));
+  const drain = async world => (await wait(world.dir, { timeoutSeconds: 0 })).events ?? [];
+  assert.deepEqual((await drain(w)).map(e => e.type), ['owner-question']);
+  q.body += '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-11-19 11:01 UTC | F004 | CSV | — | — |';
+  w.tick(T(11, 2));
+  w.tick(T(11, 3));
+  const edit = await drain(w);
+  assert.deepEqual(edit.map(e => [e.type, e.task, e.detail.url]), [['owner-interview', 41, q.url]]);
+  const rebuilt = world({ rows: w.ledger().rows });
+  rebuilt.body = w.body;
+  rebuilt.issues = w.issues;
+  reconcile(rebuilt.ctx(T(11, 4)));
+  rebuilt.tick(T(11, 5));
+  assert.deepEqual(await drain(rebuilt), []);
+  q.body += '\n| 2026-11-19 11:06 UTC | F005 | UTF-8 | — | — |';
+  rebuilt.tick(T(11, 7));
+  rebuilt.tick(T(11, 8));
+  assert.deepEqual((await drain(rebuilt)).map(e => e.type), ['owner-interview']);
+  rebuilt.issues[41].comments.push(ask('<!-- dev-batch:owner issue=41 -->\nNew question?', '2026-11-19T11:09:00Z'));
+  rebuilt.tick(T(11, 10));
+  q.body += '\nold edit';
+  rebuilt.tick(T(11, 11));
+  assert.deepEqual((await drain(rebuilt)).map(e => e.type), ['owner-question']);
+});
+
+test('v2 first observation of an interview replaces the prompt only in its own repository', () => {
+  const q = ask('<!-- dev-batch:owner issue=41 -->\nQ1: Format?', '2026-11-19T10:30:00Z');
+  const other = { ...q, url: q.url.replace(REPO, LIB), body: q.body +
+    '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-11-19 10:40 UTC | Q1 | CSV | — | — |' };
+  const w = v2world([REPO, LIB].map((repo, i) => row2(i + 1, repo, 41, { status: 'owner' })));
+  w.issues[41] = { comments: [q] };
+  w.issues[lib(41)] = { comments: [other] };
+  w.tick(T(11));
+  w.tick(T(11, 1));
+  assert.deepEqual(w.pending().map(e => [e.type, e.repo, e.task]), [['owner-question', REPO, 41], ['owner-interview', LIB, 41]]);
+  assert.equal(w.pending()[1].detail.url, other.url);
+});
+
+test('unreadable decision receipts never break polling for other rows or overwrite the marker', () => {
+  const w = asked({ other: [row(2, 42)] });
+  const broken = '<!-- dev-batch:decisions { -->';
+  w.edit(l => { l.decisions = broken; });
+  assert.deepEqual(w.tick(T(11)).launched, ['er-i42r']);
+  assert.equal(w.ledger().decisions, broken);
+});
+
+test('crossing 100 comments preserves the interview event identity without trusting REST attribution', () => {
+  const w = asked();
+  const { comments } = w.issues[41];
+  const [q] = comments;
+  q.body += '\nQ1: Format?\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-11-19 10:40 UTC | Q1 | CSV | — | — |';
+  q.editor = { login: LOGIN };
+  q.lastEditedAt = '2026-11-19T10:40:00Z';
+  while (comments.length < 98) comments.push(ask('Older text', '2026-11-19T09:00:00Z'));
+  w.tick(T(11));
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-interview', 'implement']]);
+  const gh = w.gh;
+  w.gh = args => args.at(-1).endsWith('/comments') ? ok([issueNode(41, w.issues[41]).comments.nodes.map(c => ({
+    id: c.databaseId, html_url: c.url, body: c.body, user: c.author, author_association: c.authorAssociation,
+    created_at: c.createdAt, updated_at: '2026-11-19T10:45:00Z',
+  }))]) : gh(args);
+  comments.push(ask('Another old comment', '2026-11-19T09:01:00Z'));
+  w.tick(T(11, 1));
+  assert.equal(w.pending().length, 1);
+  q.body = q.body.replace('CSV', 'JSON');
+  w.tick(T(11, 2));
+  assert.equal(w.pending().length, 2);
+});
+
+test('polling and pickup resolve the asking stage from the same evidence', () => {
+  const owner = row(1, 41, { status: 'owner' });
+  const reviewing = { ...owner, pr: 50, session: 'er-pr50' };
+  const history = [{ name: 'er-pr50', stage: 'review' }];
+  assert.equal(askingStage(owner, null, []), 'refine');
+  assert.equal(askingStage(reviewing, null, []), null);
+  assert.equal(askingStage({ ...reviewing, status: 'reviewing' }, null, []), 'review');
+  assert.equal(askingStage(reviewing, null, history), 'review');
+  assert.equal(askingStage(reviewing, { stage: 'merge' }, history), 'merge');
 });
 
 function codexProfileWorld(count = 1) {

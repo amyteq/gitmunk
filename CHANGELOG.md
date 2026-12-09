@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.23 alerts the `dev-batch` coordinator when an interview edits a pending question. Pickup checks every requested decision and reserves the asking stage once (#180). Stop the old loop and run takeover with the updated helper before resuming an existing batch.
+
 - `scripts/coordinators.mjs` lists unfinished batches' recorded coordinators and conflicts in `dev-batch/coordinators.json`. `switch <alias>` moves Claude coordinators from other known accounts if the target is in the pool. It skips owner-paused batches. Use `--batch <batch>` for an unknown Claude account and `--from codex` for Codex. `add` starts a coordinator when the recorded one is gone. `remove` stops the batch like `stop` and moves its state to `dev-batch-removed/`. Move it back into `dev-batch/` to restore the batch.
 
 - `dev-skills` 0.10.23 adds opt-in `dev-batch` coordinator failover on usage limits, synchronizes takeover records, and lets each coordinator guard its event waits with its selection. `B coordinators` lists unfinished batches on the host (#193).

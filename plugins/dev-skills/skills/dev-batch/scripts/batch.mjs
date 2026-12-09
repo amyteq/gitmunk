@@ -18,7 +18,8 @@ import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accou
 import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
 import { BATCH_ALIASES, InputError, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
-import { decision, digest, recheckName } from './decisions.mjs';
+import { decision, digest, marker, readReceipts, recheckName } from './decisions.mjs';
+import { hasInterview, interview } from './interviews.mjs';
 import * as events from './events.mjs';
 import { configureWake, drainWake, invalidateWake, scan } from './wake.mjs';
 import { GithubUnavailable, createComment, discussionCommentNode, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceKind, sourceUrl, writeSource } from './facts.mjs';
@@ -635,12 +636,31 @@ function launchStage(dir, flags) {
     const slots = loop.slotsNeeded(s, facts.labels, stage);
     slotCheck(s, [...records, ...assignments], same, stage, facts.labels);
     const pr = facts.pr?.number ?? null;
+    // A coordinator must identify the exact interview, even when an eligible reply also exists.
+    const linked = row.status === 'owner' && row.next.match(/\((https:\/\/github\.com\/[^)]+#issuecomment-\d+)\)$/)?.[1];
+    const receipt = linked && (readReceipts(onGithub.decisions) ?? refuse('decision-deferred'))[digest(linked.toLowerCase())];
+    const pickup = flags.comment || flags.selection || (linked && hasInterview(facts.ownerQuestion, receipt));
+    if (pickup && (!flags.comment || !flags.selection)) refuse('decision-deferred', { detail: 'Interview pickup requires --comment and --selection' });
+    const claimPickup = (beforeStops = false) => {
+      for (const account of s.accounts) {
+        const list = sessions.listAgents(cli(account));
+        if (!Array.isArray(list)) refuse('session-unknown');
+        if (receipt?.retry && list.some(agent => agent.name === receipt.retry
+          && (!agent.cwd || sessions.inCheckout(checkout, agent)))) refuse('session-unknown');
+        const stopping = agent => beforeStops && agent.state === 'blocked' && limited.some(r => r.account === account.alias && r.id === agent.id);
+        if (list.some(agent => loop.RUNNING.has(agent.state) && !stopping(agent) && (
+          (agent.name === row.session && sessions.inCheckout(checkout, agent))
+          || records.some(r => same(r) && r.account === account.alias && r.id && r.id === agent.id)))) refuse('session-working');
+      }
+      return ownerDecision(dir, { ...flags, action: 'check' }, { stage, pr, beforeStops });
+    };
     if (stage === 'refine' && (display.refineOwner === 'coordinator' || display.refineOwner === 'unknown' || assigned)) {
+      if (pickup && assigned) refuse('decision-deferred');
       if (display.refineOwner === 'unknown') refuse('refine-owner-unknown', { detail: selectOwner });
       if (s.paused) refuse('batch-paused', { detail: 'resume before requesting coordinator refinement' });
       if (pr || !dependenciesMet(live, new Map(onGithub.rows.map(r => [rowKey(r), r])), new Set())) refuse('row-inactive', { detail: 'refinement requires met dependencies and no current PR' });
       if (old.some(r => loop.RUNNING.has(r.state))) refuse('session-working', { detail: 'reconcile the existing refine worker first' });
-      const tick = brief(loop.tick({ ...loopCtx(dir), refine: rowKey(row) }));
+      const tick = brief(loop.tick({ ...loopCtx(dir), refine: rowKey(row), claimPickup: pickup ? claimPickup : null }));
       if (tick.githubDown) refuse('github-unavailable', { tick });
       const current = ledgerOf(dir).rows.find(same);
       const [request] = refinements([current], events.judgments(dir), s.repo, display);
@@ -700,7 +720,9 @@ function launchStage(dir, flags) {
       catch (error) { refuse('launch-refused', { detail: error.message }); }
       if (selection.waitUntil !== undefined) refuse('no-account', { detail: profileWait(s.impl_profile, s.codex_usage_cap, selection.waitUntil) });
     }
+    if (pickup && limited.length) claimPickup(true);
     const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
+    const releaseLock = () => { if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo); };
     const startedAt = new Date(now).toISOString();
     // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
     for (const r of limited) {
@@ -711,6 +733,10 @@ function launchStage(dir, flags) {
       }
       Object.assign(r, { state: 'stopped', limited: true }); // no endedAt yet: the next tick records its end and metrics
     }
+    if (limited.length) writeJson(join(dir, 'sessions.json'), records);
+    let nonStart;
+    try { if (pickup) nonStart = claimPickup(); }
+    catch (error) { releaseLock(); throw error; }
     const compaction = stageCompaction(s, onCodex);
     const { model, effort } = stageModels(s, stage);
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact: compaction.window ?? null };
@@ -722,9 +748,11 @@ function launchStage(dir, flags) {
       mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: rec.runId }), prompt };
     const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
     if (launched.error) {
+      // A pickup may have started. Keep its claim, pending session and any merge lock for reconciliation.
+      if (pickup && !launched.notStarted) refuse('launch-failed', { detail: launched.error, session: name });
       writeJson(join(dir, 'sessions.json'), records);
-      if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo);
-      refuse('launch-failed', { detail: launched.error });
+      releaseLock();
+      refuse('launch-failed', { detail: launched.error, retryable: nonStart?.(name) });
     }
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
       { ...rec, id: launched.id, compaction: onCodex ? launched.compaction : compaction }]);
@@ -1067,7 +1095,6 @@ async function runLoop(dir) {
   return r;
 }
 
-const marker = receipts => `<!-- dev-batch:decisions ${JSON.stringify(receipts)} -->`;
 function decisionLedger(s) {
   const target = { repo: s.repo, src: s.src, gh };
   const read = () => readSource(target).body;
@@ -1075,7 +1102,7 @@ function decisionLedger(s) {
   const { found, ledger } = regionOf(body, s.repo);
   const region = body.slice(found.start, found.end);
   const line = ledger.decisions;
-  const receipts = line ? JSON.parse(line.slice('<!-- dev-batch:decisions '.length, -4)) : {};
+  const receipts = readReceipts(line) ?? refuse('decision-deferred', { detail: 'Unreadable decision receipts' });
   const save = (next, updateHeader = region => region) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     if (read() !== body) refuse('decision-deferred');
@@ -1085,7 +1112,7 @@ function decisionLedger(s) {
   return { ledger, receipts, save };
 }
 
-function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'body-file': file }) {
+function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'body-file': file }, pickup) {
   const s = settingsOf(dir);
   const base = ledgerOf(dir);
   const { repo, issue } = taskOf(task, s, base);
@@ -1095,7 +1122,7 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
   const parent = { kind: 'issue', number: issue };
   const url = sourceUrl(repo, { kind: 'comment', parent, id });
   const key = digest(url.toLowerCase());
-  if (!['check', 'shown', 'reply', 'interview'].includes(action)) bad('--action must be check, shown, reply or interview');
+  if (!['check', 'shown', 'reply', 'interview', 'confirm'].includes(action)) bad('--action must be check, shown, reply, interview or confirm');
   const row = base.rows.find(same) ?? refuse('no-such-task');
   const defer = error => {
     writeAtomic(join(dir, recheckName(url)), url);
@@ -1104,6 +1131,7 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
   const fresh = () => {
     const { ledger, receipts, save } = decisionLedger(s);
     if (receipts.active !== digest(selection)) refuse('inactive-coordinator');
+    if (receipts[key]?.picked) return null;
     const live = ledger.rows.find(same);
     if (!live || [row, live].some(r => ['removed', 'merged'].includes(r.status))) return null;
     if ([row, live].some(isHeld)) defer('decision-deferred');
@@ -1121,13 +1149,35 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
     const raw = fetchFacts({ repo, issues: [issue], prs: live.pr ? [live.pr] : [], gh });
     const comments = raw.repository[`issue_${issue}`].comments;
     if (!comments || (raw.extra[issue] ?? comments.nodes).length !== comments.totalCount) refuse('github-unavailable');
-    const { ownerQuestion: q, closedAs, labelHolds } = issueFacts(raw, issue, { repo, login: s.login, pr: live.pr, sessions, gh });
+    const { ownerQuestion: q, closedAs, labelHolds, pr } = issueFacts(raw, issue, { repo, login: s.login, pr: live.pr, sessions, gh });
     if (closedAs || q?.url?.toLowerCase() !== url.toLowerCase()) return null;
     if (labelHolds.length) defer('decision-deferred');
     // The loop flushes the queue before publishing its ledger update.
     if (![row, live].every(linked)) refuse('decision-deferred');
+    if (pickup) {
+      const stage = loop.askingStage(row, receipts[key], sessions);
+      if (pickup.stage !== stage || row.session !== live.session || pickup.pr !== (pr?.number ?? null)
+        || sessions.some(r => (loop.RUNNING.has(r.state) && !(pickup.beforeStops && r.state === 'limited')) || Date.parse(r.startedAt) > Date.parse(q.at))) refuse('decision-deferred');
+      if (![base, ledger].every(l => dependenciesMet(l.rows.find(same), new Map(l.rows.map(r => [rowKey(r), r])), new Set())))
+        refuse('row-inactive');
+    }
     return { ...q, attempt: receipts[key], reserve: attempt => save({ ...receipts, [key]: attempt }) };
   };
+  if (pickup) {
+    const q = fresh();
+    if (!q || interview(q, s.login).status !== 'verified') refuse('decision-deferred');
+    if (pickup.beforeStops) return;
+    const picked = randomUUID();
+    q.reserve({ ...q.attempt, picked });
+    // Only a proven non-start can release this claim, once across hosts and restarts.
+    return name => {
+      const { receipts, save } = decisionLedger(s);
+      const attempt = receipts[key];
+      if (attempt?.picked !== picked || attempt.retry || receipts.active !== digest(selection)) return false;
+      save({ ...receipts, [key]: { ...attempt, picked: false, retry: name } });
+      return true;
+    };
+  }
   return decision({ repo, parent, login: s.login, gh, fresh, action, fingerprint, input: file && readFileSync(file, 'utf8') });
 }
 
@@ -1154,7 +1204,7 @@ const M = { type: 'string', multiple: true };
 const IDENTITY_FLAGS = { coordinator: S, 'session-label': S, 'claude-account': S, 'refine-owner': S };
 const FLAGS = {
   ask: {}, init: { ...IDENTITY_FLAGS, src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
-  add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
+  add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S, comment: S, selection: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
   pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B, selection: S },
   decision: { selection: S, task: S, comment: S, action: S, fingerprint: S, 'body-file': S },
   coordinators: { text: B }, wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
