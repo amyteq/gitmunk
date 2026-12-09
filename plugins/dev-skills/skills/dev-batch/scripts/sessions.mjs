@@ -34,8 +34,8 @@ export function authStatus(ctx) {
   const r = callClaude(ctx, ['auth', 'status', '--json']);
   if (r.code === 0) {
     try {
-      const { loggedIn, apiProvider } = JSON.parse(r.stdout);
-      return { loggedIn: loggedIn === true, apiProvider: typeof apiProvider === 'string' ? apiProvider.trim() : null };
+      const { loggedIn, apiProvider, authMethod } = JSON.parse(r.stdout);
+      return { loggedIn: loggedIn === true, apiProvider: typeof apiProvider === 'string' ? apiProvider.trim() : null, ...(typeof authMethod === 'string' && { authMethod }) };
     } catch { /* unreadable auth status */ }
   }
   return { loggedIn: false, apiProvider: null };

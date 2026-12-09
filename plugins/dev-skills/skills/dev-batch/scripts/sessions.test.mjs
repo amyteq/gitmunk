@@ -69,6 +69,11 @@ test('authStatus keeps only login and provider from the account probe', () => {
   assert.deepEqual(authStatus({ configDir: dir }), { loggedIn: true, apiProvider: 'foundry' });
 });
 
+test('authStatus also keeps the auth method when the probe reports one (#203)', () => {
+  const { dir } = setup('console.log(JSON.stringify({ loggedIn: true, apiProvider: "firstParty", authMethod: "api_key", subscriptionType: null }))');
+  assert.deepEqual(authStatus({ configDir: dir }), { loggedIn: true, apiProvider: 'firstParty', authMethod: 'api_key' });
+});
+
 test('transcriptPath searches projects/*/<sessionId>.jsonl', () => {
   const cfg = tempDir();
   mkdirSync(join(cfg, 'projects', 'a'), { recursive: true });

@@ -4553,3 +4553,111 @@ test('#203 a window of the account still full at the reset moves the retry to it
   assert.equal(w.get('coordinator.json').coordinator, 'er-i40c2');
   assert.equal(w.loop().failover.retry, undefined);
 });
+
+test('#203 a restart at the reset leaves a first-party API-key login to the owner, once, and still restarts a subscription login', () => {
+  const w = resetWorld();
+  deferUntilReset(w);
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'firstParty', authMethod: 'api_key', subscriptionType: null });
+  for (const now of [RESET, RESET + 5 * MINUTE, RESET + 60 * MINUTE]) {
+    w.tick(now);
+    assert.deepEqual(w.launches(), []);
+    assert.equal(w.loop().failover.retry, undefined);
+    const lines = w.ledger().log.filter(l => /not a logged-in Claude subscription/.test(l.event));
+    assert.equal(lines.length, 1);
+    assert.ok(lines[0].event.includes(new Date(RESET).toISOString()), lines[0].event);
+  }
+  const subscription = resetWorld();
+  deferUntilReset(subscription);
+  subscription.auth[subscription.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'firstParty', authMethod: 'claude.ai', subscriptionType: 'max' });
+  subscription.tick(RESET);
+  assert.deepEqual(subscription.handoffs().map(c => c.cfg), [subscription.accts[0].dir]);
+});
+
+// D9 and the revised D6: A1's five-hour window full until `five` and its seven-day window full until `seven`.
+const fullWindows = (w, five, seven) => writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'), JSON.stringify({
+  five_hour: { used_percentage: 100, resets_at: five / 1000 }, seven_day: { used_percentage: 100, resets_at: seven / 1000 } }));
+const deferrals = w => w.events().filter(e => e.type === 'coordinator-failover-deferred');
+
+test('#203 a later full window at the reset moves the retry before the transcript is judged, even an entry at the reset or a missing transcript', () => {
+  for (const activity of ['an entry at the reset', 'a missing transcript']) {
+    const w = resetWorld();
+    deferUntilReset(w);
+    const later = T(20);
+    fullWindows(w, RESET, later);
+    if (activity === 'a missing transcript') rmSync(w.transcript);
+    else w.lastEntry(RESET);
+    w.tick(RESET);
+    assert.deepEqual(w.launches(), [], activity);
+    assert.equal(w.loop().failover.retry?.until, later, activity);
+    assert.equal(deferrals(w).length, 2, activity);
+    assert.ok(deferrals(w)[1].detail.includes(new Date(later).toISOString()), deferrals(w)[1].detail);
+    w.lastEntry(RESET); // readable at the new end, with no entry since it
+    w.tick(later);
+    assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir], activity);
+    assert.equal(w.loop().failover.retry, undefined);
+  }
+});
+
+test('#203 a pool check while a moved window runs keeps its end, not a blocked coordinator’s stale log', () => {
+  const w = resetWorld({ state: 'blocked', accounts: ['A1', 'A2', 'A3'] });
+  for (const i of [1, 2]) w.auth[w.accts[i].dir] = ok({ loggedIn: false });
+  w.tick(T(12));
+  w.tick(T(13));
+  assert.equal(w.loop().failover.retry.until, RESET);
+  const later = T(20);
+  fullWindows(w, RESET, later);
+  w.tick(RESET);
+  assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [T(15), later]);
+  for (const now of [T(15), T(16), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(w.launches(), []);
+    assert.equal(w.loop().failover.retry.until, later, new Date(now).toISOString());
+  }
+  w.tick(later);
+  assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir]);
+  assert.equal(w.get('coordinator.json').coordinator, 'er-i40c2');
+});
+
+test('#203 a window moved at the reset keeps another account’s known reset, where that account takes the coordinator', () => {
+  for (const free of [T(14, 10), T(14, 40)]) {
+    const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+    w.usage(1, 100, 100, free);
+    w.usage(2, 100, 100, T(21));
+    w.tick(T(12));
+    assert.equal(w.loop().failover.retry.at, RESET);
+    const later = T(20);
+    fullWindows(w, RESET, later);
+    w.tick(RESET);
+    assert.deepEqual(w.launches(), []);
+    assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [free, later]);
+    const { detail } = deferrals(w).at(-1);
+    assert.ok(detail.includes(new Date(free).toISOString()) && detail.includes(new Date(later).toISOString()), detail);
+    w.tick(free);
+    assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[1].dir]);
+    assert.equal(w.get('coordinator.json').alias, 'A2');
+  }
+});
+
+test('#203 a second full window seen before the reset, or with cooling at the first deferral, sets the restart’s end across a gap in polling', () => {
+  for (const start of ['seen at 13:55', 'cooling at the first deferral']) {
+    const w = resetWorld();
+    const later = T(16);
+    if (start === 'seen at 13:55') {
+      w.tick(T(12));
+      assert.equal(w.loop().failover.retry.until, RESET);
+      fullWindows(w, RESET, later);
+      w.tick(T(13, 55));
+    } else {
+      w.put('loop.json', { cooling: { A1: RESET } });
+      fullWindows(w, RESET, later);
+      w.tick(T(12));
+    }
+    assert.deepEqual(w.launches(), [], start);
+    assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [later, later], start);
+    assert.equal(w.ledger().log.filter(l => l.event.includes(new Date(later).toISOString())).length, 1, start);
+    w.lastEntry(T(14, 10));
+    w.tick(T(17));
+    assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir], start);
+    assert.equal(w.loop().failover.retry, undefined);
+  }
+});

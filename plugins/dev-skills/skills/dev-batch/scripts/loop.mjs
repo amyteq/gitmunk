@@ -341,7 +341,7 @@ export function tick(ctx) {
       probed.add(alias);
     }
     const auth = st.login[alias];
-    return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
+    return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider), authMethod: auth.authMethod };
   };
   const ended = []; // ended by themselves this tick: metrics in step 6
   for (const rec of records) {
