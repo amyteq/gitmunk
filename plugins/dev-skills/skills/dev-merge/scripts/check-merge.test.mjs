@@ -496,6 +496,33 @@ test('#200 F001 a changed gitlink under a plugin counts, whatever submodule chan
   assert.deepEqual(outcome(gate(current(head, main, plugins))), ['stop', NOT_BUMPED, 'one: head 1.2.3, base 1.2.3, next free 1.2.4']);
 });
 
+test('#200 F001 replacement refs and a graft file change neither the manifests nor the merge base the collection reads', (t) => {
+  const { repo, run, commit, head, main, current } = unbumped(t);
+  const facts = collectPlugins({ head, main }, repo);
+  assert.deepEqual(facts.changed, ['plugins/dev-skills/a.md']);
+  const file = 'plugins/dev-skills/.claude-plugin/plugin.json';
+  // Stand-ins a plain read would pass: a head at 0.10.24, a base without the plugin, and main grafted onto the head.
+  run('switch', '-q', '--detach', main);
+  const bumped = commit({ 'plugins/dev-skills/a.md': 'a\n', [file]: manifest('0.10.24') }, 'bumped head stand-in');
+  const bare = run('commit-tree', run('rev-parse', `${main}^^{tree}`), '-p', `${main}^`, '-m', 'base stand-in without the plugin');
+  const grafts = join(repo, '.git', 'info', 'grafts');
+  const states = [
+    ['head replaced', () => run('replace', head, bumped), () => run('show', `${head}:${file}`) === manifest('0.10.24'), () => run('replace', '-d', head)],
+    ['base replaced', () => run('replace', main, bare), () => run('ls-tree', main, '--', file) === '', () => run('replace', '-d', main)],
+    ['main grafted onto the head', () => { mkdirSync(join(repo, '.git', 'info'), { recursive: true }); writeFileSync(grafts, `${main} ${run('rev-parse', `${main}^`)} ${head}\n`); },
+      () => run('diff', '--name-only', `${main}...${head}`) === '', () => rmSync(grafts)],
+  ];
+  for (const [name, apply, seen, undo] of states) {
+    apply();
+    assert.ok(seen(), `${name}: a plain git read sees the stand-in`);
+    assert.deepEqual(collectPlugins({ head, main }, repo), facts, name);
+    undo();
+  }
+  assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, UNBUMPED_DETAIL]);
+  // The empty graft file's deprecation advice stays out of a failed read's message.
+  assert.throws(() => collectPlugins({ head, main: B }, repo), /^Error: git diff [^\n]*: fatal: [^\n]*$/);
+});
+
 test('#200 F002 a marketplace or a changed plugin\'s manifest that is not UTF-8 stops collection with exit 2', (t) => {
   const { root, repo, run, commit, current } = pluginRepo(t);
   // Windows-1252 writes é as the single byte 0xE9, which is not valid UTF-8.

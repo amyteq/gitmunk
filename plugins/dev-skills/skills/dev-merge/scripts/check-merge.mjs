@@ -1,6 +1,7 @@
 // Decision helpers for /dev-merge. Exit 0 proceeds, 1 stops, 2 means the check did not run.
 import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { devNull } from 'node:os';
 import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { editCli, headings, sectionRange, unfenced } from '../../../scripts/edit-body.mjs';
@@ -185,9 +186,10 @@ function localPlugins(text) {
 }
 const touches = (changed, dir) => changed.some((path) => !dir || path.startsWith(`${dir}/`));
 
-/** One git read for the plugin facts: literal pathspecs, raw bytes as strict UTF-8, and any failure throws (CLI exit 2). */
+/** One git read for the plugin facts: literal pathspecs, objects as stored, raw bytes as strict UTF-8, and any failure throws (CLI exit 2). */
 function readGit(spawn, cwd, args) {
-  const result = spawn('git', ['--literal-pathspecs', ...args], { cwd, maxBuffer: 1 << 28 });
+  // Replacement refs and a graft file would swap objects or parents under the same SHAs (GIT_ADVICE mutes the empty graft file's notice); shortcut: no switch undoes a shallow boundary.
+  const result = spawn('git', ['--literal-pathspecs', ...args], { cwd, maxBuffer: 1 << 28, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: devNull, GIT_ADVICE: '0' } });
   // A runner can report an I/O error beside status 0, and a signal leaves status null.
   if (result.error || result.status !== 0) throw new Error(`git ${args.join(' ')}: ${String(result.stderr ?? '').trim() || result.error?.message || result.signal || `exit ${result.status}`}`);
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout); } catch { throw new Error(`git ${args.join(' ')}: output is not UTF-8`); }
