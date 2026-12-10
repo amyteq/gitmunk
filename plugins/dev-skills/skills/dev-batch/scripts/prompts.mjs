@@ -7,8 +7,10 @@ import { randomUUID } from 'node:crypto';
 
 export { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 
-export const DECISION_POLICY =
-  'Decision policy: for a decision that can be reversed and stays inside the issue\'s scope, take the recommended option, record it on the issue as "default in use until the owner changes it", and continue. Stop with state=owner for a decision that deletes data, spends money, touches security or credentials, deploys, or widens the scope.';
+const recommendation = "Decision policy: for a decision that can be reversed and stays inside the issue's scope, take the recommended option";
+const ownerStop = 'Stop with state=owner for a decision that deletes data, spends money, touches security or credentials, deploys, or widens the scope.';
+export const DECISION_POLICY = `${recommendation}, record it on the issue as "default in use until the owner changes it", and continue. ${ownerStop}`;
+const REVIEW_POLICY = `${recommendation}. Before continuing, publish it in the authorized PR comment. Keep the run/round/phase marker on the first line. Write <!-- dev-review-pr:default Fnnn --> on its own line with the actual finding ID. On the next line state the choice as the default in use until the owner changes it. If publication cannot be confirmed, end with state=owner and launch no writer. Only the owner may change an approved criterion or grant a growth exception. ${ownerStop}`;
 
 // §11: the authorization line's merge clause ("squash merge each PR that …"); a line without it never merges.
 export const grantsMerge = (line) => /\bsquash merge\b/i.test(line ?? '');
@@ -67,7 +69,7 @@ export function appendedScope({ stage, issue, settings = {}, authorization, extr
   const parts = [];
   if (authorization) parts.push(`Owner authorization, quoted verbatim: "${authorization}". It covers every action of this stage and no other.`);
   else parts.push('No owner authorization is recorded: take no action that needs one.');
-  parts.push(DECISION_POLICY);
+  parts.push(stage === 'review' ? REVIEW_POLICY : DECISION_POLICY);
   parts.push(coordinator
     ? 'Never block on an owner question. Handle other judgments first. Reuse a worker’s marked question in chat under Asking the owner. Use numbered text if waiting could delay work. Post only new batch-wide questions on the source.'
     : `To ask the owner a question, post it on the issue with the first line <!-- dev-batch:owner issue=${issue} --> and end your session; do not wait for an answer.`);

@@ -71,6 +71,7 @@ Verdict: approval-eligible
   assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
 });
 
+<<<<<<< HEAD
 test('review items retain separate identities per publication across rounds, resolutions and submitted reviews', () => {
   const raw = build();
   const p = pr(raw.repository.issue_41);
@@ -127,6 +128,24 @@ test('a batch first observing a long PR recovers items outside both publication 
   const result = facts(raw, { gh }).pr;
   assert.deepEqual(result.reviewItems.map(item => [item.id, item.url]), [['S1', origin], ['B1', change]]);
   assert.equal(result.evidence.ok, false);
+=======
+test('marked defaults come from trusted task PR comments, including a run overtaken between ticks', () => {
+  const raw = build();
+  const comments = pr(raw.repository.issue_41).comments.nodes;
+  const marked = report(1, 'review', 'continue');
+  marked.body += '\r\n<!-- dev-review-pr:default F003 -->\r\nUse one queue.\r\n\r\n'
+    + '~~~md\n<!-- dev-review-pr:default F004 -->\nExample only.\n~~~\n'
+    + '> <!-- dev-review-pr:default F005 -->\n> Quoted choice.\n'
+    + '<!-- dev-review-pr:default F003 -->\nUse one queue.\n\n'
+    + '<!-- dev-review-pr:default F006 -->\n- Keep the input order.';
+  comments.push({ ...marked, authorAssociation: 'NONE' }); // the signed-in login
+  comments.push({ ...marked, author: { login: 'visitor' }, authorAssociation: 'NONE', url: marked.url + '9' });
+  const later = report(2, 'writer', 'continue');
+  comments.push({ ...later, body: later.body.replace('RUN1', 'RUN2') + '\nDefaults in use: F003 — use one queue.' });
+  assert.deepEqual(facts(raw).pr.defaults, [{ url: marked.url, choices: [
+    { id: 'F003', choice: 'Use one queue.' }, { id: 'F006', choice: '- Keep the input order.' },
+  ] }]);
+>>>>>>> 716b000e666bb757923438728873cb17de007962
 });
 
 test('priorityOf: common label conventions, the highest wins, none is null', () => {

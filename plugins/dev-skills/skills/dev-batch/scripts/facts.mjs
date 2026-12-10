@@ -8,7 +8,11 @@ import { join } from 'node:path';
 import { goalLine, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { reviewEvidence } from '../../dev-merge/scripts/check-merge.mjs';
 import { unfenced } from '../../../scripts/edit-body.mjs';
+<<<<<<< HEAD
 import { reviewItems } from '../../../scripts/review-items.mjs';
+=======
+import { fromMarkdown } from 'mdast-util-from-markdown';
+>>>>>>> 716b000e666bb757923438728873cb17de007962
 
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
@@ -252,6 +256,7 @@ function ledgerReopens(body) {
   return counts.length ? Math.max(...counts) : null;
 }
 
+<<<<<<< HEAD
 // A batch can first see a long PR after an item's origin has fallen off the GraphQL page.
 // Backfill only its review-item history. Progress and eligibility use their usual snapshot.
 function itemsAcrossRounds(pr, publications, login, gh) {
@@ -270,15 +275,40 @@ function itemsAcrossRounds(pr, publications, login, gh) {
     }
   }
   return reviewItems(earlier.length ? [...earlier, ...publications].sort(byTime) : publications);
+=======
+// A declaration is a top-level Markdown comment. Examples in code blocks and quotes are just text.
+function markedDefaults({ url, body }) {
+  if (!url || !body?.includes('<!-- dev-review-pr:default ')) return [];
+  const nodes = fromMarkdown(body).children;
+  const lines = body.split(/\r\n|[\r\n]/);
+  const choices = new Map();
+  for (const [i, node] of nodes.entries()) {
+    const id = node.type === 'html' && /^<!-- dev-review-pr:default (F\d{3,}) -->$/.exec(node.value.trim())?.[1];
+    if (!id || choices.has(id)) continue;
+    const next = nodes[i + 1];
+    const choice = ['paragraph', 'list', 'heading'].includes(next?.type) ? lines[next.position.start.line - 1].trim() : '';
+    choices.set(id, choice);
+  }
+  return choices.size ? [{ url, choices: Array.from(choices, ([id, choice]) => ({ id, choice })) }] : [];
+>>>>>>> 716b000e666bb757923438728873cb17de007962
 }
 
 // Read the current run in publication order. Each observation keeps its permalink, including the
 // reviewer report that first qualified when a later writer disposition is already on the PR.
+<<<<<<< HEAD
 function reviewProgress(pr, login, sessions, gh) {
   const publications = [...pr.comments.nodes, ...pr.reviews.nodes.filter((r) => r.submittedAt)
     .map((r) => ({ ...r, createdAt: r.submittedAt }))]
     .filter((c) => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login)).sort(byTime);
   const reports = publications.flatMap((c) => {
+=======
+function reviewProgress(pr, login, sessions) {
+  const trusted = c => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login);
+  const comments = pr.comments.nodes.filter(trusted);
+  const publications = [...comments, ...pr.reviews.nodes.filter((r) => r.submittedAt && trusted(r))
+    .map((r) => ({ ...r, createdAt: r.submittedAt }))];
+  const reports = publications.sort(byTime).flatMap((c) => {
+>>>>>>> 716b000e666bb757923438728873cb17de007962
     const marker = REPORT.exec(firstLine(c.body));
     if (!marker || !Number.isSafeInteger(+marker[2]) || +marker[2] < 1) return [];
     return [{ run: marker[1], round: Number(marker[2]), phase: marker[3], publication: c }];
@@ -303,7 +333,11 @@ function reviewProgress(pr, login, sessions, gh) {
   });
   const last = observations.at(-1);
   return { run, round: last?.round ?? null, phase: last?.phase ?? null,
+<<<<<<< HEAD
     budget, reopens, reviewEnded, observations, reviewItems: itemsAcrossRounds(pr, publications, login, gh) };
+=======
+    budget, reopens, reviewEnded, observations, defaults: comments.flatMap(markedDefaults) };
+>>>>>>> 716b000e666bb757923438728873cb17de007962
 }
 
 function prFacts(pr, login, sessions, gh) {

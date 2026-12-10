@@ -39,6 +39,7 @@ Fields that do not apply are absent.
 | `owner-question` | A 👤 decision wait. A trusted, unanswered question with a source link on an unheld row is a judgment. Generic waits without a source stay in the log |
 | `review-item` | One informational notice for a marked change or open proposal in a trusted PR comment or submitted review. Its `detail` contains `pr`, `kind`, `id`, `description` and the originating publication's `url`. The source, kind and per-item ID identify the same notice in pending and delivered events, including a later linked recap. The coordinator relays the description and source link in chat. The row can continue to merge under its existing authorization |
 | `owner-interview` | An edit to a current decision needs reconciliation. `detail.url` identifies the original question and `detail.fingerprint` identifies the observed version. The coordinator checks the live record before acting |
+| `review-default` | A trusted PR comment records a new review default. `detail.url` links the comment and `detail.choices` lists the new finding IDs and choices for the owner |
 | `authorization-missing` | A launch waits for the owner's authorization line; the row is 👤. In a `v=2` batch, a recorded line that does not name the row's repository makes it a judgment |
 | `coordinator-handover` | Automatic handover launched the named successor in the target account |
 | `coordinator-failover-deferred` | No target qualifies or the source account is still limited at the retry. The detail gives the next check time |
@@ -52,7 +53,11 @@ Fields that do not apply are absent.
 | `ledger-write` | The tick wrote the ledger region to the source |
 | `setting-change` | `config` (detail `config: <changed keys>`), `pause` (`paused`) or `resume` (`resumed`) changed the settings |
 | `wake` | `wait` returned events; the detail lists their types |
+<<<<<<< HEAD
 | Judgment types | `review-item`, `owner-question` (when linked and pending), `owner-interview`, `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
+=======
+| Judgment types | `owner-question` (when linked and pending), `owner-interview`, `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `review-default`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
+>>>>>>> 716b000e666bb757923438728873cb17de007962
 
 A v1 `owner-question` carries `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"` in the source repository. In v2 use the event’s `repo` and qualified task. Both drains return other judgments first and preserve order within each group. Each source comment can prompt once. Refinement excludes the question recorded at dispatch. Without that record, only questions newer than the native session start or published coordinator checkpoint qualify, even if they precede the verdict. With neither timestamp, verdict order is the fallback. A generic `decision needed on …` wait keeps earlier markers retired until a new question follows the verdict. After a hold or pause at the [freshness check](../SKILL.md#asking-the-owner), the loop removes the local recheck file only after queuing the pending question on release or resume. Delivery does not confirm display. A reply can arrive after the check. The [ledger](ledger.md) retains presentation and recording receipts. Answers stay on the task issue or question comment.
 

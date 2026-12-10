@@ -4,6 +4,8 @@
 
 - `dev-skills` 0.10.33 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
 
+- `dev-skills` 0.10.33 makes batch reviews publish each adopted default in a marked PR comment before continuing. The batch ledger links each finding and choice to that comment, and the coordinator announces them to the owner. The terminal report and approval-eligible note list the defaults still in use (#212).
+
 - `dev-skills` 0.10.32 shows the active Claude coordinator’s recorded model and effort in the `dev-batch` ledger. The usage-cap bullet also shows the batch’s effective autocompact window and coordinator failover setting (#207).
 
 - `dev-skills` 0.10.31 stops helpers when `DEV_SKILLS_CONFIG` names a missing file and reports the selected path. The host checker flags the same problem for Claude and Codex. A missing default file still gives empty settings, and an empty selector disables discovery (#209).

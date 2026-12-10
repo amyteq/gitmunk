@@ -796,8 +796,21 @@ export function tick(ctx) {
 
   const seenReviewItems = new Set(judgments.filter(e => e?.type === 'review-item').map(e => reviewItemKey(e.detail)));
   // 8. Events: a stage-done for each stage the facts finished, then advance's own events.
+  const announced = new Set(judgments.filter(e => e?.type === 'review-default')
+    .flatMap(({ detail }) => detail.choices.map(({ id }) => `${detail.url}#${id}`)));
+  const defaultLog = new Set(st.pendingDefaultLog);
   for (const d of decided) {
     const pr = d.facts?.pr;
+    for (const publication of pr?.defaults ?? []) {
+      const { url } = publication;
+      const choices = publication.choices.filter(({ id }) => !announced.has(`${url}#${id}`));
+      if (!choices.length) continue;
+      for (const { id, choice } of choices) {
+        announced.add(`${url}#${id}`);
+        defaultLog.add(`${ref(d.row)} review default [${id}](${url})${choice ? ` — ${choice}` : ''}`);
+      }
+      ev({ type: 'review-default', ...tag(d.row), stage: 'review', detail: { url, choices }, judgment: true });
+    }
     if (d.facts) {
       // A final label read can change which PR the ledger shows. Use that PR's own report.
       const held = isHeld(d.row) || d.next.labelHolds?.length;
@@ -859,6 +872,12 @@ export function tick(ctx) {
     st.refineWaits = waits;
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }
+  if (defaultLog.size) {
+    // A judgment can be delivered before ledger.next.md reaches disk. Keep its lines until that snapshot exists.
+    st.pendingDefaultLog = [...defaultLog];
+    writeJson(at('loop.json'), st);
+    logLines.push(...st.pendingDefaultLog.filter(line => !base.log.some(entry => entry.event === line)));
+  }
   flush();
   report(rowProblems); // #206: the problems whose events were just written reach disk before anything later in the tick can fail or stop.
   for (const d of decided) if (d.row.recheck && d.actions.some(a => a.kind === 'owner-question' && a.judgment)) rmSync(d.row.recheck);
@@ -913,6 +932,7 @@ export function tick(ctx) {
   const changed = !!nextText || renderLedger(ledger) !== lastText
     || ledger.summary.join('\n') !== current.summary?.join('\n')
     || (parsed.problems.length > 0 && body.slice(found.start, found.end).replaceAll('\r\n', '\n') !== lastText);
+  delete st.pendingDefaultLog; // finish() saves this after any changed ledger has been staged.
   if (changed) {
     ledger.header.changed = `${iso(now).slice(0, 16).replace('T', ' ')} UTC`;
     const text = renderLedger(ledger);
