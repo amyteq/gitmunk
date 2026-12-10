@@ -358,6 +358,7 @@ export function tick(ctx) {
   const ended = []; // ended by themselves this tick: metrics in step 6
   const graced = []; // #204: grace stops' `limit` events with their resets, named with the account's cooling as dispatch sees it, automatic handover's included
   const unread = new Set(); // #204, decision 24: accounts of a failed read, which take no new session this tick
+  const prompts = new Map(); // #204, decision 27: record → the prompt this tick read; it decides this tick's rows and reaches sessions.json only once no GitHub call can abort the tick
   for (const rec of records) {
     if (rec.transport === 'codex') {
       const was = rec.state;
@@ -439,7 +440,7 @@ export function tick(ctx) {
           `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
         if (grace) graced.push([queued.at(-1), until]);
       }
-    } else if (log?.read) Object.assign(rec, { promptAt: iso(now), promptIn: agent.sessionId }, mark === 'grace' && { limited: true }); // #204, decisions 20 – 22: a prompt, with no limit in the log the loop read, and the native session asking; a grace mark covers only the input wait its stop interrupted
+    } else if (log?.read) prompts.set(rec, { promptAt: iso(now), promptIn: agent.sessionId, ...(mark === 'grace' && { limited: true }) }); // #204, decisions 20 – 22: a prompt, with no limit in the log the loop read, and the native session asking; a grace mark covers only the input wait its stop interrupted
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
   st.cooling = recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included
@@ -482,7 +483,7 @@ export function tick(ctx) {
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
   const decideRow = (row) => {
     const k = keyOf(row);
-    row = backToStage(row, records.filter((x) => keyOf(x) === k), base.rows.find((x) => keyOf(x) === k)); // #204, decision 19: before anything decides on it or writes it
+    row = backToStage(row, records.filter((x) => keyOf(x) === k).map((x) => ({ ...x, ...prompts.get(x) })), base.rows.find((x) => keyOf(x) === k)); // #204, decision 19: before anything decides on it or writes it; decision 27: with the prompt this tick read
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
@@ -963,6 +964,7 @@ export function tick(ctx) {
     ev({ type: 'batch-complete', detail: headline, judgment: true });
   }
   if (launchReadError) return githubDown(launchReadError);
+  if (prompts.size) writeJson(at('sessions.json'), records.map((r) => ({ ...r, ...prompts.get(r) }))); // #204, decision 27: the prompts this tick read, past its last GitHub failure check
   st.githubFailures = 0; // Review Focus 5: a tick counts as GitHub answering only once every call of it succeeded
   return finish();
 }

@@ -2738,6 +2738,107 @@ test('#204 decision 25: accepted limitation: a grace note older than a prompt on
   }
 });
 
+// Decision 27 (F068): #41's implementer er-i41a on A1 (A2 eligible), never grace-stopped, asks for input at 13:47 in native session A, and a completed tick
+// shows it. At 13:50 it asks in native session B, and so does #42's reviewer er-pr52 on A1, so the tick writes the ledger. That tick fails at its second read of
+// the source (`reread`), its ledger PATCH (`patch`) or (`late`) the label read of #43, whose hold is lifted for that tick only; `early` fails at its first read, and
+// `none` completes. By 13:55 the worker is listed `working` in native session `in`, whose transcript ends in a grace note not yet handled, dated `at` or not.
+// Returns the worker's prompt on disk after 13:50 and what the 13:55 tick did for #41.
+function promptMoved(abort, { in: native, at }) {
+  const w = graceWorker(null, { accounts: ['A1', 'A2'], rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42, { status: 'reviewing', pr: 52, session: 'er-pr52' }), row(3, 43)] });
+  Object.assign(w.issues, { 42: { refined: true, pr: { number: 52 } }, 43: { refined: true, labels: ['hold'] } });
+  const reviewer = w.agent('er-pr52', { alias: 'A1', state: 'working', stage: 'review', issue: 42, pr: 52 });
+  w.tick(T(13, 45));
+  const listed = w.agents[w.accts[0].dir].find((a) => a.name === 'er-i41a'), sessions = { A: listed.sessionId, B: 'session-native-2' };
+  listed.state = 'blocked';
+  w.logs[listed.id] = 'Which test runner should I use?\n';
+  w.tick(T(13, 47));
+  assert.deepEqual([w.ledger().rows[0].status, w.ledger().rows[0].next], ['blocked', 'er-i41a needs input'], abort);
+  listed.sessionId = sessions.B;
+  w.set('er-pr52', 'blocked');
+  w.logs[reviewer] = 'Which runner should the review use?\n';
+  if (abort === 'late') w.issues[43] = { refined: true };
+  const gh = w.gh;
+  let reads = 0;
+  const fails = { early: (args) => args[1] === `repos/${REPO}/issues/40` && ++reads === 1, reread: (args) => args[1] === `repos/${REPO}/issues/40` && ++reads === 2,
+    patch: (args) => args[2] === 'PATCH', late: (args) => args.at(-1).includes('/issues/43/labels'), none: () => false }[abort];
+  w.gh = (args) => (fails(args) ? { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' } : gh(args));
+  assert.equal(!!w.tick(T(13, 50)).githubDown, abort !== 'none', abort);
+  w.gh = gh;
+  w.issues[43] = { refined: true, labels: ['hold'] };
+  const { promptAt, promptIn, limited } = w.worker();
+  Object.assign(listed, { sessionId: sessions[native], state: 'working' });
+  writeFileSync(join(dirname(w.transcript), `${sessions[native]}.jsonl`), graceTranscript({ note: 'n1', timestamp: at }));
+  const r = w.tick(T(13, 55));
+  const own = (names) => names.filter((n) => n.startsWith('er-i41a'));
+  return [[promptAt, promptIn === sessions.B ? 'B' : promptIn === sessions.A ? 'A' : promptIn, limited], own(r.launched), own(r.stopped),
+    w.ledger().rows[0].status, w.ledger().rows[0].next, w.sessions().filter((x) => x.issue === 41).map((x) => [x.name, x.attempt, x.account, x.state]), w.limits().length];
+}
+
+test('#204 decision 27: F068 a tick that GitHub aborts at the ledger reread, the PATCH or a later label read keeps no prompt: the next grace note is ordered against the last completed tick\'s, as an early abort', () => {
+  const replaced = [['er-i41a2'], ['er-i41a'], 'implementing', '', [['er-i41a', 1, 'A1', 'stopped'], ['er-i41a2', 1, 'A2', 'working']], 1];
+  const waits = [[], [], 'blocked', 'er-i41a needs input', [['er-i41a', 1, 'A1', 'limited']], 1];
+  const notes = { 'A, 13:49': { in: 'A', at: '2026-11-19T13:49:00.000Z' }, 'A, undated': { in: 'A', at: null }, 'B, undated': { in: 'B', at: null }, 'B, 13:49': { in: 'B', at: '2026-11-19T13:49:00.000Z' } };
+  // After an abort the prompt of 13:47 in A governs (decisions 22, 25, 27); after the completed tick, the prompt of 13:50 in B.
+  const kept = { 'A, 13:49': replaced, 'A, undated': replaced, 'B, undated': waits, 'B, 13:49': replaced };
+  const completed = { 'A, 13:49': waits, 'A, undated': waits, 'B, undated': replaced, 'B, 13:49': waits };
+  for (const [note, opts] of Object.entries(notes)) {
+    for (const abort of ['early', 'reread', 'patch', 'late', 'none']) {
+      const at = `${abort}, a note in ${note}`;
+      const [prompt, ...outcome] = promptMoved(abort, opts);
+      assert.deepEqual(prompt, abort === 'none' ? [new Date(T(13, 50)).toISOString(), 'B', undefined] : [new Date(T(13, 47)).toISOString(), 'A', undefined], at);
+      assert.deepEqual(outcome, (abort === 'none' ? completed : kept)[note], at);
+    }
+  }
+});
+
+// Decision 27: #41's worker on A1, a one-account pool, is grace-stopped at 13:45. At 13:50 it is listed `blocked` with a prompt, in a tick whose ledger reread
+// or PATCH fails: the narrowed mark stays off disk with the prompt. The 13:52 tick completes and saves all three.
+test('#204 decision 27: F068 a tick that GitHub aborts after its session checkpoint keeps a grace mark the prompt it read narrows; the next completed tick saves the narrowed mark with the prompt', () => {
+  for (const abort of ['reread', 'patch']) {
+    const w = graceWorker(graceTranscript());
+    w.tick(T(13, 45));
+    assert.deepEqual([w.worker().state, w.worker().limited, w.ledger().rows[0].status], ['limited', 'grace', 'implementing'], abort);
+    w.set('er-i41a', 'blocked');
+    w.logs[w.worker().id] = 'Which test runner should I use?\n';
+    const gh = w.gh;
+    let reads = 0;
+    const fails = { reread: (args) => args[1] === `repos/${REPO}/issues/40` && ++reads === 2, patch: (args) => args[2] === 'PATCH' }[abort];
+    w.gh = (args) => (fails(args) ? { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' } : gh(args));
+    assert.equal(w.tick(T(13, 50)).githubDown, true, abort);
+    w.gh = gh;
+    const fields = () => [w.worker().state, w.worker().limited, w.worker().promptAt];
+    assert.deepEqual(fields(), ['blocked', 'grace', undefined], abort); // the checkpoint saved the listing, not the prompt
+    w.tick(T(13, 52));
+    assert.deepEqual([...fields(), w.ledger().rows[0].next], ['blocked', true, new Date(T(13, 52)).toISOString(), 'er-i41a needs input'], abort);
+  }
+});
+
+// Decision 27, within the tick: #41's worker `name` of `stage` needs input at 13:35 in a one-account pool (`neededInput`). The 13:45 tick finds it grace-stopped,
+// and the loop dies after its session checkpoint, before ledger.next.md (a crash at the PATCH, without the files it wrote first): its record keeps the grace
+// mark while the ledger still shows the wait. At 13:50 it asks again,
+// and #41 is open or `closed`. The prompt that tick read decides the row before it reaches disk: it keeps waiting on input, with no further judgment.
+test('#204 decision 27: the prompt a tick read decides its rows before it reaches disk: a narrowed grace mark keeps the needs-input row waiting, in two stages', () => {
+  for (const stage of ['implement', 'review']) {
+    for (const closed of [false, true]) {
+      const at = `${stage}, ${closed ? 'closed' : 'open'}`;
+      const [name, status, pr, issue] = inputStages[stage];
+      const w = neededInput(['A1'], { name, stage, pr, rows: [row(1, 41, { status, pr, session: name })], issue: structuredClone(issue) });
+      const gh = w.gh;
+      w.gh = (args) => { if (args[2] === 'PATCH') throw new Error('killed'); return gh(args); };
+      assert.throws(() => w.tick(T(13, 45)), /killed/, at);
+      w.gh = gh;
+      for (const f of ['ledger.next.md', 'ledger.seen.md']) rmSync(join(w.dir, f), { force: true }); // not yet written when the loop died
+      assert.deepEqual([w.worker().limited, w.ledger().rows[0].status, w.ledger().rows[0].next], ['grace', 'blocked', `${name} needs input`], at);
+      w.set(name, 'blocked');
+      w.logs[w.worker().id] = 'Which test runner should I use?\n';
+      if (closed) w.issues[41].closed = 'NOT_PLANNED';
+      w.mark = [w.events().length, w.pending().length];
+      const r = w.tick(T(13, 50));
+      assert.deepEqual([r.launched, r.stopped, w.ledger().rows.map((x) => [x.status, x.session, x.next]), w.worker().limited, ...since(w)], [[], [], [['blocked', name, `${name} needs input`]], true, [], []], at);
+    }
+  }
+});
+
 // `status --batch`'s account of each session in `w`.
 function statusAccounts(w) {
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DEV_BATCH_|CLAUDE_|DEV_SKILLS_)/.test(k))), HOME: w.root };
