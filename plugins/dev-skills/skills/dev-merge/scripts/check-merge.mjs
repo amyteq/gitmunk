@@ -173,6 +173,7 @@ const VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
 
 /** The marketplace entries whose source is a relative local path, as {name, dir}, or what is wrong with the file. */
 function localPlugins(text) {
+  if (typeof text !== 'string') return 'is not a regular file';
   let data;
   try { data = JSON.parse(text); } catch { return 'is not valid JSON'; }
   if (!Array.isArray(data?.plugins)) return 'has no plugins list';
@@ -185,30 +186,32 @@ function localPlugins(text) {
 }
 const touches = (changed, dir) => changed.some((path) => !dir || path.startsWith(`${dir}/`));
 
-/** One git read for the plugin facts: literal pathspecs, objects as stored, raw bytes as strict UTF-8, and any failure throws (CLI exit 2). */
+/** One git read for the plugin facts: literal pathspecs, objects and parents as stored, raw bytes as strict UTF-8, and any failure throws (CLI exit 2). */
 function readGit(spawn, cwd, args) {
-  // Replacement refs, grafts and a shallow boundary would swap objects or parents under the same SHAs. An empty path turns both files off, so a parent a shallow clone lacks fails the read.
-  const result = spawn('git', ['--literal-pathspecs', ...args], { cwd, maxBuffer: 1 << 28, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_SHALLOW_FILE: '' } });
+  // Replacement refs, grafts, a shallow boundary and a commit-graph could each swap objects or parents under the same IDs. With all four off (-c outlasts inherited config), history Git cannot resolve fails the read.
+  const result = spawn('git', ['-c', 'core.commitGraph=false', '--literal-pathspecs', ...args], { cwd, maxBuffer: 1 << 28, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_SHALLOW_FILE: '', GIT_TEST_COMMIT_GRAPH: '0' } });
   // A runner can report an I/O error beside status 0, and a signal leaves status null.
   if (result.error || result.status !== 0) throw new Error(`git ${args.join(' ')}: ${String(result.stderr ?? '').trim() || result.error?.message || result.signal || `exit ${result.status}`}`);
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout); } catch { throw new Error(`git ${args.join(' ')}: output is not UTF-8`); }
 }
 
 /**
- * The plugin version facts of one snapshot, read from the local repository: the head's marketplace text (null when
- * absent), the paths `<main>...<head>` changes, and each changed local plugin's manifest text at head and at main (null when absent).
+ * The plugin version facts of one snapshot, read from the local repository: the head's marketplace text, the paths changed since
+ * the pair's merge base, and each changed local plugin's manifest text at head and at main (each text null when absent, false when not a regular file).
  */
 export function collectPlugins({ head, main }, cwd = process.cwd(), spawn = spawnSync) {
-  if (!objectId(head) || !objectId(main)) throw new Error('head and main must each be a full commit SHA');
-  // Every path below is relative to the repository root, whatever directory the helper runs in.
-  const root = readGit(spawn, cwd, ['rev-parse', '--show-toplevel']).replace(/\n$/, '');
-  const git = (...args) => readGit(spawn, root, args);
-  // ls-tree tells an absent path from a failed read, so a git failure can never pass as a new plugin.
-  const show = (sha, path) => (git('ls-tree', '--name-only', sha, '--', path) ? git('show', `${sha}:${path}`) : null);
+  const git = (...args) => readGit(spawn, cwd, args);
+  // An ID of another object format would resolve as a ref or an abbreviation, not as the snapshot's commit.
+  const size = { sha1: 40, sha256: 64 }[git('rev-parse', '--show-object-format').trim()];
+  if (!objectId(head) || !objectId(main) || head.length !== size || main.length !== size) throw new Error('head and main must each be a full commit SHA in the repository\'s object format');
+  // Every read names paths from the root (ls-tree --full-tree, diff --no-relative), so no directory or work tree Git resolves adds a prefix.
+  // ls-tree tells an absent path from a failed read, so a git failure never passes as a new plugin; only a regular file is read, as its raw blob, so neither a link's target nor Git's rendering of another object passes as a manifest.
+  const show = (sha, path) => { const mode = git('ls-tree', '--full-tree', sha, '--', path).split(' ')[0]; return mode ? /^100(644|755)$/.test(mode) && git('cat-file', 'blob', `${sha}:${path}`) : null; };
   const marketplace = show(head, MARKETPLACE);
-  // Renames would hide a file moved out of a plugin, and a local submodule-ignore setting a changed gitlink.
-  const changed = git('diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', `${main}...${head}`, '--').split('\0').filter(Boolean);
-  const manifests = {};
+  // One merge base: several fail the read instead of letting local state pick one. Renames would hide a file moved out of a plugin, and a local submodule-ignore setting a changed gitlink.
+  const changed = git('diff', '--no-renames', '--no-relative', '--ignore-submodules=none', '--name-only', '-z', '--merge-base', main, head, '--').split('\0').filter(Boolean);
+  // A null prototype keeps a plugin directory named __proto__ as an entry.
+  const manifests = Object.create(null);
   const plugins = marketplace === null ? [] : localPlugins(marketplace);
   for (const { dir } of Array.isArray(plugins) ? plugins : []) {
     if (touches(changed, dir)) manifests[dir] = { head: show(head, manifestPath(dir)), base: show(main, manifestPath(dir)) };
@@ -230,6 +233,7 @@ function pluginVersionStop({ marketplace, changed, manifests = {} }) {
       const text = manifests[dir]?.[side];
       if (text === undefined) return { problem: 'was not collected' };
       if (text === null) return side === 'head' ? { problem: 'is missing at head' } : { parts: null };
+      if (typeof text !== 'string') return { problem: `is not a regular file at ${side}` };
       let value;
       try { value = JSON.parse(text)?.version; } catch { return { problem: `is not valid JSON at ${side}` }; }
       const parts = typeof value === 'string' && value.match(VERSION)?.slice(1).map(BigInt);

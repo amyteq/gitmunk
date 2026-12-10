@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
@@ -419,10 +419,23 @@ test('#200 the gate needs the plugin version facts of its own head and main', ()
   }
 });
 
-/** A throwaway repository for the plugin facts: commit() writes text or bytes, commits them and returns the SHA. */
-const pluginRepo = (t) => {
-  const { root, repo } = tempRepo('dev-merge-versions-');
+/**
+ * D6: until the test ends, Git (fixtures, controls and the collector) sees no inherited GIT_* variable and no global or system config,
+ * so a contributor's signing, hash default, hooks, templates, tracing or replacement settings cannot decide a #200 test. Call it once per test.
+ */
+const isolate = (t) => {
+  const saved = { ...process.env };
+  for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
+  Object.assign(process.env, { GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' });
+  t.after(() => { for (const key of Object.keys(process.env)) delete process.env[key]; Object.assign(process.env, saved); });
+};
+/** A throwaway repository for the plugin facts in the D6 environment: commit() writes text or bytes, commits them and returns the SHA. */
+const pluginRepo = (t, format = 'sha1') => {
+  isolate(t);
+  const root = mkdtempSync(join(tmpdir(), 'dev-merge-versions-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, 'repo');
+  git(root, 'init', '-q', '-b', 'main', `--object-format=${format}`, repo);
   const run = (...args) => git(repo, ...args);
   run('config', 'user.name', 'fixture');
   run('config', 'user.email', 'fixture@example.invalid');
@@ -435,6 +448,7 @@ const pluginRepo = (t) => {
     run('commit', '-qm', message);
     return run('rev-parse', 'HEAD');
   };
+  commit({ 'README.md': 'fixture\n' }, 'init');
   // A reviewed snapshot of a head that contains main, so only its plugin facts can stop the gate.
   const current = (head, main, plugins) => ({ pr: pr({ headRefOid: head, comments: [terminal(head, main)] }), main, headTree: run('rev-parse', `${head}^{tree}`), ancestryExit: 0, plugins });
   return { root, repo, run, commit, current };
@@ -447,11 +461,14 @@ const unbumped = (t) => {
   return { ...fixture, main, head: fixture.commit({ 'plugins/dev-skills/a.md': 'a\n' }, 'head without a bump') };
 };
 const UNBUMPED_DETAIL = 'dev-skills: head 0.10.23, base 0.10.23, next free 0.10.24';
-/** A plain git read in `repo` that sees replacement refs, grafts and the shallow file whatever the user's Git config or environment says, plus `env`. */
-const plain = (repo, args, env = {}) => {
-  const inherited = Object.entries(process.env).filter(([key]) => !['GIT_NO_REPLACE_OBJECTS', 'GIT_GRAFT_FILE', 'GIT_SHALLOW_FILE'].includes(key));
-  return spawnSync('git', ['-C', repo, '-c', 'core.useReplaceRefs=true', ...args], { encoding: 'utf8', env: { ...Object.fromEntries(inherited), ...env } });
+/** Whether an error is the failed diff read of this pair, naming its command and range, with Git's diagnostic after it. */
+const failedDiff = (main, head) => ({ message }) => {
+  const read = `git diff --no-renames --no-relative --ignore-submodules=none --name-only -z --merge-base ${main} ${head} --: `;
+  return message.startsWith(read) && message.length > read.length;
 };
+const HELPER = fileURLToPath(new URL('./check-merge.mjs', import.meta.url));
+/** A plain git read in `repo`, which in the D6 environment sees replacement refs, grafts, the shallow file and a commit-graph, with `env` added. */
+const plain = (repo, args, env = {}) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', env: { ...process.env, ...env } });
 /** Whether a plain read exits 0 with exactly the expected output. */
 const reads = (expected, ...read) => { const result = plain(...read); return result.status === 0 && result.stdout === expected; };
 /** `collect()` with `env` added to the environment the collector inherits. */
@@ -541,9 +558,8 @@ test('#200 F001 replacement refs and a graft file change neither the manifests n
     undo();
   }
   assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, UNBUMPED_DETAIL]);
-  // A failed read names its command and range and returns no facts; the message is Git's own, as the same Git prints it in the same locale.
-  const read = ['diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', `${B}...${head}`, '--'];
-  assert.throws(() => collectPlugins({ head, main: B }, repo), { message: `git ${read.join(' ')}: ${plain(repo, read).stderr.trim()}` });
+  // A failed read names its command and range, with Git's diagnostic, and returns no facts.
+  assert.throws(() => collectPlugins({ head, main: B }, repo), failedDiff(B, head));
 });
 
 test('#200 F002 a marketplace or a changed plugin\'s manifest that is not UTF-8 stops collection with exit 2', (t) => {
@@ -581,10 +597,10 @@ test('#200 F002 a marketplace or a changed plugin\'s manifest that is not UTF-8 
 test('#200 F003 a git read that reports an error beside status 0, or ends on a signal, stops collection', (t) => {
   const { repo, head, main } = unbumped(t);
   const calls = [];
-  const facts = collectPlugins({ head, main }, repo, (...call) => { calls.push(call[1][1]); return spawnSync(...call); });
+  const facts = collectPlugins({ head, main }, repo, (...call) => { calls.push(call[1][call[1].indexOf('--literal-pathspecs') + 1]); return spawnSync(...call); });
   assert.deepEqual(facts.changed, ['plugins/dev-skills/a.md']);
-  // The root, the marketplace, the changed paths, then the changed plugin's manifest at head and at main.
-  assert.deepEqual(calls, ['rev-parse', 'ls-tree', 'show', 'diff', 'ls-tree', 'show', 'ls-tree', 'show']);
+  // The object format, the marketplace, the changed paths, then the changed plugin's manifest at head and at main.
+  assert.deepEqual(calls, ['rev-parse', 'ls-tree', 'cat-file', 'diff', 'ls-tree', 'cat-file', 'ls-tree', 'cat-file']);
   const failures = [{ status: 0, signal: null, error: new Error('spawnSync git EPERM') }, { status: null, signal: 'SIGKILL' }];
   for (const [index, call] of calls.entries()) {
     for (const failure of failures) {
@@ -621,7 +637,7 @@ test('#200 F007 a source directory whose name starts with ":" is read as that li
   // As a pathspec, ":demo/…" would name the sibling "demo/…" that only the head has.
   const head = commit({ ':demo/readme': 'x\n', 'demo/.claude-plugin/plugin.json': manifest('9.9.9') }, 'a sibling demo/ and an unbumped :demo');
   const facts = collectPlugins({ head, main }, repo);
-  assert.deepEqual(facts.manifests, { ':demo': { head: manifest('1.2.3'), base: manifest('1.2.3') } });
+  assert.deepEqual({ ...facts.manifests }, { ':demo': { head: manifest('1.2.3'), base: manifest('1.2.3') } });
   assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, 'demo: head 1.2.3, base 1.2.3, next free 1.2.4']);
 });
 
@@ -650,10 +666,142 @@ test('#200 F008 a shallow boundary below the real merge base moves neither it no
   writeFileSync(join(repo, '.git', 'shallow'), cut);
   assert.ok(hidden(), 'the repository\'s shallow file: a plain diff misses p/f.md');
   assert.deepEqual(collectPlugins({ head, main }, repo), facts, 'the repository\'s shallow file');
-  // Missing ancestry, as in a clone cut at that boundary (a fresh fixture keeps loose objects): a plain diff still misses p/f.md, and the collection fails closed.
+  // Missing ancestry, as in a clone cut at that boundary: the fixture keeps loose objects and, without hooks, writes no commit-graph, so the fork
+  // commit is out of reach. A plain diff still misses p/f.md, and the collection fails closed.
   rmSync(join(repo, '.git', 'objects', fork.slice(0, 2), fork.slice(2)));
   assert.ok(hidden(), 'without the fork commit a plain diff still misses p/f.md');
-  assert.throws(() => collectPlugins({ head, main }, repo), ({ message }) => message.startsWith(`git diff --no-renames --ignore-submodules=none --name-only -z ${main}...${head} --: `));
+  assert.throws(() => collectPlugins({ head, main }, repo), failedDiff(main, head));
+});
+
+/** A repository whose plugin p sits at 1.2.3 on main, with `p/f.md` at v1. */
+const ONE_PLUGIN = { '.claude-plugin/marketplace.json': JSON.stringify({ plugins: [{ name: 'p', source: './p' }] }), 'p/.claude-plugin/plugin.json': manifest('1.2.3') };
+const P_DETAIL = 'p: head 1.2.3, base 1.2.3, next free 1.2.4';
+
+test('#200 F013 a relative work tree or a core.worktree adds no prefix to the paths the collection reads', (t) => {
+  const { repo, run, commit, current } = pluginRepo(t);
+  const main = commit(ONE_PLUGIN, 'base');
+  run('switch', '-qc', 'topic');
+  const head = commit({ 'p/x.md': 'x\n' }, 'head without a bump');
+  // diff.relative would also cut the changed paths down to the directory a read runs in.
+  run('config', 'diff.relative', 'true');
+  const facts = collectPlugins({ head, main }, repo);
+  assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, P_DETAIL]);
+  // From p/, GIT_WORK_TREE=.. names the checkout's root and puts p/ before every path a read takes relative to the directory.
+  assert.deepEqual(inheriting({ GIT_WORK_TREE: '..' }, () => collectPlugins({ head, main }, join(repo, 'p'))), facts, 'GIT_WORK_TREE=.. from p/');
+  // A second checkout inside p/ whose core.worktree is p/: its reads see the prefix second/, and the outer repository found from p/ sees p/.
+  const second = join(repo, 'p', 'second');
+  run('clone', '-q', '--no-checkout', repo, second);
+  git(second, 'config', 'core.worktree', '../..');
+  assert.deepEqual(collectPlugins({ head, main }, second), facts, 'core.worktree');
+});
+
+test('#200 F014 a criss-cross pair with two best merge bases fails the diff read, with or without a commit-graph and whatever the commit dates', (t) => {
+  const { repo, run, commit } = pluginRepo(t);
+  const fork = commit({ ...ONE_PLUGIN, 'p/f.md': 'v0\n' }, 'fork');
+  const at = (seconds, read) => inheriting({ GIT_AUTHOR_DATE: `@${seconds} +0000`, GIT_COMMITTER_DATE: `@${seconds} +0000` }, read);
+  // Each side changes one file, and each tip merges both sides in the opposite order; the side commits are dated a second apart either way.
+  const pairs = [1, -1].map((skew) => {
+    run('switch', '-qC', 'a', fork);
+    const a = at(1800000000 + skew, () => commit({ 'p/f.md': `v${skew}\n` }, 'a changes p/f.md'));
+    run('switch', '-qC', 'b', fork);
+    const b = at(1800000000 - skew, () => commit({ [`docs${skew}.md`]: 'b\n' }, 'b changes docs'));
+    const tree = run('merge-tree', '--write-tree', a, b).split('\n')[0];
+    const tip = (first, second) => at(1800000010, () => run('commit-tree', tree, '-p', first, '-p', second, '-m', 'criss-cross merge'));
+    return { main: tip(a, b), head: tip(b, a) };
+  });
+  for (const graph of [false, true]) {
+    if (graph) run('commit-graph', 'write', '--reachable');
+    for (const { main, head } of pairs) {
+      assert.equal(run('merge-base', '--all', main, head).split('\n').length, 2, 'two best merge bases');
+      assert.equal(plain(repo, ['diff', '--name-only', `${main}...${head}`]).status, 0, 'a three-dot diff picks one of them');
+      assert.throws(() => collectPlugins({ head, main }, repo), failedDiff(main, head), `graph: ${graph}`);
+    }
+  }
+});
+
+test('#200 F018 a commit-graph with a damaged cached parent changes neither the merge base nor the changed paths', (t) => {
+  const { repo, run, commit, current } = pluginRepo(t);
+  const old = commit({ ...ONE_PLUGIN, 'p/f.md': 'v1\n' }, 'old');
+  const fork = commit({ 'p/f.md': 'v2\n' }, 'fork, the merge base');
+  const main = commit({ 'docs.md': 'docs\n' }, 'main after the fork');
+  run('switch', '-qc', 'topic', fork);
+  const head = commit({ 'p/f.md': 'v1\n' }, 'head puts f.md back, version kept');
+  const facts = collectPlugins({ head, main }, repo);
+  assert.deepEqual(facts.changed, ['p/f.md']);
+  // The graph's cached first parent of main names old instead of fork, so a read of the graph finds old as the only merge base.
+  run('commit-graph', 'write', '--reachable');
+  const file = join(repo, '.git', 'objects', 'info', 'commit-graph');
+  const graph = readFileSync(file);
+  const chunk = (id) => Number(graph.readBigUInt64BE(12 + 12 * [...Array(graph[6]).keys()].find((i) => graph.toString('latin1', 8 + 12 * i, 12 + 12 * i) === id)));
+  const ids = Array.from({ length: graph.readUInt32BE(chunk('OIDF') + 255 * 4) }, (_, i) => graph.toString('hex', chunk('OIDL') + 20 * i, chunk('OIDL') + 20 * i + 20));
+  graph.writeUInt32BE(ids.indexOf(old), chunk('CDAT') + 36 * ids.indexOf(main) + 20);
+  chmodSync(file, 0o644);
+  writeFileSync(file, graph);
+  assert.equal(plain(repo, ['commit-graph', 'verify']).status, 1, 'git commit-graph verify reports the damage');
+  assert.ok(reads('', repo, ['diff', '--name-only', '--merge-base', main, head]), 'a plain diff reads the graph and misses p/f.md');
+  // Inherited config and Git's test switch cannot turn graph reads back on.
+  for (const env of [{}, { GIT_CONFIG_PARAMETERS: "'core.commitgraph'='true'" }, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.commitGraph', GIT_CONFIG_VALUE_0: 'true' }, { GIT_TEST_COMMIT_GRAPH: '1' }]) {
+    assert.deepEqual(inheriting(env, () => collectPlugins({ head, main }, repo)), facts, JSON.stringify(env));
+  }
+  assert.deepEqual(outcome(gate(current(head, main, facts))), ['stop', NOT_BUMPED, P_DETAIL]);
+});
+
+test('#200 F019 a gitlink or a symlink at a manifest path is unreadable, never read as Git renders it', (t) => {
+  const { root, repo, run, commit, current } = pluginRepo(t);
+  const file = 'plugins/dev-skills/.claude-plugin/plugin.json';
+  const main = commit({ '.claude-plugin/marketplace.json': MARKETPLACE, [file]: manifest('0.10.23') }, 'base');
+  // A commit whose message is a bumped manifest for a gitlink, and a symlink whose target text is one, or a marketplace without plugins.
+  const message = run('commit-tree', run('rev-parse', `${main}^{tree}`), '-m', manifest('0.10.24'));
+  const target = (text) => { writeFileSync(join(root, 'target'), text); return run('hash-object', '-w', join(root, 'target')); };
+  // With this setting git show would print the linked commit's message as the manifest.
+  run('config', 'format.pretty', 'format:%B');
+  const cases = [
+    [file, `160000,${message}`, `dev-skills: ${file} is not a regular file at head`],
+    [file, `120000,${target(manifest('0.10.24'))}`, `dev-skills: ${file} is not a regular file at head`],
+    ['.claude-plugin/marketplace.json', `120000,${target('{"plugins": []}')}`, '.claude-plugin/marketplace.json is not a regular file'],
+  ];
+  for (const [path, entry, detail] of cases) {
+    run('switch', '-qfC', 'topic', main);
+    run('update-index', '--cacheinfo', `${entry},${path}`);
+    const head = commit({ 'plugins/dev-skills/a.md': 'a\n' }, `${entry} at ${path}`);
+    assert.deepEqual(outcome(gate(current(head, main, collectPlugins({ head, main }, repo)))), ['stop', UNREADABLE, detail], entry);
+  }
+});
+
+test('#200 F021 IDs of another object format stop the collection, and a full ID of its own is read as the commit, not a ref of that name', (t) => {
+  const { repo, run, commit } = pluginRepo(t, 'sha256');
+  const main = commit({ '.claude-plugin/marketplace.json': MARKETPLACE, 'plugins/dev-skills/.claude-plugin/plugin.json': manifest('0.10.23') }, 'base');
+  run('switch', '-qc', 'topic');
+  const head = commit({ 'plugins/dev-skills/a.md': 'a\n' }, 'head without a bump');
+  const facts = collectPlugins({ head, main }, repo);
+  assert.deepEqual([facts.changed, { ...facts.manifests }], [['plugins/dev-skills/a.md'], { 'plugins/dev-skills': { head: manifest('0.10.23'), base: manifest('0.10.23') } }]);
+  // Tags named after SHA-1-length IDs would resolve to main twice, where nothing changed.
+  run('tag', H, main);
+  run('tag', B, main);
+  assert.throws(() => collectPlugins({ head: H, main: B }, repo), /full commit SHA in the repository's object format/);
+  // A tag named after the head's own ID points at main too, and Git still reads the ID as the head.
+  run('tag', head, main);
+  assert.deepEqual(collectPlugins({ head, main }, repo), facts);
+});
+
+test('#200 F022 a plugin directory named __proto__ keeps its facts through plugins --out and gate', (t) => {
+  const { root, repo, run, commit, current } = pluginRepo(t);
+  const main = commit({ '.claude-plugin/marketplace.json': JSON.stringify({ plugins: [{ name: 'proto', source: './__proto__' }] }),
+    '__proto__/.claude-plugin/plugin.json': manifest('1.2.3') }, 'base');
+  const cli = (command, input, ...out) => {
+    writeFileSync(join(root, 'input.json'), JSON.stringify(input));
+    return spawnSync(process.execPath, [HELPER, command, '--input', join(root, 'input.json'), ...out], { cwd: repo, encoding: 'utf8' });
+  };
+  for (const [version, status, verdict, reason] of [['1.2.4', 0, 'pass', 'base-unchanged'], ['1.2.3', 1, 'stop', NOT_BUMPED]]) {
+    run('switch', '-qC', 'topic', main);
+    const head = commit({ '__proto__/x.md': 'x\n', '__proto__/.claude-plugin/plugin.json': manifest(version) }, `proto at ${version}`);
+    assert.equal(cli('plugins', { head, main }, '--out', join(root, 'plugins.json')).status, 0);
+    const plugins = JSON.parse(readFileSync(join(root, 'plugins.json'), 'utf8'));
+    assert.deepEqual(Object.keys(plugins.manifests), ['__proto__']);
+    const gated = cli('gate', current(head, main, plugins));
+    assert.equal(gated.status, status, gated.stderr);
+    assert.deepEqual([JSON.parse(gated.stdout).verdict, JSON.parse(gated.stdout).reason], [verdict, reason], version);
+  }
 });
 
 // ---------- AC-4 ----------
