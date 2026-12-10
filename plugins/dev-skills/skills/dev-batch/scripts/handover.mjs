@@ -69,7 +69,7 @@ function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
   return chooseAccount({ accounts, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, now });
 }
 
-function stopRetired({ settings, display, cli, ev }, state, current) {
+function stopRetired({ settings, display, cli, ev }, state, current, seen = new Set()) {
   state.retired = state.retired.filter(old => {
     if (!settings.accounts.some(a => a.alias === old.alias && a.dir === old.dir)) return false;
     if (current.coordinator === old.name && (display.identity?.accountDir ?? settings.accounts.find(a => a.alias === current.alias)?.dir ?? old.dir) === old.dir) return false; // #203: never the selected coordinator: its name in the directory its display records, else its alias's, else old's
@@ -79,7 +79,7 @@ function stopRetired({ settings, display, cli, ev }, state, current) {
     if (!Array.isArray(listing)) return false;
     const named = listing.filter(a => a.name === old.name && sessions.inCheckout(settings.cwd, a));
     if (named.length !== 1 || named[0].id !== old.id || !named[0].state
-      || (old.sessionId && old.sessionId !== named[0].sessionId)) return false;
+      || (old.sessionId && old.sessionId !== named[0].sessionId) || seen.size === seen.add(`${old.dir}\n${old.id}`).size) return false; // #203: a session saved twice is stopped once, and one receipt stays while it works or after a failed stop (F035)
     if (named[0].state === 'working' || !sessions.stop(account, old.id)) return true;
     ev({ type: 'coordinator-stopped', account: old.alias, session: old.name, detail: 'stopped after automatic handover' });
     return false;
@@ -99,13 +99,13 @@ export function automaticHandover(ctx) {
   const listed = named?.length === 1 ? named[0] : null;
   let current = route;
   const own = claude && sameAccount && !!display.identity.accountDir; // #203: only a recorded directory gets the same-account rule (D13); an identity without one takes develop's path alone
-  const pending = st.failover?.retry?.until ? st.failover.retry : null; // a retry belongs to the selection that deferred it (D14) while the pool gives the display's directory under the route alias (D13); otherwise it is canceled, and its window stays suppressed until its end
-  const retry = own && (pending?.selection ?? display.selection) === display.selection ? pending : null;
-  if (pending && (!sameAccount || (pending.selection ?? display.selection) !== display.selection)) { st.failover.windows[pending.source] = pending.until; delete st.failover.retry; if (claude && !sameAccount) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(pending.until).toISOString()}, its account is no longer the pool's ${publicName(alias) ?? 'unknown'}`); }
+  const pending = st.failover?.retry?.until ? st.failover.retry : null, selection = display.selection ?? ''; // a retry belongs to the selection that deferred it, '' when the display records none (D14), while the pool gives the display's directory under the route alias (D13); otherwise it is canceled, and its window stays suppressed until its end
+  const retry = own && (pending?.selection ?? selection) === selection ? pending : null;
+  if (pending && (!sameAccount || (pending.selection ?? selection) !== selection)) { st.failover.windows[pending.source] = pending.until; delete st.failover.retry; if (claude && !sameAccount) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(pending.until).toISOString()}, its account is no longer the pool's ${publicName(alias) ?? 'unknown'}`); }
 
   function transfer(source, windowEnd, until, fixed) {
     const state = st.failover ??= { windows: {}, retired: [] };
-    const kept = until && { until, selection: display.selection }; // a Claude retry keeps its window's end and selection; one written before #203 takes the end of a window it sees (D10)
+    const kept = until && { until, selection }; // a Claude retry keeps its window's end and selection; one written before #203 takes the end of a window it sees (D10)
     if (kept && state.retry?.source === source && !state.retry.until) Object.assign(state.retry, kept, { at: Math.min(state.retry.at, until) });
     if (state.windows[source] > now || (state.retry?.source === source && state.retry.at > now)) return false;
     const failures = state.retry?.source === source ? state.retry.failures : 0;
@@ -130,7 +130,7 @@ export function automaticHandover(ctx) {
     current = launch.route;
     if (windowEnd) state.windows = { ...state.windows, [source]: windowEnd };
     delete state.retry;
-    if (listed?.id && !state.retired.some(old => old.alias === alias && old.dir === account.dir && old.name === name && old.id === listed.id && old.sessionId === listed.sessionId)) state.retired.push({ alias, dir: account.dir, name, id: listed.id, sessionId: listed.sessionId }); // #203: a session already pending retirement is stopped once (F035)
+    if (listed?.id) state.retired.push({ alias, dir: account.dir, name, id: listed.id, sessionId: listed.sessionId });
     ev({ type: 'coordinator-handover', account: target.alias, session: launch.name, detail: launch.line }, launch.line);
     return true;
   }

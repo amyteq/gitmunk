@@ -5814,3 +5814,89 @@ test('#203 a pending retirement is reused only when it names the same session in
     assert.deepEqual(w.loop().failover.retired, [], change);
   }
 });
+
+test('#203 a retry this version writes for a display that records no selection, fresh or adopted from develop’s code, is canceled by a later takeover in the same or the other account, and restarts the coordinator without one (F017, D14 revised, corrected)', async () => {
+  for (const variant of ['fresh', 'adopted', 'other account', 'no takeover']) {
+    const w = resetWorld({ accounts: variant === 'other account' ? ['A1', 'A2', 'A3'] : ['A1'] });
+    const source = w.accts[0].dir;
+    const old = w.agents[source][0].id;
+    w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: source } }); // an older init recorded no selection
+    if (variant === 'other account') for (const a of w.accts.slice(1)) w.auth[a.dir] = ok({ loggedIn: false }); // no other account can take it yet
+    const legacy = { source, at: T(13), failures: 0 }; // develop's deferral at noon
+    if (variant === 'adopted') w.put('loop.json', { failover: { windows: {}, retired: [], retry: legacy } });
+    w.tick(T(12, 5)); // the end is recorded with '' for the missing selection, read back from loop.json
+    const recorded = { source, at: { adopted: T(13), 'other account': T(13, 5) }[variant] ?? RESET, failures: 0, until: RESET, selection: '' };
+    assert.deepEqual(w.loop().failover.retry, recorded, variant);
+    w.tick(T(13, 5)); // the adopted retry's and the other account's pool checks defer again to the end, keeping ''
+    assert.deepEqual(w.loop().failover.retry, { ...recorded, at: RESET }, variant);
+    let owner = null;
+    if (variant === 'other account') { // the owner logs A2 in and takes over there as owner-session, idle since 13:55
+      delete w.auth[w.accts[1].dir];
+      owner = w.agent('owner-session', { alias: 'A2', record: false });
+      mkdirSync(join(w.accts[1].dir, 'projects', 'fixture'), { recursive: true });
+      writeFileSync(join(w.accts[1].dir, 'projects', 'fixture', `session-${owner}.jsonl`), JSON.stringify({ type: 'assistant', timestamp: new Date(T(13, 55)).toISOString() }) + '\n');
+      w.put('coordinator.json', { coordinator: 'owner-session', alias: 'A2', metered: false });
+      w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'owner-session', accountDir: w.accts[1].dir }, selection: 'owner' });
+    } else if (variant !== 'no takeover') ownerTakeover(w);
+    w.tick(T(13, 55));
+    for (const now of [RESET, RESET + 5 * MINUTE]) w.tick(now);
+    if (variant === 'no takeover') {
+      assert.deepEqual(sessionOps(w), [['--bg', source, 'er-i40c2'], ['stop', source, old]], variant);
+      continue;
+    }
+    assert.deepEqual(sessionOps(w), [], variant);
+    assert.equal(w.loop().failover.retry, undefined, variant);
+    assert.equal(w.loop().failover.windows[source], RESET, variant);
+    assert.equal(w.get('coordinator.json').coordinator, 'owner-session', variant);
+    assert.notEqual((await wait(w.dir, { timeoutSeconds: 0, selection: 'owner' })).error, 'inactive-coordinator', variant);
+  }
+});
+
+test('#203 a session saved twice for retirement is stopped once, with one receipt kept while it works or after a failed stop, whether a handover saved it with no session ID before a listing gave one or develop’s code saved it twice, while receipts that differ in directory or CLI ID are each stopped (F035)', () => {
+  for (const shape of ['no session ID first', 'saved twice by develop']) {
+    for (const kept of ['none', 'working', 'failed stop']) {
+      const label = `${shape}, ${kept}`;
+      const w = failoverWorld();
+      const a1 = w.accts[0].dir;
+      const old = w.agent('er-i40c', { record: false, state: 'working' });
+      if (shape === 'saved twice by develop') {
+        const receipt = { alias: 'A1', dir: a1, name: 'er-i40c', id: old, sessionId: `session-${old}` };
+        w.put('coordinator.json', { alias: 'A2', coordinator: 'er-i40c2', metered: false });
+        w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c2', accountDir: w.accts[1].dir }, selection: 'next' });
+        w.put('loop.json', { failover: { windows: {}, retired: [receipt, receipt] } });
+      } else {
+        delete w.agents[a1][0].sessionId; // this listing gives no session ID
+        w.put('loop.json', { cooling: { A1: T(11) } });
+        w.tick(T(10)); // a cross-account handover while er-i40c works saves its retirement without one
+        assert.deepEqual(w.loop().failover.retired, [{ alias: 'A1', dir: a1, name: 'er-i40c', id: old }], label);
+        w.agents[a1][0].sessionId = `session-${old}`; // the next listing gives it
+        w.source(); // the owner selects er-i40c again, and A1 reaches a new limit before the next tick
+        w.usage(0, 100, 10, T(16));
+      }
+      if (kept !== 'working') w.set('er-i40c', 'done');
+      w.stopFails = kept === 'failed stop';
+      w.tick(T(12));
+      w.stopFails = false;
+      assert.equal(w.loop().failover.retired.length, kept === 'none' ? 0 : 1, label);
+      if (kept === 'working') w.set('er-i40c', 'done');
+      w.tick(T(12, 5));
+      assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop').map(c => [c.cfg, c.args[1]]), kept === 'failed stop' ? [[a1, old], [a1, old]] : [[a1, old]], label);
+      assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 1, label);
+      assert.deepEqual(w.loop().failover.retired, [], label);
+    }
+  }
+  // Receipts that differ in directory or CLI ID name different sessions, and each is stopped (a constructed state).
+  const w = failoverWorld();
+  const [a1, a2, a3] = w.accts.map(a => a.dir);
+  const one = w.agent('er-i40c', { record: false });
+  const three = w.agent('er-i40c3', { record: false });
+  w.agents[a2].push({ id: one, sessionId: 'session-a2', name: 'er-i40c', state: 'done', cwd: '/w', startedAt: '' });
+  w.put('coordinator.json', { alias: 'A3', coordinator: 'er-i40c2', metered: false });
+  w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c2', accountDir: a3 }, selection: 'next' });
+  w.put('loop.json', { failover: { windows: {}, retired: [{ alias: 'A1', dir: a1, name: 'er-i40c', id: one, sessionId: `session-${one}` },
+    { alias: 'A2', dir: a2, name: 'er-i40c', id: one, sessionId: 'session-a2' }, { alias: 'A1', dir: a1, name: 'er-i40c3', id: three, sessionId: `session-${three}` }] } });
+  w.tick(T(10));
+  assert.deepEqual(sessionOps(w), [['stop', a1, one], ['stop', a2, one], ['stop', a1, three]]);
+  assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 3);
+  assert.deepEqual(w.loop().failover.retired, []);
+});
