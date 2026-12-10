@@ -42,7 +42,7 @@ Fields that do not apply are absent.
 | `coordinator-launch-failed` | The successor launch failed. The ledger records the retry time |
 | `coordinator-stopped` | The loop stopped the uniquely identified old background coordinator |
 | `account-unreadable` | `claude agents` failed for an account |
-| `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value |
+| `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value. Each problem (row and reason) is logged once, until its reason changes or it clears |
 | `github-unavailable` | A GitHub call failed and aborted the tick; the third in a row is a judgment |
 | `ledger-write` | The tick wrote the ledger region to the source |
 | `setting-change` | `config` (detail `config: <changed keys>`), `pause` (`paused`) or `resume` (`resumed`) changed the settings |
