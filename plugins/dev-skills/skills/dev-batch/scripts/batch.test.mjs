@@ -2724,6 +2724,45 @@ test('explicit review checks both windows before a subscription or metered fallb
   assert.ok(rec.runId && w.calls('claude', '--bg')[0].argv.at(-2).includes(rec.runId));
 });
 
+test('coordinator launch resumes an interrupted review unless the owner requests a fresh run', () => {
+  const w = world();
+  w.set(v => { v.node = refinedNode(REPO, 41); });
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  w.cli('pause');
+  reviewSnapshot(w.accts[0].dir, 10, 10);
+  const launch = (...flags) => {
+    const result = w.cli('launch', '--task', '41', '--stage', 'review', ...flags);
+    assert.ok(result.out?.launched, result.text);
+    const record = json(w.env.STUB_FIXTURE + '.launch').at(-1);
+    const args = w.calls('claude', '--bg').at(-1).argv;
+    assert.ok(args.at(-2).includes(`Use ${record.runId} as the run ID`));
+    assert.equal(args.at(-1), `/dev-review-pr pr=50 ${record.rounds} codex claude`);
+    // No live worker remains when the coordinator requests the next launch.
+    const records = json(w.file('sessions.json'));
+    records.at(-1).state = 'stopped';
+    saveJson(w.file('sessions.json'), records);
+    return record;
+  };
+  const first = launch();
+  w.set(v => {
+    const pr = v.node.closedByPullRequestsReferences.nodes[0];
+    pr.comments.nodes.push({ author: { login: LOGIN }, authorAssociation: 'OWNER', createdAt: new Date().toISOString(),
+      url: `https://github.com/${REPO}/pull/50#issuecomment-10`,
+      body: `<!-- dev-review-pr: ${first.runId} round=1 phase=review -->
+## Review — 1 / 10
+Base: [base](https://github.com/${REPO}/commit/${'b'.repeat(40)}) · Reviewed head: [head](https://github.com/${REPO}/commit/${'a'.repeat(40)})
+Ledger: none
+Verdict: continue` });
+  });
+  assert.equal(w.cli('config', 'rounds=12').code, 0);
+  const resumed = launch();
+  assert.deepEqual([resumed.runId, resumed.rounds], [first.runId, 10]);
+  const fresh = launch('--fresh-run');
+  assert.notEqual(fresh.runId, first.runId);
+  assert.equal(fresh.rounds, 12);
+});
+
 function codexWorld() {
   const w = multi();
   const fixtureKeys = ['HOME', 'PATH', 'STUB_FIXTURE', 'STUB_LOG', 'XDG_STATE_HOME', 'CLAUDE_CONFIG_DIR', 'DEV_BATCH_ACCOUNTS'];

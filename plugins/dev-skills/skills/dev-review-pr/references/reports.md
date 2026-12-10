@@ -74,6 +74,12 @@ In the control case the same closing full review also raises F012, a valid P1. F
 
 Review-driven growth compares the PR's non-test added lines at the current head with the same count at the first reviewed head, as a percentage of the first. Count the added column of `git diff --numstat <base> <head>`, skipping `*.test.*`, `*_test.*` and `*.spec.*` files and anything under a `test/`, `tests/`, `__tests__/` or `fixtures/` directory. Round 1 reports `0%`; a zero first count makes any later non-test line exceed the ordinary limit. The ordinary ceiling is +20%. An explicit owner exception changes the ceiling only for the named structural change in that run. Keep measuring against the first reviewed head. Each later run starts with the ordinary rule.
 
+### Reports after an interruption
+
+A replacement session given an existing run ID continues at the next numbered round after the last published round of that run. Read all pages of trusted marked comments and submitted reviews, including the writer’s dispositions. Use the round 1 review’s base and first reviewed head to recover the growth baseline, and keep the original `R / LIMIT` denominator. Follow the [resumption preflight](../SKILL.md#resuming-an-interrupted-run) before starting a numbered round. At the limit the remaining closing reports keep `round=LIMIT` and their distinct phase tokens.
+
+For example, session A publishes rounds 1–4 and records F001. Its first reviewed head has 100 non-test additions. Session B opens with a full review at round 5 of the same run, carries F001 and its disposition, and assigns F002 to the next new finding. A head with 121 non-test additions measures +21%. If a writer would run, step 4 stops it for the owner unless an explicit exception covers that change.
+
 ### Repeated-invariant decision
 
 In this walkthrough, the approved AC requires the newer read's result to survive. The reviewer verified a fix for F001, a P1 where an older successful read overwrote the newer result. In a later round F004, a valid P1 in the error handler, shows an older read timing out and clearing that same result. Both break the same invariant. The coordinator applies [round step 4](../SKILL.md#round-step-4) and reports `blocked` before launching a writer, even though measured growth is only +19%.

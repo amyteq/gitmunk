@@ -1,9 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendedScope, coordinatorName, nextFreeName, sessionName, stagePrompt } from './prompts.mjs';
+import { appendedScope, coordinatorName, nextFreeName, reviewRun, sessionName, stagePrompt } from './prompts.mjs';
 
 const abbr = 'er';
 const settings = { rounds: 10, reviewer: 'codex', fixer: 'claude', reviewer_model: 'gpt-x', reviewer_effort: null, fixer_model: null, fixer_effort: 'high' };
+
+test('a review can resume before its first report, including after the configured budget changes', () => {
+  const first = reviewRun('review', settings);
+  const previous = { ...first, config: first.reviewConfig, reports: [] };
+  assert.deepEqual(reviewRun('review', { ...settings, rounds: 20, reviewer_profile: 'other' }, previous), first);
+  for (const [field, value] of Object.entries({ reviewer: 'claude', fixer: 'codex', reviewer_model: 'new-model',
+    fixer_model: 'new-model', reviewer_effort: 'high', fixer_effort: 'low' })) {
+    assert.notEqual(reviewRun('review', { ...settings, [field]: value }, previous).runId, first.runId, field);
+  }
+  assert.notEqual(reviewRun('review', settings, previous, { fresh: true }).runId, first.runId);
+  for (const verdict of ['approval-eligible', 'blocked', 'budget-exhausted']) {
+    assert.notEqual(reviewRun('review', settings, { ...previous, verdict }).runId, first.runId);
+  }
+  assert.throws(() => reviewRun('review', settings, { ...previous, runId: undefined }), /run ID/);
+  assert.throws(() => reviewRun('review', settings, { ...previous, config: undefined }), /recover the previous reviewer/);
+  assert.throws(() => reviewRun('review', settings, { ...previous, rounds: null }), /original round budget/);
+});
 
 test('names', () => {
   assert.equal(sessionName({ abbr, stage: 'refine', issue: 41 }), 'er-i41r');
