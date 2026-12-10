@@ -886,7 +886,8 @@ export function tick(ctx) {
   const ledger = {
     preserved, decisions: withObservations(current.decisions),
     ...(v2 && { version: 2 }),
-    summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
+    summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered) // #202 F035: an Active header keeps its Refine line present or absent
+      .filter((l) => !l.startsWith('- Refine:') || !current.summary || current.summary.some((x) => x.startsWith('- Refine:'))),
     header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
       loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it
@@ -917,8 +918,7 @@ export function tick(ctx) {
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
       ledger.decisions = withObservations(line); // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
-      writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
-      return true;
+      return writeSource({ repo: s.repo, src: s.src, gh, was: fresh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) }); // #202 F045: false when a discussion's own lookup reads another body
     });
     if (written.down) return written.down;
     if (written.value) {

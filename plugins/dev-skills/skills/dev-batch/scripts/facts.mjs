@@ -110,12 +110,15 @@ function withBodyFile(body, fn) {
 }
 
 /** Replaces the whole body. It reaches gh as `body=@<file>`, never as argv text. */
-export function writeSource({ repo, src, body, gh }) {
+export function writeSource({ repo, src, body, was, gh }) {
+  const found = src.kind === 'discussion' && readSource({ repo, src, gh }); // #202 F045: the node-ID lookup is a read too
+  if (found && was !== undefined && found.body !== was) return false; // a body other than `was`, the read the caller compared: nothing written
   withBodyFile(body, (file) => {
     if (inDiscussion(src)) graphql(gh, ['-f', `query=${UPDATE_DISCUSSION_COMMENT}`, '-f', `id=${src.nodeId}`, '-F', `body=@${file}`]);
     else if (src.kind !== 'discussion') run(gh, ['api', '-X', 'PATCH', restPath(repo, src), '-F', `body=@${file}`]);
-    else graphql(gh, ['-f', `query=${UPDATE_DISCUSSION}`, '-f', `id=${readSource({ repo, src, gh }).id}`, '-F', `body=@${file}`]);
+    else graphql(gh, ['-f', `query=${UPDATE_DISCUSSION}`, '-f', `id=${found.id}`, '-F', `body=@${file}`]);
   });
+  return true;
 }
 
 /** A new comment by the signed-in account on `parent` ({ kind: 'issue' | 'discussion', number }) → it as a source. */

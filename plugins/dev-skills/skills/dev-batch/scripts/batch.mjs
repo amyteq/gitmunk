@@ -881,7 +881,9 @@ async function takeover(flags, words) {
   // #202 D14: the identity and the validated receipt edit, with no write; only commit changes local state.
   const prepare = () => {
     const s = staged?.s ?? settingsOf(dir);
-    const local = parseLedger(staged?.region ?? read(join(dir, 'ledger.last.md')) ?? '', s).ledger, route = loop.coordinatorOf(dir, local.header); // #202 F030: the last written ledger, never the pending copy
+    let last = staged?.region; // #202 F030: the last written ledger, never the pending copy; absent only when the file does not exist
+    try { last ??= readFileSync(join(dir, 'ledger.last.md'), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') refuse('ledger-region', { detail: `ledger.last.md could not be read (${e.code}): nothing changed. The owner makes it readable` }); }
+    const local = parseLedger(last ?? '', s).ledger, route = loop.coordinatorOf(dir, local.header);
     const old = loop.coordinatorDisplay(dir, s);
     // #202: never a previous locator or alias, for any --coordinator value; the route only vouches for a key-shaped own name. D4: pool aliases only.
     const resolved = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s), s.src);
@@ -895,7 +897,7 @@ async function takeover(flags, words) {
     if (local.decisions && !ledger.decisions) refuse('ledger-region', { detail: 'the source lacks the decision receipt that the last written ledger has: nothing changed. The owner restores it from ledger.last.md' }); // F030: never an empty history
     warnings = [...resolved.warnings, ...handWrittenLines(body, found).map((n) =>
       `hand-written-coordinator-line: line ${n} of the source, outside the ledger region, names a coordinator or a Batch ledger heading; the owner can remove it if it is stale`)];
-    // F035: the Active and Refine lines are replaced in place; only --refine-owner adds a Refine line where the header has none.
+    // F035: the Active and Refine lines are replaced in place; only --refine-owner adds a Refine line to an Active header that has none (F044: converting a legacy Coordinator: line writes the full stage summary, Refine line included).
     const shape = ledger.summary?.map((l) => (l.startsWith('Active coordinator:') ? summary[0] : l.startsWith('- Refine:') ? summary[1] : l)) ?? summary;
     const add = !!flags['refine-owner'] && !shape.includes(summary[1]), header = region => coordinatorHeader(region, next, summary, add);
     if (add) shape.splice(1, 0, summary[1]);
@@ -1137,13 +1139,13 @@ function decisionLedger(s, given) {
   const edit = (next, updateHeader = region => region, want = {}) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header, summary, decisions, routing, ...rest }) => JSON.stringify([rest, header, summary, decisions, routing]); // #202 F019, F020, F030: the whole parse, the header to `want`'s, and one receipt, this one
-    const n = (l, t = edited) => t.split(/\r?\n/).filter((x) => x.replace(/\s+/g, ' ').trimStart().startsWith(l)).length; // #202 F020: a line that reads as `l` however it is indented or spaced
+    const n = (l, t = edited) => t.split(/\r?\n/).filter((x) => (want.summary ? x.replace(/\s+/g, ' ').trimStart() : x).startsWith(l)).length; // #202 F020: for a takeover, a line that reads as `l` however it is indented or spaced (F046: as written for an owner decision)
     // #202 F020: one Active line, at most one Refine line and one routing marker in the region, each the one the parser reads in the header (want.summary, want.routing)
     const shaped = !want.summary || (n('Active coordinator:') === 1 && n('- Refine:') < 2 && n('- Refine:') === n('- Refine:', want.summary.join('\n')) && n('<!-- dev-batch:routing ') === 1);
     if (at?.start !== 0 || at.end !== edited.length || n('<!-- dev-batch:decisions ') !== 1 || !shaped || kept(regionOf(edited, s.repo).ledger) !== kept({ ...ledger, decisions: marker(next), ...want })) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header, or a header line is missing, duplicated or misplaced: nothing changed' });
     return () => {
       unchanged();
-      writeSource({ ...target, body: spliceLedger(body, edited) });
+      if (!writeSource({ ...target, body: spliceLedger(body, edited), was: body })) refuse('decision-deferred'); // #202 F045: its own node-ID lookup read another body
       if (want.summary ? read() !== spliceLedger(body, edited) : regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred'); // #202 F041: a takeover's whole body, as submitted
     };
   };
