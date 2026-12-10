@@ -4342,7 +4342,7 @@ for (const trigger of ['worker limit', 'coordinator limit', '5h', '7d']) {
     assert.deepEqual([display.handedOver, display.identity.locator, display.identity.accountDir], [true, 'er-i40c2', w.accts[2].dir]);
     assert.deepEqual(w.get('lease.json'), { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c2', alias: 'A3' });
     assert.equal(w.get('settings.json').paused, false);
-    assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session er-i40c2 · Claude account A3');
+    assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session er-i40c2 · Claude account A3 · model opus · effort xhigh');
     assert.equal(w.ledger().log.filter(l => l.event === 'handover: A1 → A3, coordinator er-i40c2 (automatic)').length, 1);
     assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 1);
     assert.ok(w.claudeCalls.some(c => c.cfg === w.accts[0].dir && c.args.join(' ') === 'stop ' + id));

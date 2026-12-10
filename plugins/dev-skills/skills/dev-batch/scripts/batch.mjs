@@ -113,7 +113,7 @@ const invokedIn = process.cwd(); // #202: a relative CLAUDE_CONFIG_DIR resolves 
 const currentDir = () => resolve(invokedIn, expandHome(env.CLAUDE_CONFIG_DIR || '~/.claude', env));
 const accountInDir = (accounts, dir) => accounts.find(a => resolve(a.dir) === dir);
 // #202 D3: after the pool, a coordinator's alias comes from the settings file's `dev-batch.accounts`, then its `accounts`.
-const identityOf = (flags, pool, locator, src) => coordinatorIdentity(flags, { env, accountDir: flags.coordinator === 'claude' ? currentDir() : null, pool, locator, src, run: boundedRun,
+const identityOf = (flags, pool, locator, src, previous) => coordinatorIdentity(flags, { env, accountDir: flags.coordinator === 'claude' ? currentDir() : null, pool, locator, src, previous, run: boundedRun,
   declared: [batchFile?.accounts, sharedDefaults.accounts].filter((list) => list?.length).flatMap((list) => parseAccounts(JSON.stringify(list), env)) });
 const cli = (account) => ({ configDir: account.dir });
 const loopCtx = (dir) => ({ dir, settings: settingsOf(dir), gh, now: Date.now(), host: HOST, pid: process.pid });
@@ -488,7 +488,7 @@ function init(flags) {
   const ledger = {
     decisions: marker({ active: digest(selection) }),
     ...(joined.v2 && { version: 2 }),
-    summary: stageSummary(values, identity, refineOwner, metered.has(publicAccount(identity, values.accounts))),
+    summary: stageSummary({ ...values, sources }, identity, refineOwner, metered.has(publicAccount(identity, values.accounts))),
     header: { alias: coordinator?.alias, coordinator: locator, loop: 'running', cap: values.cap, merge: values.merge, changed: `${utc()} UTC`, waiting: 0 },
     authorization, ...(joined.v2 && { repos: joined.repos }), rows: tasks.map((t, i) => ({ ...newRow(t, batches.get(rowKey(t))), n: i + 1 })), log: [],
   };
@@ -885,7 +885,7 @@ async function takeover(flags, words) {
     const local = parseLedger(last ?? '', s).ledger, route = loop.coordinatorOf(dir, local.header);
     const old = loop.coordinatorDisplay(dir, s);
     // #202: never a previous locator or alias, for any --coordinator value; the route only vouches for a key-shaped own name. D4: pool aliases only.
-    const { identity, warnings: identityWarnings } = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s), s.src);
+    const { identity, warnings: identityWarnings } = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s), s.src, old.identity);
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
     const account = accountInDir(s.accounts, identity.accountDir);
     const next = { alias: account?.alias ?? null, coordinator: identity.locator,
@@ -896,7 +896,12 @@ async function takeover(flags, words) {
     warnings = [...identityWarnings, ...handWrittenLines(body, found).map((n) =>
       `hand-written-coordinator-line: line ${n} of the source, outside the ledger region, names a coordinator or a Batch ledger heading; the owner can remove it if it is stale`)];
     // F035: the Active and Refine lines are replaced in place; only --refine-owner adds a Refine line to an Active header that has none (F044: converting a legacy Coordinator: line writes the full stage summary, Refine line included).
-    const shape = ledger.summary?.map((l) => (l.startsWith('Active coordinator:') ? summary[0] : l.startsWith('- Refine:') ? summary[1] : l)) ?? summary;
+    const shape = ledger.summary?.map(line => {
+      if (line.startsWith('Active coordinator:')) return summary[0];
+      if (line.startsWith('- Refine:')) return summary[1];
+      if (line.startsWith('- Claude usage cap ')) return summary.at(-1);
+      return line;
+    }) ?? summary;
     const add = !!flags['refine-owner'] && !shape.includes(summary[1]), header = region => coordinatorHeader(region, next, summary, add);
     if (add) shape.splice(1, 0, summary[1]);
     const routed = { ...ledger.header, coordinator: publicLocator(next.coordinator), alias: publicName(next.alias), metered: undefined }; // F020: as the marker reads back

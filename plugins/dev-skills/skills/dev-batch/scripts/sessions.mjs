@@ -65,26 +65,34 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
-// Each transcript copy contributes its latest name for this session.
-export function transcriptName(configDir, sessionId) {
+// Each transcript copy contributes its latest evidence for each field independently.
+export function transcriptIdentity(configDir, sessionId) {
   try {
-    const root = join(configDir, 'projects'), names = new Set();
+    const root = join(configDir, 'projects');
+    const values = { name: new Set(), model: new Set(), effort: new Set() };
     for (const slug of readdirSync(root)) {
       const path = join(root, slug, `${sessionId}.jsonl`);
       if (!existsSync(path)) continue;
-      let name = null;
+      const latest = {};
       for (const line of readFileSync(path, 'utf8').split('\n')) {
-        if (!line.includes('"agent-name"')) continue;
+        if (!line.includes('"agent-name"') && !line.includes('"assistant"')) continue;
         try {
           const entry = JSON.parse(line);
-          if (entry?.type === 'agent-name' && (entry.sessionId ?? sessionId) === sessionId) name = typeof entry.agentName === 'string' ? entry.agentName : null;
+          if (!entry || (entry.sessionId ?? sessionId) !== sessionId) continue;
+          if (entry.type === 'agent-name') latest.name = entry.agentName;
+          if (entry.type === 'assistant' && !entry.isSidechain && !entry.agentId && !entry.isApiErrorMessage && entry.message?.model !== '<synthetic>') {
+            if (entry.message?.model != null) latest.model = entry.message.model;
+            if (entry.effort != null) latest.effort = entry.effort;
+          }
         } catch { /* a partial line */ }
       }
-      if (name !== null) names.add(name);
+      for (const [key, value] of Object.entries(latest)) if (typeof value === 'string') values[key].add(value);
     }
-    return names.size === 1 ? [...names][0] : null;
-  } catch { return null; }
+    return Object.fromEntries(Object.entries(values).map(([key, set]) => [key, set.size === 1 ? [...set][0] : null]));
+  } catch { return {}; }
 }
+
+export const transcriptName = (configDir, sessionId) => transcriptIdentity(configDir, sessionId).name ?? null;
 
 // A missing or unreadable entry cannot establish that it is safe to interrupt the coordinator.
 export function activeSince(configDir, agent, since) {

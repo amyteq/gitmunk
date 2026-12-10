@@ -796,8 +796,10 @@ test('#202 D6 finds hand-written coordinator lines and Batch ledger headings onl
 
 test('#202 F019, F020: coordinatorHeader edits only the header lines, whatever each line ends with', () => {
   const route = { coordinator: 'er-i40b', alias: null };
-  const summary = ['Active coordinator: Claude · session er-i40b · Claude account A1', '- Refine: native Claude · model CLI default'];
-  const region = renderLedger({ ...example(), summary: ['Active coordinator: Claude · session old-lead · Claude account A2', '- Refine: coordinator (Claude)', '- Implement: Claude'] });
+  const usage = '- Claude usage cap 80% · review usage cap 70%';
+  const summary = ['Active coordinator: Claude · session er-i40b · Claude account A1 · model opus[1m] · effort xhigh',
+    '- Refine: native Claude · model CLI default', usage + ' · autocompact 200k · coordinator failover on'];
+  const region = renderLedger({ ...example(), summary: ['Active coordinator: Claude · session old-lead · Claude account A2', '- Refine: coordinator (Claude)', '- Implement: Claude', usage] });
   const lines = region.split('\n');
   const at = (prefix) => lines.findIndex((l) => l.startsWith(prefix));
   const mixed = (crlf) => lines.map((l, i) => l + (i === lines.length - 1 ? '' : crlf.includes(i) ? '\r\n' : '\n')).join('');
@@ -807,11 +809,18 @@ test('#202 F019, F020: coordinatorHeader edits only the header lines, whatever e
     assert.deepEqual(findRegion(out), { start: 0, end: out.length });
     assert.deepEqual(kept(out), kept(text));
     assert.deepEqual(kept(out).rows.length, 3);
-    assert.deepEqual(parseLedger(out).ledger.summary, [...summary, '- Implement: Claude']);
+    assert.deepEqual(parseLedger(out).ledger.summary, [summary[0], summary[1], '- Implement: Claude', summary[2]]);
     assert.deepEqual(out.match(/<!-- dev-batch:routing .* -->/g), ['<!-- dev-batch:routing locator=er-i40b preferred-account=- -->']);
     assert.equal(out.includes('\r\n'), text.includes('\r\n')); // one ending, the region's, as a tick writes it
     assert.doesNotMatch(out.replaceAll('\r\n', ''), /\r/);
   }
+  const note = `<details><summary>Owner note</summary>\n\n${usage}\n\n</details>`;
+  // A parsed summary bullet can follow Batch. A copy in the folded log is just text.
+  const annotated = region.replace(usage + '\n', '').replace('Owner authorization', usage + '\nOwner authorization')
+    .replace('</details>', note + '\n</details>');
+  const out = coordinatorHeader(annotated, route, summary);
+  assert.ok(out.includes(note));
+  assert.ok(parseLedger(out).ledger.summary.includes(summary[2]));
   // F020: a deleted Active coordinator line is not guessed back, so the receipt edit's check refuses it (batch.test.mjs).
   for (const eol of ['\n', '\r\n']) {
     const deleted = region.replace(/^Active coordinator: .*\n/m, '').replaceAll('\n', eol);
