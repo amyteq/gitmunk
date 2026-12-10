@@ -4883,16 +4883,18 @@ test('#207: init and takeover show each session’s own settings and the effecti
   const withModel = await takeoverRecords(w, '--coordinator', 'claude');
   assert.equal(withModel.line, claude + ' · model claude-opus · effort unknown');
   assert.equal(w.ledger().summary.at(-1), cap + ' · autocompact 200k · coordinator failover on');
-  fs.appendFileSync(transcript, '\n' + JSON.stringify({ ...assistant, message: { model: 'abcdef012345[1m]' }, effort: 'high' }));
-  const withEffort = await takeoverRecords(w, '--coordinator', 'claude');
-  assert.equal(withEffort.line, claude + ' · model unknown · effort high');
+  fs.appendFileSync(transcript, '\n' + JSON.stringify({ ...assistant, message: { model: 'abcdef012345[1m]' } }));
+  const privateModel = await takeoverRecords(w, '--coordinator', 'claude');
+  assert.equal(privateModel.line, claude + ' · model unknown · effort unknown');
 
   assert.equal(w.cli('config', 'autocompact=auto', 'coordinator_failover=off').code, 0);
   const codex = await takeoverRecords(w, '--coordinator', 'codex', '--session-label', 'batch-lead', '--codex-profile', 'build');
   assert.equal(codex.line, 'Active coordinator: Codex · session batch-lead · profile build');
   assert.equal(w.ledger().summary.at(-1), cap + ' · autocompact auto · coordinator failover off');
+  assert.equal(w.cli('config', 'autocompact=0').code, 0);
   const missing = await takeoverRecords(w, '--coordinator', 'codex', '--session-label', 'batch-lead');
   assert.equal(missing.line, 'Active coordinator: Codex · session batch-lead · profile unknown');
+  assert.equal(w.ledger().summary.at(-1), cap + ' · autocompact off · coordinator failover off');
 });
 
 test('#202 AC-7: takeover reports hand-written coordinator lines outside the region and keeps every byte around it', async () => {
