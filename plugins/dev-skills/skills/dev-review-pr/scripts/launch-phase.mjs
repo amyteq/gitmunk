@@ -3,16 +3,16 @@ import { LIMIT_DIAGNOSTIC, PROFILE_NAME, activeCooling, codexHome, coolUntil, lo
 export { readToml, resolveCodex } from '../../../scripts/codex-profiles.mjs';
 import { LIMIT, claudeCompaction, claudeEnvironment, codexCompaction, integerLimit } from '../../../scripts/compaction.mjs';
 import { chooseAccount, isMetered, readSnapshot } from '../../../scripts/account-usage.mjs';
-import { accountLogin, callClaude, currentAccountDir, launchReceipt, listAgents } from '../../../scripts/session.mjs';
+import { accountLogin, currentAccountDir, launchReceipt, listAgents } from '../../../scripts/session.mjs';
 import { parseProfile, readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
-import { stop, transcriptPath } from '../../dev-batch/scripts/sessions.mjs';
+import { transcriptPath } from '../../dev-batch/scripts/sessions.mjs';
 import { summarizeTranscript } from '../../dev-batch/scripts/metrics.mjs';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import path, { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Launches one dev-review-pr phase on an explicitly selected route and writes its phase record.
@@ -36,6 +36,8 @@ const STREAM_LIMIT = 4 << 20;
 const groups = new Set();
 // An expired subprocess answers nothing, so its phase ends as a timeout instead of continuing from a missing answer.
 const timeouts = [];
+// The background route's one deadline: no call starts after it, and a call still running at it is killed with its group at once.
+let deadline = Infinity;
 const killGroup = (pid, signal) => { try { process.kill(-pid, signal); } catch { /* the group has already gone */ } };
 const stopGroups = (signal) => { for (const pid of groups) killGroup(pid, 'SIGKILL'); process.exit(signal === 'SIGINT' ? 130 : 143); };
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, stopGroups);
@@ -56,9 +58,6 @@ export const DEFAULT_TOKEN_BUDGET = 100000;
 const POLL_MS = 5000;
 // A listed background session in one of these states has ended; one in another state after it answered is still active.
 const ENDED = new Set(['done', 'stopped', 'failed']);
-// `claude agents --json --all` lists every session the account has run, so its output can outgrow spawnSync's 1 MiB default.
-const runClaude = (cmd, args, options) => { const r = spawnSync(cmd, args, { ...options, encoding: 'utf8', maxBuffer: Infinity });
-  return { code: r.status, stdout: r.stdout, stderr: r.stderr, error: r.error }; };
 
 // Hands each stdout line to onLine as it arrives, so the capture cap never hides a later event. A line longer than the cap
 // is not kept and arrives as null.
@@ -79,9 +78,13 @@ function lineReader(onLine) {
 
 // Every probe and phase runs as its own process group, so a timeout, or the end of the phase,
 // stops the whole tree, including children that outlive their parent.
-function runBounded(command, args, { cwd, env, prompt, timeoutSeconds, label, onLine }) {
+// A `background` call keeps a listing of every session the account has run whole, and a session daemon it starts outlives it.
+function runBounded(command, args, { cwd, env, prompt, timeoutSeconds, label, onLine, background = false }) {
   return new Promise((resolve) => {
     const started = Date.now();
+    // A timer can fire a millisecond early, so the kill gets one more: it never comes before the deadline, and no call starts after it.
+    const limit = Math.min(timeoutSeconds * 1000, deadline - started);
+    if (limit <= 0) { timeouts.push(`${label} did not start: the deadline had passed`); return resolve({ stdout: '', stderr: '', timedOut: true, elapsedMs: 0, code: null, signal: null }); }
     const out = [];
     const err = [];
     let timedOut = false;
@@ -101,21 +104,22 @@ function runBounded(command, args, { cwd, env, prompt, timeoutSeconds, label, on
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      signalGroup('SIGTERM');
+      signalGroup(deadline < Infinity ? 'SIGKILL' : 'SIGTERM');
       setTimeout(() => {
         signalGroup('SIGKILL');
         child.stdout.destroy();
         child.stderr.destroy();
       }, GRACE_MS).unref();
-    }, timeoutSeconds * 1000);
+    }, limit + 1);
     // Each stream is capped, so a flooding or malfunctioning CLI cannot exhaust the helper before its timeout.
-    const capture = (sink) => { let size = 0; return (chunk) => { if (size > STREAM_LIMIT) return; size += chunk.length;
-      sink.push(size <= STREAM_LIMIT ? chunk : Buffer.concat([chunk.subarray(0, STREAM_LIMIT + chunk.length - size), Buffer.from('\n[stream truncated]\n')])); }; };
+    const cap = background ? Infinity : STREAM_LIMIT;
+    const capture = (sink) => { let size = 0; return (chunk) => { if (size > cap) return; size += chunk.length;
+      sink.push(size <= cap ? chunk : Buffer.concat([chunk.subarray(0, cap + chunk.length - size), Buffer.from('\n[stream truncated]\n')])); }; };
     const keep = capture(out);
     child.stdout.on('data', (chunk) => { lines?.write(chunk); keep(chunk); });
     child.stderr.on('data', capture(err));
     child.on('error', (error) => finish({ code: null, signal: null, spawnError: error.code ?? error.message }));
-    child.on('exit', () => signalGroup('SIGKILL'));
+    if (!background) child.on('exit', () => signalGroup('SIGKILL'));
     child.on('close', (code, signal) => finish({ code, signal }));
     if (prompt) {
       child.stdin.on('error', () => {});
@@ -127,17 +131,13 @@ function runBounded(command, args, { cwd, env, prompt, timeoutSeconds, label, on
 const git = async (worktree, args, timeoutSeconds) => {
   const result = await runBounded('git', ['-C', worktree, ...args], { env: process.env, timeoutSeconds, label: `git ${args[0]}` });
   return result.code === 0 ? result.stdout.trim() : null; };
-// After a phase, the worktree's HEAD and state; a reviewer that changed either is blocked.
-const worktreeAfter = async (request, record, probeSeconds) => {
-  record.head_after = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
-  record.dirty_after = (await git(request.worktree, ['status', '--porcelain'], probeSeconds)) !== '';
-  if (request.role === 'reviewer' && (record.head_after !== record.head_before || record.dirty_after)) record.blockers.push('read-only violation: the reviewer changed the worktree'); };
 
 // ---- The bounded worker: every model-directed read, edit and command runs apart from the logged-in CLI. ----
 
 export const BOUNDED_SHELL = fileURLToPath(new URL('./bounded-shell.sh', import.meta.url));
 const real = (path) => { try { return realpathSync(path); } catch { return null; } };
-const covers = (outer, inner) => outer === inner || inner.startsWith(`${outer}/`);
+// By the platform's own path rules, so on Windows the comparison ignores case and accepts either separator.
+export const covers = (outer, inner, native = path) => { const rel = native.relative(outer, inner); return rel !== '..' && !rel.startsWith(`..${native.sep}`) && !native.isAbsolute(rel); };
 // The first of `mounts` that holds `dir`, by real path: a host-written file there is in reach of the worker or the PR.
 const within = (dir, mounts) => mounts.map(real).find((mount) => mount && covers(mount, real(dir)));
 
@@ -470,8 +470,8 @@ function finalAnswer(transcript) {
 }
 
 // The background route: one named `claude --bg` session with no tools, run from the phase's scratch directory, so no PR file
-// loads. One deadline, counted from the start of the phase, bounds the launch and every listing. A session still `working` at
-// the deadline is stopped; one that has ended is read once; one listed in another state is collected once it has answered.
+// loads. One deadline, counted from the start of the phase, bounds the preflight, the launch and every listing. A session still
+// active at the deadline, or active after it answered, is stopped and its transcript read again; one that has ended is read once.
 async function runBackground(request, record, env, scratch, probeSeconds, finish) {
   const inside = within(scratch, [request.worktree]);
   if (inside) { record.blockers.push(`scratch: the scratch directory lies inside the worktree ${inside}; set TMPDIR outside it`); return finish('refused'); }
@@ -481,58 +481,70 @@ async function runBackground(request, record, env, scratch, probeSeconds, finish
   writeFileSync(appended, Buffer.concat([brief.data, ...evidence.flatMap((file) => [Buffer.from(`\n\n## Evidence file: ${basename(file.path)}\n\n`), file.data]),
     Buffer.from(`\n\n${QUOTE_HANDOFF}\n`)]), { mode: 0o600 });
   const started = Date.parse(record.started_at);
-  const deadline = started + request.timeout * 1000;
-  const ctx = { configDir: currentAccountDir(env), cwd: scratch, env, run: runClaude,
-    get timeout() { return Math.max(1, Math.min(probeSeconds * 1000, deadline - Date.now())); } };
+  // After the deadline, or once the session has ended or answered, the stop and the post-phase checks share one more probe limit.
+  const end = deadline, closing = end + probeSeconds * 1000, configDir = currentAccountDir(env);
+  const claude = async (args) => { const result = await runBounded('claude', args, { cwd: scratch, env: { ...env, CLAUDE_CONFIG_DIR: configDir }, timeoutSeconds: probeSeconds, label: `claude ${args[0]}`, background: true });
+    return { ...result, error: result.timedOut ? { message: 'timed out' } : result.spawnError && { message: result.spawnError } }; };
   const args = ['--bg', '--name', name, '--remote-control', name, ...(request.compaction.window ? ['--autocompact', request.compaction.window] : []),
     ...(request.model ? ['--model', request.model] : []), ...(request.effort ? ['--effort', request.effort] : []),
-    // No tool, MCP server or user hook, and only user settings, so no PR or packet text selects a command; managed hooks still run.
+    // D2: no tools, no user or plugin hooks, no MCP server and user settings only; managed (policy) hooks are the administrator's and still run.
     '--tools', '', '--setting-sources', 'user', '--settings', JSON.stringify({ disableAllHooks: true }),
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--append-system-prompt-file', appended, '--', FIRST_MESSAGE];
   record.compaction = request.compaction;
-  const timedOut = (fields) => ({ transport_failure: `timeout after ${Math.round((Date.now() - started) / 1000)}s`, ...fields });
-  if (Date.now() >= deadline) return finish('timeout', timedOut());
-  const launched = callClaude(ctx, args);
+  const timedOut = () => ({ transport_failure: `timeout after ${Math.round((Date.now() - started) / 1000)}s` });
+  if (Date.now() >= end) return finish('timeout', timedOut());
+  const launched = await claude(args);
   const receipt = launchReceipt(launched);
+  // Any printed receipt means the helper owns the session, whatever the exit code.
+  const id = receipt.id ?? /backgrounded · ([a-f0-9]{8})/.exec(launched.stdout)?.[1];
   record.exit_code = launched.code;
-  record.background = { name, id: receipt.id ?? null };
-  const output = { output: '', meta: `${launched.stdout ?? ''}${launched.stderr ?? ''}` };
+  record.background = { name, id: id ?? null };
+  const output = { output: '', meta: `${launched.stdout}${launched.stderr}` };
   let keep = false;
-  const ended = async (status, fields) => { record.elapsed_seconds = Math.round((Date.now() - started) / 1000); await worktreeAfter(request, record, probeSeconds);
+  // The reviewer post-phase check; as on the foreground route, only a collected answer is blocked by a changed worktree.
+  const ended = async (status, fields) => { deadline = closing; record.elapsed_seconds = Math.round((Date.now() - started) / 1000);
+    record.head_after = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
+    record.dirty_after = (await git(request.worktree, ['status', '--porcelain'], probeSeconds)) !== '';
+    if (!status && (record.head_after !== record.head_before || record.dirty_after)) record.blockers.push('read-only violation: the reviewer changed the worktree');
     return { ...finish(status ?? (record.blockers.length ? 'blocked' : 'completed'), fields, keep), output }; };
   // A session the helper may have started but cannot show to have stopped keeps its files, and the record says how to stop it.
-  const unstopped = () => { keep = true; record.blockers.push(`background: session ${name} (${receipt.id ?? 'no receipt'}) may still be running; stop it, then remove ${scratch}`); };
-  // At a timeout `claude stop` must follow the deadline, so it gets the probe limit rather than the time left.
-  const halt = () => { if (!stop({ ...ctx, timeout: probeSeconds * 1000 }, receipt.id)) unstopped(); };
+  const unstopped = () => { keep = true; record.blockers.push(`background: session ${name} (${id ?? 'no receipt'}) may still be running; stop it, then remove ${scratch}`); };
+  const halt = async () => { deadline = closing; if ((await claude(['stop', id])).code !== 0) unstopped(); };
   // Discovery and reading fail alike, with the filesystem's cause, so an unreadable account directory still ends in a record.
-  const transcript = (id) => { try { const path = typeof id === 'string' && id ? transcriptPath(ctx.configDir, id) : null;
-    return path ? { text: readFileSync(path, 'utf8') } : { cause: `no transcript of session ${id ?? '(none listed)'} under ${ctx.configDir}/projects` };
-  } catch (error) { return { cause: `the transcript of session ${id} cannot be read (${error.code ?? error.message})` }; } };
-  // Only a non-zero exit shows that no session started.
-  if (receipt.error && !(launched.code > 0)) unstopped();
-  if (receipt.error) return ended('failed', { transport_failure: `claude --bg: ${receipt.error.split('\n')[0].slice(0, 240)}` });
-  let entry, read, answer;
+  const transcript = (session) => { try { const file = typeof session === 'string' && session ? transcriptPath(configDir, session) : null;
+    return file ? { text: readFileSync(file, 'utf8') } : { cause: `no transcript of session ${session ?? '(none listed)'} under ${configDir}/projects` };
+  } catch (error) { return { cause: `the transcript of session ${session} cannot be read (${error.code ?? error.message})` }; } };
+  // Only a non-zero exit that printed no receipt shows that no session started.
+  if (receipt.error) { if (id) await halt(); else if (!(launched.code > 0)) unstopped();
+    return launched.timedOut ? ended('timeout', timedOut()) : ended('failed', { transport_failure: `claude --bg: ${receipt.error.split('\n')[0].slice(0, 240)}` }); }
+  let entry, read, answer, expired;
   for (;;) {
-    const list = Date.now() < deadline ? listAgents(ctx) : {};
+    // A listing that runs out of time, killed at the deadline or at its probe limit, ends the wait as a timeout.
+    const listing = Date.now() < end ? await claude(['agents', '--json', '--all']) : null;
+    expired = !listing || listing.timedOut; if (expired) break;
+    const list = listAgents({ run: () => listing });
     if (list.error) record.background.listing_error = list.error;
-    if (Date.now() >= deadline) { halt(); return ended('timeout', timedOut({ usage_reason: 'not-reported' })); }
-    entry = Array.isArray(list) ? list.find((agent) => agent.id === receipt.id) : undefined;
+    entry = Array.isArray(list) ? list.find((agent) => agent.id === id) : undefined;
     if (entry) Object.assign(record.background, { session: entry.sessionId ?? null, state: entry.state ?? null });
     read = entry && entry.state !== 'working' ? transcript(entry.sessionId) : {};
     answer = read.text === undefined ? {} : finalAnswer(read.text);
     if (entry && (ENDED.has(entry.state) || answer.report)) break;
-    await new Promise((resolve) => { setTimeout(resolve, Math.min(POLL_MS, deadline - Date.now())); });
+    await new Promise((resolve) => { setTimeout(resolve, Math.min(POLL_MS, end - Date.now() + 1)); });
   }
-  if (!ENDED.has(entry.state)) halt();
+  // A follow-up can reach an active session while it is stopped, so the answer collected is the final turn after the stop.
+  if (expired || !ENDED.has(entry.state)) { await halt(); read = entry ? transcript(entry.sessionId) : {}; answer = read.text === undefined ? {} : finalAnswer(read.text); }
   output.output = read.text ?? '';
   const summary = summarizeTranscript(output.output.split('\n'));
-  // summarizeTranscript counts a missing counter as 0, so the usage stands only if every message it sums reports all four.
-  const whole = output.output.split('\n').map(streamEvent).every((event) => event?.type !== 'assistant' || event.isApiErrorMessage || !event.message?.usage
-    || event.message.model === '<synthetic>' || ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'].every((key) => count(event.message.usage[key])));
+  // summarizeTranscript skips a message without usage and zero-fills a missing counter, so every billable message must report all four.
+  const billable = output.output.split('\n').map(streamEvent).filter((event) => event?.type === 'assistant' && !event.isApiErrorMessage && event.message?.model !== '<synthetic>');
+  const full = (usage) => isTable(usage) && ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'].every((key) => count(usage[key]));
+  const whole = billable.every((event) => (event.message?.usage ? full(event.message.usage)
+    : typeof event.message?.id === 'string' && billable.some((other) => other.message?.id === event.message.id && full(other.message.usage))));
   const tokens = usageOf(!whole ? null : summary.requests ? [[summary.tokens.input, summary.tokens.cacheRead, summary.tokens.cacheWrite, summary.tokens.output]] : [],
     { cost_usd: summary.costUsd, source: 'claude:transcript' });
   if (tokens.usage) tokens.usage.input += tokens.usage.cached_input + tokens.usage.cache_write;
   Object.assign(record, tokens);
+  if (expired) return ended('timeout', timedOut());
   record.observed = { provider: 'claude', model: answer.model ?? null, reported_model: answer.model ?? null, context: 'N/A (not emitted)',
     effort: /Unknown --effort value/.test(output.meta) ? 'rejected' : request.effort ? `${request.effort} (requested)` : 'N/A (not emitted)',
     session: entry.sessionId ?? null, completed: answer.report !== undefined };
@@ -559,7 +571,8 @@ async function runPhase(request) {
   let lastDir;
   const finish = (status, fields = {}, keep = false) => {
     for (const dir of keep ? [] : [scratch, lastDir]) if (dir) rmSync(dir, { recursive: true, force: true });
-    if (timeouts.length) { status = 'timeout'; fields = { timeouts, transport_failure: timeouts[0], ...fields }; }
+    // A timeout outranks every other outcome but `failed`, which keeps its cause and lists the timeouts beside it.
+    if (timeouts.length) { if (status !== 'failed') status = 'timeout'; fields = { timeouts, transport_failure: timeouts[0], ...fields }; }
     Object.assign(record, fields, { status, ended_at: record.ended_at ?? new Date().toISOString() });
     return { status, record, secrets }; };
 
@@ -575,6 +588,7 @@ async function runPhase(request) {
       record.blockers.push(`token-budget: the packet's ${bytes} bytes are estimated at ${estimate} tokens, over the budget of ${request.budget}`);
       return finish('refused');
     }
+    deadline = Date.parse(record.started_at) + request.timeout * 1000;
   }
   record.head_before = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
   if (record.head_before !== request.expectedHead) {
@@ -693,7 +707,8 @@ async function runPhase(request) {
     record.blockers.push('git-metadata: the phase changed the worktree\'s .git entry, so no Git command runs in it; inspect it before any commit');
     return { ...finish('blocked'), output: { output: phase.stdout, meta: phase.stderr } };
   }
-  await worktreeAfter(request, record, probeSeconds);
+  record.head_after = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
+  record.dirty_after = (await git(request.worktree, ['status', '--porcelain'], probeSeconds)) !== '';
   record.commits = record.head_after && record.head_after !== record.head_before
     ? ((await git(request.worktree, ['log', '--format=%H%x09%an <%ae>%x09%cn <%ce>', `${record.head_before}..${record.head_after}`], probeSeconds)) ?? '')
       .split('\n').filter(Boolean).map((line) => { const [sha, author, committer] = line.split('\t'); return { sha, author, committer }; }) : [];
@@ -718,6 +733,7 @@ async function runPhase(request) {
   if (toolBlocker) record.blockers.push(toolBlocker);
   const report = isCodex ? lastMessage(bounds.last) : unwrapReport(text);
   if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
+  if (request.role === 'reviewer' && (record.head_after !== record.head_before || record.dirty_after)) record.blockers.push('read-only violation: the reviewer changed the worktree');
   return { ...finish(record.blockers.length ? 'blocked' : 'completed'), output };
 }
 
@@ -907,15 +923,17 @@ function readInput(argv) {
     return { path, bytes: data.length, sha256: createHash('sha256').update(data).digest('hex'), data }; });
   return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'], route, budget, packet,
     round: positive(given.round, 'round'), attempt: positive(given.attempt, 'attempt'), timeout: positive(given.timeout, 'timeout'),
-    worktree: given.worktree, expectedHead: given['expected-head'], prompt: given.prompt, push: given.push,
+    worktree: given.worktree, expectedHead: given['expected-head'], push: given.push,
     output: destination(given.output, 'output'), meta: destination(given.meta, 'meta'), record: destination(given.record, 'record'),
     report: destination(given.report, 'report'),
     model: given.model, effort: given.effort, profile: given.profile, limit: given['model-auto-compact-token-limit'] };
 }
 
-// A secret quoted in JSON, or in JSON quoted again as a transcript does, is escaped once or twice; the longest form goes first.
-const escaped = (secret, times) => (times ? escaped(JSON.stringify(secret).slice(1, -1), times - 1) : secret);
-const redact = (text, secrets) => secrets.flatMap((secret) => [2, 1, 0].map((times) => escaped(secret, times))).reduce((value, form) => value.split(form).join('<redacted>'), text);
+// Also where JSON escapes a secret once or twice, as JavaScript does or, with \uXXXX for non-ASCII, as Python's json.dumps does.
+const ascii = (text) => text.replace(/[^\x00-\x7f]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+const escaped = (secret, times, wide) => (times ? escaped((wide ? ascii : String)(JSON.stringify(secret).slice(1, -1)), times - 1, wide) : secret);
+const redact = (text, secrets) => secrets.flatMap((secret) => [2, 1, 0].flatMap((times) => [escaped(secret, times, true), escaped(secret, times)]))
+  .reduce((value, form) => value.split(form).join('<redacted>'), text);
 
 async function main(argv) {
   let request;
@@ -954,8 +972,10 @@ async function main(argv) {
       writeFileSync(request.meta, redact(output.meta, secrets));
       if (output.report !== undefined) writeFileSync(request.report, redact(output.report, secrets));
     }
-    writeFileSync(request.record, redact(`${JSON.stringify(record, null, 2)}\n`, secrets));
-    console.log(JSON.stringify({ status, record: request.record, blockers: redact(JSON.stringify(record.blockers), secrets) }));
+    // The record is redacted value by value, so a secret that spans its JSON delimiters cannot change them.
+    const clean = (key, value) => (typeof value === 'string' ? redact(value, secrets) : value);
+    writeFileSync(request.record, `${JSON.stringify(record, clean, 2)}\n`);
+    console.log(JSON.stringify({ status, record: request.record, blockers: JSON.stringify(record.blockers, clean) }));
     return status === 'completed' ? 0 : 1;
   } catch (error) {
     // A usage, read or write failure is a phase that did not run, never a pass.

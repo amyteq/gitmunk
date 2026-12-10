@@ -148,7 +148,7 @@ The issue form uses `--issue <n> --role implement --batch <state-dir> --repo <ow
 
 ## Background review route
 
-`dev-review-pr`'s phase launcher can run a Claude reviewer phase as a named background session with `--route background`. The brief (`--prompt`) and the evidence files (`--evidence DIR`) travel in one appended system-prompt file, the session gets no tools, and its only prompt argument is a fixed first message. Before any launch the helper estimates the packet at its UTF-8 bytes divided by 2. It refuses a packet over the token budget, 100,000 estimated tokens by default or `--token-budget TOKENS`, and lists each file's size. Every phase record lists each packet file's size and SHA-256. See [the background route](skills/dev-review-pr/references/agents.md#background-route) for the staging rules.
+`dev-review-pr`'s phase launcher can run a Claude reviewer phase as a named background session with `--route background`. The brief (`--prompt`) and the evidence files (`--evidence DIR`) travel in one appended system-prompt file, and its only prompt argument is a fixed first message. The session gets no tools, no user or plugin hooks, no MCP server and user settings only; managed (policy) hooks still run, as on the foreground route. Before any launch the helper estimates the packet at its UTF-8 bytes divided by 2. It refuses a packet over the token budget, 100,000 estimated tokens by default or `--token-budget TOKENS`, and lists each file's size. Every phase record lists each packet file's size and SHA-256. See [the background route](skills/dev-review-pr/references/agents.md#background-route) for the staging rules.
 
 ## Check quoted evidence
 

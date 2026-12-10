@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { after } from 'node:test';
-import { BOUNDED_SHELL, FIRST_MESSAGE, readToml, resolveCodex, toolchainDirs } from './launch-phase.mjs';
+import { BOUNDED_SHELL, FIRST_MESSAGE, covers, readToml, resolveCodex, toolchainDirs } from './launch-phase.mjs';
 import { createHash } from 'node:crypto';
 
 const HELPER = fileURLToPath(new URL('./launch-phase.mjs', import.meta.url));
@@ -30,6 +30,8 @@ const { spawn, execFileSync } = require('node:child_process');
 const cli = require('node:path').basename(process.argv[1]);
 const argv = process.argv.slice(2);
 const env = process.env;
+// A CLI that handles SIGTERM keeps running until it is killed.
+if (env.STUB_IGNORE_TERM) process.on('SIGTERM', () => {});
 if (env.STUB_READING !== undefined) {
   // These short RPC replies and terminal errors must reach the launcher before process.exit().
   console.log = line => writeSync(1, line + '\\n');
@@ -38,7 +40,7 @@ if (env.STUB_READING !== undefined) {
 // Like Codex, a phase loads config.toml, and starts each configured MCP server beside the CLI, unless user configuration is ignored.
 const mcp = cli === 'codex' && argv[0] === 'exec' && !argv.includes('--ignore-user-config')
   ? [...readFileSync(env.CODEX_HOME + '/config.toml', 'utf8').matchAll(/^\\[mcp_servers\\.([^\\]]+)\\]/gm)].map((match) => match[1]) : [];
-appendFileSync(env.STUB_LOG, JSON.stringify({ cli, bin: process.argv[1], argv, mcp, home: env.CODEX_HOME ?? null,
+appendFileSync(env.STUB_LOG, JSON.stringify({ cli, bin: process.argv[1], argv, at: Date.now(), mcp, home: env.CODEX_HOME ?? null,
   key: env.AZURE_OPENAI_API_KEY ?? null, openai: env.OPENAI_API_KEY ?? null,
   disabled: env.DISABLE_AUTO_COMPACT ?? null, window: env.CLAUDE_CODE_AUTO_COMPACT_WINDOW ?? null,
   prefix: env.CLAUDE_CODE_SHELL_PREFIX ?? null, mode: env.BOUNDED_MODE ?? null, keys: Object.keys(env).sort(),
@@ -105,13 +107,17 @@ if (argv[0] === '--bg') {
   fs.copyFileSync(after('--append-system-prompt-file'), env.STUB_LOG + '.appended');
   if (env.STUB_BG_ECHO) console.error(env.STUB_BG_ECHO);
   if (env.STUB_BG_RECEIPT !== undefined) { console.log(env.STUB_BG_RECEIPT); process.exit(0); }
+  if (env.STUB_BG_REFUSE) { console.error('Error: synthetic refusal'); process.exit(2); }
   if (env.STUB_BG_TOUCH) fs.writeFileSync(env.STUB_BG_TOUCH, 'changed during the review');
   const bg = { id: 'b9a8c7d6', sessionId: '00000000-0000-4000-8000-00000000b001', name: after('--name'), cwd: process.cwd(), kind: 'background',
     model: env.STUB_MODEL ?? after('--model') ?? 'configured-claude', first: argv.at(-1) };
   fs.writeFileSync(env.STUB_LOG + '.bg', JSON.stringify(bg));
   bgTranscript(fs, bg, bgStates.length === 1);
+  // A session daemon the launch starts in its own process group must outlive the launch.
+  if (env.STUB_BG_DAEMON) fs.writeFileSync(env.STUB_BG_DAEMON, String(spawn('sleep', ['30'], { stdio: 'ignore' }).pid));
   console.log('backgrounded · b9a8c7d6 · ' + after('--name'));
-  // A launch can print a valid receipt and still exit non-zero.
+  // A launch can print a valid receipt and still exit non-zero, or not exit at all.
+  if (env.STUB_BG_EXIT === 'hang') { setTimeout(() => {}, 30000); return; }
   if (env.STUB_BG_EXIT) { console.error('Error: synthetic launch failure'); process.exit(Number(env.STUB_BG_EXIT)); }
   process.exit(0);
 }
@@ -123,14 +129,21 @@ if (argv[0] === 'agents') {
   const bg = fs.existsSync(env.STUB_LOG + '.bg') ? JSON.parse(fs.readFileSync(env.STUB_LOG + '.bg', 'utf8')) : null;
   if (bg && bgStates.length > 1 && polls === bgStates.length - 1) bgTranscript(fs, bg, true);
   const { model, first, ...entry } = bg ?? {};
-  // A long-lived account lists thousands of earlier sessions: here 1,752,001 bytes, over spawnSync's default 1 MiB capture.
-  const earlier = env.STUB_BG_LISTING === 'large' ? Array.from({ length: 6000 }, (_, i) => ({ id: i.toString(16).padStart(8, '0'),
+  // A long-lived account lists thousands of earlier sessions: here 4,672,001 bytes, over spawnSync's default 1 MiB and the 4 MiB cap on other calls.
+  const earlier = env.STUB_BG_LISTING === 'large' ? Array.from({ length: 16000 }, (_, i) => ({ id: i.toString(16).padStart(8, '0'),
     sessionId: '00000000-0000-4000-8000-' + String(i).padStart(12, '0'), name: 'earlier-' + 'x'.repeat(160), state: 'done', cwd: '/', kind: 'background' })) : [];
   // Written without process.exit, so a large listing reaches the pipe whole.
   process.stdout.write(JSON.stringify([...earlier, ...(bg ? [{ ...entry, state: bgStates[Math.min(polls, bgStates.length - 1)] }] : [])]) + '\\n');
   return;
 }
-if (argv[0] === 'stop') process.exit(Number(env.STUB_STOP_EXIT ?? 0));
+if (argv[0] === 'stop') {
+  // A Remote Control follow-up, and perhaps its answer, can reach the session while it is being stopped.
+  if (env.STUB_STOP_APPEND) {
+    const bg = JSON.parse(readFileSync(env.STUB_LOG + '.bg', 'utf8'));
+    appendFileSync(env.CLAUDE_CONFIG_DIR + '/projects/-stub/' + bg.sessionId + '.jsonl', JSON.parse(env.STUB_STOP_APPEND).map((line) => JSON.stringify(line) + '\\n').join(''));
+  }
+  process.exit(Number(env.STUB_STOP_EXIT ?? 0));
+}
 const prompt = readFileSync(0);
 if (env.STUB_PROMPT) writeFileSync(env.STUB_PROMPT, prompt);
 if (env.STUB_LEAK) { const value = env.SYNTHETIC_PROVIDER_KEY ?? env.AZURE_OPENAI_API_KEY; console.log(value); console.error('leak ' + value); }
@@ -1831,6 +1844,9 @@ const bgCalls = (run) => run.log.filter((entry) => entry.argv[0] === '--bg');
 const listCalls = (run) => run.log.filter((entry) => entry.argv[0] === 'agents');
 const stopCalls = (run) => run.log.filter((entry) => entry.argv[0] === 'stop').map((entry) => entry.argv);
 const SESSION = '00000000-0000-4000-8000-00000000b001';
+const TRANSCRIPT_USAGE = { input: 1350, cached_input: 50, cache_write: 100, output: 300, cost_usd: null, source: 'claude:transcript' };
+// How long after the deadline that the record implies the fake received `claude stop`, by the fake's own clock and unrounded.
+const stopLag = (run, seconds) => run.log.find((entry) => entry.argv[0] === 'stop').at - (Date.parse(run.record.started_at) + seconds * 1000);
 // The phase's scratch directory lies in the fixture, so a kept one is removed with it.
 const background = (f, flags = {}, env = {}) => { mkdirSync(join(f.root, 'tmp'), { recursive: true });
   return launch(f, { provider: 'claude', flags: { route: 'background', ...flags }, env: { TMPDIR: join(f.root, 'tmp'), ...env } }); };
@@ -1961,7 +1977,7 @@ test('#208 AC-5 a finished background session writes the report and a completed 
     assert.deepEqual([run.code, run.record.status, run.report], [0, 'completed', '## Review\n\nNo findings.\n'], run.stderr + run.recordText);
     assert.equal(run.record.observed.session, SESSION);
     assert.equal(run.record.observed.model, 'configured-claude');
-    assert.deepEqual(run.record.usage, { input: 1350, cached_input: 50, cache_write: 100, output: 300, cost_usd: null, source: 'claude:transcript' });
+    assert.deepEqual(run.record.usage, TRANSCRIPT_USAGE);
     assert.deepEqual(run.record.background, { name: 'run-1-r1-review-1', id: 'b9a8c7d6', session: SESSION, state });
     // An answered session that stays listed as active is stopped; a done one is left alone.
     assert.deepEqual(stopCalls(run), state === 'done' ? [] : [['stop', 'b9a8c7d6']]);
@@ -1972,7 +1988,7 @@ test('#208 AC-5 a finished background session writes the report and a completed 
   }
 });
 
-test('#208 AC-5 a listing larger than 1 MiB still finds the finished session', () => {
+test('#208 AC-5 a listing larger than 4 MiB still finds the finished session', () => {
   const run = background(fixture(), {}, { STUB_BG_LISTING: 'large' });
   assert.deepEqual([run.code, run.record.status, run.report], [0, 'completed', 'OK'], run.stderr + run.recordText);
 });
@@ -1998,20 +2014,29 @@ test('#208 AC-5 a background session still working, or listed without an answer,
     assert.deepEqual([run.code, run.record.status, stopCalls(run), listCalls(run).length], [1, 'timeout', [['stop', 'b9a8c7d6']], 1], run.stderr + run.recordText);
     assert.match(run.record.transport_failure, /^timeout after \d+s$/);
     assert.ok(!existsSync(join(f.root, 'report.md')));
-    // The record keeps the last listing's session and state, and a launched session without counts is not-reported.
+    // No call ran out of time and none started after the deadline; the fake received the stop at the deadline, not before it.
+    assert.equal(run.record.timeouts, undefined, run.recordText);
+    const lag = stopLag(run, 2);
+    assert.ok(lag >= 0 && lag < 1000, `the stop came ${lag} ms after the deadline`);
+    // The record keeps the last listing's session and state. The transcript is read again after the stop for its usage, so the
+    // working session's counts are kept and only a session that wrote none is not-reported.
     assert.deepEqual(run.record.background, { name: 'run-1-r1-review-1', id: 'b9a8c7d6', session: SESSION, state: env.STUB_BG_STATE.split(',')[0] });
-    assert.deepEqual([run.record.usage, run.record.usage_reason, run.record.elapsed_seconds >= 2], [null, 'not-reported', true]);
+    const counted = env.STUB_BG_STATE === 'working';
+    assert.deepEqual([run.record.usage, run.record.usage_reason, run.record.elapsed_seconds >= 2],
+      [counted ? TRANSCRIPT_USAGE : null, counted ? undefined : 'not-reported', true], run.recordText);
   }
   // A failing listing leaves its diagnostic in the record.
   const failing = background(fixture(), { timeout: '2' }, { STUB_BG_LISTING: 'fail' });
   assert.deepEqual([failing.record.status, failing.record.background.listing_error], ['timeout', 'Error: synthetic listing failure'], failing.recordText);
 });
 
-test('#208 AC-5 the deadline counts from the start of the phase, so a slow preflight launches nothing', () => {
-  // Two Git probes of 1.2 s each use up a 2 s timeout, though neither expires on its own.
-  const run = background(fixture({ gitDelay: 1200 }), { timeout: '2' });
-  assert.deepEqual([run.code, run.record.status, claudeCalls(run).map(({ argv }) => argv[0])], [1, 'timeout', ['--version']], run.stderr + run.recordText);
-  assert.match(run.record.transport_failure, /^timeout after \d+s$/);
+test('#208 AC-5 the deadline counts from the start of the phase, so a slow preflight launches nothing and records a timeout', () => {
+  // Two Git probes of 1.2 s each would use up a 2 s timeout: the second gets only the time left and is killed at the deadline. The
+  // version probe, which would fail here, never starts, so the phase records a timeout, never a refusal.
+  const run = background(fixture({ gitDelay: 1200 }), { timeout: '2' }, { STUB_VERSION_FAIL: '1' });
+  assert.deepEqual([run.code, run.record.status, claudeCalls(run)], [1, 'timeout', []], run.stderr + run.recordText);
+  assert.match(run.record.transport_failure, /^git status timed out after \ds$/);
+  assert.ok(Date.parse(run.record.ended_at) - Date.parse(run.record.started_at) < 2500, run.recordText);
 });
 
 test('#208 AC-5 a failed launch, a missing receipt or a session without a final answer fails with its cause and no report', () => {
@@ -2093,8 +2118,12 @@ test('#208 a known secret with a quote and a backslash is redacted from every ar
   assert.deepEqual([run.code, failed.record.status], [0, 'failed'], run.recordText + failed.recordText);
   assert.match(run.report, /^Diagnostic: \{"password":"<redacted>"\} <redacted>$/);
   assert.match(failed.record.transport_failure, /^claude --bg: \{"password":"<redacted>"\} <redacted>$/);
+  // A blocker that quotes the session's model carries the secret into the blockers printed on stdout.
+  const mismatch = background(fixture(), { model: 'requested-model' }, { ...env, STUB_MODEL: `model-${secret}` });
+  assert.deepEqual([mismatch.record.status, JSON.parse(JSON.parse(mismatch.stdout.trim().split('\n').at(-1)).blockers)],
+    ['blocked', ['model mismatch: requested requested-model, observed model-<redacted>']], mismatch.stdout + mismatch.recordText);
   for (const [name, text] of Object.entries({ report: run.report, output: run.output, meta: run.meta, record: run.recordText, stdout: run.stdout,
-    failedMeta: failed.meta, failedRecord: failed.recordText, failedStdout: failed.stdout })) {
+    failedMeta: failed.meta, failedRecord: failed.recordText, failedStdout: failed.stdout, mismatchRecord: mismatch.recordText, mismatchStdout: mismatch.stdout })) {
     for (const form of forms) assert.ok(!text.includes(form), `${name} holds ${form}`);
   }
 });
@@ -2138,4 +2167,180 @@ test('#208 AC-6 the background route refuses a writer phase or a Codex reviewer 
   }
   const run = launch(fixture(), { provider: 'claude', flags: { 'token-budget': '5' } });
   assert.deepEqual([run.code, run.log], [2, []], run.stderr);
+});
+
+test('#208 AC-5 a listing in flight at the deadline is killed there, though it ignores SIGTERM, and the stop follows at once', () => {
+  const run = background(fixture(), { timeout: '2' }, { STUB_BG_STATE: 'working', STUB_HANG: 'agents', STUB_IGNORE_TERM: '1' });
+  assert.deepEqual([run.code, run.record.status, stopCalls(run), listCalls(run).length], [1, 'timeout', [['stop', 'b9a8c7d6']], 1], run.stderr + run.recordText);
+  const lag = stopLag(run, 2);
+  assert.ok(lag >= 0 && lag < 1000, `the stop came ${lag} ms after the deadline`);
+  // The killed listing does not count: it leaves no listing error, and its timeout is listed.
+  assert.deepEqual([run.record.background, run.record.timeouts.length], [{ name: 'run-1-r1-review-1', id: 'b9a8c7d6' }, 1], run.recordText);
+  assert.match(run.record.timeouts[0], /^claude agents timed out after \ds$/);
+});
+
+test('#208 AC-5 a launch that printed its receipt and then runs into the deadline is stopped and records a timeout', () => {
+  const f = fixture();
+  const run = background(f, { timeout: '2' }, { STUB_BG_EXIT: 'hang', STUB_IGNORE_TERM: '1' });
+  assert.deepEqual([run.code, run.record.status, run.record.background, stopCalls(run), listCalls(run), run.record.blockers],
+    [1, 'timeout', { name: 'run-1-r1-review-1', id: 'b9a8c7d6' }, [['stop', 'b9a8c7d6']], [], []], run.recordText);
+  assert.match(run.record.transport_failure, /^timeout after \d+s$/);
+  assert.ok(stopLag(run, 2) >= 0, 'the launch was killed at the deadline, not before it');
+  assert.ok(!existsSync(sessionCwd(f)), 'a confirmed stop releases the scratch directory');
+});
+
+test('#208 AC-5 a launch cut off at the deadline without a receipt records a timeout, keeps its scratch and still runs the post-phase checks', () => {
+  const run = background(fixture(), { timeout: '2' }, { STUB_HANG: '--bg', STUB_IGNORE_TERM: '1' });
+  assert.deepEqual([run.code, run.record.status, run.record.background, stopCalls(run), run.record.timeouts.length, run.record.head_after === run.record.head_before, run.record.dirty_after],
+    [1, 'timeout', { name: 'run-1-r1-review-1', id: null }, [], 1, true, false], run.recordText);
+  assert.match(run.record.timeouts[0], /^claude --bg timed out after \ds$/);
+  assert.ok(run.record.blockers.some((line) => line.startsWith('background: session run-1-r1-review-1 (no receipt) may still be running')), run.recordText);
+});
+
+test('#208 AC-5 a launch that printed a receipt and then failed still owns its session: it is stopped, and kept when the stop fails', () => {
+  for (const [env, kept] of [[{ STUB_BG_EXIT: '1' }, false], [{ STUB_BG_EXIT: '1', STUB_STOP_EXIT: '7' }, true]]) {
+    const f = fixture();
+    const run = background(f, {}, env);
+    assert.deepEqual([run.code, run.record.status, run.record.transport_failure, run.record.background.id, stopCalls(run)],
+      [1, 'failed', 'claude --bg: Error: synthetic launch failure', 'b9a8c7d6', [['stop', 'b9a8c7d6']]], run.recordText);
+    const blockers = run.record.blockers.filter((line) => line.startsWith('background: session run-1-r1-review-1 (b9a8c7d6) may still be running'));
+    assert.deepEqual([blockers.length, existsSync(join(sessionCwd(f), 'packet.md'))], [kept ? 1 : 0, kept], run.recordText);
+  }
+});
+
+test('#208 AC-5 a launch that exits non-zero without a receipt started no session: nothing is stopped and its scratch is removed', () => {
+  const f = fixture();
+  const run = background(f, {}, { STUB_BG_REFUSE: '1' });
+  assert.deepEqual([run.code, run.record.status, run.record.transport_failure, run.record.background.id, stopCalls(run), run.record.blockers, readdirSync(join(f.root, 'tmp'))],
+    [1, 'failed', 'claude --bg: Error: synthetic refusal', null, [], [], []], run.recordText);
+});
+
+test('#208 AC-5 an answered session that gets a follow-up while it is stopped reports the final turn after the stop', () => {
+  const user = { type: 'user', message: { role: 'user', content: 'One more thing.' } };
+  const updated = { type: 'assistant', message: { id: 'msg-2', model: 'configured-claude', content: [{ type: 'text', text: 'Updated answer' }],
+    usage: { input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } };
+  const env = { STUB_BG_STATE: 'blocked', STUB_BG_REPLY: JSON.stringify('Earlier answer') };
+  // A follow-up without an answer leaves the final turn unanswered: the phase fails and writes no report.
+  const f = fixture();
+  const unanswered = background(f, {}, { ...env, STUB_STOP_APPEND: JSON.stringify([user]) });
+  assert.deepEqual([unanswered.code, unanswered.record.status, unanswered.record.transport_failure, stopCalls(unanswered)],
+    [1, 'failed', 'report: the session ended (blocked) without a final answer', [['stop', 'b9a8c7d6']]], unanswered.recordText);
+  assert.ok(!existsSync(join(f.root, 'report.md')));
+  // A follow-up and its answer: the updated answer is the report, and the usage counts it.
+  const answered = background(fixture(), {}, { ...env, STUB_STOP_APPEND: JSON.stringify([user, updated]) });
+  assert.deepEqual([answered.code, answered.record.status, answered.report, answered.record.usage.output], [0, 'completed', 'Updated answer', 305], answered.recordText);
+});
+
+// A git that hangs on `status` once the fake session exists, so only the post-phase check runs out of time.
+const lateGit = (log) => `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('status') && require('node:fs').existsSync('${log}.bg')) setTimeout(() => {}, 30000);
+else process.exit(require('node:child_process').spawnSync('${GIT}', args, { stdio: 'inherit' }).status ?? 1);
+`;
+
+test('#208 AC-5 a post-phase check that times out adds its timeout to a failed record without replacing the failure', () => {
+  for (const [env, status, cause] of [[{ STUB_BG_PROJECTS: 'file' }, 'failed', `transcript: the transcript of session ${SESSION} cannot be read (ENOTDIR)`],
+    [{ STUB_BG_REPLY: 'null' }, 'failed', 'report: the session ended (done) without a final answer'], [{}, 'timeout', null]]) {
+    const f = fixture();
+    writeFileSync(join(f.bin, 'git'), lateGit(join(f.root, 'stub.log')));
+    chmodSync(join(f.bin, 'git'), 0o755);
+    const run = background(f, { timeout: '2' }, env);
+    assert.deepEqual([run.code, run.record.status, run.record.timeouts.length, run.record.dirty_after], [1, status, 1, true], run.recordText);
+    assert.match(run.record.timeouts[0], /^git status timed out after \ds$/);
+    // A failed record keeps its own cause; any other outcome becomes the timeout, whose cause is the expired check.
+    assert.equal(run.record.transport_failure, cause ?? run.record.timeouts[0]);
+  }
+});
+
+test('#208 AC-5 after the deadline the stop and the post-phase checks share one more probe limit, and no call starts after it', () => {
+  // A stop that hangs and ignores SIGTERM uses up that limit: it is killed, and the Git checks after it never start.
+  const run = background(fixture(), { timeout: '2' }, { STUB_BG_STATE: 'working', STUB_HANG: 'stop', STUB_IGNORE_TERM: '1' });
+  assert.deepEqual([run.code, run.record.status, stopCalls(run).length], [1, 'timeout', 1], run.recordText);
+  assert.ok(Date.parse(run.record.ended_at) - Date.parse(run.record.started_at) < 4000 + 1000, run.recordText);
+  assert.match(run.record.timeouts[0], /^claude stop timed out after \ds$/);
+  assert.deepEqual(run.record.timeouts.slice(1), ['git rev-parse did not start: the deadline had passed', 'git status did not start: the deadline had passed']);
+  assert.ok(run.record.blockers.some((line) => line.startsWith('background: session run-1-r1-review-1 (b9a8c7d6) may still be running')), run.recordText);
+});
+
+test('#208 AC-5 usage counts each billable message once, and a message that reports no usage at all makes it malformed', () => {
+  const user = { type: 'user', message: { role: 'user', content: 'Review.' } };
+  const usage = { input_tokens: 20, output_tokens: 5, cache_creation_input_tokens: 1, cache_read_input_tokens: 1 };
+  const reply = (id, text, extra = {}) => ({ type: 'assistant', message: { ...(id ? { id } : {}), model: 'configured-claude', content: [{ type: 'text', text }], ...extra } });
+  // A later message without any usage, with or without an id, would otherwise be missing from the total.
+  for (const ids of [['m1', 'm2'], [null, null]]) {
+    const missing = background(fixture(), {}, { STUB_BG_TRANSCRIPT: JSON.stringify([user, reply(ids[0], 'Draft', { usage }), user, reply(ids[1], 'OK')]) });
+    assert.deepEqual([missing.code, missing.report, missing.record.usage, missing.record.usage_reason], [0, 'OK', null, 'malformed'], missing.recordText);
+  }
+  // A block that lacks any one of the four counts leaves the usage malformed.
+  for (const key of Object.keys(usage)) {
+    const partial = Object.fromEntries(Object.entries(usage).filter(([name]) => name !== key));
+    const run = background(fixture(), {}, { STUB_BG_TRANSCRIPT: JSON.stringify([user, reply('m1', 'OK', { usage: partial })]) });
+    assert.deepEqual([run.code, run.report, run.record.usage, run.record.usage_reason], [0, 'OK', null, 'malformed'], `${key} ${run.recordText}`);
+  }
+  // API-error and synthetic lines are not billed, so they need no usage.
+  const unbilled = background(fixture(), {}, { STUB_BG_TRANSCRIPT: JSON.stringify([user, { ...reply(null, 'API Error: 500'), isApiErrorMessage: true },
+    { type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'No response requested.' }] } }, reply('m1', 'OK', { usage })]) });
+  assert.deepEqual([unbilled.code, unbilled.report, unbilled.record.usage], [0, 'OK', { input: 22, cached_input: 1, cache_write: 1, output: 5, cost_usd: null, source: 'claude:transcript' }],
+    unbilled.recordText);
+  // The blocks of one message share its counters: they count once, and the transcript's cost stays.
+  const cost = { type: 'cost-state', totalCostUSD: 0.51 };
+  const split = background(fixture(), {}, { STUB_BG_TRANSCRIPT: JSON.stringify([user, reply('m1', 'O', { usage }), reply('m1', 'K'), cost]) });
+  assert.deepEqual([split.code, split.report, split.record.usage], [0, 'OK', { input: 22, cached_input: 1, cache_write: 1, output: 5, cost_usd: 0.51, source: 'claude:transcript' }],
+    split.recordText);
+});
+
+test('#208 a known secret is redacted also where Python\'s json.dumps writes it with \\uXXXX, on every route, and the record stays valid', () => {
+  // Synthetic, never a real credential: a diagnostic from Python's default json.dumps spells its non-ASCII character \u00e9.
+  const secret = 'SYNTHé-pass-208';
+  const python = '{"password": "SYNTH\\u00e9-pass-208"}';
+  const forms = [secret, 'SYNTH\\u00e9-pass-208', 'SYNTH\\\\u00e9-pass-208'];
+  const text = `Diagnostic: ${python}`;
+  const runs = { background: background(fixture(), {}, { SYNTHETIC_PASSWORD: secret, STUB_BG_REPLY: JSON.stringify(text), STUB_BG_ECHO: python }),
+    claude: launch(fixture(), { provider: 'claude', env: { SYNTHETIC_PASSWORD: secret, STUB_RESULT: JSON.stringify(text) } }),
+    codex: launch(fixture(), { env: { SYNTHETIC_PASSWORD: secret, STUB_LAST: text } }) };
+  for (const [route, run] of Object.entries(runs)) {
+    assert.equal(run.code, 0, route + run.recordText);
+    assert.deepEqual(JSON.parse(run.report.slice(run.report.indexOf('{'))), { password: '<redacted>' }, route);
+    for (const [name, value] of Object.entries({ report: run.report, output: run.output, meta: run.meta, record: run.recordText, stdout: run.stdout })) {
+      for (const form of forms) assert.ok(!value.includes(form), `${route} ${name} holds ${form}`);
+    }
+  }
+  // A secret that a model name begins, followed by a quote, spans the record's JSON delimiters: the record stays valid and keeps the name.
+  const prefix = background(fixture(), {}, { SYNTHETIC_PASSWORD: 'configured-claude",' });
+  assert.deepEqual([prefix.code, prefix.record.observed.model, prefix.record.observed.reported_model], [0, 'configured-claude', 'configured-claude'], prefix.recordText);
+});
+
+test('#208 the containment check compares paths by the platform\'s rules, so a Windows TMPDIR inside the checkout is caught', () => {
+  for (const [outer, inner, held] of [['C:\\work\\repo', 'C:\\work\\repo', true], ['C:\\work\\repo', 'C:\\work\\repo\\tmp', true],
+    ['C:\\work\\repo', 'c:/Work/Repo/tmp', true], ['C:\\work\\repo', 'C:\\work\\repo\\..tmp', true], ['C:\\work\\repo', 'C:\\work\\repo-other', false],
+    ['C:\\work\\repo', 'C:\\work', false], ['C:\\work\\repo', 'D:\\work\\repo\\tmp', false]]) assert.equal(covers(outer, inner, win32), held, `${outer} ${inner}`);
+  for (const [outer, inner, held] of [['/w/repo', '/w/repo', true], ['/w/repo', '/w/repo/tmp', true], ['/w/repo', '/w/repo/..tmp', true],
+    ['/w/repo', '/w/repo-other', false], ['/w/repo', '/w', false], ['/', '/w', true]]) assert.equal(covers(outer, inner), held, `${outer} ${inner}`);
+});
+
+test('#208 a reviewer\'s read-only violation keeps its base place: after the model and report blockers, and not on a failed phase', () => {
+  const violation = 'read-only violation: the reviewer changed the worktree';
+  const claude = launch(fixture(), { provider: 'claude', env: { STUB_DIRTY: '1', STUB_MODEL: 'other-model' }, flags: { model: 'requested-model' } });
+  assert.deepEqual(claude.record.blockers, ['model mismatch: requested requested-model, observed other-model', violation], claude.recordText);
+  const codex = launch(fixture(), { env: { STUB_DIRTY: '1', STUB_LAST: 'absent' } });
+  assert.deepEqual(codex.record.blockers, ['report: the Codex last-message file is missing, empty or not a regular file', violation], codex.recordText);
+  for (const provider of ['claude', 'codex']) {
+    const failed = launch(fixture(), { provider, env: { STUB_DIRTY: '1', STUB_FAIL: '1' } });
+    assert.deepEqual([failed.record.status, failed.record.dirty_after, failed.record.blockers], ['failed', true, []], failed.recordText);
+  }
+  // The background route follows the same rule: a session that ended without an answer records the change but no blocker.
+  const f = fixture();
+  const ended = background(f, {}, { STUB_BG_TOUCH: join(f.repo, 'file.txt'), STUB_BG_REPLY: 'null' });
+  assert.deepEqual([ended.record.status, ended.record.dirty_after, ended.record.blockers], ['failed', true, []], ended.recordText);
+});
+
+test('#208 a session daemon that the launch leaves in its process group outlives the launch', () => {
+  const f = fixture();
+  const daemon = join(f.root, 'daemon.pid');
+  const run = background(f, {}, { STUB_BG_DAEMON: daemon });
+  const pid = Number(readFileSync(daemon, 'utf8'));
+  try {
+    assert.equal(run.code, 0, run.recordText);
+    assert.doesNotThrow(() => process.kill(pid, 0), 'the launch killed the session daemon it started');
+  } finally { try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ } }
 });
