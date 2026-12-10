@@ -7,12 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { goalLine, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { reviewEvidence } from '../../dev-merge/scripts/check-merge.mjs';
-<<<<<<< HEAD
-import { allPublications, publishedReports } from '../../dev-review-pr/scripts/review-history.mjs';
-=======
-import { unfenced } from '../../../scripts/edit-body.mjs';
+import { allPublications, publishedReports, trustedPublication } from '../../dev-review-pr/scripts/review-history.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
->>>>>>> 7b9ef868185de714d4952b3603bf17c3b4e23c62
 
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
@@ -245,7 +241,6 @@ function ledgerReopens(body) {
   return counts.length ? Math.max(...counts) : null;
 }
 
-<<<<<<< HEAD
 // Read all pages when the PR query window cannot account for every published round.
 function historyNodes(pr, kind, gh) {
   const { nodes, totalCount } = pr[kind];
@@ -255,7 +250,8 @@ function historyNodes(pr, kind, gh) {
   const all = allPublications(repo, pr.number, kind, args => run(gh, args));
   if (totalCount != null && all.length !== totalCount) throw new GithubUnavailable(`${kind} count changed for ${repo}#${pr.number}`);
   return all;
-=======
+}
+
 // A declaration is a top-level Markdown comment. Examples in code blocks and quotes are just text.
 function markedDefaults({ url, body }) {
   if (!url || !body?.includes('<!-- dev-review-pr:default ')) return [];
@@ -272,44 +268,9 @@ function markedDefaults({ url, body }) {
   return choices.size ? [{ url, choices: Array.from(choices, ([id, choice]) => ({ id, choice })) }] : [];
 }
 
-// Read the current run in publication order. Each observation keeps its permalink, including the
-// reviewer report that first qualified when a later writer disposition is already on the PR.
-function reviewProgress(pr, login, sessions) {
-  const trusted = c => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login);
-  const comments = pr.comments.nodes.filter(trusted);
-  const publications = [...comments, ...pr.reviews.nodes.filter((r) => r.submittedAt && trusted(r))
-    .map((r) => ({ ...r, createdAt: r.submittedAt }))];
-  const reports = publications.sort(byTime).flatMap((c) => {
-    const marker = REPORT.exec(firstLine(c.body));
-    if (!marker || !Number.isSafeInteger(+marker[2]) || +marker[2] < 1) return [];
-    return [{ run: marker[1], round: Number(marker[2]), phase: marker[3], publication: c }];
-  });
-  const latest = reports.at(-1);
-  const launches = sessions.filter((s) => s.stage === 'review' && s.pr === pr.number && s.runId);
-  const launch = launches.at(-1);
-  const awaitingReport = launch && launch.runId !== latest?.run && Date.parse(latest?.publication.createdAt) < Date.parse(launch.startedAt);
-  const run = awaitingReport ? null : latest?.run ?? null;
-  let budget = launches.findLast((s) => s.runId === run)?.rounds ?? null;
-  let reopens = null;
-  let reviewEnded = null;
-  const observations = reports.filter((r) => r.run === run).map(({ round, phase, publication }) => {
-    const body = unfenced(publication.body.replace(/\r\n?/g, '\n'));
-    budget = reportBudget(body, round) ?? budget;
-    if (REVIEW_PHASES.has(phase)) {
-      const count = ledgerReopens(body);
-      if (count != null) reopens = Math.max(reopens ?? 0, count);
-      reviewEnded = body.match(/^Verdict:\s*(blocked|budget-exhausted)\b/m)?.[1] ?? null;
-    }
-    return { round, phase, budget, reopens, url: publication.url };
-  });
-  const last = observations.at(-1);
-  return { run, round: last?.round ?? null, phase: last?.phase ?? null,
-    budget, reopens, reviewEnded, observations, defaults: comments.flatMap(markedDefaults) };
->>>>>>> 7b9ef868185de714d4952b3603bf17c3b4e23c62
-}
-
 function reviewProgress(pr, login, sessions, gh) {
-  const reports = publishedReports(historyNodes(pr, 'comments', gh), historyNodes(pr, 'reviews', gh), login);
+  const comments = historyNodes(pr, 'comments', gh);
+  const reports = publishedReports(comments, historyNodes(pr, 'reviews', gh), login);
   // A late disposition from an older run cannot supersede a newer launch or its first report.
   const starts = new Map();
   for (const report of reports) if (!starts.has(report.run)) starts.set(report.run, report);
@@ -339,6 +300,7 @@ function reviewProgress(pr, login, sessions, gh) {
   const last = observations.at(-1);
   const reviewEnded = ['blocked', 'budget-exhausted'].includes(verdict) ? verdict : null;
   return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, observations,
+    defaults: comments.filter(c => trustedPublication(c, login)).flatMap(markedDefaults),
     previousReview: launch || run ? { runId: run ?? record?.runId, rounds: record?.rounds ?? budget,
       config: record?.reviewConfig, session: record?.name, verdict, reports: reports.filter(r => r.run === run) } : null };
 }

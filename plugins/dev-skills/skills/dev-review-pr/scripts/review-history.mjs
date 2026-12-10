@@ -6,6 +6,7 @@ import { GithubUnavailable } from '../../../scripts/target.mjs';
 
 const MARKER = /^<!-- dev-review-pr: (\S+) round=(\d+) phase=(review|writer|closing-review|closing-writer|final-review) -->$/;
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+export const trustedPublication = (c, login) => TRUSTED.has(c.authorAssociation) || (login && c.author?.login === login);
 
 export function allPublications(repo, pr, kind, read) {
   const endpoint = kind === 'comments' ? `issues/${pr}/comments` : `pulls/${pr}/reviews`;
@@ -21,7 +22,7 @@ export function allPublications(repo, pr, kind, read) {
 
 export function publishedReports(comments, reviews, login) {
   const publications = [...comments, ...reviews.filter(r => r.submittedAt).map(r => ({ ...r, createdAt: r.submittedAt }))];
-  return publications.filter(c => TRUSTED.has(c.authorAssociation) || (login && c.author?.login === login))
+  return publications.filter(c => trustedPublication(c, login))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)).flatMap(c => {
       const marker = MARKER.exec((c.body ?? '').split(/[\r\n]/, 1)[0].trim());
       if (!marker) return [];

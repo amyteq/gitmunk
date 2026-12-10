@@ -17,6 +17,12 @@ Ledger: F001 reopens=0 open
 Verdict: continue` };
 }
 
+test('a report with association NONE needs a signed-in author match', () => {
+  const own = { ...publication(1), authorAssociation: 'NONE' };
+  assert.equal(publishedReports([own], [], 'reviewer').length, 1);
+  assert.deepEqual(publishedReports([{ ...own, author: null }], [], undefined), []);
+});
+
 test('replacement sessions consume the remaining numbered rounds of the published run', () => {
   const comments = [publication(1, 'review', 'older')];
   const resume = () => resumeReview(publishedReports(comments, [], 'reviewer'), 'original', 10);

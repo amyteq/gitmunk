@@ -72,13 +72,13 @@ Verdict: approval-eligible
   assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
 });
 
-<<<<<<< HEAD
 test('overflowing PR comment and review windows retrieve the earlier published rounds before dispatch', () => {
   const raw = build();
   const p = pr(raw.repository.issue_41);
   const toRest = c => ({ body: c.body, user: c.author, author_association: c.authorAssociation,
     created_at: c.createdAt, html_url: c.url });
-  const first = toRest(report(1, 'review', 'continue'));
+  const first = toRest({ ...report(1, 'review', 'continue'), author: { login: 'maintainer' }, authorAssociation: 'MEMBER' });
+  first.body += '\n<!-- dev-review-pr:default F001 -->\nKeep the input order.';
   const last = report(2, 'writer', 'blocked', SHA1, '2026-01-05T00:00:00Z');
   p.comments = { totalCount: 2, nodes: [last] };
   p.reviews = { totalCount: 1, nodes: [] };
@@ -94,8 +94,10 @@ test('overflowing PR comment and review windows retrieve the earlier published r
     ['api', '--paginate', '--slurp', `repos/${REPO}/${path}?per_page=100`]));
   assert.deepEqual(progress.observations.map(o => o.publishedRounds), [1, 1, 2]);
   assert.equal(progress.previousReview.verdict, 'approval-eligible');
+  assert.deepEqual(progress.defaults, [{ url: first.html_url, choices: [{ id: 'F001', choice: 'Keep the input order.' }] }]);
   assert.throws(() => facts(raw, { gh: () => ({ code: 0, stdout: '[[]]' }) }), /count changed/);
-=======
+});
+
 test('marked defaults come from trusted task PR comments, including a run overtaken between ticks', () => {
   const raw = build();
   const comments = pr(raw.repository.issue_41).comments.nodes;
@@ -112,7 +114,6 @@ test('marked defaults come from trusted task PR comments, including a run overta
   assert.deepEqual(facts(raw).pr.defaults, [{ url: marked.url, choices: [
     { id: 'F003', choice: 'Use one queue.' }, { id: 'F006', choice: '- Keep the input order.' },
   ] }]);
->>>>>>> 7b9ef868185de714d4952b3603bf17c3b4e23c62
 });
 
 test('priorityOf: common label conventions, the highest wins, none is null', () => {

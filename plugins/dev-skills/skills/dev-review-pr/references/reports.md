@@ -79,7 +79,7 @@ Review-driven growth compares the PR's non-test added lines at the current head 
 
 A replacement session given an existing run ID continues at the next numbered round after the last published round of that run. Read all pages of trusted marked comments and submitted reviews, including the writer’s dispositions. Use the round 1 review’s base and first reviewed head to recover the growth baseline, and keep the original `R / LIMIT` denominator. Follow the [resumption preflight](../SKILL.md#resuming-an-interrupted-run) before starting a numbered round. At the limit the remaining closing reports keep `round=LIMIT` and their distinct phase tokens.
 
-For example, session A publishes rounds 1–4 and records F001. Its first reviewed head has 100 non-test additions. Session B opens with a full review at round 5 of the same run, carries F001 and its disposition, and assigns F002 to the next new finding. A head with 121 non-test additions measures +21%. If a writer would run, step 4 stops it for the owner unless an explicit exception covers that change.
+For example, session A publishes rounds 1–4 and records F001. Its first reviewed head has 100 non-test additions. Session B opens with a full review at round 5 of the same run, carries F001 and its disposition, and assigns F002 to the next new finding. A head with 121 non-test additions measures +21%. If a writer would run, apply [step 4’s growth rule](../SKILL.md#round-step-4).
 
 ### Repeated-invariant decision
 
