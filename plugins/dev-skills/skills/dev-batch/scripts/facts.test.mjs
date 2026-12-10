@@ -72,6 +72,7 @@ Verdict: approval-eligible
   assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
 });
 
+<<<<<<< HEAD
 test('overflowing PR comment and review windows retrieve the earlier published rounds before dispatch', () => {
   const raw = build();
   const p = pr(raw.repository.issue_41);
@@ -94,6 +95,24 @@ test('overflowing PR comment and review windows retrieve the earlier published r
   assert.deepEqual(progress.observations.map(o => o.publishedRounds), [1, 1, 2]);
   assert.equal(progress.previousReview.verdict, 'approval-eligible');
   assert.throws(() => facts(raw, { gh: () => ({ code: 0, stdout: '[[]]' }) }), /count changed/);
+=======
+test('marked defaults come from trusted task PR comments, including a run overtaken between ticks', () => {
+  const raw = build();
+  const comments = pr(raw.repository.issue_41).comments.nodes;
+  const marked = report(1, 'review', 'continue');
+  marked.body += '\r\n<!-- dev-review-pr:default F003 -->\r\nUse one queue.\r\n\r\n'
+    + '~~~md\n<!-- dev-review-pr:default F004 -->\nExample only.\n~~~\n'
+    + '> <!-- dev-review-pr:default F005 -->\n> Quoted choice.\n'
+    + '<!-- dev-review-pr:default F003 -->\nUse one queue.\n\n'
+    + '<!-- dev-review-pr:default F006 -->\n- Keep the input order.';
+  comments.push({ ...marked, authorAssociation: 'NONE' }); // the signed-in login
+  comments.push({ ...marked, author: { login: 'visitor' }, authorAssociation: 'NONE', url: marked.url + '9' });
+  const later = report(2, 'writer', 'continue');
+  comments.push({ ...later, body: later.body.replace('RUN1', 'RUN2') + '\nDefaults in use: F003 — use one queue.' });
+  assert.deepEqual(facts(raw).pr.defaults, [{ url: marked.url, choices: [
+    { id: 'F003', choice: 'Use one queue.' }, { id: 'F006', choice: '- Keep the input order.' },
+  ] }]);
+>>>>>>> 7b9ef868185de714d4952b3603bf17c3b4e23c62
 });
 
 test('priorityOf: common label conventions, the highest wins, none is null', () => {
