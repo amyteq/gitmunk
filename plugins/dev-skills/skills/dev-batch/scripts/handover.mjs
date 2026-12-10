@@ -69,10 +69,10 @@ function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
   return chooseAccount({ accounts, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, now });
 }
 
-function stopRetired({ settings, display, cli, ev }, state, current, seen = new Set()) {
+function stopRetired({ settings, route, display, cli, ev }, state, current, seen = new Set()) {
   state.retired = state.retired.filter(old => {
     if (!settings.accounts.some(a => a.alias === old.alias && a.dir === old.dir)) return false;
-    if (current.coordinator === old.name && (display.identity?.accountDir ?? settings.accounts.find(a => a.alias === current.alias)?.dir ?? old.dir) === old.dir) return false; // #203: never the selected coordinator: its name in the directory its display records, else its alias's, else old's
+    if (current.coordinator === old.name && ((current === route && display.identity?.accountDir) || settings.accounts.find(a => a.alias === current.alias)?.dir || old.dir) === old.dir) return false; // #203: never the selected coordinator: its name in the directory this tick launched it in, else the one its display records, else its alias's, else old's (D4)
     // The old session can resume while the successor is starting.
     const account = cli(old.alias);
     const listing = sessions.listAgents(account);
@@ -140,7 +140,7 @@ export function automaticHandover(ctx) {
     try { const path = listed?.sessionId && sessions.transcriptPath(account.dir, listed.sessionId); if (path) text = read(path); } catch { /* an unreadable `projects` directory */ }
     const idle = text !== null && !text.split('\n').some(line => { try { return Date.parse(JSON.parse(line).timestamp) >= until; } catch { return false; } });
     const { loggedIn, metered, authMethod } = accountStatus(alias, true);
-    if (idle && loggedIn && !metered && authMethod !== 'api_key') return transfer(account.dir, null, until, { alias });
+    if (idle && loggedIn && !metered && authMethod !== 'api_key') return ctx.lineOk && transfer(account.dir, null, until, { alias }); // a launch needs the live authorization line; without it the retry stays due
     delete st.failover.retry;
     if (idle || text === null) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(until).toISOString()}, ${idle ? 'its account is not a logged-in Claude subscription' : 'its activity could not be read'}`);
   }

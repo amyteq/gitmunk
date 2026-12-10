@@ -5900,3 +5900,84 @@ test('#203 a session saved twice for retirement is stopped once, with one receip
   assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 3);
   assert.deepEqual(w.loop().failover.retired, []);
 });
+
+test('#203 a restart at the reset launches nothing while the owner has deleted or replaced the authorization line, keeps the retry due across ticks, and launches one successor at the first tick after the line is restored (F036, authorization at T)', () => {
+  const replaced = AUTH.replace(', and squash merge each approval-eligible PR.', ', and review each PR.');
+  for (const revoke of ['deleted', 'replaced']) {
+    const w = resetWorld();
+    deferUntilReset(w);
+    const a1 = w.accts[0].dir;
+    const old = w.agents[a1][0].id;
+    w.body = revoke === 'deleted' ? w.body.replace(`${AUTH}\n`, '') : w.body.replace(AUTH, replaced);
+    for (const now of [RESET, RESET + 5 * MINUTE]) {
+      w.tick(now);
+      assert.deepEqual(sessionOps(w), [], `${revoke} at ${now}`);
+      const { until, at, selection } = w.loop().failover.retry ?? {};
+      assert.deepEqual({ until, at, selection }, { until: RESET, at: RESET, selection: 'old' }, `${revoke} at ${now}`);
+    }
+    assert.ok(!w.events().some(e => e.type === 'coordinator-handover'), revoke);
+    assert.ok(!w.ledger().log.some(l => l.event.includes('no restart')), revoke);
+    w.body = revoke === 'deleted' ? w.body.replace('Roll call:', `${AUTH}\nRoll call:`) : w.body.replace(replaced, AUTH);
+    w.tick(RESET + 10 * MINUTE);
+    assert.deepEqual(sessionOps(w), [['--bg', a1, 'er-i40c2'], ['stop', a1, old]], revoke);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-handover').length, 1, revoke);
+    assert.deepEqual(w.get('coordinator.json'), { alias: 'A1', coordinator: 'er-i40c2', metered: false }, revoke);
+    assert.equal(w.loop().failover.retry, undefined, revoke);
+    w.tick(RESET + 15 * MINUTE);
+    assert.equal(w.launches().length, 1, revoke);
+  }
+});
+
+test('#203 a launch that moves the route to a same-named successor in another account still stops the predecessor saved for retirement, idle at that launch, working during it or kept after a failed stop, from a fresh handover or a due retry (F030, retirement identity corrected again)', () => {
+  for (const route of ['fresh', 'due retry']) {
+    for (const kept of ['idle', 'working', 'failed stop']) {
+      const label = `${route}, ${kept}`;
+      const w = resetWorld({ state: kept === 'failed stop' ? 'done' : 'working' });
+      deferUntilReset(w);
+      const a1 = w.accts[0].dir;
+      const old = w.agents[a1][0].id;
+      const predecessor = () => w.agents[a1].find(a => a.id === old);
+      w.stopFails = kept === 'failed stop';
+      w.tick(RESET); // AC-3 launch of er-i40c2 in A1; the retirement of er-i40c is saved
+      w.stopFails = false;
+      assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old], label);
+      // The owner takes over as owner-session in A1 and adds A2, and A1 reaches a new limit.
+      w.agent('owner-session', { record: false, state: 'working' });
+      w.put('coordinator.json', { coordinator: 'owner-session', alias: 'A1', metered: false });
+      w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'owner-session', accountDir: a1 }, selection: 'owner' });
+      const a2 = join(w.root, 'A2');
+      mkdirSync(a2);
+      w.agents[a2] = [];
+      const usage = (pct, reset) => writeFileSync(join(a2, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: pct, resets_at: reset && reset / 1000 }, seven_day: { used_percentage: pct, resets_at: reset && reset / 1000 } }));
+      usage(route === 'fresh' ? 10 : 100, route === 'fresh' ? undefined : T(15));
+      const settings = w.get('settings.json');
+      w.put('settings.json', { ...settings, accounts: [...settings.accounts, { alias: 'A2', dir: a2 }] });
+      w.usage(0, 100, 10, T(19));
+      let launchAt = T(14, 30);
+      if (route === 'due retry') {
+        w.stopFails = kept === 'failed stop';
+        w.tick(launchAt); // A2 is full until 15:00, so the retry is due then
+        w.stopFails = false;
+        assert.equal(w.handoffs().length, 1, label);
+        assert.equal(w.loop().failover.retry.at, T(15), label);
+        assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old], label);
+        launchAt = T(15);
+      }
+      if (kept !== 'working') predecessor().state = 'done';
+      w.unreadable.add(a1); // the tick's first listing of A1 fails, so er-i40c is free as the successor's name
+      w.onLaunch = () => w.unreadable.delete(a1);
+      const ops = sessionOps(w).length;
+      const stops = w.events().filter(e => e.type === 'coordinator-stopped').length;
+      w.tick(launchAt);
+      w.onLaunch = null;
+      assert.deepEqual(sessionOps(w).slice(ops), [['--bg', a2, 'er-i40c'], ...(kept === 'working' ? [] : [['stop', a1, old]])], label);
+      assert.deepEqual(w.loop().failover.retired.map(r => r.id), kept === 'working' ? [old] : [], label);
+      predecessor().state = 'done';
+      w.tick(launchAt + 5 * MINUTE);
+      assert.deepEqual(sessionOps(w).slice(ops), [['--bg', a2, 'er-i40c'], ['stop', a1, old]], label);
+      assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, stops + 1, label);
+      assert.deepEqual(w.loop().failover.retired, [], label);
+      assert.deepEqual(w.get('coordinator.json'), { alias: 'A2', coordinator: 'er-i40c', metered: false }, label);
+    }
+  }
+});
