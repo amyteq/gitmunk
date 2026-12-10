@@ -811,3 +811,18 @@ test('#202 F019, F020: coordinatorHeader edits only the header lines, whatever e
     assert.deepEqual(kept(out), kept(deleted));
   }
 });
+
+test('#202 F020 (round 5): converting a legacy header keeps every field the parser read, however metered is padded', () => {
+  const route = { coordinator: 'er-i40b', alias: null };
+  const summary = ['Active coordinator: Claude · session er-i40b · Claude account A1', '- Refine: native Claude · model CLI default'];
+  const legacy = renderLedger(example()); // Coordinator: A1 · `ex-i40c` · 🟢 running · cap 4 workers · merge auto · changed …
+  const fields = ({ loop, cap, merge, changed, waiting, mergeClause }) => ({ loop, cap, merge, changed, waiting, mergeClause });
+  for (const metered of ['', ' · metered', ' ·  metered', ' · metered ', ' · \tmetered\t']) {
+    const text = legacy.replace(/^Coordinator: A1/m, `Coordinator: A1${metered}`);
+    const { header } = parseLedger(text).ledger;
+    assert.deepEqual([header.metered ?? false, header.coordinator, header.loop, header.cap], [!!metered, 'ex-i40c', 'running', 4], JSON.stringify(metered));
+    const out = parseLedger(coordinatorHeader(text, route, summary)).ledger;
+    assert.deepEqual([out.summary, out.header.coordinator, out.header.alias], [summary, 'er-i40b', null], JSON.stringify(metered));
+    assert.deepEqual(fields(out.header), fields(header), JSON.stringify(metered));
+  }
+});

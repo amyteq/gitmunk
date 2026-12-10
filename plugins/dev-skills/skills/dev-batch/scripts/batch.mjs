@@ -223,15 +223,15 @@ async function stopLoop(lease, ms) {
 }
 
 // Runs work under an exclusive CLI lease. Normally a local loop stops first and restarts afterwards.
-// Takeover supplies joinHeld to leave a running loop in place. Another host's lease needs force.
-async function underLease(dir, work, { restart = true, force = false, joinHeld } = {}) {
+// Takeover supplies joinHeld to leave a running loop in place, and insideLock to validate before it writes a lease. Another host's lease needs force.
+async function underLease(dir, work, { restart = true, force = false, joinHeld, insideLock } = {}) {
   const was = busyCommand(leaseOf(dir));
   const running = !joinHeld && loopHere(was, dir);
   if (running && !(await stopLoop(was, 60_000))) {
     refuse('loop-busy', { detail: `the loop (pid ${was.pid}) stops after its current tick and keeps the lease until then: run this command again${restart ? ', then start' : ''}` });
   }
   const { alias, coordinator } = ledgerOf(dir).header;
-  const lease = await waitForCommandLock(dir, () => events.takeLease(dir, { pid: process.pid, host: HOST, alias, coordinator, holder: 'cli', force, joinHeld }));
+  const lease = await waitForCommandLock(dir, () => events.takeLease(dir, { pid: process.pid, host: HOST, alias, coordinator, holder: 'cli', force, joinHeld, insideLock }));
   if (lease.joined) return lease.joined;
   if (!lease.ok) {
     if (lease.held && lease.held.host !== HOST) foreign(lease.held);
@@ -852,13 +852,11 @@ function rebuild(text, settingWords) {
   if (needsMerge) sources.merge = 'needs-owner';
   for (const k of fromLedger) sources[k] = 'ledger';
   const dir = stateDir({ owner, repo: name, src }, env);
-  mkdirSync(dir, { recursive: true });
-  writeAtomic(join(dir, 'ledger.last.md'), region);
-  writeJson(join(dir, 'sessions.json'), []); // the other machine's sessions show as unknown through reconcile
-  // Written last: settings.json is what makes the directory a batch.
-  saveSettings(dir, { ...values, abbr: values.abbr ?? repos?.find((r) => r.source)?.abbr ?? deriveAbbr(name), repo, src, login, authorization: null, extra: null, paused: false, sources, cwd,
+  const settings = settingsForDisk({ ...values, abbr: values.abbr ?? repos?.find((r) => r.source)?.abbr ?? deriveAbbr(name), repo, src, login, authorization: null, extra: null, paused: false, sources, cwd,
     ...(others.length && { repos: Object.fromEntries(others.map((r) => [r.repo, { abbr: r.abbr }])) }) });
-  return { rebuilt: dir, authorization: 'needs-owner', extra: 'unrecovered',
+  // #202 F033 (D14): takeover writes these only once its receipt edit is valid; the other machine's sessions show as unknown through reconcile, and settings.json, which makes the directory a batch, comes last.
+  const install = () => { mkdirSync(dir, { recursive: true }); writeAtomic(join(dir, 'ledger.last.md'), region); writeJson(join(dir, 'sessions.json'), []); writeJson(join(dir, 'settings.json'), settings); };
+  return { staged: { s: savedSettings(JSON.parse(JSON.stringify(settings))), region, install }, rebuilt: dir, authorization: 'needs-owner', extra: 'unrecovered',
     ...(needsMerge && { merge: 'Choose merge=auto or merge=off with config. Merging is off until then.' }),
     detail: 'rebuilt from the region: the owner restores the authorization with config --authorization; extra could not be recovered',
     ...(others.length && { checkouts: 'needed', repos: others.map((r) => r.repo) }) };
@@ -866,22 +864,22 @@ function rebuild(text, settingWords) {
 
 async function takeover(flags, words) {
   let dir;
-  let rebuilt = {};
+  let rebuilt = {}, staged;
   const { src, session, ...settingWords } = words;
   try { dir = locate(flags, words); } catch (e) {
     if (!(e instanceof Exit) || e.out.error !== 'no-batch' || !src || flags.batch) throw e;
     // §13: no local state means the last loop ran on another host, which cannot be checked from here.
     if (!flags.force) refuse('lease-foreign', { detail: 'this machine has no state for the batch, so its last loop ran on another host: pass --force to rebuild it here and take it over' });
-    rebuilt = rebuild(src, settingWords);
+    ({ staged, ...rebuilt } = rebuild(src, settingWords));
     dir = rebuilt.rebuilt;
   }
   if (!rebuilt.rebuilt && Object.keys(settingWords).length) bad('key=value settings apply only when takeover rebuilds a batch: change them with config');
-  enter(dir, 'takeover');
   const selection = randomUUID();
-  let warnings = [];
-  const recordTakeover = () => {
-    const s = settingsOf(dir);
-    const route = ledgerOf(dir).header;
+  let warnings = [], plan;
+  // #202 D14: the identity and the validated receipt edit, with no write; a rebuild's files, the lease and the wake registration change after it.
+  const prepare = () => {
+    const s = staged?.s ?? settingsOf(dir);
+    const route = staged ? loop.coordinatorOf(dir, parseLedger(staged.region, s).ledger.header) : ledgerOf(dir).header;
     const old = loop.coordinatorDisplay(dir, s);
     // #202: never a previous locator or alias, for any --coordinator value; the route only vouches for a key-shaped own name. D4: pool aliases only.
     const resolved = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s), s.src);
@@ -892,12 +890,21 @@ async function takeover(flags, words) {
       metered: !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider) };
     const summary = stageSummary(s, identity, refineOwner, !!identity.accountDir && next.metered);
     const header = region => coordinatorHeader(region, next, summary);
-    const { receipts, save, body, found } = decisionLedger(s);
+    const { ledger, receipts, edit, body, found } = decisionLedger(s);
     warnings = [...resolved.warnings, ...handWrittenLines(body, found).map((n) =>
       `hand-written-coordinator-line: line ${n} of the source, outside the ledger region, names a coordinator or a Batch ledger heading; the owner can remove it if it is stale`)];
-    save({ ...receipts, active: digest(selection) }, header, { header: next, summary }, () => invalidateWake(dir)); // published with the receipt, as a tick may not write; the old thread's drain authority is retired just before (F030)
+    // F035: the Active and Refine lines keep their shape. A header without a Refine line keeps none, unless one is misplaced or the refinement owner changes.
+    const shape = ledger.summary?.map((l) => (l.startsWith('Active coordinator:') ? summary[0] : l.startsWith('- Refine:') ? summary[1] : l)) ?? summary;
+    const short = !shape.includes(summary[1]) && (/^- Refine:/m.test(body.slice(found.start, found.end)) || refineOwner !== (old.refineOwner ?? 'native'));
+    const routed = { ...ledger.header, coordinator: publicLocator(next.coordinator), alias: publicName(next.alias), metered: undefined }; // F020: as the marker reads back
+    plan = { next, identity, refineOwner, header, publish: edit({ ...receipts, active: digest(selection) }, header, { header: routed, summary: short ? [...shape, summary[1]] : shape }) };
+  };
+  const recordTakeover = () => {
+    const { next, identity, refineOwner, header, publish } = plan;
+    publish(() => invalidateWake(dir)); // published with the receipt, as a tick may not write; the old thread's drain authority is retired just before (F030)
     recordRoute(dir, next);
     saveDisplay(dir, { identity, refineOwner, selection });
+    const s = settingsOf(dir); // as config may have left it since prepare
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
     for (const name of ['ledger.last.md', 'ledger.next.md']) {
       const path = join(dir, name);
@@ -905,17 +912,20 @@ async function takeover(flags, words) {
       if (text) writeAtomic(path, header(text));
     }
   };
+  if (staged) { prepare(); await waitForCommandLock(dir, () => events.tryLeaseLock(dir, staged.install)); } // a refused rebuild leaves no batch, so a retry rebuilds again
+  enter(dir, 'takeover');
   const joinHeld = (lease) => {
     if (lease.holder != null || !loopHere(lease, dir)
       || !lease.nonce || readJson(join(dir, 'loop-generation.json')) !== lease.nonce) return;
+    prepare();
     recordTakeover();
     return { selection, loop: { started: false, pid: lease.pid } };
   };
   const out = await underLease(dir, () => {
-    try { recordTakeover(); } catch (e) { if (rebuilt.rebuilt) for (const name of ['settings.json', 'sessions.json', 'ledger.last.md']) rmSync(join(dir, name), { force: true }); throw e; } // #202 F032 (D14): a refused rebuild leaves no batch, so a retry rebuilds again
+    recordTakeover();
     const r = loop.reconcile(loopCtx(dir));
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };
-  }, { restart: false, force: !!flags.force, joinHeld });
+  }, { restart: false, force: !!flags.force, joinHeld, insideLock: staged ? undefined : prepare }); // a rebuild validated before its install
   if (out.loop) return { ...out, warnings };
   // §12: every account is checked here; the loop's hourly check keeps one that is not logged in from launching.
   warnings.push(...settingsOf(dir).accounts.filter((a) => !sessions.authStatus(cli(a)).loggedIn)
@@ -1112,16 +1122,19 @@ function decisionLedger(s) {
   const region = body.slice(found.start, found.end);
   const line = ledger.decisions;
   const receipts = readReceipts(line) ?? refuse('decision-deferred', { detail: 'Unreadable decision receipts' });
-  const save = (next, updateHeader = region => region, want = {}, beforeWrite) => {
+  // #202 D14: edit builds and checks the edited region against this read with no write; the function it returns publishes it.
+  const edit = (next, updateHeader = region => region, want = {}) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
-    if (read() !== body) refuse('decision-deferred');
-    const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header: h, summary, decisions, ...rest }) => JSON.stringify([rest, publicLocator(h.coordinator), publicName(h.alias), summary?.filter(l => /^(?:Active coordinator|- Refine):/.test(l)), decisions]); // #202 F019, F020, F030 (D14): as parsed, only the header changes, to `want`'s Active and Refine lines and routing values, and the receipt read is this one
-    if (at?.start !== 0 || at.end !== edited.length || kept(regionOf(edited, s.repo).ledger) !== kept({ ...ledger, decisions: marker(next), ...want })) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header, or a header line is missing, duplicated or misplaced: nothing changed' });
-    beforeWrite?.(); // #202 F030: after every check, so a refused edit retires nothing
-    writeSource({ ...target, body: spliceLedger(body, edited) });
-    if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');
+    const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header, summary, decisions, ...rest }) => JSON.stringify([rest, header, summary, decisions]); // #202 F019, F020, F030: the whole parse, the header to `want`'s, and one receipt, this one
+    if (at?.start !== 0 || at.end !== edited.length || edited.match(/^<!-- dev-batch:decisions /gm).length !== 1 || kept(regionOf(edited, s.repo).ledger) !== kept({ ...ledger, decisions: marker(next), ...want })) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header, or a header line is missing, duplicated or misplaced: nothing changed' });
+    return (beforeWrite) => {
+      if (read() !== body) refuse('decision-deferred');
+      beforeWrite?.(); // #202 F030: after every check, so a refused edit retires nothing
+      writeSource({ ...target, body: spliceLedger(body, edited) });
+      if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');
+    };
   };
-  return { ledger, receipts, save, body, found };
+  return { ledger, receipts, save: (next) => edit(next)(), edit, body, found };
 }
 
 function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'body-file': file }, pickup) {

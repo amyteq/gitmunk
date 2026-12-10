@@ -86,7 +86,7 @@ export function pidAlive(pid) {
 
 // The loop holds lease.lock for its entire tick. Returns { busy: true } while the lock is held.
 // Under the lock, returns { ok, nonce }, { held: lease }, or { joined } after joinHeld records
-// a verified join. insideLock is a test hook.
+// a verified join. insideLock runs just before a new lease is written: takeover validates there (#202 D14).
 // `holder: 'cli'` marks a short-lived batch.mjs command, which is never signalled to stop like the loop.
 export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Date.now(), force = false, insideLock, joinHeld }) {
   return tryLeaseLock(dir, () => {

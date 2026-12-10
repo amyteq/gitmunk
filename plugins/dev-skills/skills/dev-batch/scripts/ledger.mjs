@@ -363,7 +363,7 @@ export function coordinatorHeader(region, route, summary) {
     const refine = lines.findIndex(l => l.startsWith('- Refine:'));
     if (refine >= 0) lines[refine] = summary[1];
   } else if (legacy >= 0) {
-    const batch = lines[legacy].replace(/^Coordinator: .*? · (?:metered · )?[^·]+ · /, 'Batch: ');
+    const batch = lines[legacy].replace(/^Coordinator: .*? · (?:\s*metered\s*· )?[^·]+ · /, 'Batch: '); // #202 F020: metered as parseLedger trims it
     lines.splice(legacy, 1, summary[0], '', ...summary.slice(1), '', batch);
   }
   const routing = lines.findIndex(l => l.startsWith('<!-- dev-batch:routing '));
