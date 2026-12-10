@@ -1,11 +1,11 @@
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { coordinatorName, nextFreeName } from '../../../scripts/session.mjs';
 import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
 import { stageCompaction } from './config.mjs';
 import { sourceUrl } from './facts.mjs';
 import { appendedScope } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
-import { recordRoute, saveDisplay, writeJson } from './state.mjs';
+import { recordRoute, saveDisplay } from './state.mjs';
 import { publicAccount, publicLocator, publicName } from './summary.mjs';
 import { invalidateWake, withLimitedWake } from './wake.mjs';
 
@@ -58,21 +58,8 @@ function saturatedUntil(dir, now) {
     .filter(([w, reset]) => s[w] === 100 && s[reset] > now).map(([, reset]) => s[reset]));
 }
 
-function defer(state, retry, ev, reason = 'no eligible Claude account') {
-  state.retry = retry;
-  const detail = `coordinator handover: ${reason}, retry at ${new Date(retry.at).toISOString()}`;
-  ev({ type: 'coordinator-failover-deferred', detail }, detail);
-}
-
 function retryAfterReset(ctx, retry, alias, listed) {
   const { agents, cli, accountStatus, now, settings, st, ev } = ctx;
-  if (now < retry.at) return;
-  const later = Math.max(st.cooling[alias] ?? 0, saturatedUntil(retry.source, now));
-  if (later > now) {
-    defer(st.failover, { ...retry, windowEnd: later, at: later, failures: 0 }, ev, 'source account is still limited');
-    return;
-  }
-  if (!ctx.lineOk) return;
   const reset = new Date(retry.windowEnd).toISOString();
   const session = publicLocator(retry.name, settings.src) ?? 'unknown';
   const detail = `coordinator ${session} after the limit reset at ${reset}`;
@@ -92,18 +79,13 @@ function retryAfterReset(ctx, retry, alias, listed) {
   }
   if (active) return;
   const accountCli = { ...cli(alias), cwd: settings.cwd };
-  if (sessions.stop(accountCli, listed.id)) {
-    // Consume the retry before sending input. A loop interrupted after the CLI accepts it must not send it twice.
-    writeJson(join(ctx.dir, 'loop.json'), st);
-    if (sessions.resume(accountCli, listed)) {
-      const line = `resumed ${detail}`;
-      ev({ type: 'coordinator-resumed', account: alias, session, detail: line }, line);
-      return;
-    }
+  if (sessions.stop(accountCli, listed.id) && sessions.resume(accountCli, listed)) {
+    const line = `resumed ${detail}`;
+    ev({ type: 'coordinator-resumed', account: alias, session, detail: line }, line);
+    return;
   }
   const at = nextAttempt(now, retry.failures);
   st.failover.retry = { ...retry, at, failures: retry.failures + 1 };
-  writeJson(join(ctx.dir, 'loop.json'), st);
   const line = `resume failed for ${detail}, retry at ${new Date(at).toISOString()}`;
   ev({ type: 'coordinator-resume-failed', account: alias, session, detail: line }, line);
 }
@@ -160,7 +142,6 @@ export function automaticHandover(ctx) {
     delete st.failover.retry;
   }
   const retry = st.failover?.retry;
-  const checkingReset = retry?.windowEnd != null && now >= retry.windowEnd;
   let current = route;
 
   function transfer(source, windowEnd) {
@@ -176,7 +157,9 @@ export function automaticHandover(ctx) {
         const at = settings.accounts.length === 1 ? windowEnd : Math.min(retry.at, windowEnd);
         retry = { ...retry, at, windowEnd, name, selection: display.selection };
       }
-      defer(state, retry, ev);
+      state.retry = retry;
+      const detail = `coordinator handover: no eligible Claude account, retry at ${new Date(retry.at).toISOString()}`;
+      ev({ type: 'coordinator-failover-deferred', detail }, detail);
       return false;
     }
     const target = settings.accounts.find(a => a.alias === choice.alias);
@@ -195,8 +178,14 @@ export function automaticHandover(ctx) {
     return true;
   }
 
-  if (checkingReset) {
-    retryAfterReset(ctx, retry, alias, listed);
+  if (retry?.windowEnd != null && now >= retry.windowEnd) {
+    if (now >= retry.at && ctx.lineOk) {
+      const later = Math.max(st.cooling[alias] ?? 0, saturatedUntil(retry.source, now));
+      if (later > now) {
+        retry.windowEnd = later; // A failed target launch caps its backoff at the stored end.
+        transfer(account.dir, later);
+      } else retryAfterReset(ctx, retry, alias, listed);
+    }
   } else if (claude) {
     const until = sourceWindow({ alias, account, now, st, cli, listed, accountStatus });
     if (until) transfer(account.dir, until);
@@ -204,5 +193,5 @@ export function automaticHandover(ctx) {
     withLimitedWake(dir, (binding) => transfer(binding.threadId, null));
   }
   if (st.failover?.retired.length) stopRetired(ctx, st.failover, current);
-  return { route: current, checkingReset };
+  return current;
 }

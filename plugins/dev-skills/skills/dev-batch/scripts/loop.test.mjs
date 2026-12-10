@@ -4572,6 +4572,35 @@ test('#203 AC-2: an earlier target reset keeps its handover, a later one is capp
   }
 });
 
+test('#203 D2: a later source window still hands over at the earlier target reset', () => {
+  const w = resumeWorld({ accounts: ['A1', 'A2'] });
+  w.put('loop.json', { cooling: { A1: reset } });
+  w.usage(0, 100, 10, T(15));
+  w.usage(1, 100, 10, T(13));
+  w.tick(T(10));
+  w.tick(reset);
+  assert.deepEqual(w.actions(), []);
+  assert.equal(w.loop().failover.retry.at, T(13));
+  w.tick(T(13, 1));
+  assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[1].dir]);
+});
+
+test('#203 D2: a failed handover at the old reset backs off within the later source window', () => {
+  const w = resumeWorld({ accounts: ['A1', 'A2'] });
+  w.usage(1, 100, 10, reset);
+  w.tick(T(10));
+  w.put('loop.json', { ...w.loop(), cooling: { A1: T(15) } });
+  w.launchFails = true;
+  w.tick(reset);
+  assert.equal(w.handoffs().length, 1);
+  assert.equal(w.loop().failover.retry.at, T(12, 5));
+  w.tick(T(12, 4));
+  assert.equal(w.handoffs().length, 1);
+  w.launchFails = false;
+  w.tick(T(12, 5));
+  assert.equal(w.get('coordinator.json').alias, 'A2');
+});
+
 test('#203 AC-4: a timestamp at or after reset or a working coordinator clears the retry silently', () => {
   for (const activity of ['2026-11-19T12:01:00Z', resetIso, 'working']) {
     const w = resumeWorld();
@@ -4644,6 +4673,25 @@ test('#203 AC-7a–d: stop and resume the same selected session once, including 
   }
 });
 
+test('#203 AC-7: an interrupted resume recovers from the listed session state on the next tick', () => {
+  for (const accepted of [false, true]) {
+    const w = resumeWorld();
+    w.tick(T(10));
+    w.onResume = agent => {
+      if (accepted) agent.state = 'working';
+      throw new Error('interrupted at resume');
+    };
+    assert.throws(() => w.tick(reset), /interrupted at resume/);
+    assert.equal(w.loop().failover.retry?.at, reset);
+    const calls = w.actions().length;
+    w.onResume = null;
+    w.tick(T(12, 1));
+    w.tick(T(12, 5));
+    assert.deepEqual(w.actions().slice(calls), accepted ? [] : w.resumeCalls);
+    assert.equal(w.loop().failover.retry, undefined);
+  }
+});
+
 test('#203 AC-7e: a retry stays due until the edited authorization is re-recorded', () => {
   const w = resumeWorld();
   w.tick(T(10));
@@ -4663,6 +4711,17 @@ test('#203 AC-7e: a retry stays due until the edited authorization is re-recorde
   w.tick(T(13, 1));
   assert.deepEqual(w.actions(), w.resumeCalls);
   assert.equal(w.loop().failover.retry, undefined);
+});
+
+test('#203 AC-7e: the metered marker follows the account during an authorization hold', () => {
+  const w = resumeWorld();
+  w.tick(T(10));
+  w.edit(l => { l.authorization = null; });
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'foundry' });
+  w.tick(reset);
+  assert.equal(w.get('coordinator.json').metered, true);
+  assert.equal(w.loop().failover.retry.at, reset);
+  assert.deepEqual(w.actions(), []);
 });
 
 test('#203 AC-7f: failed stops, failed resumes and copy receipts back off to one hour', () => {
@@ -4706,6 +4765,18 @@ test('#203 AC-7f: failed stops, failed resumes and copy receipts back off to one
   }
 });
 
+test('#203 AC-7f: a failed stop does not save partial tick state ahead of its event', () => {
+  const w = resumeWorld();
+  w.tick(T(10));
+  const before = w.loop();
+  w.stopFails = true;
+  const journal = join(w.dir, 'events.jsonl');
+  rmSync(journal);
+  mkdirSync(journal);
+  assert.throws(() => w.tick(reset), { code: 'EISDIR' });
+  assert.deepEqual(w.loop(), before);
+});
+
 test('#203 AC-7g: a later saturated window defers once and moves the activity cutoff', () => {
   const w = resumeWorld();
   w.tick(T(10));
@@ -4728,7 +4799,6 @@ test('#203 AC-7h: a logged-out or metered source clears the retry with a ledger 
   for (const auth of [{ loggedIn: false }, { loggedIn: true, apiProvider: 'foundry' }]) {
     const w = resumeWorld();
     w.tick(T(10));
-    const before = w.coordinatorFiles();
     w.auth[w.accts[0].dir] = ok(auth);
     w.tick(reset);
     assert.deepEqual(w.actions(), []);
@@ -4736,7 +4806,6 @@ test('#203 AC-7h: a logged-out or metered source clears the retry with a ledger 
     const log = w.ledger().log.filter(l => l.event.includes('cannot resume the coordinator'));
     assert.equal(log.length, 1);
     assert.ok(log[0].event.includes(resetIso));
-    assert.deepEqual(w.coordinatorFiles(), before);
   }
 });
 

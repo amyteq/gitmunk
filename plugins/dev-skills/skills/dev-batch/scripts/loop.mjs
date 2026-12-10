@@ -438,10 +438,8 @@ export function tick(ctx) {
     sessions: records.filter((x) => keyOf(x) === keyOf(r)) })])));
   if (checked.down) return checked.down;
   const facts = checked.value;
-  let handover;
   if (s.coordinator_failover === 'on' && !s.paused) {
-    handover = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev, lineOk });
-    coordinator = handover.route;
+    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev, lineOk });
   }
   const display = coordinatorDisplay(dir, s);
   const judgments = readJudgments(dir);
@@ -881,7 +879,7 @@ export function tick(ctx) {
     log = [...log, ...next.log.slice(stillActive)];
   }
   const metered = accountStatus(coordinator.alias, false).metered;
-  if (!handover?.checkingReset && (!existsSync(at('coordinator.json')) || coordinator.metered !== metered)) saveCoordinator(dir, { ...coordinator, metered });
+  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
     preserved, decisions: withObservations(current.decisions),
