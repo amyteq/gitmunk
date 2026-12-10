@@ -28,7 +28,7 @@ export function launch(ctx, options) {
 }
 
 export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;
-export const logs = (ctx, id) => callClaude(ctx, ['logs', id]).stdout ?? '';
+export const logs = (ctx, id) => { const r = callClaude(ctx, ['logs', id]); return { text: r.stdout ?? '', read: r.code === 0 }; }; // #204: `read` is false when the call failed, whatever it printed
 
 export function authStatus(ctx) {
   const r = callClaude(ctx, ['auth', 'status', '--json']);
