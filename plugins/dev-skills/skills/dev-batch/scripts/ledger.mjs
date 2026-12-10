@@ -52,6 +52,19 @@ export function findRegion(body) {
   return { start: opens[0], end: closes[0] };
 }
 
+// #202 D6: the 1-based numbers of hand-written coordinator lines and `Batch ledger` headings outside the region
+// (`found`), code blocks included. Takeover only reports them.
+export function handWrittenLines(body, { start, end }) {
+  const numbers = [];
+  let offset = 0;
+  body.split('\n').forEach((raw, i) => {
+    const outside = offset + raw.length < start || offset > end;
+    if (outside && /^ {0,3}(?:\*\*Coordinator:\*\*|Coordinator:|#{1,6}[ \t]+Batch ledger(?:[ \t]+#+)?[ \t]*$)/.test(raw.replace(/\r$/, ''))) numbers.push(i + 1);
+    offset += raw.length + 1;
+  });
+  return numbers;
+}
+
 const escapeCell = (s) => String(s).replaceAll('|', '\\|');
 // Splits on unescaped `|`, tolerating a missing leading or trailing pipe; each cell keeps its bytes, `cellText` reads it.
 function rawCells(line) {
@@ -178,7 +191,7 @@ function readNote(text) {
 const holdNote = (r) => r.labelHolds?.length ? `Hold label on ${r.labelHolds.join(', ')}` : '';
 
 /** Read one region. A refused header or ambiguous legacy Log prevents a rewrite. */
-export function parseLedger(regionText, { repo, previous, src } = {}) {
+export function parseLedger(regionText, { repo, previous, src, headerOnly = false } = {}) {
   const lines = regionText.split(/\r?\n/);
   const v2 = lines[0]?.trim() === OPEN2;
   // A v=2 conversion carries legacy inspection rows. A newly listed repository must not activate one by coincidence.
@@ -190,7 +203,7 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
   let logOrder = null; // fixed at the first active Log entry
   let h = null; // D12: the task table's first row is its header, whose first cell is `#`
   let batchLine = false;
-  for (const line of lines) {
+  for (const [i, line] of lines.entries()) {
     if (line.startsWith('<details')) {
       if (line.includes(EARLIER_LOG)) fold = 'earlier';
       else if (line.includes(LOG_MARK)) fold = 'marked';
@@ -223,6 +236,7 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
       if (route) {
         ledger.header.coordinator = publicLocator(route[1], src);
         ledger.header.alias = publicName(route[2]);
+        ledger.routing = true; // #202 F020: takeover checks that its one marker is the one read
       }
     }
     else if (line.startsWith('Roll call:')) ledger.header.waiting = Number(/❗ (\d+)/.exec(line)?.[1] ?? 0);
@@ -231,6 +245,7 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
       const raw = rawCells(line);
       const c = raw.map(cellText);
       if (c[0] === '#' && !fold) { // the task table's header row (D12)
+        if (headerOnly) return { ledger, problems, prefix: regionText.split(/(?<=\n)/, i).join('') };
         h = readHeader(c);
         if (h.refused) return { ledger, problems, refused: h.refused };
         if (h.extras.length) ledger.columns = h.names;
@@ -340,17 +355,18 @@ const routingLine = h => `<!-- dev-batch:routing locator=${publicLocator(h.coord
 
 // A join already edits the decision receipt on GitHub. Include the new identity in that
 // edit and in local ledger copies, preserving rows and any owner edits awaiting the loop.
-export function coordinatorHeader(region, route, summary) {
+export function coordinatorHeader(region, route, summary, addRefine = false) {
   const eol = region.includes('\r\n') ? '\r\n' : '\n';
-  const lines = region.split(eol);
+  const lines = region.split(/\r?\n/); // #202 F019: whatever each line's ending, written back with the region's one ending, as a tick does
   const active = lines.findIndex(l => l.startsWith('Active coordinator:'));
   const legacy = lines.findIndex(l => l.startsWith('Coordinator:'));
   if (active >= 0) {
     lines[active] = summary[0];
     const refine = lines.findIndex(l => l.startsWith('- Refine:'));
     if (refine >= 0) lines[refine] = summary[1];
+    else if (addRefine) lines.splice(active + 1, 0, summary[1]); // #202 F035: only an explicit --refine-owner
   } else if (legacy >= 0) {
-    const batch = lines[legacy].replace(/^Coordinator: .*? · (?:metered · )?[^·]+ · /, 'Batch: ');
+    const batch = lines[legacy].replace(/^Coordinator: .*? · (?:\s*metered\s*· )?[^·]+ · /, 'Batch: '); // #202 F020: metered as parseLedger trims it
     lines.splice(legacy, 1, summary[0], '', ...summary.slice(1), '', batch);
   }
   const routing = lines.findIndex(l => l.startsWith('<!-- dev-batch:routing '));

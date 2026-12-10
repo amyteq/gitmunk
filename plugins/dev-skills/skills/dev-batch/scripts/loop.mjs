@@ -1,5 +1,5 @@
 import { automaticHandover } from './handover.mjs';
-import { read, readJson, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
+import { read, readJson, recordRoute, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
 import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stageModels } from './config.mjs';
 import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-profiles.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
@@ -7,7 +7,7 @@ import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-pr
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
@@ -265,6 +265,8 @@ export function tick(ctx) {
   const current = lift(parsed.ledger);
   const base = next || last || current;
   let coordinator = coordinatorOf(dir, base.header);
+  const bound = coordinatorDisplay(dir, s).identity?.accountDir; // #202 D4: the preference follows it through pool changes
+  if (bound) coordinator = { ...coordinator, alias: s.accounts.find((a) => resolve(a.dir) === bound)?.alias ?? null };
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
@@ -879,12 +881,13 @@ export function tick(ctx) {
     log = [...log, ...next.log.slice(stillActive)];
   }
   const metered = accountStatus(coordinator.alias, false).metered;
-  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
+  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered || coordinatorOf(dir, {}).alias !== coordinator.alias) recordRoute(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
     preserved, decisions: withObservations(current.decisions),
     ...(v2 && { version: 2 }),
-    summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
+    summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered) // #202 F035: an Active header keeps its Refine line present or absent
+      .filter((l) => !l.startsWith('- Refine:') || !current.summary || current.summary.some((x) => x.startsWith('- Refine:'))),
     header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
       loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it
@@ -915,8 +918,7 @@ export function tick(ctx) {
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
       ledger.decisions = withObservations(line); // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
-      writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
-      return true;
+      return writeSource({ repo: s.repo, src: s.src, gh, was: fresh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) }); // #202 F045: false when a discussion's own lookup reads another body
     });
     if (written.down) return written.down;
     if (written.value) {
