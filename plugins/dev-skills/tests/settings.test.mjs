@@ -104,7 +104,7 @@ function checkPrecedence(t) {
   copyFileSync(fixture, join(dir, 'dev-skills.json'));
   const other = join(dir, 'other.json');
   writeFileSync(other, '{"dev-reply":{"since":"2d"}}');
-  const missing = [undefined, join(dir, 'missing.json'), other];
+  const missing = [undefined, '', other];
   for (const [path, env, arg, source, cap, age] of [
     [fixture, '7', '8', 'argument', 8, 8], [fixture, '7', null, 'environment', 7, 7],
     [fixture, null, null, 'file', 3, 12.5], ...missing.flatMap((path) => [
@@ -305,6 +305,19 @@ const roles = {
   reviewer: { agent: 'claude', accounts: ['Beta'], model: 'review-model', effort: 'high' },
 };
 
+test('the checker reports a missing explicit file or dangling selector in one line', (t) => {
+  const { dir, exec } = workspace(t);
+  const dangling = join(dir, 'selected.json');
+  symlinkSync('missing.json', dangling);
+  for (const path of ['/no/such.json', dangling]) {
+    const result = exec(process.execPath, ['scripts/check-settings.mjs'], { DEV_SKILLS_CONFIG: path }, dirname(dirname(checker)));
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, '');
+    assert.ok(result.stderr.startsWith(path), result.stderr);
+    assert.match(result.stderr, /^[^\r\n]+\n$/);
+  }
+});
+
 test('JavaScript and standalone Python discover, override and disable the same file', (t) => {
   const { dir, run, exec } = workspace(t);
   const xdg = join(dir, 'xdg');
@@ -318,7 +331,12 @@ test('JavaScript and standalone Python discover, override and disable the same f
     assert.equal(JSON.parse(run(process.execPath, js, vars)).settings.cap, cap);
     assert.equal(JSON.parse(run('python3', py, vars))[0], age);
   }
-  check(env, 4, 72);
+  function checkDefaults(vars) {
+    assert.deepEqual(exec(process.execPath, [checker], vars), { status: 0, stdout: '', stderr: '' });
+    assert.deepEqual(readSettings(vars), {});
+    check(vars, 4, 72);
+  }
+  checkDefaults(env);
   write(config(xdg), 2);
   write(config(join(dir, '.config')), 3);
   check(env, 2);
@@ -327,7 +345,13 @@ test('JavaScript and standalone Python discover, override and disable the same f
   const explicit = join(dir, 'explicit.json');
   write(explicit, 5);
   check({ ...env, DEV_SKILLS_CONFIG: explicit }, 5);
-  for (const selector of ['', join(dir, 'absent')]) check({ ...env, DEV_SKILLS_CONFIG: selector }, 4, 72);
+  checkDefaults({ ...env, DEV_SKILLS_CONFIG: '' });
+  const absent = join(dir, 'absent');
+  for (const [cmd, args] of [[process.execPath, js], ['python3', py]]) {
+    const result = exec(cmd, args, { ...env, DEV_SKILLS_CONFIG: absent });
+    assert.equal(result.status, 2);
+    assert.ok((result.stdout + result.stderr).includes(absent));
+  }
   writeFileSync(config(xdg), '{');
   for (const [cmd, args] of [[process.execPath, js], ['python3', py]]) {
     const result = exec(cmd, args, env);
