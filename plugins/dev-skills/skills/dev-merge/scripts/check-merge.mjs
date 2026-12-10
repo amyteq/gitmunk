@@ -1,5 +1,7 @@
 // Decision helpers for /dev-merge. Exit 0 proceeds, 1 stops, 2 means the check did not run.
+import { spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { editCli, headings, sectionRange, unfenced } from '../../../scripts/edit-body.mjs';
 import { prWorktreeRoot, underPrDirectory } from '../../../scripts/worktree-layout.mjs';
@@ -163,6 +165,94 @@ const objectId = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a
 // Workflows may be path-filtered, so no single check is required; every check that ran must be green or skipped.
 const GREEN = new Set(['SUCCESS', 'SKIPPED', 'NEUTRAL']);
 
+// ---------- #200: plugin versions ----------
+
+const MARKETPLACE = '.claude-plugin/marketplace.json';
+const manifestPath = (dir) => (dir ? `${dir}/.claude-plugin/plugin.json` : '.claude-plugin/plugin.json');
+const VERSION = /^(\d+)\.(\d+)\.(\d+)$/;
+
+/** The marketplace entries whose source is a relative local path, as {name, dir}, or what is wrong with the file. */
+function localPlugins(text) {
+  if (typeof text !== 'string') return 'is not a regular file';
+  let data;
+  try { data = JSON.parse(text); } catch { return 'is not valid JSON'; }
+  if (!Array.isArray(data?.plugins)) return 'has no plugins list';
+  return data.plugins.flatMap((entry) => {
+    // Claude Code writes a local source as ./<path>; an object or URL source ships from somewhere else.
+    if (typeof entry?.source !== 'string' || !entry.source.startsWith('./')) return [];
+    const dir = posix.normalize(entry.source).replace(/\/+$/, '').replace(/^\.$/, '');
+    return dir === '..' || dir.startsWith('../') ? [] : [{ name: String(entry.name ?? entry.source), dir }];
+  });
+}
+const touches = (changed, dir) => changed.some((path) => !dir || path.startsWith(`${dir}/`));
+
+/** One git read for the plugin facts: literal pathspecs, objects and parents as stored, raw bytes as strict UTF-8, and any failure throws (CLI exit 2). */
+function readGit(spawn, cwd, args) {
+  // Replacement refs, grafts, a shallow boundary and a commit-graph could each swap objects or parents under the same IDs. With all four off (-c outlasts inherited config), history Git cannot resolve fails the read.
+  const result = spawn('git', ['-c', 'core.commitGraph=false', '--literal-pathspecs', ...args], { cwd, maxBuffer: 1 << 28, env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '', GIT_SHALLOW_FILE: '', GIT_TEST_COMMIT_GRAPH: '0' } });
+  // A runner can report an I/O error beside status 0, and a signal leaves status null.
+  if (result.error || result.status !== 0) throw new Error(`git ${args.join(' ')}: ${String(result.stderr ?? '').trim() || result.error?.message || result.signal || `exit ${result.status}`}`);
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(result.stdout); } catch { throw new Error(`git ${args.join(' ')}: output is not UTF-8`); }
+}
+
+/**
+ * The plugin version facts of one snapshot, read from the local repository: the head's marketplace text, the paths changed since
+ * the pair's merge base, and each changed local plugin's manifest text at head and at main (each text null when absent, false when not a regular file).
+ */
+export function collectPlugins({ head, main }, cwd = process.cwd(), spawn = spawnSync) {
+  const git = (...args) => readGit(spawn, cwd, args);
+  // An ID of another object format would resolve as a ref or an abbreviation, not as the snapshot's commit.
+  const size = { sha1: 40, sha256: 64 }[git('rev-parse', '--show-object-format').trim()];
+  if (!objectId(head) || !objectId(main) || head.length !== size || main.length !== size) throw new Error('head and main must each be a full commit SHA in the repository\'s object format');
+  // Every read names paths from the root (ls-tree --full-tree, diff --no-relative), so no directory or work tree Git resolves adds a prefix.
+  // ls-tree tells an absent path from a failed read, so a git failure never passes as a new plugin; only a regular file is read, as its raw blob, so neither a link's target nor Git's rendering of another object passes as a manifest.
+  const show = (sha, path) => { const mode = git('ls-tree', '--full-tree', sha, '--', path).split(' ')[0]; return mode ? /^100(644|755)$/.test(mode) && git('cat-file', 'blob', `${sha}:${path}`) : null; };
+  const marketplace = show(head, MARKETPLACE);
+  // One merge base: several fail the read instead of letting local state pick one. Renames would hide a file moved out of a plugin, and a local submodule-ignore setting a changed gitlink.
+  const changed = git('diff', '--no-renames', '--no-relative', '--ignore-submodules=none', '--name-only', '-z', '--merge-base', main, head, '--').split('\0').filter(Boolean);
+  // A null prototype keeps a plugin directory named __proto__ as an entry.
+  const manifests = Object.create(null);
+  const plugins = marketplace === null ? [] : localPlugins(marketplace);
+  for (const { dir } of Array.isArray(plugins) ? plugins : []) {
+    if (touches(changed, dir)) manifests[dir] = { head: show(head, manifestPath(dir)), base: show(main, manifestPath(dir)) };
+  }
+  return { head, main, marketplace, changed, manifests };
+}
+
+/** #200: a stop when a changed local plugin's head version is not above the base's, or cannot be read; null otherwise. */
+function pluginVersionStop({ marketplace, changed, manifests = {} }) {
+  if (marketplace === null) return null;
+  const plugins = localPlugins(marketplace);
+  if (!Array.isArray(plugins)) return { reason: 'plugin-version-unreadable', detail: `${MARKETPLACE} ${plugins}` };
+  const unreadable = [];
+  const stale = [];
+  for (const { name, dir } of plugins) {
+    if (!touches(changed, dir)) continue;
+    const file = manifestPath(dir);
+    const version = (side) => {
+      const text = manifests[dir]?.[side];
+      if (text === undefined) return { problem: 'was not collected' };
+      if (text === null) return side === 'head' ? { problem: 'is missing at head' } : { parts: null };
+      if (typeof text !== 'string') return { problem: `is not a regular file at ${side}` };
+      let value;
+      try { value = JSON.parse(text)?.version; } catch { return { problem: `is not valid JSON at ${side}` }; }
+      const parts = typeof value === 'string' && value.match(VERSION)?.slice(1).map(BigInt);
+      return parts ? { value, parts } : { problem: `has version ${JSON.stringify(value)} at ${side}, not X.Y.Z` };
+    };
+    const head = version('head');
+    const base = version('base');
+    const problem = head.problem ?? base.problem;
+    if (problem) { unreadable.push(`${name}: ${file} ${problem}`); continue; }
+    // A plugin new at the head has no base version to stay above.
+    if (!base.parts) continue;
+    // BigInt keeps fields above Number.MAX_SAFE_INTEGER exact.
+    const order = head.parts.map((n, i) => n - base.parts[i]).find((d) => d !== 0n) ?? 0n;
+    if (order <= 0n) stale.push(`${name}: head ${head.value}, base ${base.value}, next free ${base.parts[0]}.${base.parts[1]}.${base.parts[2] + 1n}`);
+  }
+  if (unreadable.length) return { reason: 'plugin-version-unreadable', detail: unreadable.join('; ') };
+  return stale.length ? { reason: 'plugin-version-not-bumped', detail: stale.join('; ') } : null;
+}
+
 /**
  * Decide whether the PR may be merged now. Verdicts: pass (merge), collect (supply mergeTree and
  * mainChanges), verify (run the repository's `AGENTS.md` checks and the matching CI test commands on the merge tree and supply verifyExit), stop.
@@ -185,6 +275,13 @@ export function gate(input) {
   // git merge-base --is-ancestor exits 0 for containment, 1 for divergence or a head behind main.
   const { ancestryExit } = input;
   if (ancestryExit !== undefined && ancestryExit !== 0 && ancestryExit !== 1) return stop('ancestry-check-failed', String(ancestryExit));
+  // Plugin versions compare against this snapshot's main, so facts from another head or main never count.
+  const { plugins } = input;
+  if (plugins?.head !== pr.headRefOid || plugins?.main !== main || plugins.marketplace === undefined || !Array.isArray(plugins.changed)) {
+    return stop('plugin-versions-missing', 'collect them with `check-merge.mjs plugins` for this head and main');
+  }
+  const versions = pluginVersionStop(plugins);
+  if (versions) return stop(versions.reason, versions.detail);
   const moved = pr.mergeStateStatus === 'BEHIND' || evidence.base !== main || ancestryExit !== 0;
   const result = { head: pr.headRefOid, main, base: evidence.base, moved, evidence: { kind: evidence.kind, url: evidence.url }, lang };
   // Without the head tree the merge could not be verified afterwards, so the gate stops instead of passing.
@@ -528,6 +625,7 @@ const COMMANDS = {
   args: (i) => { const parsed = parseArgs(i.text, i.repo); if (!parsed.ok) return parsed; const pr = resolvePr(parsed.args, i.branchPrs); return pr.ok ? { ok: true, args: { ...parsed.args, pr: pr.pr } } : pr; },
   // Exit 1 means stop, so collect and verify, which the procedure continues on, are successful exits.
   gate: (i) => { const g = gate(i); return { ok: g.verdict !== 'stop', ...g }; },
+  plugins: (i) => ({ ok: true, ...collectPlugins(i) }),
   'lint-body': (i) => lintSquashMessage(i),
   'verify-merge': (i) => verifyMerge(i),
   plan: (i) => ({ ok: true, ...planCleanup(i) }),
