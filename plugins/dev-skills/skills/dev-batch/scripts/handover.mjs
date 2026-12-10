@@ -72,7 +72,7 @@ function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
 function stopRetired({ settings, cli, ev }, state, current) {
   state.retired = state.retired.filter(old => {
     if (!settings.accounts.some(a => a.alias === old.alias && a.dir === old.dir)) return false;
-    if (current.alias === old.alias && current.coordinator === old.name) return false;
+    if (current.coordinator === old.name) return false; // #203: never the session the route names, whatever its alias
     // The old session can resume while the successor is starting.
     const account = cli(old.alias);
     const listing = sessions.listAgents(account);
@@ -98,8 +98,9 @@ export function automaticHandover(ctx) {
   const named = account && name && sameAccount && agents[alias]?.filter(a => a.name === name && sessions.inCheckout(settings.cwd, a));
   const listed = named?.length === 1 ? named[0] : null;
   let current = route;
-  const pending = st.failover?.retry?.until ? st.failover.retry : null; // #203: a retry belongs to the selection that deferred it (D14) while the pool gives the display's directory under the route alias (D13); otherwise it is canceled, and its window stays suppressed until its end
-  const retry = claude && sameAccount && (pending?.selection ?? display.selection) === display.selection ? pending : null;
+  const own = claude && sameAccount && !!display.identity.accountDir; // #203: only a recorded directory gets the same-account rule (D13); an identity without one takes develop's path alone
+  const pending = st.failover?.retry?.until ? st.failover.retry : null; // a retry belongs to the selection that deferred it (D14) while the pool gives the display's directory under the route alias (D13); otherwise it is canceled, and its window stays suppressed until its end
+  const retry = own && (pending?.selection ?? display.selection) === display.selection ? pending : null;
   if (pending && !retry) { st.failover.windows[pending.source] = pending.until; delete st.failover.retry; if (claude && !sameAccount) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(pending.until).toISOString()}, its account is no longer the pool's ${publicName(alias) ?? 'unknown'}`); }
 
   function transfer(source, windowEnd, until, fixed) {
@@ -112,7 +113,7 @@ export function automaticHandover(ctx) {
     if (!choice.alias) {
       let at = choice.waitUntil ?? now + HOUR;
       if (until) at = settings.accounts.length > 1 ? Math.min(at, until) : until;
-      const detail = `coordinator handover: no eligible Claude account, retry at ${new Date(at).toISOString()}${until > at ? `, limit ends ${new Date(until).toISOString()}` : ''}`;
+      const detail = fixed ? `coordinator handover: limit now ends ${new Date(until).toISOString()}, the coordinator's account cannot be checked now` : `coordinator handover: no eligible Claude account, retry at ${new Date(at).toISOString()}${until > at ? `, limit ends ${new Date(until).toISOString()}` : ''}`;
       state.retry = { source, at, failures, ...kept };
       ev({ type: 'coordinator-failover-deferred', detail }, detail);
       return false;
@@ -134,8 +135,7 @@ export function automaticHandover(ctx) {
     return true;
   }
 
-  // #203: once a deferred retry's window has ended, restart the coordinator in its own account unless its transcript has an entry since then. Unreadable activity or an ineligible account is left to the owner.
-  function resume({ until }) {
+  function resume({ until }) { // #203: once a deferred retry's window has ended, restart the coordinator in its own account unless its transcript has an entry since then; unreadable activity or an ineligible account is left to the owner
     let text = null;
     try { const path = listed?.sessionId && sessions.transcriptPath(account.dir, listed.sessionId); if (path) text = read(path); } catch { /* an unreadable `projects` directory */ }
     const since = line => { try { return Date.parse(JSON.parse(line).timestamp) >= until; } catch { return false; } };
@@ -149,11 +149,11 @@ export function automaticHandover(ctx) {
   if (claude && sameAccount) {
     // D15: develop's detection decides a transfer before the end, and its result is the suppression a success stores. D9: a retry's end is the latest of cooling, a blocked coordinator's log, read behind live cooling too, and the snapshot, read whatever the login state; once recorded, only the snapshot moves it (a stale "resets 2pm" reads as tomorrow).
     const full = sourceWindow({ alias, account, now, st: { cooling: {} }, accountStatus: () => ({}) });
-    const log = !retry && st.cooling[alias] > now && sourceWindow({ alias, account, now, st: { cooling: {} }, cli, listed, accountStatus });
+    const log = own && !retry && st.cooling[alias] > now && sourceWindow({ alias, account, now, st: { cooling: {} }, cli, listed, accountStatus });
     const win = (!retry || Math.max(retry.until, full) > now) && sourceWindow({ alias, account, now, st, cli, listed, accountStatus });
     const until = retry ? Math.max(retry.until, full) : Math.max(win, full, log);
     if (retry?.until < until) retry.at = now; // D6: a later full window comes before the transcript, whatever it shows; the pool is checked now (only the end is recorded without a transfer window) and the retry keeps the new end
-    if ((win || retry?.until < until) && until > now) transfer(account.dir, win, until, !win && { waitUntil: now });
+    if ((win || retry?.until < until) && until > now) transfer(account.dir, win, own && until, !win && { waitUntil: now });
     else if (until <= now && retry?.at <= now) resume(retry);
   } else if (display.identity?.agent === 'codex') {
     withLimitedWake(dir, (binding) => transfer(binding.threadId, null));
