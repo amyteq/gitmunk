@@ -222,7 +222,7 @@ export function tick(ctx) {
   const queued = [];
   const logLines = [];
   // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
-  const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
+  const ev = (event, line) => { if (event) queued.push(event); if (line) logLines.push(line); };
   const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
   let pickupError;
   const finish = () => {
@@ -438,8 +438,10 @@ export function tick(ctx) {
     sessions: records.filter((x) => keyOf(x) === keyOf(r)) })])));
   if (checked.down) return checked.down;
   const facts = checked.value;
+  let handover;
   if (s.coordinator_failover === 'on' && !s.paused) {
-    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev });
+    handover = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev, lineOk });
+    coordinator = handover.route;
   }
   const display = coordinatorDisplay(dir, s);
   const judgments = readJudgments(dir);
@@ -879,7 +881,7 @@ export function tick(ctx) {
     log = [...log, ...next.log.slice(stillActive)];
   }
   const metered = accountStatus(coordinator.alias, false).metered;
-  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
+  if (!handover?.checkingReset && (!existsSync(at('coordinator.json')) || coordinator.metered !== metered)) saveCoordinator(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
     preserved, decisions: withObservations(current.decisions),
