@@ -61,7 +61,7 @@ const strings = (v) => (typeof v === 'string' ? [v] : v && typeof v === 'object'
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // #204: a transcript (text, or bytes: a line that is not UTF-8 is no entry) whose newest usage-limit grace note ended its turn (`turn_duration`), with no line that
-// is no entry in between, and no `user` or `assistant` entry nor such a line since → { note: its uuid, else `line <n>`; reset: the reset a "hit your … limit" line in that turn
+// is no entry in between, and no `user` or `assistant` entry nor such a line since → { note: its uuid, else `line <n>`; at: its `timestamp` (ms), else null; reset: the reset a "hit your … limit" line in that turn
 // (from the previous turn end or line that is no entry) states, after the note's `timestamp`, else now (ms), or null }; else null.
 export function graceStop(jsonl, now) {
   if (!jsonl.includes('usageLimitNote')) return null; // almost every transcript: nothing to parse
@@ -72,6 +72,6 @@ export function graceStop(jsonl, now) {
   const end = note < 0 ? -1 : entries.findIndex((e, i) => i > note && bound(e));
   if (!ends(entries[end]) || entries.slice(end + 1).some((e) => e !== undefined && (typeof e?.type !== 'string' || e.type === 'user' || e.type === 'assistant'))) return null; // a line still being written may be either
   const said = entries.slice(entries.slice(0, note).findLastIndex(bound) + 1, end).flatMap(strings).join('\n').split(/\r\n|\n|\r/).filter((l) => /hit your [^\n]*limit/i.test(l)); // that turn
-  const { uuid } = entries[note], time = (e) => (typeof e.timestamp === 'string' && Number.isFinite(Date.parse(e.timestamp)) ? Date.parse(e.timestamp) : now); // the Unix epoch is a time too
-  return { note: typeof uuid === 'string' && uuid ? uuid : `line ${note + 1}`, reset: statedReset(said.join('\n'), time(entries[note])) };
+  const { uuid, timestamp } = entries[note], at = typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp)) ? Date.parse(timestamp) : null;
+  return { note: typeof uuid === 'string' && uuid ? uuid : `line ${note + 1}`, at, reset: statedReset(said.join('\n'), at ?? now) }; // the Unix epoch is a time too
 }

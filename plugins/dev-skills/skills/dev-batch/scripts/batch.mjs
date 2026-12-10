@@ -668,8 +668,7 @@ function launchStage(dir, flags) {
       const holds = current.labelHolds ?? (assigned && request ? launchHolds({ gh, repo, issue, prs: [row.pr, pr] }) : []);
       if (holds.length) refuse('hold-label', { detail: holds.join(', '), tick });
       if (request?.state === 'working') return { assignment: request.event.type, task: issue, receipt: request.event, tick };
-      const prior = backToStage(row, codex.records(dir).filter(same)); // #204: the row as the tick read it, after its reconciliation
-      if (current.status === prior.status && current.next === prior.next) refuse('launch-refused', { detail: `${ref} has no current refinement request`, tick });
+      if ([row, backToStage(row, codex.records(dir).filter(same))].some((p) => current.status === p.status && current.next === p.next)) refuse('launch-refused', { detail: `${ref} has no current refinement request`, tick }); // #204: as read, or as its reconciliation reads it
       return { reconciled: rowKey(current), status: current.status, next: current.next, tick };
     }
     if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });

@@ -96,7 +96,10 @@ else if (argv.includes('PATCH')) {
   w.writes?.push(w.sources[argv[3]].body);
   save(); out({});
 }
-else if (w.sources[argv[1]]) out(w.sources[argv[1]]);
+else if (w.sources[argv[1]]) {
+  out(w.sources[argv[1]]);
+  if (w.thenBody != null) { w.sources[argv[1]].body = w.thenBody; delete w.thenBody; save(); } // the body every later read sees
+}
 else { process.stderr.write('unexpected gh ' + argv.join(' ')); process.exitCode = 1; }
 `;
 // git: the checkout's top level and its origin, from the world file.
@@ -1975,6 +1978,31 @@ test('#204 F044 an explicit refinement whose stop fails is refused for the needs
     assert.deepEqual([r.code, r.out?.error, w.calls('claude', '--bg')], [1, 'launch-refused', []], `${kind}: ${r.text}`);
     assert.deepEqual(w.calls('claude', 'stop').map((c) => c.argv[1]), ['er-i41a'], kind);
     assert.deepEqual(['status', 'session', 'next'].map((k) => w.ledger().rows[0][k]), ['implementing', 'er-i41a', ''], kind);
+    assert.ok(!lines(w.file('events.jsonl')).some((e) => e.type === 'coordinator-refine'), kind);
+  }
+});
+
+// F047: as for F044, but the ledger region is gone when the tick reads the source, after `launch` read it: the tick stops at `ledger-region` and
+// reconciles nothing. `input` and `ordinary` as for F044. Both refuse, with no refinement request, stop or launch.
+test('#204 F047 an explicit refinement whose tick stops at a missing ledger region is refused for the needs-input row of a grace-stopped worker, as for an ordinary row', () => {
+  for (const kind of ['input', 'ordinary']) {
+    const w = world({ accounts: ['A1', 'A2'] });
+    w.init();
+    writeFileSync(w.file('coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+    const last = parseLedger(readFileSync(w.file('ledger.last.md'), 'utf8')).ledger;
+    Object.assign(last.rows[0], kind === 'input' ? { status: 'blocked', session: 'er-i41a', next: 'er-i41a needs input' } : { status: 'implementing', session: 'er-i41a', next: '' });
+    writeFileSync(w.file('ledger.last.md'), renderLedger(last));
+    w.set((v) => { const b = v.sources[ISSUE].body, { start, end } = findRegion(b); v.sources[ISSUE].body = b.slice(0, start) + renderLedger(last) + b.slice(end); });
+    const transcript = join(w.accts[0].dir, 'projects', 'fixture', 'session-er-i41a.jsonl');
+    mkdirSync(dirname(transcript), { recursive: true });
+    writeFileSync(transcript, [{ type: 'user', isMeta: true, usageLimitNote: 'wrap_up', message: { content: '[Usage limit reached…]' } },
+      { type: 'system', subtype: 'turn_duration' }].map((x) => `${JSON.stringify(x)}\n`).join(''));
+    writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i41a', stage: 'implement', issue: 41, pr: null, attempt: 1, account: 'A1', id: 'er-i41a',
+      sessionId: 'session-er-i41a', startedAt: new Date(Date.now() - 3_600_000).toISOString(), endedAt: null, state: 'limited', limited: 'grace' }]));
+    w.set((v) => { v.agents[w.accts[0].dir] = [{ id: 'er-i41a', name: 'er-i41a', sessionId: 'session-er-i41a', state: 'working', cwd: w.checkout }]; v.thenBody = 'The region is gone.\n'; });
+    const r = w.cli('launch', '--task', '41', '--stage', 'refine');
+    assert.deepEqual([r.code, r.out?.error, w.calls('claude', '--bg'), w.calls('claude', 'stop')], [1, 'launch-refused', [], []], `${kind}: ${r.text}`);
+    assert.equal(lines(w.file('events.jsonl')).filter((e) => e.type === 'ledger-region').length, 1, kind); // the tick stopped there
     assert.ok(!lines(w.file('events.jsonl')).some((e) => e.type === 'coordinator-refine'), kind);
   }
 });

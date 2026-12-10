@@ -116,9 +116,9 @@ test('graceStop reads a usage-limit grace stop and the reset its turn states fro
   const said = { type: 'user', message: { content: [{ type: 'tool_result', content: [{ type: 'text', text: "log\nYou've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)" }] }] } };
   const end = { type: 'system', subtype: 'turn_duration' };
   const work = { type: 'assistant', message: { content: [{ type: 'text', text: 'Next step.' }] } };
-  assert.deepEqual(graceStop(jsonl(note, said, end), at), { note: 'n1', reset: Date.parse('2026-11-19T15:10:00Z') });
-  assert.deepEqual(graceStop(`not json\n${jsonl(note, work, end, { type: 'pr-link' })}`, at), { note: 'n1', reset: null });
-  assert.deepEqual(graceStop(jsonl(said, end, note, end), at), { note: 'n1', reset: null }); // a limit line in an earlier turn is history
+  assert.deepEqual(graceStop(jsonl(note, said, end), at), { note: 'n1', at: null, reset: Date.parse('2026-11-19T15:10:00Z') });
+  assert.deepEqual(graceStop(`not json\n${jsonl(note, work, end, { type: 'pr-link' })}`, at), { note: 'n1', at: null, reset: null });
+  assert.deepEqual(graceStop(jsonl(said, end, note, end), at), { note: 'n1', at: null, reset: null }); // a limit line in an earlier turn is history
   assert.equal(graceStop(jsonl(note, said, end, work), at), null);
   assert.equal(graceStop(jsonl(note, said), at), null); // still inside its grace allowance
   assert.equal(graceStop(jsonl(said, end), at), null); // no grace note
@@ -133,9 +133,9 @@ test('graceStop takes the reset from the whole turn of the newest note, before o
   const said = { type: 'user', message: { content: [{ type: 'tool_result', content: "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)" }] } };
   const end = { type: 'system', subtype: 'turn_duration' };
   const reset = Date.parse('2026-11-19T15:10:00Z');
-  assert.deepEqual(graceStop(jsonl(said, note('n1'), end), at), { note: 'n1', reset }); // the turn starts at the transcript start
-  assert.deepEqual(graceStop(jsonl(note('n1'), said, note('n2'), end), at), { note: 'n2', reset }); // between two notes of one turn
-  assert.deepEqual(graceStop(jsonl(end, said, note('n1'), end), at), { note: 'n1', reset }); // after the previous turn end
+  assert.deepEqual(graceStop(jsonl(said, note('n1'), end), at), { note: 'n1', at: null, reset }); // the turn starts at the transcript start
+  assert.deepEqual(graceStop(jsonl(note('n1'), said, note('n2'), end), at), { note: 'n2', at: null, reset }); // between two notes of one turn
+  assert.deepEqual(graceStop(jsonl(end, said, note('n1'), end), at), { note: 'n1', at: null, reset }); // after the previous turn end
 });
 
 test('graceStop needs a suffix of decodable entries and a boolean isMeta; a note without a uuid is known by its line (#204 F005, F009, F010, F013)', () => {
@@ -143,7 +143,7 @@ test('graceStop needs a suffix of decodable entries and a boolean isMeta; a note
   const jsonl = (...entries) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
   const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', uuid: 'n1', message: { content: '[Usage limit reached…]' } };
   const end = { type: 'system', subtype: 'turn_duration' };
-  const stop = { note: 'n1', reset: null };
+  const stop = { note: 'n1', at: null, reset: null };
   assert.equal(graceStop(`${jsonl(note, end)}{"type":"user","message":{"con`, at), null); // an entry still being written
   assert.equal(graceStop(`${jsonl(note, end)}not json\n${jsonl({ type: 'pr-link' })}`, at), null);
   for (const notEntry of [42, {}, null, [], 'pr-link', { type: 7 }]) assert.equal(graceStop(jsonl(note, end, notEntry), at), null, JSON.stringify(notEntry)); // F013
@@ -152,11 +152,11 @@ test('graceStop needs a suffix of decodable entries and a boolean isMeta; a note
   assert.equal(graceStop(jsonl({ ...note, isMeta: 'false' }, end), at), null);
   // F010: without a uuid the note is known by its line in the append-only transcript, blank lines included.
   const { uuid, ...anonymous } = note;
-  assert.deepEqual(graceStop(jsonl(anonymous, end), at), { note: 'line 1', reset: null });
-  assert.deepEqual(graceStop(jsonl({ ...note, uuid: '' }, end), at), { note: 'line 1', reset: null });
-  assert.deepEqual(graceStop(jsonl({ ...note, uuid: 7 }, end), at), { note: 'line 1', reset: null });
-  assert.deepEqual(graceStop(jsonl(end, anonymous, end).replaceAll('\n', '\n\n'), at), { note: 'line 3', reset: null });
-  assert.deepEqual(graceStop(jsonl(note, end, { type: 'user', message: { content: 'Go on.' } }, anonymous, end), at), { note: 'line 4', reset: null }); // the newest note counts
+  assert.deepEqual(graceStop(jsonl(anonymous, end), at), { note: 'line 1', at: null, reset: null });
+  assert.deepEqual(graceStop(jsonl({ ...note, uuid: '' }, end), at), { note: 'line 1', at: null, reset: null });
+  assert.deepEqual(graceStop(jsonl({ ...note, uuid: 7 }, end), at), { note: 'line 1', at: null, reset: null });
+  assert.deepEqual(graceStop(jsonl(end, anonymous, end).replaceAll('\n', '\n\n'), at), { note: 'line 3', at: null, reset: null });
+  assert.deepEqual(graceStop(jsonl(note, end, { type: 'user', message: { content: 'Go on.' } }, anonymous, end), at), { note: 'line 4', at: null, reset: null }); // the newest note counts
 });
 
 test('graceStop reads the stated reset after the note\'s timestamp, else after now (#204 F003)', () => {
@@ -169,6 +169,9 @@ test('graceStop reads the stated reset after the note\'s timestamp, else after n
   for (const at of ['2026-11-19T13:45:00Z', '2026-11-19T15:10:00Z', '2026-11-21T09:00:00Z']) assert.equal(graceStop(stamped, Date.parse(at)).reset, reset, at); // read again: the same
   const later = Date.parse('2026-11-19T15:10:00Z');
   for (const timestamp of [undefined, 'soon', 2026]) assert.equal(graceStop(jsonl(note(timestamp), said, end), later).reset, Date.parse('2026-11-20T15:10:00Z'), String(timestamp)); // after now
+  // #204 decision 21: the note's own time, which orders it against a prompt; none without a `timestamp` string that parses
+  assert.equal(graceStop(stamped, later).at, Date.parse('2026-11-19T13:44:10.123Z'));
+  for (const timestamp of [undefined, 'soon', 2026]) assert.equal(graceStop(jsonl(note(timestamp), said, end), later).at, null, String(timestamp));
 });
 
 test('graceStop: a line that is no entry ends no grace turn and bounds the start of one (#204 F015)', () => {
@@ -182,9 +185,9 @@ test('graceStop: a line that is no entry ends no grace turn and bounds the start
     assert.equal(graceStop(`${jsonl(note, said)}${line}\n${jsonl(end)}`, at), null, line); // between the note and its turn end
     assert.equal(graceStop(`${jsonl(note, said)}${line}${jsonl(...work, end)}`, at), null, line); // the next entry written on that line
     assert.equal(graceStop(`${jsonl(note, said)}${line}\n${jsonl(...work, end)}`, at), null, line);
-    assert.deepEqual(graceStop(`${jsonl(said)}${line}\n${jsonl(note, end)}`, at), { note: 'n1', reset: null }, line); // before the note: the turn starts after it
+    assert.deepEqual(graceStop(`${jsonl(said)}${line}\n${jsonl(note, end)}`, at), { note: 'n1', at: null, reset: null }, line); // before the note: the turn starts after it
   }
-  assert.deepEqual(graceStop(jsonl(said, note, end), at), { note: 'n1', reset: Date.parse('2026-11-19T15:10:00Z') }); // control
+  assert.deepEqual(graceStop(jsonl(said, note, end), at), { note: 'n1', at: null, reset: Date.parse('2026-11-19T15:10:00Z') }); // control
 });
 
 test('graceStop reads the stated reset after a timestamp at the Unix epoch, not after now (#204 F017)', () => {
@@ -192,7 +195,7 @@ test('graceStop reads the stated reset after a timestamp at the Unix epoch, not 
   const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up', timestamp: '1970-01-01T00:00:00Z', message: { content: '[Usage limit reached…]' } };
   const said = { type: 'user', message: { content: [{ type: 'tool_result', content: "You've hit your session limit · resets 3:10pm (UTC)" }] } };
   const end = { type: 'system', subtype: 'turn_duration' };
-  assert.equal(graceStop(jsonl(note, said, end), Date.parse('2026-11-19T13:45:00Z')).reset, Date.parse('1970-01-01T15:10:00Z'));
+  assert.deepEqual(graceStop(jsonl(note, said, end), Date.parse('2026-11-19T13:45:00Z')), { note: 'line 1', at: 0, reset: Date.parse('1970-01-01T15:10:00Z') });
 });
 
 test('graceStop reads bytes as strict UTF-8 by line: a line that is not UTF-8 is no entry (#204 F015)', () => {
@@ -203,7 +206,7 @@ test('graceStop reads bytes as strict UTF-8 by line: a line that is not UTF-8 is
   const said = line({ type: 'user', message: { content: [{ type: 'tool_result', content: "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)" }] } });
   const end = line({ type: 'system', subtype: 'turn_duration' });
   const entry = (type, text) => Buffer.concat([Buffer.from(`{"type":"${type}","text":"a `), text, Buffer.from(' b"}\n')]); // complete JSON around `text`
-  const stop = { note: 'n1', reset: null }, reset = Date.parse('2026-11-19T15:10:00Z');
+  const stop = { note: 'n1', at: null, reset: null }, reset = Date.parse('2026-11-19T15:10:00Z');
   for (const bad of [[0xff], [0xe2, 0x80], [0xed, 0xa0, 0x80]].map((b) => Buffer.from(b))) { // an invalid byte, an incomplete character, a surrogate
     assert.equal(graceStop(Buffer.concat([note, entry('assistant', bad), end]), at), null, bad.toString('hex')); // between the note and its turn end
     assert.equal(graceStop(Buffer.concat([note, end, entry('pr-link', bad)]), at), null, bad.toString('hex')); // after it

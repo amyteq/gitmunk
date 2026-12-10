@@ -402,10 +402,11 @@ export function tick(ctx) {
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
     rec.sessionId = agent?.sessionId ?? rec.sessionId;
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
+    const mark = rec.limited; // #204, decision 21: what a `blocked` limit keeps, or a grace stop already handled or not dated after the prompt that narrowed it (`promptAt`)
     if (agent?.state === 'working') { // listed as resumed (not merely registering): a later end is its own
       rec.endedAt = null;
       delete rec.limited;
-    } else if (agent?.state === 'blocked' && rec.limited === 'grace') rec.limited = true; // #204, decision 20: a new prompt; a grace mark covers only the input wait its stop interrupted
+    }
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
     let until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
@@ -424,14 +425,14 @@ export function tick(ctx) {
     }
     if (until || graceLimited) {
       rec.state = 'limited';
-      rec.limited = graceLimited ? 'grace' : true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12); 'grace' also returns a row that needs input to its stage (#204)
+      rec.limited = fresh && (!rec.promptAt || grace.at > Date.parse(rec.promptAt)) ? 'grace' : mark || true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12); 'grace' also returns a row that needs input to its stage (#204)
       if (Number.isFinite(until)) rec.coolUntil = Math.max(rec.coolUntil ?? until, until); // kept once it has passed; recordCooling below applies only a future one
       if (graceLimited ? fresh : was !== 'limited') {
         ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
           `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
         if (grace) graced.push([queued.at(-1), until]);
       }
-    }
+    } else if (agent?.state === 'blocked' && rec.limited === 'grace') Object.assign(rec, { limited: true, promptAt: iso(now) }); // #204, decisions 20, 21: a new prompt, with no limit in its log; a grace mark covers only the input wait its stop interrupted
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
   st.cooling = recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included

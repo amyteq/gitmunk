@@ -2166,6 +2166,88 @@ test('#204 decision 20: F043 a grace-stopped worker that asks again waits on inp
   }
 });
 
+// Decision 21: #41's worker `name` of `stage` on A1 needed input at 13:35, and the 13:45 tick found it grace-stopped in its native session A while A2 was
+// logged out: its row went back to its stage, and nothing launched. Before 13:50 A2 is back, and the worker asks something new, listed `blocked` with no
+// limit in its log, in native session `prompt` (A, or B): the 13:50 tick narrows its mark, and its row waits on input. With `prompt` 'B after work', a 13:48
+// tick lists it `working` in B, which has no grace stop, so its mark ends there and the 13:50 prompt narrows nothing. Then it is listed `working` in A.
+function askedAgainIn(stage, prompt) {
+  const [name, status, pr, issue] = inputStages[stage];
+  const w = neededInput(['A1', 'A2'], { name, stage, pr, rows: [row(1, 41, { status, pr, session: name })], issue: structuredClone(issue) });
+  w.auth[w.accts[1].dir] = ok({ loggedIn: false });
+  const r = w.tick(T(13, 45));
+  assert.deepEqual([r.launched, w.worker().limited, w.ledger().rows[0].status], [[], 'grace', status], stage);
+  delete w.auth[w.accts[1].dir];
+  const listed = w.agents[w.accts[0].dir].find((a) => a.name === name), native = listed.sessionId;
+  if (prompt !== 'A') listed.sessionId = 'session-native-2';
+  if (prompt === 'B after work') w.tick(T(13, 48));
+  w.set(name, 'blocked');
+  w.logs[listed.id] = 'Which output format should I use?\n';
+  w.tick(T(13, 50));
+  assert.deepEqual([w.worker().limited, w.ledger().rows[0].status, w.ledger().rows[0].next], [prompt === 'B after work' ? undefined : true, 'blocked', `${name} needs input`], stage);
+  listed.sessionId = native;
+  w.set(name, 'working');
+  w.mark = [w.events().length, w.pending().length];
+  return { w, name, status };
+}
+const stops = (w) => w.claudeCalls.filter((c) => c.args[0] === 'stop').length;
+
+test('#204 decision 21: F043 after a new prompt, the grace stop already handled leaves the row waiting on input, in the same native session or back from another, in every stage', () => {
+  for (const stage of Object.keys(inputStages)) {
+    for (const prompt of ['A', 'B', 'B after work']) {
+      const at = `${stage}, the prompt in ${prompt}`;
+      const { w, name } = askedAgainIn(stage, prompt);
+      for (const [h, m] of [[13, 55], [14, 0], [15, 10]]) {
+        const r = w.tick(T(h, m));
+        assert.deepEqual([r.launched, r.stopped, w.ledger().rows[0].status, w.ledger().rows[0].next, w.worker().state, w.worker().limited],
+          [[], [], 'blocked', `${name} needs input`, 'limited', true], `${at}, ${h}:${m}`);
+      }
+      assert.deepEqual([since(w)[0].filter(([type]) => type === 'limit'), stops(w), w.loop().cooling], [[], 0, {}], at); // its 15:10 reset has passed
+    }
+  }
+});
+
+test('#204 decision 21: F043 F049 after a new prompt, a grace note first seen is one limit, and returns the row to its stage only when dated after the tick that saw the prompt, in every stage', () => {
+  const limit = "You've hit your session limit · resets 4pm (UTC)";
+  for (const stage of Object.keys(inputStages)) {
+    for (const timestamp of ['2026-11-19T13:48:00.000Z', '2026-11-19T13:50:00.000Z', null, '2026-11-19T13:54:00.000Z']) { // before the 13:50 tick, at it, undated, after it
+      const at = `${stage}, a note at ${timestamp}`;
+      const { w, name, status } = askedAgainIn(stage, 'B');
+      writeFileSync(w.transcript, graceTranscript({ note: 'n2', timestamp, limit }), { flag: 'a' }); // A's next grace turn, unseen until now
+      const later = timestamp?.startsWith('2026-11-19T13:54');
+      for (const [h, m] of later ? [[13, 55]] : [[13, 55], [14, 0]]) {
+        const r = w.tick(T(h, m));
+        assert.deepEqual([since(w)[0].filter(([type]) => type === 'limit'), w.loop().cooling], [[['limit', 41, name]], { A1: T(16) }], `${at}, ${h}:${m}`);
+        assert.deepEqual([r.stopped, r.launched, w.ledger().rows[0].status, w.ledger().rows[0].next],
+          later ? [[name], [`${name}2`], status, ''] : [[], [], 'blocked', `${name} needs input`], `${at}, ${h}:${m}`);
+      }
+      assert.deepEqual(w.sessions().map((x) => [x.name, x.account, x.attempt, x.limited ?? null]),
+        later ? [[name, 'A1', 1, 'grace'], [`${name}2`, 'A2', 1, null]] : [[name, 'A1', 1, true]], at);
+    }
+  }
+});
+
+// F046 (decision 21): the 13:45 tick of `inputAndOrdinary` saves the grace mark, and is killed inside `claude stop` for the replacement, before the stop
+// takes effect. On restart the worker is listed `blocked`, its log stating the limit. Each world retries the stop and replaces it on A2 at the same attempt.
+test('#204 decision 21: F046 a restart inside the stop of a grace-stopped worker then listed blocked on a usage limit replaces it at the same attempt, as for an ordinary row, in every stage', () => {
+  for (const stage of Object.keys(inputStages)) {
+    const ws = inputAndOrdinary(stage);
+    const { name, status } = ws;
+    ws.both((w) => {
+      const claude = w.claude;
+      w.claude = (cmd, args, opts) => { if (args[0] === 'stop') throw new Error('killed'); return claude(cmd, args, opts); };
+      assert.throws(() => w.tick(T(13, 45)), /killed/);
+      w.claude = claude;
+      assert.deepEqual([w.worker().state, w.worker().limited], ['limited', 'grace'], stage); // its checkpoint
+      w.set(name, 'blocked');
+      w.logs[w.worker().id] = "You've hit your 5-hour limit · resets 3:10pm (UTC)\n";
+    });
+    assert.deepEqual(['status', 'next'].map((k) => ws.input.ledger().rows[0][k]), ['blocked', `${name} needs input`], stage); // a killed loop wrote no ledger
+    const [launched, stopped, rows] = tickBoth(ws, T(13, 50), stage);
+    assert.deepEqual([launched, stopped, rows[0].slice(1, 4)], [[`${name}2`], [name], [status, `${name}2`, '']], stage);
+    assert.deepEqual(ws.input.sessions().map((x) => [x.name, x.account, x.attempt, x.state]), [[name, 'A1', 1, 'stopped'], [`${name}2`, 'A2', 1, 'working']], stage);
+  }
+});
+
 test('metrics report the effort and autocompact a session launched with, not later settings (§16)', () => {
   const w = world({ rows: [row(1, 41)] });
   assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
