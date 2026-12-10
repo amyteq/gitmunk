@@ -67,7 +67,6 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
-<<<<<<< HEAD
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function textLines(value) {
   if (typeof value === 'string') return value.split(/\r\n|\r|\n/);
@@ -122,12 +121,8 @@ export function workerGraceStop(dir, sessionId, now) {
   return { key: JSON.stringify([sessionId, identity]), at, reset: statedReset(limits.join('\n'), at ?? now) };
 }
 
-// Each transcript copy contributes its latest name for this session.
-export function transcriptName(configDir, sessionId) {
-=======
 // Each transcript copy contributes its latest evidence for each field independently.
 export function transcriptIdentity(configDir, sessionId) {
->>>>>>> 85ff3106ce46dcb1f85f91670639061d56982c43
   try {
     const root = join(configDir, 'projects');
     const values = { name: new Set(), model: new Set() };
