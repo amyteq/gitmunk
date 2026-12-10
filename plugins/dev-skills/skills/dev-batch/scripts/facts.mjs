@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { goalLine, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { reviewEvidence } from '../../dev-merge/scripts/check-merge.mjs';
 import { unfenced } from '../../../scripts/edit-body.mjs';
+import { reviewItems } from '../../../scripts/review-items.mjs';
 
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
@@ -19,8 +20,8 @@ const LABELS = 'labels(first: 100) { totalCount nodes { name } }';
 const PR_FIELDS = `fragment pr on PullRequest {
   ${LABELS} number state merged createdAt mergedAt headRefOid author { login } baseRepository { nameWithOwner }
   commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
-  comments(last: 100) { nodes { body authorAssociation createdAt url author { login } } }
-  reviews(last: 50) { nodes { body state submittedAt authorAssociation url author { login } commit { oid } } }
+  comments(last: 100) { nodes { body authorAssociation createdAt url author { login } } totalCount }
+  reviews(last: 50) { nodes { body state submittedAt authorAssociation url author { login } commit { oid } } totalCount }
 }`;
 
 const ISSUE_FIELDS = `body state stateReason authorAssociation editor { login } ${LABELS}
@@ -251,17 +252,37 @@ function ledgerReopens(body) {
   return counts.length ? Math.max(...counts) : null;
 }
 
+// A batch can first see a long PR after an item's origin has fallen off the GraphQL page.
+// Backfill only its review-item history. Progress and eligibility use their usual snapshot.
+function itemsAcrossRounds(pr, publications, login, gh) {
+  const earlier = [];
+  for (const [connection, path, timestamp] of [
+    [pr.comments, `issues/${pr.number}/comments`, 'created_at'],
+    [pr.reviews, `pulls/${pr.number}/reviews`, 'submitted_at'],
+  ]) {
+    if (!gh || connection.nodes.length >= (connection.totalCount ?? 0)) continue;
+    const recent = new Set(connection.nodes.map(p => p.url));
+    const pages = run(gh, ['api', '--paginate', '--slurp', `repos/${pr.baseRepository.nameWithOwner}/${path}?per_page=100`]);
+    for (const record of pages.flat()) {
+      if (!record[timestamp] || recent.has(record.html_url)) continue;
+      const publication = normalizeRest(record);
+      if (isTrusted(publication, login)) earlier.push({ ...publication, createdAt: record[timestamp] });
+    }
+  }
+  return reviewItems(earlier.length ? [...earlier, ...publications].sort(byTime) : publications);
+}
+
 // Read the current run in publication order. Each observation keeps its permalink, including the
 // reviewer report that first qualified when a later writer disposition is already on the PR.
-function reviewProgress(pr, login, sessions) {
+function reviewProgress(pr, login, sessions, gh) {
   const publications = [...pr.comments.nodes, ...pr.reviews.nodes.filter((r) => r.submittedAt)
-    .map((r) => ({ ...r, createdAt: r.submittedAt }))];
-  const reports = publications.filter((c) => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login))
-    .sort(byTime).flatMap((c) => {
-      const marker = REPORT.exec(firstLine(c.body));
-      if (!marker || !Number.isSafeInteger(+marker[2]) || +marker[2] < 1) return [];
-      return [{ run: marker[1], round: Number(marker[2]), phase: marker[3], publication: c }];
-    });
+    .map((r) => ({ ...r, createdAt: r.submittedAt }))]
+    .filter((c) => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login)).sort(byTime);
+  const reports = publications.flatMap((c) => {
+    const marker = REPORT.exec(firstLine(c.body));
+    if (!marker || !Number.isSafeInteger(+marker[2]) || +marker[2] < 1) return [];
+    return [{ run: marker[1], round: Number(marker[2]), phase: marker[3], publication: c }];
+  });
   const latest = reports.at(-1);
   const launches = sessions.filter((s) => s.stage === 'review' && s.pr === pr.number && s.runId);
   const launch = launches.at(-1);
@@ -282,10 +303,10 @@ function reviewProgress(pr, login, sessions) {
   });
   const last = observations.at(-1);
   return { run, round: last?.round ?? null, phase: last?.phase ?? null,
-    budget, reopens, reviewEnded, observations };
+    budget, reopens, reviewEnded, observations, reviewItems: itemsAcrossRounds(pr, publications, login, gh) };
 }
 
-function prFacts(pr, login, sessions) {
+function prFacts(pr, login, sessions, gh) {
   const comments = pr.comments.nodes;
   const reviews = pr.reviews.nodes;
   const commit = pr.commits.nodes[0]?.commit;
@@ -294,7 +315,7 @@ function prFacts(pr, login, sessions) {
     number: pr.number, state: pr.state, merged: pr.merged, head: pr.headRefOid,
     checks: !rollup ? 'none' : rollup === 'PENDING' || rollup === 'EXPECTED' ? 'pending' : 'done',
     evidence: reviewEvidence({ headRefOid: pr.headRefOid, comments, reviews }),
-    ...reviewProgress(pr, login, sessions),
+    ...reviewProgress(pr, login, sessions, gh),
     lastActivity: newest([...comments.map((c) => c.createdAt), ...reviews.map((r) => r.submittedAt), commit?.committedDate]),
   };
 }
@@ -352,7 +373,7 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const recorded = raw.repository[`pr_${rowPr}`] ?? (held && [...node.closedByPullRequestsReferences.nodes, ...node.timelineItems.nodes.map((t) => t.source)]
     .find((p) => p?.number === rowPr && p.baseRepository?.nameWithOwner?.toLowerCase() === repo.toLowerCase()));
   if (best && gh) completeLabels(gh, repo, best.number, best);
-  const pr = best ? prFacts(best, login, sessions) : null;
+  const pr = best ? prFacts(best, login, sessions, gh) : null;
   // A label on a different recorded PR can pin the display even at the final launch check.
   const inspectRecorded = held || (recorded && recorded.number !== pr?.number);
   for (const p of [recorded, best]) {
@@ -372,7 +393,7 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
     labelHolds,
     task, goal, taskBody: goal ? comments.find((c) => c.id === task.commentId).body : null,
     verdict, ownerQuestion, ownerAnswer, pr, closedAs, priority: priorityOf(labels), labels,
-    ...(inspectRecorded && { recorded: recorded ? prFacts(recorded, login, sessions) : null }),
+    ...(inspectRecorded && { recorded: recorded ? prFacts(recorded, login, sessions, gh) : null }),
     ...(held && { completed }),
     lastActivity: newest([...comments.map((c) => c.createdAt), pr?.lastActivity]),
   };

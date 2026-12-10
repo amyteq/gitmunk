@@ -71,6 +71,64 @@ Verdict: approval-eligible
   assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
 });
 
+test('review items retain separate identities per publication across rounds, resolutions and submitted reviews', () => {
+  const raw = build();
+  const p = pr(raw.repository.issue_41);
+  const source = report(1, 'review', 'continue');
+  source.body += '\n| Scope proposal S1 | Offer a preview? |\n| Scope proposal S2 | Include all files? |';
+  const writer = report(2, 'writer', 'continue');
+  writer.body += '\n| F001 | fixed-pending-review | beyond-AC B1 | Matching now requires a suffix. | narrow | test | verify |';
+  writer.body += '\n| F002 | fixed-pending-review | — | Restore the accepted behaviour. | narrow | test | verify |';
+  writer.body += '\n~~~md\n| Scope proposal S3 | Fenced example |\n~~~';
+  p.comments.nodes.push(source, writer);
+  assert.deepEqual(facts(raw).pr.reviewItems.filter(item => item.url === source.url).map(item => item.id), ['S1', 'S2']);
+  p.comments.nodes.push({ ...source, url: source.url + '9', authorAssociation: 'NONE', author: { login: 'outside' } });
+  const signed = {
+    ...report(3, 'final-review', 'approval-eligible'), authorAssociation: 'MEMBER', author: { login: 'reviewer' },
+    url: `https://github.com/${REPO}/pull/50#pullrequestreview-3`, submittedAt: '2026-01-04T00:00:00Z',
+  };
+  signed.body += `\n| Scope proposal resolved [S2](${source.url}) | Owner declined. |\n| beyond-AC [B1](${writer.url}) | Matching now requires a suffix. |`;
+  signed.body += '\n| Scope proposal S1 | Offer case folding? |';
+  signed.body += `\n| Scope proposal [S2](${source.url}) | Include all files? |`;
+  p.reviews.nodes.push(signed, { ...signed, submittedAt: null, url: signed.url + '8' });
+  assert.deepEqual(facts(raw).pr.reviewItems, [
+    { kind: 'Scope proposal', id: 'S1', description: 'Offer a preview?', url: source.url },
+    { kind: 'beyond-AC', id: 'B1', description: 'Matching now requires a suffix.', url: writer.url },
+    { kind: 'Scope proposal', id: 'S1', description: 'Offer case folding?', url: signed.url },
+  ]);
+});
+
+test('a batch first observing a long PR recovers items outside both publication windows', () => {
+  const query = factsQuery(REPO, [41]).query;
+  assert.match(query, /comments\(last: 100\) \{ nodes \{ body [^\n]+ totalCount \}/);
+  assert.match(query, /reviews\(last: 50\) \{ nodes \{ body [^\n]+ totalCount \}/);
+  const raw = build();
+  const p = pr(raw.repository.issue_41);
+  const origin = `https://github.com/${REPO}/pull/50#issuecomment-10`;
+  const change = `https://github.com/${REPO}/pull/50#pullrequestreview-3`;
+  const recap = report(4, 'review', 'continue');
+  recap.body += `\n| Scope proposal resolved [S2](${origin}) | Declined. |`;
+  p.comments = { nodes: [recap], totalCount: 2 };
+  p.reviews.totalCount = 1;
+  const common = { author_association: 'MEMBER', user: { login: 'reviewer' } };
+  const pages = {
+    [`repos/${REPO}/issues/50/comments?per_page=100`]: [
+      [{ ...common, html_url: origin, created_at: '2026-01-01T00:00:00Z', body: '| Scope proposal S1 | Offer previews? |\n| Scope proposal S2 | Include archived entries? |' }],
+      [{ ...common, html_url: recap.url, created_at: recap.createdAt, body: recap.body }],
+    ],
+    [`repos/${REPO}/pulls/50/reviews?per_page=100`]: [
+      [{ ...common, html_url: change, submitted_at: '2026-01-02T00:00:00Z', body: '| beyond-AC B1 | A missing input exits with code 2. |' }],
+    ],
+  };
+  const gh = args => {
+    assert.deepEqual(args.slice(0, -1), ['api', '--paginate', '--slurp']);
+    return { code: 0, stdout: JSON.stringify(pages[args.at(-1)]) };
+  };
+  const result = facts(raw, { gh }).pr;
+  assert.deepEqual(result.reviewItems.map(item => [item.id, item.url]), [['S1', origin], ['B1', change]]);
+  assert.equal(result.evidence.ok, false);
+});
+
 test('priorityOf: common label conventions, the highest wins, none is null', () => {
   const cases = [
     [['P0'], 0], [['priority:P1'], 1], [['priority: P2', 'bug'], 2], [['Priority/High'], 1], [['priority-critical'], 0],

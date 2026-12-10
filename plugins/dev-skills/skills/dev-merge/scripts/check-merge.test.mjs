@@ -4,7 +4,7 @@ import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  cleanupOutcome, collectPlugins, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
+  applyEdits, cleanupOutcome, collectPlugins, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
   renderCi, renderCloseout, renderReport, resolvePr, reviewEvidence, t, verifyMerge, warningText,
 } from './check-merge.mjs';
 import {
@@ -1262,6 +1262,78 @@ const discovery = (overrides = {}) => ({
   issueMeta: { 129: { labels: ['bug', 'area:core'] }, 75: { labels: ['story', 'area:core', 'area:infra'] } },
   tracking: [{ number: 71, labels: ['tracking', 'area:core'] }, { number: 126, labels: ['tracking', 'area:infra'] }],
   trackerBodies: { 71: NEXT_BODY }, args: {}, ...overrides,
+});
+
+test('terminal review items reach the closeout, guarded tracker edit and handover without a target', () => {
+  const proposal = `https://github.com/${REPO}/pull/1#issuecomment-10`;
+  const fix = `https://github.com/${REPO}/pull/1#issuecomment-11`;
+  const rows = [
+    '| Review item | Change or open proposal |',
+    '|---|---|',
+    `| Scope proposal [S1](${proposal}) | Offer a preview? |`,
+    `| beyond-AC [B1](${fix}) | Unreadable input now exits with code 2. |`,
+  ].join('\n');
+  const comment = terminal();
+  const input = { repo: REPO, pr: { number: 1 }, merge: { sha: M, parent: B, verified: true }, validation: ['`npm test` passed'] };
+  const snapshot = () => gate({ pr: pr({ comments: [comment] }), ...contained });
+  const control = renderCloseout({ ...input, gate: snapshot() });
+  assert.equal(control, `<!-- dev-merge:closeout pr=1 head=${H} -->
+## Merge closeout
+
+As the owner asked in the current session, PR #1 was squash merged as [ccccccc](https://github.com/${REPO}/commit/${M}).
+
+### Merge checks
+
+| Item | Result |
+| --- | --- |
+| Reviewed head | [aaaaaaa](https://github.com/${REPO}/commit/${H}), [review evidence](${comment.url}) |
+| base branch before the merge | [bbbbbbb](https://github.com/${REPO}/commit/${B}); base branch unchanged since the review |
+| Merge result | ✅ parent and tree match the verified result |
+| base branch CI | ❓ no run found (the base branch's workflows may be path-filtered; this merge may not have triggered any) |
+
+### Review and validation
+
+- \`npm test\` passed
+
+### Cleanup
+
+| Item | Target | Result |
+| --- | --- | --- |
+| 🧹 none | — | — |
+`);
+  comment.body += `\n| Scope proposal resolved [S2](${proposal}) | Owner declined. |\n| F002 | fixed-pending-review | — | Restores the accepted exit code. |\n`;
+  assert.equal(renderCloseout({ ...input, gate: snapshot() }), control);
+  comment.body = comment.body.replace('\nVerdict:', `\n\n${rows}\n\nVerdict:`);
+  const gated = snapshot();
+  assert.equal(gated.verdict, 'pass');
+  const steps = `- [Scope proposal S1](${proposal}) — Offer a preview?\n- [beyond-AC B1](${fix}) — Unreadable input now exits with code 2.`;
+  const nextSection = `### Next steps\n\n${steps}\n\n`;
+  assert.equal(renderCloseout({ ...input, gate: gated }), control.replace('### Cleanup', nextSection + '### Cleanup'));
+  assert.ok(renderReport({ ...input, gate: gated, next: ['Check the release.'] }).endsWith(`- Check the release.\n${steps}\n`));
+
+  // The alternate approval transport carries the same original links, even without a review URL in gh's JSON.
+  const formal = gate({ pr: pr({ comments: [], reviews: [approval({ body: comment.body, url: undefined })] }),
+    ...contained, mergeTree: { tree: T2 }, mainChanges: [] });
+  assert.equal(formal.verdict, 'pass');
+  assert.ok(renderCloseout({ ...input, gate: formal }).includes(nextSection));
+
+  const discover = (options = {}) => discoverTargets(discovery({ gate: gated, ...options }));
+  const [target] = discover().next;
+  assert.equal(target.issue, 71);
+  const { body } = applyEdits(NEXT_BODY, [target.reviewEdit]);
+  assert.ok(body.includes(`| 1 | a |\n\n${steps}\n\n## Open questions`));
+  assert.equal(discover({ trackerBodies: { 71: body } }).next[0].reviewEdit, undefined, 'retry preserves the list');
+  assert.equal(applyEdits(NEXT_BODY.replace('1 | a', '1 | changed'), [target.reviewEdit]).reason, 'section-changed');
+  const create = discover({ trackerBodies: { 71: '## Current work\n' } }).next[0].reviewEdit;
+  assert.equal(create.create.content, steps);
+  const explicit = discover({ args: { next: { issue: 71, comment: 3 } } }).next[0];
+  assert.equal(explicit.reviewSteps.map(step => `- ${step}`).join('\n'), steps);
+
+  const missing = discover({ tracking: [], args: { mode: 'handover' } });
+  assert.deepEqual(missing.next, []);
+  const handover = renderCloseout({ ...input, gate: gated, mode: 'handover', warnings: missing.warnings });
+  assert.ok(handover.includes(nextSection));
+  assert.ok(handover.includes('no next-steps target found'));
 });
 
 test('AC-8a issues come from PR-body keywords and closing references; args narrow but never drop what the PR closes', () => {

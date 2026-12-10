@@ -166,10 +166,10 @@ Unresolved P0/P1: none. Residual P2/P3: none.
 Base: [BASE_SHA_SHORT](BASE_COMMIT_URL) · Input head: [REVIEWED_SHA_SHORT](REVIEWED_COMMIT_URL) · Result head: [RESULT_SHA_SHORT](RESULT_COMMIT_URL) · [Review](REVIEW_URL) · [Scope / AC](SCOPE_URL)
 Push: verified remote head / no code changes / blocked (reason)
 
-| ID | Disposition | Change or rebuttal/deferral reasoning | Smaller alternative considered | Evidence / commit / tests | Residual risk / next action |
-|---|---|---|---|---|---|
-| F001 | fixed-pending-review | Concrete fix; for a safety fix, the invariant it restores | delete / narrow / reuse, and why | commit link + test result | reviewer verification |
-| F002 | deferred-pending-review | Scope or effort reason | why no smaller change fits | supporting evidence | impact, follow-up proposal |
+| ID | Disposition | Review item | Change or rebuttal/deferral reasoning | Smaller alternative considered | Evidence / commit / tests | Residual risk / next action |
+|---|---|---|---|---|---|---|
+| F001 | fixed-pending-review | beyond-AC B1 | An unreadable input now exits with code 2. | smaller alternative and why | commit link + test result | reviewer verification |
+| F002 | deferred-pending-review | — | Scope or effort reason | why no smaller change fits | supporting evidence | impact, follow-up proposal |
 
 Cover every open finding handed to this phase. Prefer removal or narrowing to a new guard. A safety fix repairs its invariant wherever it is broken, not only the reported reproduction. Propose follow-ups without filing new issues unless authorized. State failed or unrun tests; do not imply a rebuttal/deferral is accepted.
 
@@ -178,6 +178,19 @@ Cover every open finding handed to this phase. Prefer removal or narrowing to a 
 ```
 
 The closing phases keep `round=LIMIT` under their own tokens: `closing-review` and `final-review` carry the `closing-full` and `final-full` labels, and `closing-writer` heads its report `## Fix dispositions — closing — R / LIMIT`. Every published report therefore has one marker identity to reconcile an uncertain write against.
+
+### Beyond-AC changes and scope proposals
+
+For each user-visible behaviour an approved fix adds that no named acceptance case covers, put the literal mark `beyond-AC B1` in the disposition's Review item cell and describe the behaviour in the adjacent change cell. Give each change its own row and ID, even when two rows disposition the same finding. Use a dash for a fix that only restores the named behaviour. The reviewer compares the actual fix diff with the named cases, confirms each mark and identifies any missing mark with the behaviour and evidence. Keep the marked change when its finding is settled.
+
+Give each open scope proposal a separate two-cell row outside the findings table, for example `| Scope proposal S1 | Should the preview also list ignored files? |`. Keep the marks and IDs in English and write the descriptions in the report language. Use an unused B-number for a change or S-number for a proposal within its originating publication. The origin's GitHub permalink and that ID identify the item across rounds. Once published, link the ID to that permalink in every repetition. To record a resolution, use `Scope proposal resolved` with the linked original ID and give the decision in the next cell. Only open proposals go in the terminal list.
+
+The approval-eligible comment, the signed full review submitted as an approval and the coordinator's terminal report each carry the applicable rows from all rounds. After F001 settles in this example, both the approval artifact and the terminal report include these two rows.
+
+| Review item | Change or open proposal |
+|---|---|
+| beyond-AC [B1](https://github.com/example-org/example-repo/pull/7#issuecomment-12) | An unreadable input now exits with code 2. |
+| Scope proposal [S1](https://github.com/example-org/example-repo/pull/7#issuecomment-11) | Should the preview also list ignored files? |
 
 ## Signature fields
 
