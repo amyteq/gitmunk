@@ -1963,6 +1963,117 @@ test('#204 F025 a needs-input row of a grace-stopped worker names the reviewer i
   assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [['reviewing', 'er-pr50', '']]);
 });
 
+const mergeStage = { merge: ['er-pr50m', 'merging', 50, { refined: true, pr: { number: 50, approved: true } }] };
+const capOf = (w, cap) => writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...w.ctx(T(12)).settings, cap }));
+// How the 13:50 tick defers a launch, and how it clears before 13:55; A3 is the only account that is not cooling.
+const deferrals = {
+  'an early hold': (w, on) => { w.issues[41].labels = on ? ['hold'] : null; },
+  'a late hold': (w, on) => { if (on) w.onLabels = () => ok([[{ name: 'hold' }]]); else delete w.onLabels; },
+  'a paused batch': pause,
+  'a full cap': (w, on) => { // cap 1, whose slot #43's worker holds
+    capOf(w, on ? 1 : 4);
+    if (!on) return;
+    const id = w.agent('er-i43a', { alias: 'A1', state: 'working', record: false });
+    writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify([...w.sessions(), { name: 'er-i43a', stage: 'implement', issue: 43, pr: null, attempt: 1, account: 'A1', id,
+      sessionId: `session-${id}`, startedAt: new Date(T(13)).toISOString(), endedAt: null, state: 'working' }]));
+  },
+  'no eligible account': (w, on) => { if (on) w.auth[w.accts[2].dir] = ok({ loggedIn: false }); else delete w.auth[w.accts[2].dir]; },
+  'a failed launch': (w, on) => { w.launchFails = on; },
+  'a revoked authorization': (w, on) => { w.body = on ? w.body.replace(`${AUTH}\n`, '') : w.body.replace('Roll call:', `${AUTH}\nRoll call:`); },
+  'no refine owner': (w, on) => { if (on) writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'unknown' })); else rmSync(join(w.dir, 'coordinator-display.json')); },
+};
+
+// F025 (decision 18): #41's implementer er-i41a needed input, and the 13:45 tick finds it grace-stopped while the issue asks for a new refinement. That
+// tick stops er-i41a and launches the refiner er-i41r on A2, and the loop dies before the ledger names er-i41r. By 13:50 er-i41r is grace-stopped too.
+test('#204 F025 a refiner replacement for the needs-input row of a grace-stopped implementer keeps the row while deferred, then launches at its attempt', () => {
+  for (const [history, defer] of [['launched at once', null], ...Object.entries(deferrals)]) {
+    const w = neededInput(['A1', 'A2', 'A3']);
+    w.issues[41] = {};
+    const [body, last] = [w.body, readFileSync(join(w.dir, 'ledger.last.md'), 'utf8')];
+    assert.deepEqual(w.tick(T(13, 45)).launched, ['er-i41r'], history);
+    w.body = body;
+    writeFileSync(join(w.dir, 'ledger.last.md'), last);
+    for (const f of ['ledger.next.md', 'ledger.seen.md']) rmSync(join(w.dir, f), { force: true });
+    const project = join(w.accts[1].dir, 'projects', 'fixture');
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, `session-${w.sessions().find((x) => x.name === 'er-i41r').id}.jsonl`), graceTranscript());
+    defer?.(w, true);
+    const r = w.tick(T(13, 50));
+    assert.deepEqual([w.sessions().find((x) => x.name === 'er-i41r').limited, w.loop().cooling], ['grace', { A1: T(15, 10), A2: T(15, 10) }], history);
+    if (defer) {
+      assert.deepEqual(r.launched, [], history);
+      assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [['blocked', 'er-i41a', 'er-i41a needs input']], history);
+      assert.deepEqual(w.events().filter((e) => e.task === 41 && ['authorization-missing', 'refine-owner-unknown'].includes(e.type)), [], history); // the row did not change
+      defer(w, false);
+      assert.deepEqual(w.tick(T(13, 55)).launched, ['er-i41r2'], history);
+    } else assert.deepEqual(r.launched, ['er-i41r2'], history);
+    assert.deepEqual([w.sessions().at(-1).attempt, w.sessions().at(-1).account], [1, 'A3'], history);
+    assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [['refining', 'er-i41r2', '']], history);
+  }
+});
+
+// F035 (decision 18): #41's row waits on input from its attempt-2 worker, which a tick finds grace-stopped: at 13:45 under a `hold` label (`worker`),
+// or at 13:45 without one, when the loop saves the attempt-2 replacement and dies before it launches (`reservation`), the label coming before 13:50.
+// While the row is held, the owner adds a dependency on #43. The label goes before 13:55, and #43 merges before 14:05.
+test('#204 F035 a dependency wait keeps the needs-input row of a grace-stopped worker, which relaunches at its attempt once the dependency is met, in every stage', () => {
+  for (const [stage, [base, status, pr, issue]] of Object.entries({ ...inputStages, ...mergeStage })) {
+    for (const saved of ['worker', 'reservation']) {
+      const at = `${stage}, ${saved}`, name = `${base}2`;
+      const w = neededInput(['A1', 'A2'], { name, stage, pr, issue, rows: [row(1, 41, { status, pr, session: name }), row(2, 43, { status: 'blocked', next: 'waiting elsewhere' })] });
+      writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.sessions().map((x) => ({ ...x, attempt: 2 }))));
+      const hold = (on) => { w.issues[41] = { ...issue, labels: on ? ['hold'] : null }; };
+      if (saved === 'worker') hold(true);
+      else {
+        const [claude, body, last] = [w.claude, w.body, readFileSync(join(w.dir, 'ledger.last.md'), 'utf8')];
+        let checkpoint;
+        w.claude = (cmd, args, opts) => { if (args[0] !== '--bg') return claude(cmd, args, opts); checkpoint = readFileSync(join(w.dir, 'sessions.json'), 'utf8'); return { code: 1, stdout: '', stderr: 'killed' }; };
+        w.tick(T(13, 45));
+        Object.assign(w, { claude, body });
+        writeFileSync(join(w.dir, 'sessions.json'), checkpoint);
+        writeFileSync(join(w.dir, 'ledger.last.md'), last);
+        for (const f of ['ledger.next.md', 'ledger.seen.md']) rmSync(join(w.dir, f), { force: true });
+        assert.deepEqual(w.sessions().map((x) => [x.name, x.attempt, x.id === null]), [[name, 2, false], [`${base}3`, 2, true]], at);
+        hold(true);
+      }
+      for (const [h, m] of saved === 'worker' ? [[13, 45], [13, 50]] : [[13, 50]]) {
+        assert.deepEqual(w.tick(T(h, m)).launched, [], `${at}, ${h}:${m}`);
+        if (h === 13 && m === 45) w.edit((l) => { l.rows[0].deps = [43]; });
+      }
+      if (saved === 'reservation') w.edit((l) => { l.rows[0].deps = [43]; });
+      hold(false);
+      for (const [h, m] of [[13, 55], [14, 0]]) {
+        assert.deepEqual(w.tick(T(h, m)).launched, [], `${at}, ${h}:${m}`);
+        assert.deepEqual(w.ledger().rows[0].deps, [43], `${at}, ${h}:${m}`);
+        assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]).slice(0, 1), [['blocked', name, `${name} needs input`]], `${at}, ${h}:${m}`);
+      }
+      w.issues[43] = { refined: true, closed: 'COMPLETED', pr: { number: 60, merged: true } }; // merged by hand
+      const launched = saved === 'worker' ? `${base}3` : `${base}4`;
+      assert.deepEqual(w.tick(T(14, 5)).launched, [launched], at);
+      assert.deepEqual([w.sessions().at(-1).name, w.sessions().at(-1).attempt], [launched, 2], at);
+      assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [[status, launched, ''], ['merged', null, '']], at);
+    }
+  }
+});
+
+// F036 (decision 18): the 13:45 tick replaces #41's grace-stopped worker, whose row needed input, saves the replacement and dies before it launches.
+// The loop restarts at 13:46, within the replacement's registration grace, paused or not.
+test('#204 F036 a replacement saved before its launch is not adopted while it registers: the row keeps its Session and Next, and the retry launches at its attempt, in every stage', () => {
+  for (const [stage, [name, status, pr, issue]] of Object.entries({ ...inputStages, ...mergeStage })) {
+    for (const paused of [false, true]) {
+      const at = `${stage}, paused: ${paused}`;
+      const w = replacedUnnamed(stage, name, status, pr, issue, 'before its launch ran');
+      pause(w, paused);
+      assert.deepEqual(w.tick(T(13, 45) + 60_000).launched, [], at);
+      assert.deepEqual(w.sessions().map((x) => [x.name, x.state, x.id === null]), [[name, 'stopped', false], [`${name}2`, 'working', true]], at); // it holds its slot
+      assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [['blocked', name, `${name} needs input`]], at);
+      pause(w, false);
+      assert.deepEqual(w.tick(T(13, 50)).launched, [`${name}3`], at);
+      assert.deepEqual([w.sessions().at(-1).attempt, w.sessions().at(-1).account], [1, 'A2'], at);
+      assert.deepEqual(w.ledger().rows.map((x) => [x.status, x.session, x.next]), [[status, `${name}3`, '']], at);
+    }
+  }
+});
+
 test('metrics report the effort and autocompact a session launched with, not later settings (§16)', () => {
   const w = world({ rows: [row(1, 41)] });
   assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
