@@ -97,6 +97,12 @@ export function deferLaunch(row, facts) {
   return { status: row.status, next: row.status === 'owner' || row.next.startsWith('coordinator PR handoff for ') ? row.next : checkpoint };
 }
 
+// #204, decision 19: a row that waits on input of a grace-stopped worker is an ordinary row of that worker's stage: the prompt was cleared, and a usage limit asks nothing.
+export function backToStage(row, sessions) {
+  const s = row.status === 'blocked' && row.session && row.next === `${row.session} needs input` && sessions.findLast((x) => x.name === row.session);
+  return s?.limited === 'grace' ? { ...row, status: STATUS_OF[s.stage], next: '' } : row;
+}
+
 const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr: row.pr, head: row.head, next: row.next, actions: [] });
 
 /**
@@ -159,7 +165,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const nativeRefiner = sessions.findLast(s => s.stage === 'refine' && s.name === row.session);
   const liveRefiner = sessions.findLast(s => s.stage === 'refine' && LIVE.has(s.state));
   const launch = (stage, attempt) => to(STATUS_OF[stage], '', { type: 'launch', stage, attempt });
-  const closedIssue = () => halt('blocked', `issue closed (${facts.closedAs}) without a merged PR of this batch`, 'issue-closed');
 
   // Move to what GitHub asks for, adopting a live session of that stage instead of starting a second one.
   function goTo(step) {
@@ -179,7 +184,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   // The row is in `stage`, whose latest session is `s` (if any).
   function inStage(stage, s) {
-    named = s; // #204: the session that input recovery names, unless it launches
     if (s?.state === 'unknown') return null; // Review Focus 3: never relaunch or stop what cannot be seen
     if (s?.state === 'working') {
       // The stall clock starts at the newest GitHub activity, but never before the session itself started.
@@ -204,22 +208,16 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     return launch(stage, s.attempt + 1);
   }
 
-  let out, named;
+  let out;
   if (want === 'merged') out = to('merged');
   else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = refineWait ? goTo(want) : launch('refine', 1);
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
-    const s = sessions.findLast((x) => x.name === row.session), n = s?.limited === 'grace' ? latest(s.stage) : s; // #204: its stage's newest record, a replacement the row does not name yet included
-    if (s?.limited === 'grace' && want === 'closed') out = closedIssue(); // before its stage or a question, as for any row
-    else if (s?.state === 'working' || s?.limited === 'grace') out = inStage(n.stage, n); // #204: a grace-stopped worker is listed working; its mark outlives its stop
+    const s = sessions.findLast((x) => x.name === row.session);
+    if (s?.state === 'working') out = inStage(s.stage, s);
     else if (s?.state === 'done' && q && !facts.ownerAnswer && Date.parse(q.at) > Date.parse(s.startedAt)) out = halt('owner', decision, 'owner-question');
     else out = to(row.status, row.next);
-    // #204, decision 18: a launch, or a worker only registering (F036), is pending: the loop keeps the row until dispatch names a worker. Otherwise the row names a listed or launched worker.
-    if (out && s?.limited === 'grace' && want !== 'closed') {
-      const pending = out.actions.some((a) => a.type === 'launch') || (named.state === 'working' && !named.id);
-      Object.assign(out, { session: named.id && !pending ? named.name : row.session, pending });
-    }
   } else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next);
-  else if (want === 'closed') out = closedIssue();
+  else if (want === 'closed') out = halt('blocked', `issue closed (${facts.closedAs}) without a merged PR of this batch`, 'issue-closed');
   else if (assignment) {
     out = want === 'refine' && assignment.state === 'working' ? inStage('refine', assignment) : goTo(want);
   } else if (row.status === 'refining') {

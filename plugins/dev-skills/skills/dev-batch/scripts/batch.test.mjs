@@ -1923,6 +1923,36 @@ test('#204 F025 launch keeps the grace mark of the limited session it stops, so 
   }
 });
 
+// F034 (decision 19): #41's row waits on input of its implementer er-i41a, which a tick found grace-stopped. Refinement is the coordinator's, the issue
+// asks for a new one, and the coordinator runs `launch --stage refine`, whose final label read sees `hold`. The label then goes.
+test('#204 F034 an explicit refinement refused by a late hold leaves the needs-input row of a grace-stopped worker in its stage, and a tick recovers it', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  w.init();
+  writeFileSync(w.file('coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  const last = parseLedger(readFileSync(w.file('ledger.last.md'), 'utf8')).ledger;
+  Object.assign(last.rows[0], { status: 'blocked', session: 'er-i41a', next: 'er-i41a needs input' });
+  writeFileSync(w.file('ledger.last.md'), renderLedger(last));
+  w.set((v) => { const b = v.sources[ISSUE].body, { start, end } = findRegion(b); v.sources[ISSUE].body = b.slice(0, start) + renderLedger(last) + b.slice(end); });
+  const transcript = join(w.accts[0].dir, 'projects', 'fixture', 'session-er-i41a.jsonl');
+  mkdirSync(dirname(transcript), { recursive: true });
+  writeFileSync(transcript, [{ type: 'user', isMeta: true, usageLimitNote: 'wrap_up', message: { content: '[Usage limit reached…]' } },
+    { type: 'system', subtype: 'turn_duration' }].map((x) => `${JSON.stringify(x)}\n`).join(''));
+  writeFileSync(w.file('sessions.json'), JSON.stringify([{ name: 'er-i41a', stage: 'implement', issue: 41, pr: null, attempt: 1, account: 'A1', id: 'er-i41a',
+    sessionId: 'session-er-i41a', startedAt: new Date(Date.now() - 3_600_000).toISOString(), endedAt: null, state: 'limited', limited: 'grace' }]));
+  w.set((v) => {
+    v.agents[w.accts[0].dir] = [{ id: 'er-i41a', name: 'er-i41a', sessionId: 'session-er-i41a', state: 'working', cwd: w.checkout }];
+    v.labelPages = { [`${REPO}#41`]: [[{ name: 'hold' }]] }; // only the final label read sees it
+  });
+  const r = w.cli('launch', '--task', '41', '--stage', 'refine');
+  assert.deepEqual([r.code, r.out?.error, w.calls('claude', '--bg'), w.calls('claude', 'stop')], [1, 'hold-label', [], []], r.text);
+  assert.deepEqual([w.ledger().rows[0].status, w.ledger().rows[0].session], ['implementing', 'er-i41a']); // an ordinary row of its stage, deferred
+  w.set((v) => { delete v.labelPages; });
+  assert.equal(w.cli('tick').code, 0);
+  assert.deepEqual(w.calls('claude', 'stop').map((c) => c.argv[1]), ['er-i41a']);
+  assert.deepEqual([w.ledger().rows[0].status, w.ledger().rows[0].session], ['refining', null]);
+  assert.match(w.ledger().rows[0].next, /^awaiting coordinator refinement requested /);
+});
+
 // F033 (decision 15): #41's refiner er-i41r asked the owner, and a tick found it grace-stopped; that tick's stop for the question failed. With no
 // tick in between, it resumed, posted a progress comment and ended its turn; then `launch` stops it for a replacement that fails or starts.
 test('#204 F033 a grace-stopped worker\'s comment before launch stopped it is no owner answer, with a failed or a started replacement', () => {

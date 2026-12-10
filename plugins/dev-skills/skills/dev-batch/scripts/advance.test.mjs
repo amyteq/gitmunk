@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { advance, checkpoint, deferLaunch, dispatchOrder, dispatchable, layers, refinements, selectOwner, verdictKey } from './advance.mjs';
+import { advance, backToStage, checkpoint, dispatchOrder, dispatchable, layers, refinements, selectOwner, verdictKey } from './advance.mjs';
 
 const row = (n, issue, over = {}) => ({ n, issue, title: `Task ${issue}`, deps: [], batch: 1, status: 'queued', pr: null, head: null, session: null, next: '', ...over });
 const tasks = (map) => Object.entries(map).map(([issue, deps]) => ({ issue: Number(issue), deps }));
@@ -372,65 +372,20 @@ for (const [name, input, expected] of cases) {
   });
 }
 
-// #204: a row that needed input (`<session> needs input`) whose worker the loop then found grace-stopped (`limited: 'grace'`).
-const afterInput = ({ name, facts, sessions, mergeLock = 'free' }) => advance({ row: row(1, 41, NEEDS(name)), sessions, mergeLock, now: T(12),
-  facts: { task: { action: 'publish-revision-1' }, goal: null, verdict: null, ownerQuestion: null, ownerAnswer: null, pr: null, lastActivity: T(11), ...facts },
-  settings: { merge: 'auto', rounds: 10 }, authorized: true });
-
-test('#204 F025 F036 a needs-input row of a grace-stopped worker follows the newest record of its stage: it names a listed one, and a launch or a reservation only registering is pending, in every stage', () => {
-  for (const [name, stage, facts, status, mergeLock] of [['er-i41r', 'refine', {}, 'refining'], ['er-i41a', 'implement', READY, 'implementing'],
-    ['er-pr55', 'review', prFacts(), 'reviewing'], ['er-pr55m', 'merge', APPROVED, 'merging', 'mine']]) {
-    const stopped = ses(name, stage, 'stopped', { limited: 'grace', endedAt: T(11) });
-    const decided = (sessions) => { const got = afterInput({ name, facts, mergeLock, sessions }); return [got.status, got.next, got.session, got.pending, got.actions.filter((a) => a.type === 'launch')]; };
-    assert.deepEqual(decided([stopped, ses(`${name}2`, stage, 'working', { startedAt: T(11) })]), [status, '', `${name}2`, false, []], stage); // a restart before the ledger named the replacement
-    assert.deepEqual(decided([stopped, ses(`${name}2`, stage, 'working', { id: null, startedAt: T(11) })]), [status, '', name, true, []], stage); // F036: saved before its launch, never listed
-    assert.deepEqual(decided([stopped]), [status, '', name, true, [launch(stage)]], stage); // no replacement yet: one launches at the same attempt
-  }
-  const reserved = [ses('er-i41a', 'implement', 'stopped', { limited: 'grace' }), ses('er-i41a2', 'implement', 'stopped', { id: null, startedAt: T(11) })]; // never launched
-  const checks = afterInput({ name: 'er-i41a', facts: prFacts({ evidence: { ok: true }, checks: 'pending' }), sessions: reserved });
-  assert.deepEqual([checks.status, checks.next, checks.session, checks.pending], ['reviewing', 'waiting for checks to finish', 'er-i41a', false]); // a wait names no reservation
-});
-
-test('#204 F028 a closed issue ends a needs-input row of a grace-stopped worker at issue-closed, before its stage or a question', () => {
-  const closed = { ...READY, closedAs: 'not planned' };
-  for (const state of ['limited', 'stopped']) {
-    for (const facts of [closed, { ...closed, ...QUESTION }]) { // a question the worker asked after it started
-      const got = afterInput({ name: 'er-i41a', facts, sessions: [ses('er-i41a', 'implement', state, { limited: 'grace' })] });
-      assert.deepEqual([got.status, got.next, got.actions.map(({ detail, ...a }) => a)],
-        ['blocked', 'issue closed (not planned) without a merged PR of this batch', [event('issue-closed', true)]], `${state}, question: ${!!facts.ownerQuestion}`);
+// #204, decision 19: a row that needed input (`<session> needs input`) whose worker the loop then found grace-stopped (`limited: 'grace'`).
+test('#204 decision 19: backToStage returns a needs-input row of a grace-stopped worker to its worker\'s stage, and leaves every other row as it is', () => {
+  const blocked = row(1, 41, NEEDS('er-x'));
+  for (const [stage, status] of [['refine', 'refining'], ['implement', 'implementing'], ['review', 'reviewing'], ['merge', 'merging']]) {
+    for (const state of ['limited', 'stopped', 'done']) { // still limited, stopped by the loop or `launch`, or ended
+      assert.deepEqual(backToStage(blocked, [ses('er-x', stage, state, { limited: 'grace' })]), { ...blocked, status, next: '' }, `${stage}, ${state}`);
     }
   }
-});
-
-test('#204 F025 a needs-input row of a grace-stopped worker names the worker it adopts in another stage, which needs input itself', () => {
-  const stopped = ses('er-i41a', 'implement', 'stopped', { limited: 'grace', endedAt: T(11) });
-  const finished = ses('er-i41a2', 'implement', 'done', { startedAt: T(11) }); // a replacement the row does not name yet
-  for (const [facts, adopted, stage] of [[{}, 'er-i41r2', 'refine'], [prFacts(), 'er-pr55', 'review']]) { // a new task revision, or the PR is in
-    for (const sessions of [[stopped], [stopped, finished]]) {
-      const got = afterInput({ name: 'er-i41a', facts, sessions: [...sessions, ses(adopted, stage, 'blocked', { startedAt: T(11, 30) })] });
-      assert.deepEqual([got.status, got.next, got.session, got.actions.filter((a) => a.type === 'launch')], ['blocked', `${adopted} needs input`, adopted, []], `${stage}, ${sessions.length}`);
-    }
-  }
-});
-
-test('#204 F034 under a hold the relaunch for a needs-input row of a grace-stopped worker is pending, and with the hold gone it launches at the same attempt', () => {
-  const hold = { labelHolds: ['issue example-org/example-repo#41'] };
-  for (const [name, stage, facts, mergeLock] of [['er-i41r', 'refine', {}], ['er-i41a', 'implement', READY], ['er-pr55', 'review', prFacts()], ['er-pr55m', 'merge', APPROVED, 'mine']]) {
-    const sessions = [ses(name, stage, 'limited', { limited: 'grace', attempt: 2 })];
-    const held = afterInput({ name, facts: { ...facts, ...hold }, mergeLock, sessions });
-    assert.deepEqual([held.status, held.session, held.pending, held.actions.filter((a) => a.type === 'launch')], ['blocked', name, true, []], stage); // the loop keeps the row (decision 18)
-    const released = afterInput({ name, facts, mergeLock, sessions });
-    assert.deepEqual([released.session, released.pending, released.actions.filter((a) => a.type === 'launch')], [name, true, [launch(stage, 2)]], stage); // the loop names the worker it launches
-  }
-});
-
-test('#204 decision 18: a needs-input row is pending only for its grace-stopped worker; any other row decides and defers as before', () => {
-  const blocked = row(1, 41, NEEDS('er-i41a'));
-  for (const limited of [true, undefined]) {
-    for (const labelHolds of [[], ['issue example-org/example-repo#41']]) {
-      const got = afterInput({ name: 'er-i41a', facts: { ...READY, labelHolds }, sessions: [ses('er-i41a', 'implement', 'stopped', { limited })] });
-      assert.deepEqual([got.status, got.next, 'session' in got, 'pending' in got, got.actions], ['blocked', 'er-i41a needs input', false, false, []], `${limited}, ${labelHolds.length}`);
-    }
-  }
-  assert.deepEqual(deferLaunch(blocked, READY), { status: 'blocked', next: 'ready verdict for revision 2' }); // as on the base, a needs-input row included
+  const grace = (over = {}) => ses('er-x', 'implement', 'stopped', { limited: 'grace', ...over });
+  for (const [name, input, sessions] of [
+    ['a blocked limit', blocked, [grace({ limited: true })]], ['no limit', blocked, [grace({ limited: undefined })]],
+    ['a newer record of that name without the mark', blocked, [grace(), grace({ limited: undefined })]],
+    ['another session\'s mark', blocked, [grace({ name: 'er-y' })]], ['no session', blocked, []],
+    ['another Next', { ...blocked, next: 'er-x needs input (batch paused)' }, [grace()]], ['another status', { ...blocked, status: 'implementing' }, [grace()]],
+    ['no Session', { ...blocked, session: null, next: 'null needs input' }, [grace()]],
+  ]) assert.equal(backToStage(input, sessions), input, name); // the same row: `develop`'s branches decide it (decision 13)
 });

@@ -8,7 +8,7 @@ import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-pr
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
+import { advance, backToStage, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, fullWindowReset, graceStop, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -418,7 +418,7 @@ export function tick(ctx) {
     }
     if (until || graceLimited) {
       rec.state = 'limited';
-      rec.limited = graceLimited ? 'grace' : true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12); 'grace' also from a row that needs input (#204)
+      rec.limited = graceLimited ? 'grace' : true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12); 'grace' also returns a row that needs input to its stage (#204)
       if (Number.isFinite(until)) rec.coolUntil = Math.max(rec.coolUntil ?? until, until); // kept once it has passed; recordCooling below applies only a future one
       if (graceLimited ? fresh : was !== 'limited') {
         ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
@@ -468,6 +468,7 @@ export function tick(ctx) {
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
   const decideRow = (row) => {
     const k = keyOf(row);
+    row = backToStage(row, records.filter((x) => keyOf(x) === k)); // #204, decision 19: before anything decides on it or writes it
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
@@ -482,7 +483,7 @@ export function tick(ctx) {
     let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
-    if ((r.pending || assignment || prior || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
+    if ((assignment || prior || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
       && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing' || a.kind === 'refine-owner-unknown' || a.kind === 'implement-handoff')) {
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
     }
@@ -494,10 +495,10 @@ export function tick(ctx) {
     if (!holder && !slotWait && r.actions.some((a) => a.type === 'lock')) holders.set(repo, { key, ...(lr && { home: homeOf(dir) }), issue: row.issue });
     if (mergeLock === 'mine' && r.actions.some((a) => a.type === 'unlock')) holders.set(repo, null);
     const { held, labelHolds, ...previous } = row;
-    const { actions, refineWait, pending, ...progress } = r;
+    const { actions, refineWait, ...progress } = r;
     const next = { ...previous, ...progress, priority: f.priority };
     if (f.labelHolds.length && !FINISHED.has(next.status)) recordHolds(next, row, f.labelHolds, repo);
-    return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, next, refineWait, pending };
+    return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, next, refineWait };
   };
   // Decided in dispatch order, so the merge lock goes to the first eligible row in that order (Q1); kept in row order.
   const decision = new Map(dispatchOrder(rows.map((row) => ({ row, batch: row.batch, priority: facts.has(keyOf(row)) ? facts.get(keyOf(row)).priority : row.priority })))
@@ -779,8 +780,6 @@ export function tick(ctx) {
     out.launched.push(name);
     ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: onCodex ? { transport: 'codex', profile: rec.profile, compaction: rec.compaction } : sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${route}`);
   }
-  // #204, decision 18: a row that waits on input of a grace-marked worker, whose recovery is pending, stays as it is, and raises nothing, until dispatch names a worker for it.
-  for (const d of decided) if (d.pending && d.next.session === d.row.session) Object.assign(d, { next: { ...d.next, status: d.row.status, next: d.row.next }, actions: d.actions.filter((a) => a.type !== 'event') });
   writeJson(at('sessions.json'), records);
   // AC1.h: one checkout-missing judgment per repository while its checkout is missing; the Log line names no path.
   if (v2) {
