@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs, { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { resolveSettings } from './config.mjs';
 import { queueJudgment, takeLease, wait } from './events.mjs';
@@ -2562,13 +2564,13 @@ test('#204 decision 23: F054 the worker Next names is the one waited on: a repla
   }
 });
 
-// GitHub fails `w`'s next tick after reconciliation, at step 5's label read of #41's closing PR (as in F003). Returns the function that ends the failure.
-function labelReadFails(w) {
+// GitHub fails `w`'s next tick after reconciliation, at step 5's label read of #41's (or `issue`'s) closing PR (as in F003). Returns the function that ends the failure.
+function labelReadFails(w, issue = 41) {
   const gh = w.gh;
   w.gh = (args) => {
     const r = gh(args);
     const data = args[1] === 'graphql' && JSON.parse(r.stdout);
-    const closing = data && data.data.repository?.issue_41?.closedByPullRequestsReferences.nodes[0];
+    const closing = data && data.data.repository?.[`issue_${issue}`]?.closedByPullRequestsReferences.nodes[0];
     if (closing) closing.labels.totalCount = 1;
     return closing ? ok(data) : r;
   };
@@ -2726,6 +2728,64 @@ test('#204 decision 25: accepted limitation: a grace note older than a prompt on
     });
     assert.deepEqual(completed, [[], [], [['blocked', name, `${name} needs input`]], [[name, 1, 'A1']], 1], stage);
     assert.deepEqual(aborted, [[`${name}2`], [name], [[status, `${name}2`, '']], [[name, 1, 'A1'], [`${name}2`, 1, 'A2']], 1], stage);
+  }
+});
+
+// F066: #41's implementer er-i41a runs on A2, a metered account, beside #42's reviewer er-pr52, listed `blocked` there; the coordinator's account is A1.
+// The 13:47 tick shows A2 metered. At 13:50 er-i41a is listed `working`, its transcript holds a grace note (`grace`) or not, A2's auth probe fails,
+// and #42's PR label read aborts the tick. er-pr52 is listed `working` again, so only a grace check probes A2, or `blocked`, which probes A2 on develop too.
+test('#204 F066 a tick that GitHub aborts keeps no auth probe only a grace check made: status --batch still shows A2 metered, as on develop', () => {
+  for (const reviewer of ['working', 'blocked']) {
+    for (const grace of [true, false]) { // false: no grace check, as on develop
+      const at = `er-pr52 ${reviewer}, ${grace ? 'a' : 'no'} grace note`;
+      const w = graceWorker(null, { accounts: ['A2', 'A1'], rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42, { status: 'reviewing', pr: 52, session: 'er-pr52' })] });
+      w.issues[42] = { refined: true, pr: { number: 52 } };
+      w.agent('er-pr52', { alias: 'A2', state: 'blocked', stage: 'review', issue: 42, pr: 52 });
+      w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
+      const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DEV_BATCH_|CLAUDE_|DEV_SKILLS_)/.test(k))), HOME: w.root };
+      const accounts = () => { // `status --batch`'s account of each session
+        const r = spawnSync(process.execPath, [fileURLToPath(new URL('./batch.mjs', import.meta.url)), 'status', '--batch', w.dir], { cwd: w.root, env, encoding: 'utf8' });
+        assert.equal(r.status, 0, r.stdout + r.stderr);
+        return JSON.parse(r.stdout).sessions.map((x) => [x.name, x.account]);
+      };
+      assert.equal(!!w.tick(T(13, 47)).githubDown, false, at);
+      assert.deepEqual(accounts(), [['er-i41a', 'A2 metered'], ['er-pr52', 'A2 metered']], at);
+      if (grace) writeFileSync(w.transcript, graceTranscript());
+      w.set('er-pr52', reviewer);
+      w.auth[w.accts[0].dir] = { code: 1, stdout: '', stderr: 'auth status failed' };
+      const end = labelReadFails(w, 42);
+      const probes = () => w.claudeCalls.filter((c) => c.args[0] === 'auth' && c.cfg === w.accts[0].dir).length, before = probes();
+      assert.equal(w.tick(T(13, 50)).githubDown, true, at);
+      end();
+      assert.equal(probes() - before, grace || reviewer === 'blocked' ? 1 : 0, at); // one auth probe per account per tick
+      const label = reviewer === 'working' ? 'A2 metered' : 'A2'; // a `blocked` listing's probe reaches loop.json on develop as well
+      assert.deepEqual(accounts(), [['er-i41a', label], ['er-pr52', label]], at);
+      assert.deepEqual([w.worker().state, w.limits(), w.loop().cooling], ['working', [], {}], at);
+    }
+  }
+});
+
+// F066, the coordinator's ledger: #41's implementer er-i41a runs on A1, the coordinator's metered account, which the 13:47 tick shows; #42's reviewer
+// er-pr52 runs on A2. At 13:50 er-i41a's transcript holds a grace note (`grace`) or not, A1's auth probe fails, and #42's PR label read aborts the tick.
+// er-i41a then writes again, so the healthy 13:55 poll probes no account, and its ledger shows A1 from the probe that loop.json kept.
+test('#204 F066 after a tick that GitHub aborts, the next healthy poll still shows the coordinator\'s account metered, as on develop', () => {
+  for (const grace of [true, false]) { // false: no grace check, as on develop
+    const w = graceWorker(null, { accounts: ['A1', 'A2'], rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42, { status: 'reviewing', pr: 52, session: 'er-pr52' })] });
+    w.issues[42] = { refined: true, pr: { number: 52 } };
+    w.agent('er-pr52', { alias: 'A2', state: 'working', stage: 'review', issue: 42, pr: 52 });
+    writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[0].dir } }));
+    w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
+    const shown = () => [JSON.parse(readFileSync(join(w.dir, 'coordinator.json'), 'utf8')).metered, w.ledger().summary.some((l) => l.includes('Claude account A1 (metered)'))];
+    w.tick(T(13, 47));
+    assert.deepEqual(shown(), [true, true], String(grace));
+    if (grace) writeFileSync(w.transcript, graceTranscript());
+    w.auth[w.accts[0].dir] = { code: 1, stdout: '', stderr: 'auth status failed' };
+    const end = labelReadFails(w, 42);
+    assert.equal(w.tick(T(13, 50)).githubDown, true, String(grace));
+    end();
+    writeFileSync(w.transcript, `${JSON.stringify(userEntry)}\n`, { flag: 'a' });
+    assert.equal(w.tick(T(13, 55)).githubDown, undefined, String(grace));
+    assert.deepEqual([...shown(), w.worker().state, w.limits(), w.loop().cooling], [true, true, 'working', [], {}], String(grace));
   }
 });
 

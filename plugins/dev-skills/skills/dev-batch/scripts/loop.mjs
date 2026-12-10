@@ -223,6 +223,7 @@ export function tick(ctx) {
   const out = { wrote: false, launched: [], stopped: [], events: [], complete: false };
   const queued = [];
   const logLines = [];
+  const graceOnly = new Map(); // #204, F066: alias → its login cache before an auth probe that only a grace check made; an aborted tick restores it, as develop probes no worker listed `working`
   // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
   const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
   const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
@@ -235,6 +236,7 @@ export function tick(ctx) {
   // Review Focus 5: one event per failed tick, the third in a row a judgment; nothing decided this tick is kept.
   const githubDown = (error) => {
     queued.length = 0;
+    for (const [alias, cached] of graceOnly) st.login[alias] = cached;
     out.githubDown = true;
     st.githubFailures++;
     ev({ type: 'github-unavailable', detail: `${error.message} (${st.githubFailures} in a row)`, judgment: st.githubFailures === 3 });
@@ -339,15 +341,16 @@ export function tick(ctx) {
   st.unreadable = unreadable;
   for (const [alias, until] of Object.entries(st.cooling)) if (until <= now) delete st.cooling[alias];
   const probed = new Set();
-  const accountStatus = (alias, fresh) => {
+  const accountStatus = (alias, fresh, grace) => {
     if (!account.has(alias) || !agents[alias]) return { loggedIn: false, metered: false };
     const { dir } = account.get(alias);
     const cached = st.login[alias];
     // A routing change can make a second worker billable. Only display can reuse an earlier tick's probe.
     if (!probed.has(alias) && (fresh || cached?.dir !== dir || !(now - cached.at < HOUR))) {
+      if (grace) graceOnly.set(alias, cached);
       st.login[alias] = { ...sessions.authStatus(cli(alias)), dir, at: now };
       probed.add(alias);
-    }
+    } else if (!grace) graceOnly.delete(alias); // an ordinary caller's probe, which develop makes and keeps
     const auth = st.login[alias];
     return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
   };
@@ -419,7 +422,7 @@ export function tick(ctx) {
       const path = agent?.state === 'working' && agent.sessionId && sessions.transcriptPath(account.get(rec.account).dir, agent.sessionId);
       grace = path && graceStop(readFileSync(path), now);
     } catch { /* not limited */ }
-    const graceAccount = grace && accountStatus(rec.account, true);
+    const graceAccount = grace && accountStatus(rec.account, true, true);
     const graceLimited = !!graceAccount?.loggedIn && !graceAccount.metered;
     const fresh = graceLimited && !rec.graceNotes?.includes(`${agent.sessionId} ${grace.note}`); // a grace stop it has not handled
     if (fresh) {
