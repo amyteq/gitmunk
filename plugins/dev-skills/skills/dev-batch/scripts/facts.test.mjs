@@ -71,7 +71,6 @@ Verdict: approval-eligible
   assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
 });
 
-<<<<<<< HEAD
 test('review items retain separate identities per publication across rounds, resolutions and submitted reviews', () => {
   const raw = build();
   const p = pr(raw.repository.issue_41);
@@ -91,6 +90,7 @@ test('review items retain separate identities per publication across rounds, res
   signed.body += `\n| Scope proposal resolved [S2](${source.url}) | Owner declined. |\n| beyond-AC [B1](${writer.url}) | Matching now requires a suffix. |`;
   signed.body += '\n| Scope proposal S1 | Offer case folding? |';
   signed.body += `\n| Scope proposal [S2](${source.url}) | Include all files? |`;
+  signed.body += `\n| Scope proposal [S1](${source.url.replace(REPO, REPO.toUpperCase())}) | Offer a preview? |`;
   p.reviews.nodes.push(signed, { ...signed, submittedAt: null, url: signed.url + '8' });
   assert.deepEqual(facts(raw).pr.reviewItems, [
     { kind: 'Scope proposal', id: 'S1', description: 'Offer a preview?', url: source.url },
@@ -109,12 +109,14 @@ test('a batch first observing a long PR recovers items outside both publication 
   const change = `https://github.com/${REPO}/pull/50#pullrequestreview-3`;
   const recap = report(4, 'review', 'continue');
   recap.body += `\n| Scope proposal resolved [S2](${origin}) | Declined. |`;
-  p.comments = { nodes: [recap], totalCount: 2 };
+  p.comments = { nodes: [recap], totalCount: 3 };
   p.reviews.totalCount = 1;
   const common = { author_association: 'MEMBER', user: { login: 'reviewer' } };
   const pages = {
     [`repos/${REPO}/issues/50/comments?per_page=100`]: [
       [{ ...common, html_url: origin, created_at: '2026-01-01T00:00:00Z', body: '| Scope proposal S1 | Offer previews? |\n| Scope proposal S2 | Include archived entries? |' }],
+      [{ author_association: 'NONE', user: { login: 'visitor' }, html_url: `https://github.com/${REPO}/pull/50#issuecomment-11`,
+        created_at: '2026-01-02T00:00:00Z', body: '| Scope proposal S3 | Include drafts? |' }],
       [{ ...common, html_url: recap.url, created_at: recap.createdAt, body: recap.body }],
     ],
     [`repos/${REPO}/pulls/50/reviews?per_page=100`]: [
@@ -126,9 +128,11 @@ test('a batch first observing a long PR recovers items outside both publication 
     return { code: 0, stdout: JSON.stringify(pages[args.at(-1)]) };
   };
   const result = facts(raw, { gh }).pr;
+  assert.equal(result.reviewItems.some(item => item.id === 'S3'), false, 'ignore the untrusted REST proposal');
   assert.deepEqual(result.reviewItems.map(item => [item.id, item.url]), [['S1', origin], ['B1', change]]);
   assert.equal(result.evidence.ok, false);
-=======
+});
+
 test('marked defaults come from trusted task PR comments, including a run overtaken between ticks', () => {
   const raw = build();
   const comments = pr(raw.repository.issue_41).comments.nodes;
@@ -145,7 +149,6 @@ test('marked defaults come from trusted task PR comments, including a run overta
   assert.deepEqual(facts(raw).pr.defaults, [{ url: marked.url, choices: [
     { id: 'F003', choice: 'Use one queue.' }, { id: 'F006', choice: '- Keep the input order.' },
   ] }]);
->>>>>>> 716b000e666bb757923438728873cb17de007962
 });
 
 test('priorityOf: common label conventions, the highest wins, none is null', () => {

@@ -3014,7 +3014,6 @@ function reviewWorld(options = {}) {
   return w;
 }
 
-<<<<<<< HEAD
 test('a new proposal and beyond-AC fix each reach the owner once while auto merge proceeds', async () => {
   const w = reviewWorld();
   const calls = [];
@@ -3066,7 +3065,8 @@ test('two new proposals in the same approval reach the queue on the merge launch
   assert.deepEqual(w.tick(T(11)).launched, ['er-pr50m']);
   assert.deepEqual(w.pending().map(e => [e.type, e.detail.id, e.detail.url]),
     [['review-item', 'S1', approval.url], ['review-item', 'S2', approval.url]]);
-=======
+});
+
 test('one tick publishes each marked choice in the ledger and one owner notice linking the PR comment', async () => {
   const w = reviewWorld();
   const marked = w.report(1, '<!-- dev-review-pr:default F003 -->\nUse one queue.\n\n<!-- dev-review-pr:default F004 -->\nKeep the input order.');
@@ -3132,7 +3132,6 @@ test('a delivered default still reaches the ledger after an interrupted local sn
   assert.equal(publishedCount(), 1, 'recovery keeps one published default');
   assert.equal(Object.hasOwn(w.loop(), 'pendingDefaultLog'), false);
   assert.equal(w.events().filter(e => e.type === 'review-default').length, 1);
->>>>>>> 716b000e666bb757923438728873cb17de007962
 });
 
 test('each long-review threshold fires independently on the first qualifying observation', () => {

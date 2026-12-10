@@ -1270,7 +1270,7 @@ test('terminal review items reach the closeout, guarded tracker edit and handove
   const rows = [
     '| Review item | Change or open proposal |',
     '|---|---|',
-    `| Scope proposal [S1](${proposal}) | Offer a preview? |`,
+    `| Scope proposal [S1](${proposal}) | Preview \`a \\| b\`? |`,
     `| beyond-AC [B1](${fix}) | Unreadable input now exits with code 2. |`,
   ].join('\n');
   const comment = terminal();
@@ -1306,14 +1306,17 @@ As the owner asked in the current session, PR #1 was squash merged as [ccccccc](
   comment.body = comment.body.replace('\nVerdict:', `\n\n${rows}\n\nVerdict:`);
   const gated = snapshot();
   assert.equal(gated.verdict, 'pass');
-  const steps = `- [Scope proposal S1](${proposal}) — Offer a preview?\n- [beyond-AC B1](${fix}) — Unreadable input now exits with code 2.`;
+  const steps = `- [Scope proposal S1](${proposal}) — Preview \`a | b\`?\n- [beyond-AC B1](${fix}) — Unreadable input now exits with code 2.`;
   const nextSection = `### Next steps\n\n${steps}\n\n`;
   assert.equal(renderCloseout({ ...input, gate: gated }), control.replace('### Cleanup', nextSection + '### Cleanup'));
   assert.ok(renderReport({ ...input, gate: gated, next: ['Check the release.'] }).endsWith(`- Check the release.\n${steps}\n`));
 
   // The alternate approval transport carries the same original links, even without a review URL in gh's JSON.
-  const formal = gate({ pr: pr({ comments: [], reviews: [approval({ body: comment.body, url: undefined })] }),
-    ...contained, mergeTree: { tree: T2 }, mainChanges: [] });
+  const signed = approval({ body: comment.body + '\n| Scope proposal S3 | Include drafts? |' });
+  delete signed.url;
+  const signedPr = pr({ comments: [], reviews: [signed] });
+  assert.deepEqual(reviewEvidence(signedPr).items, gated.evidence.items, 'ignore the row without a source permalink');
+  const formal = gate({ pr: signedPr, ...contained, mergeTree: { tree: T2 }, mainChanges: [] });
   assert.equal(formal.verdict, 'pass');
   assert.ok(renderCloseout({ ...input, gate: formal }).includes(nextSection));
 

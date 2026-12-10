@@ -22,7 +22,7 @@ export function reviewItems(publications) {
       const url = source ?? publication.url;
       if (!PERMALINK.test(url)) continue;
       const kind = label === 'beyond-AC' ? label : 'Scope proposal';
-      const item = { kind, id: localId ?? linkedId, description, url };
+      const item = { kind, id: localId ?? linkedId, description: description.replaceAll('\\|', '|'), url };
       const key = reviewItemKey(item);
       // A later recap can repeat an older description or even a closed question.
       if (label === 'Scope proposal resolved') items.set(key, null);
