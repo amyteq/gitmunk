@@ -4505,7 +4505,7 @@ test('#209 AC-3: a missing explicit settings file stops init, config, takeover a
     assert.deepEqual(snapshot(), before, args.join(' '));
   };
   w.env.DEV_SKILLS_CONFIG = missing;
-  refused('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--authorization', AUTH);
+  refused('init', '--src', '40', '--tasks', w.tasks([{ issue: 41, title: 'Export', deps: [] }]), '--settings', '{}', '--authorization', AUTH);
   refused('ask', 'init');
   assert.equal(existsSync(state), false);
 

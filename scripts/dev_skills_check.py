@@ -54,10 +54,12 @@ def expand(path):
 
 def settings_path():
     raw = os.environ.get("DEV_SKILLS_CONFIG")
+    # Absolute with links kept, as the helpers name the selected file: a dangling link is named, not its target.
+    absolute = lambda path: Path(os.path.abspath(os.path.expanduser(path))) if path else None
     if raw is not None:
-        return expand(raw), "DEV_SKILLS_CONFIG"
+        return absolute(raw), "DEV_SKILLS_CONFIG"
     base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
-    return expand(f"{base}/gitmunk/dev-skills.json"), "default"
+    return absolute(f"{base}/gitmunk/dev-skills.json"), "default"
 
 
 def read_settings(plugin_dir, path):
@@ -69,7 +71,8 @@ def read_settings(plugin_dir, path):
         return None, f"no settings reader in {plugin_dir}"
     code = f"import({json.dumps(reader.as_uri())}).then(m => console.log(JSON.stringify(m.readSettings())))" \
            ".catch(e => { console.error(e.message); process.exit(2); })"
-    rc, out, err = run(["node", "--input-type=module", "-e", code], env={"DEV_SKILLS_CONFIG": str(path)})
+    # This shell's selector as set: a discovered default passed as DEV_SKILLS_CONFIG would be explicit and stop the reader.
+    rc, out, err = run(["node", "--input-type=module", "-e", code])
     return (json.loads(out), None) if rc == 0 else (None, err or out or f"exit {rc}")
 
 
@@ -239,25 +242,27 @@ def main():
 
     path, source = settings_path()
     print(f"dev-skills settings: {path or 'discovery disabled'} ({source})")
-    reader_path = path
-    if path is not None and not path.exists():
+    try:
+        path and path.stat()
+    except FileNotFoundError:
         if source == "default":
             warn("the file does not exist: every skill uses its defaults")
-            reader_path = None  # the plugin reader would take this path as an explicit selector and stop
         else:
-            problem(f"{path}: DEV_SKILLS_CONFIG names a settings file that does not exist; the helpers stop with exit 2")
+            problem(f"{path}: DEV_SKILLS_CONFIG names a settings file that does not exist")
+    except OSError:
+        pass  # ENOTDIR and other read errors stop the helpers too; the plugin readers below report them
 
     # Claude
     active_dir = expand(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
     print(f"\nClaude Code ({run(['claude', '--version'])[1] or 'not found'}), active account CLAUDE_CONFIG_DIR={active_dir}")
     _, claude_dir, where = claude_plugin(active_dir)
-    settings, error = read_settings(claude_dir, reader_path) if claude_dir else (None, where)
+    settings, error = read_settings(claude_dir, path) if claude_dir else (None, where)
     if error:
         problem(f"settings via Claude's dev-skills: {error}")
     claude_settings = active_dir / "settings.json"
     if claude_settings.is_file():
         pinned = json.loads(claude_settings.read_text()).get("env", {}).get("DEV_SKILLS_CONFIG")
-        if pinned is not None and expand(pinned) != path:
+        if pinned is not None and expand(pinned) != expand(path):
             warn(f"{claude_settings} env.DEV_SKILLS_CONFIG={pinned!r} overrides this shell's value inside Claude sessions")
     named = lambda pool: [(a.get("alias", f"A{i + 1}"), expand(a["dir"])) if isinstance(a, dict) else (f"A{i + 1}", expand(a))
                           for i, a in enumerate(pool or [])]
@@ -300,7 +305,7 @@ def main():
         launcher = plugin / "skills" / "dev-review-pr" / "scripts" / "launch-phase.mjs"
         launcher_reads_files = (plugin / "scripts/codex-profiles.mjs").is_file() or (
             launcher.is_file() and ".config.toml" in launcher.read_text())
-        codex_settings, error = read_settings(plugin, reader_path)
+        codex_settings, error = read_settings(plugin, path)
         if error:
             problem(f"settings via Codex's dev-skills: {error}")
     settings = settings or codex_settings or {}
@@ -380,6 +385,10 @@ def self_test():
         azure_test(profile)
         assert 'model_providers.azure={env_key = "TEST_KEY"}' in launch.call_args.args[0]
 
+    with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"XDG_CONFIG_HOME": scratch}):
+        os.environ.pop("DEV_SKILLS_CONFIG", None)  # this checkout's reader, selector unset: a missing default file is empty
+        assert read_settings(Path(__file__).resolve().parents[1] / "plugins/dev-skills", settings_path()[0]) == ({}, None)
+
     with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {
             "DEV_SKILLS_CONFIG": "", "CODEX_HOME": scratch, "CLAUDE_CONFIG_DIR": scratch}, clear=True), \
             patch(f"{__name__}.run", return_value=(0, "", "")), patch(f"{__name__}.problem") as issue, \
@@ -393,30 +402,27 @@ def self_test():
         warning.assert_not_called()
         del os.environ["DEV_SKILLS_CONFIG"]
         os.environ["XDG_CONFIG_HOME"] = scratch
-        default = Path(scratch) / "gitmunk" / "dev-skills.json"
-        assert settings_path() == (default, "default")
+        assert settings_path() == (Path(scratch) / "gitmunk" / "dev-skills.json", "default")
         selected = Path(scratch) / "missing.json"
+        selected.symlink_to("retired.json")  # dangling: named as selected, as the helpers do
         os.environ["DEV_SKILLS_CONFIG"] = str(selected)
         assert settings_path() == (selected, "DEV_SKILLS_CONFIG")
         assert read_settings(scratch, selected) == (None, f"no settings reader in {scratch}")
-        defaults = "the file does not exist: every skill uses its defaults"
+        local.write_text(json.dumps({"env": {"DEV_SKILLS_CONFIG": str(selected)}}))
         with patch(f"{__name__}.claude_plugin", return_value=("1.0", scratch, "test")), \
                 patch(f"{__name__}.read_settings", return_value=({}, None)) as reader:
-            # A missing explicit file is a problem that names it; the plugin reader still checks that path.
             main()
-            issue.assert_any_call(f"{selected}: DEV_SKILLS_CONFIG names a settings file that does not exist; "
-                                  "the helpers stop with exit 2")
-            assert defaults not in [c.args[0] for c in warning.call_args_list]
-            reader.assert_called_with(scratch, selected)
-            warning.assert_any_call(f"{local} env.DEV_SKILLS_CONFIG='' overrides this shell's value inside Claude sessions")
-            # A missing default file is only the defaults warning, and the reader gets no explicit selector.
-            issue.reset_mock()
-            warning.reset_mock()
+            issue.assert_any_call(f"{selected}: DEV_SKILLS_CONFIG names a settings file that does not exist")
+            warning.assert_not_called()  # no defaults promise, and the same pinned selector overrides nothing
             del os.environ["DEV_SKILLS_CONFIG"]
+            issue.reset_mock()
+            main()  # a missing default file: only the warning, and the reader still runs
+            reader.assert_called_with(scratch, settings_path()[0])
+            Path(scratch, "gitmunk").touch()  # a file in place of the folder is not missing: the readers report ENOTDIR
             main()
-            warning.assert_any_call(defaults)
-            assert not [c for c in issue.call_args_list if str(default) in str(c) or "DEV_SKILLS_CONFIG names" in str(c)]
-            reader.assert_called_with(scratch, None)
+        defaults = "the file does not exist: every skill uses its defaults"
+        assert [c.args[0] for c in warning.call_args_list].count(defaults) == 1 and "names a settings file" not in str(issue.call_args_list)
+        warning.assert_any_call(f"{local} env.DEV_SKILLS_CONFIG={str(selected)!r} overrides this shell's value inside Claude sessions")
         home = Path(scratch)
         table = {"profiles": {"test": {"model": "table"}}}
         with patch(f"{__name__}.problem") as location:
@@ -482,7 +488,7 @@ def self_test():
         launcher.parent.mkdir(parents=True)
         reader.parent.mkdir()
         (home / "config.toml").write_text('[plugins."dev-skills@test"]\nenabled = true')
-        with patch(f"{__name__}.read_settings", return_value=(routes, None)), \
+        with patch(f"{__name__}.read_settings", return_value=(routes, None)) as reading, \
                 patch(f"{__name__}.check_profile", return_value=None) as checked:
             for source_file, content, reads_files in ((plugin / "package.json", "{}", False), (launcher, ".config.toml", True),
                                                        (launcher, "import { loadCodexProfile }", False), (reader, "", True)):
@@ -492,6 +498,7 @@ def self_test():
                 assert [(c.args[0], c.args[3], c.kwargs["review_phase"], c.kwargs["impl_phase"]) for c in checked.call_args_list] == [
                     (name, reads_files, name not in ("coord", "build"), name in ("build", "batch"))
                     for name in ("coord", "build", "batch", "chatgpt", "azure", "standalone")]
+                assert reading.call_args.args[1] == settings_path()[0]  # the Codex reader runs for the discovered default too
             output.assert_any_call("    roles in Codex: dev-batch.coordinator=coord, dev-batch.impl=['build', 'batch'], "
                                    "dev-batch.fixer=['batch'], dev-batch.reviewer=['chatgpt', 'azure'], "
                                    "dev-review-pr.reviewer=['azure', 'standalone'], "

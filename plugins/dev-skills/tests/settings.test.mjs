@@ -144,7 +144,6 @@ test('both readers reject the whole document before touching state or calling ex
   const sentinel = join(root, 'sample-1');
   writeFileSync(sentinel, 'keep');
   for (const [raw, problem] of [
-    [null, /DEV_SKILLS_CONFIG names a settings file that does not exist/],
     ['{', /JSON/i], ['[]', /object/], ['{"dev-clean":[]}', /dev-clean/],
     ['{} /* unfinished', /invalid JSON \(unterminated block comment\)/], ['{"dev-clean":{}, /* comment */}', /invalid JSON/],
     ['{"dev-batch":{"cap":1/**/2}}', /invalid JSON/], ['{"dev-clean":{"docker":tr/**/ue}}', /invalid JSON/],
@@ -163,8 +162,7 @@ test('both readers reject the whole document before touching state or calling ex
     ['{"dev-clean":{"docker":1}}', /dev-clean\.docker/],
     ['{"dev-track":{"tracker":1}}', /dev-track\.tracker/],
   ]) {
-    if (raw === null) rmSync(config, { force: true });
-    else writeFileSync(config, raw);
+    writeFileSync(config, raw);
     for (const [cmd, args] of [
       [process.execPath, [batch, 'init', '--src', '1', '--tasks', tasks, '--settings', '{"cap":"4"}']],
       ['python3', [cleaner, '--root', root, '--proc', join(dir, 'proc'), '--min-age-hours', '0', '--tmp-names', 'sample-1']],
@@ -365,6 +363,39 @@ test('#209 AC-1 and AC-2: only a nonempty selector naming no file stops; an abse
   writeFileSync(join(xdg, 'gitmunk', 'dev-skills.json'), JSON.stringify({ 'dev-batch': { cap: 2 }, 'dev-clean': { min_age_hours: 2 } }));
   assert.equal(readSettings({ XDG_CONFIG_HOME: xdg })['dev-batch'].cap, 2);
   defaults({ XDG_CONFIG_HOME: xdg, DEV_SKILLS_CONFIG: '' });
+});
+
+test('#209 AC-5: a missing explicit file stops batch init and dev_clean.py before any state, cleanup candidate or external call', (t) => {
+  const { dir, exec } = workspace(t);
+  const missing = join(dir, 'missing.json');
+  const calls = join(dir, 'calls');
+  const stub = join(dir, 'stub');
+  writeFileSync(stub, '#!/bin/sh\necho called >> "$CALLS"\nexit 1\n');
+  chmodSync(stub, 0o755);
+  for (const cmd of ['gh', 'git', 'claude', 'docker']) symlinkSync(stub, join(dir, cmd));
+  const tasks = join(dir, 'tasks.json');
+  writeFileSync(tasks, '[{"issue":2,"title":"Example","deps":[]}]');
+  const root = join(dir, 'tmp');
+  mkdirSync(root);
+  mkdirSync(join(dir, 'proc', '1'), { recursive: true });
+  writeFileSync(join(dir, 'proc', '1', 'cmdline'), 'init\0');
+  mkdirSync(join(dir, 'proc', 'self'));
+  writeFileSync(join(dir, 'proc', 'self', 'mountinfo'), '');
+  const sentinel = join(root, 'sample-1');
+  writeFileSync(sentinel, 'keep');
+  const env = { DEV_SKILLS_CONFIG: missing, DEV_CLEAN_DOCKER: 'on', PATH: dir + ':' + process.env.PATH, CALLS: calls };
+  for (const [cmd, args] of [
+    [process.execPath, [batch, 'init', '--src', '1', '--tasks', tasks, '--settings', '{}']],
+    ['python3', [cleaner, '--root', root, '--proc', join(dir, 'proc'), '--min-age-hours', '0', '--tmp-names', 'sample-1']],
+  ]) {
+    const result = exec(cmd, args, env);
+    const diagnostic = result.stdout + result.stderr;
+    assert.equal(result.status, 2, diagnostic);
+    assert.ok(diagnostic.includes(`${missing}: DEV_SKILLS_CONFIG names a settings file that does not exist`), diagnostic);
+    assert.equal(existsSync(calls), false);
+    assert.equal(existsSync(join(dir, '.local/state')), false);
+    assert.equal(readFileSync(sentinel, 'utf8'), 'keep');
+  }
 });
 
 function assertAccountError(message, location, entry) {
