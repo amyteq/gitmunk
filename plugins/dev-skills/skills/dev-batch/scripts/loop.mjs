@@ -465,7 +465,7 @@ export function tick(ctx) {
   }
   for (const rec of graceLimits) {
     const until = st.cooling[rec.account] ?? rec.coolUntil;
-    ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage-limit grace stop; ${rec.account} cools until ${iso(until)}` },
+    ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage-limit grace stop; ${rec.account} ${until > now ? `cools until ${iso(until)}` : 'has passed its stated reset'}` },
       `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
   }
   const display = coordinatorDisplay(dir, s);

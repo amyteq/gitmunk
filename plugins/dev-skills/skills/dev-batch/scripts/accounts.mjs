@@ -46,6 +46,7 @@ export function statedReset(text, now) {
   return null;
 }
 
+// A blocked worker may have resumed since an older limit, so use the last reset stated in the last 20 log lines (I5).
 export function limitCooling(logText, now) {
   const tail = logText.trimEnd().split(/\r\n|\n|\r/).slice(-20).join('\n');
   return /hit your [^\n]*limit/i.test(tail) ? statedReset(tail, now) ?? now + HOUR : null;

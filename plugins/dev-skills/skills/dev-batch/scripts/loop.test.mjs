@@ -1199,6 +1199,19 @@ test('the note timestamp anchors a past reset and an invalid entry bounds the st
   }
 });
 
+test('the grace limit event reports whether the stated reset has passed', () => {
+  const entries = [{ ...graceNote, timestamp: new Date(T(13)).toISOString() }, ...graceTurn.slice(1)];
+  for (const [now, detail] of [
+    [T(13, 45), 'A1 cools until 2026-11-19T15:10:00.000Z'],
+    [T(15, 10), 'A1 has passed its stated reset'],
+    [T(16), 'A1 has passed its stated reset'],
+  ]) {
+    const w = graceWorld({ entries });
+    const limit = w.tick(now).events.find(e => e.type === 'limit');
+    assert.equal(limit.detail, `usage-limit grace stop; ${detail}`);
+  }
+});
+
 test('a stop for a completed stage checkpoints the grace note before stopping the worker', () => {
   const w = graceWorld();
   w.issues[41].pr = { number: 50 };
@@ -1218,6 +1231,24 @@ test('a stop for a completed stage checkpoints the grace note before stopping th
   assert.deepEqual([w.sessions()[0].state, w.loop().cooling], ['working', { A1: T(15, 10) }]);
 });
 
+test('after an interrupted stop the same grace note returns an input row to its stage on the other account', () => {
+  const w = graceWorld({ accounts: ['A1', 'A2'], rows: [row(1, 41, inputWait)] });
+  const ctx = w.ctx(T(13, 45));
+  ctx.claude = (cmd, args, opts) => {
+    if (args[0] === 'stop') throw new Error('interrupted before stop');
+    return w.claude(cmd, args, opts);
+  };
+  assert.throws(() => tick(ctx), /interrupted before stop/);
+  const [saved] = w.sessions();
+  assert.deepEqual([saved.limited, saved.graceNotes.length, w.ledger().rows[0].next], ['grace', 1, inputWait.next]);
+
+  const result = w.tick(T(13, 50));
+  assert.deepEqual([result.stopped, result.launched], [['er-i41a'], ['er-i41a2']]);
+  const [current] = w.ledger().rows;
+  const replacement = w.sessions().at(-1);
+  assert.deepEqual([current.status, current.session, replacement.account, replacement.attempt], ['implementing', 'er-i41a2', 'A2', 1]);
+});
+
 test('a grace stop keeps the owner-answer window open until the observed end', () => {
   const w = graceWorld();
   const comments = w.issues[41].comments = [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', new Date(T(13, 30)).toISOString())];
@@ -1233,6 +1264,19 @@ test('a grace stop keeps the owner-answer window open until the observed end', (
   comments.push(ask('Use CSV.', new Date(T(13, 52)).toISOString()));
   w.tick(T(13, 55));
   assert.equal(w.pending().filter(e => e.type === 'owner-reply').length, 1);
+});
+
+test('a readable prompt on a grace-marked input row adds no judgment or duplicate Log entry', () => {
+  const log = [{ time: '11-19 13:40', event: '#41: er-i41a needs input' }];
+  const w = world({ rows: [row(1, 41, inputWait)], log });
+  w.issues[41] = { refined: true };
+  const id = w.agent('er-i41a', { state: 'blocked', stage: 'implement', issue: 41 });
+  w.logs[id] = 'Which format should I use?';
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify([{ ...w.records[0], state: 'limited', limited: 'grace' }]));
+  w.tick(T(13, 45));
+  w.tick(T(13, 50));
+  const judgments = w.pending().filter(e => e.type === 'session-blocked');
+  assert.deepEqual([judgments.length, w.ledger().log], [0, log]);
 });
 
 test('a failed read of a grace-marked blocked worker preserves its identity and input wait, like a failed listing', () => {
