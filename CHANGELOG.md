@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.26 makes the `dev-batch` loop log `ledger-unreadable-row` once per problem (its row and reason) instead of on every tick. A changed reason or a problem that returns after a fix is logged again. After updating, the first tick that writes its events logs each current problem once (#206).
+
 - `dev-skills` 0.10.26 stops every helper that reads the shared settings file, with exit 2 and the path, when `DEV_SKILLS_CONFIG` names a file that does not exist. This includes `check-settings.mjs`, `/dev-batch` `init`, `config`, `takeover` and their previews, and the `dev-clean` timer. Before, a typo in the variable silently switched every skill to its defaults. With the variable unset, a missing default file still means empty settings, and an empty value still disables discovery. `scripts/dev_skills_check.py` reports the missing explicit file as a problem (#209). Before updating, check that `DEV_SKILLS_CONFIG` in your shell, Claude Code `env` settings and `~/.config/dev-clean.env` names an existing file, or unset it.
 
 - `dev-skills` 0.10.25 lets `/dev-batch config` show, set and clear a batch's Claude role account lists after `init` as `impl_accounts`, `reviewer_accounts` and `fixer_accounts`: `none`, or distinct aliases of the batch pool for a role on `claude`. `config` with no keys shows each list and its source, and a pool change that leaves a stage without an account names these keys (#201).

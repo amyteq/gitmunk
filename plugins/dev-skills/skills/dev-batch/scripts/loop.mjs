@@ -213,7 +213,7 @@ export function tick(ctx) {
   const s = savedSettings(ctx.settings);
   const key = basename(dir);
   const at = (name) => join(dir, name);
-  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
+  const st = { githubFailures: 0, launchFailures: 0, cooling: {}, login: {}, unreadable: [], unreadableRows: [], atCap: false, reviewAtCap: false, regionProblem: null, ...readJson(at('loop.json'), {}) };
   st.codexCooling = activeCooling(st.codexCooling ?? {}, now);
   const reader = ctx.readCodexUsage ?? codex.usageReader(dir, now);
   let reading;
@@ -268,7 +268,13 @@ export function tick(ctx) {
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
-  for (const p of parsed.problems) ev({ type: 'ledger-unreadable-row', detail: `row ${p.row}: ${p.reason}` });
+  // #206: a problem is its row and reason; it is logged when it first appears and again only after it cleared.
+  const details = (problems) => [...new Set(problems.map((p) => `row ${p.row}: ${p.reason}`))];
+  const rowProblems = details(parsed.problems);
+  for (const detail of rowProblems) if (!st.unreadableRows.includes(detail)) ev({ type: 'ledger-unreadable-row', detail });
+  // #206 D2: right after each read or write of the region that changes the set, only the set goes into the saved loop.json; a missing one starts empty, one that cannot be read or holds no object is kept.
+  const report = (rows) => { if (JSON.stringify(rows) === JSON.stringify(st.unreadableRows)) return; let saved = null; try { saved = JSON.parse(readFileSync(at('loop.json'), 'utf8')); } catch (e) { if (e.code === 'ENOENT') saved = {}; } if (saved && typeof saved === 'object' && !Array.isArray(saved)) writeJson(at('loop.json'), { ...saved, unreadableRows: rows }); st.unreadableRows = rows; };
+  const keepShown = (region) => { const p = parseLedger(region, { repo: s.repo, previous: lastRaw }); const shown = details(p.problems); if (!p.refused && !p.logProblem) report(st.unreadableRows.filter((d) => shown.includes(d))); }; // a refused header or ambiguous Log hides the rows
 
   // #56: a `v=2` batch keys rows, records, events and locks by repository and issue; a record or event that names no
   // repository is the source's (D9). A `v=1` batch keys them by issue number and writes the base's fields only.
@@ -841,6 +847,7 @@ export function tick(ctx) {
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }
   flush();
+  report(rowProblems); // #206: the problems whose events were just written reach disk before anything later in the tick can fail or stop.
   for (const d of decided) if (d.row.recheck && d.actions.some(a => a.kind === 'owner-question' && a.judgment)) rmSync(d.row.recheck);
   const newRows = decided.map((d) => d.next);
   // §14, I8: every session keeps the loop until it has ended, so the loop stops it once idle and records its metrics:
@@ -903,6 +910,7 @@ export function tick(ctx) {
       if (!region || region.error) return false; // gone or broken since step 1: the next tick raises it
       // The owner edited the region since step 1: keep ledger.next.md; the next tick applies the edit on top of it.
       const latest = fresh.slice(region.start, region.end);
+      keepShown(latest); // #206: a problem the owner fixed since step 1 is forgotten even when the write below is skipped
       const original = body.slice(found.start, found.end);
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
@@ -912,6 +920,7 @@ export function tick(ctx) {
     });
     if (written.down) return written.down;
     if (written.value) {
+      keepShown(renderLedger(ledger)); // #206: a problem this write fixed can be logged again, even if a later local write fails
       writeAtomic(at('ledger.last.md'), renderLedger(ledger));
       rmSync(at('ledger.next.md'), { force: true });
       rmSync(at('ledger.seen.md'), { force: true });
