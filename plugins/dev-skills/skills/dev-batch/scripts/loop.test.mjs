@@ -1435,8 +1435,9 @@ test('#204 F003 a grace stop whose tick GitHub aborted, read again after its sta
     return pr ? ok(data) : r;
   };
   w.onLabels = () => ok([null]);
+  const records = readFileSync(join(w.dir, 'sessions.json'), 'utf8');
   assert.equal(w.tick(T(13, 45)).githubDown, true);
-  assert.deepEqual([w.loop().cooling, w.worker().graceNotes, w.limits()], [{ A1: T(15, 10) }, undefined, []]);
+  assert.deepEqual([w.loop().cooling, w.worker().graceNotes, w.limits(), readFileSync(join(w.dir, 'sessions.json'), 'utf8')], [{ A1: T(15, 10) }, undefined, [], records]); // decision 23: no prompt read, so sessions.json is not written
   w.gh = gh;
   delete w.onLabels;
   const r = w.tick(T(15, 10)); // after downtime: the same note gives the same reset, which has passed
@@ -2341,11 +2342,12 @@ test('#204 decision 22: F050 an undated note first seen in the native session th
 });
 
 // Decision 22 (F051): at one tick, reading the log of a worker listed `blocked` fails: `claude logs` exits nonzero (`logs`), or its account's auth probe does
-// (`auth`). `agents`, the reference, fails that account's `claude agents` listing instead. Returns the function that ends the fault.
+// (`auth`), or the account is `logged out` or `metered` (decision 23). `agents`, the reference, fails that account's `claude agents` listing instead. Returns the function that ends the fault.
 function readFault(w, fault) {
   const [claude, dir] = [w.claude, w.accts[0].dir];
   if (fault === 'agents') w.unreadable.add(dir);
   if (fault === 'auth') w.auth[dir] = { code: 1, stdout: '', stderr: 'auth status failed' };
+  if (fault === 'logged out' || fault === 'metered') w.auth[dir] = ok(fault === 'metered' ? { loggedIn: true, apiProvider: 'vertex' } : { loggedIn: false });
   if (fault === 'logs') w.claude = (cmd, args, opts) => (args[0] === 'logs' ? { code: 1, stdout: '', stderr: 'logs failed' } : claude(cmd, args, opts));
   return () => { w.unreadable.delete(dir); delete w.auth[dir]; w.claude = claude; };
 }
@@ -2432,6 +2434,187 @@ test('#204 decision 22: F051 a worker without a grace mark listed blocked behind
       assert.deepEqual([launched, stopped, rows, records], [[], [], [[41, 'blocked', 'er-i41a', 'er-i41a needs input']],
         [['er-i41a', 1, 'blocked', before === 'working' ? null : true, null]]], at);
       assert.deepEqual([w.loop().cooling, w.pending().map((e) => [e.type, e.task])], [before === 'working' ? {} : { A1: T(15) }, [...before === 'working' ? [] : [['accounts-at-cap', undefined]], ['session-blocked', 41]]], at); // its 13:45 limit left no account
+    }
+  }
+});
+
+// Decision 23 (F052): #41's implementer asked the owner at 13:30, and the 13:45 tick finds it grace-stopped; its stop fails. At 13:50 it is listed `blocked`
+// and its log is not read (`fault`); the failed-listing world fails A1's `claude agents` instead. It comments at 13:52, and at 13:55 its log states a limit.
+test('#204 decision 23: F052 a failed read of a grace-marked worker sets no idle time, as a failed listing: its later comment is no owner answer', () => {
+  for (const fault of ['logs', 'auth', 'logged out', 'metered']) {
+    const [read, listing] = [fault, 'agents'].map((f) => {
+      const w = graceWorker(graceTranscript());
+      w.issues[41] = { refined: true, comments: [question()] };
+      w.stopFails = true;
+      w.tick(T(13, 45));
+      assert.deepEqual([w.worker().state, w.worker().limited, w.worker().idleAt, w.pending().map((e) => e.type)], ['limited', 'grace', null, ['owner-question']], f);
+      w.set('er-i41a', 'blocked');
+      w.logs[w.worker().id] = "You've hit your session limit · resets 4pm (UTC)\n";
+      faultTick([w], [f], T(13, 50));
+      const at50 = [w.worker().state, w.worker().idleAt];
+      w.issues[41].comments.push(ask('Tests passed; still checking.', '2026-11-19T13:52:00Z'));
+      w.tick(T(13, 55));
+      return [at50, w.worker().state, w.worker().idleAt, w.status()[41], w.ledger().rows[0].next, w.pending().map((e) => e.type)];
+    });
+    assert.deepEqual(read, listing, fault);
+    assert.deepEqual(read, [['unknown', null], 'limited', new Date(T(13, 55)).toISOString(), 'owner', `[decision on #41](${question().url})`, ['owner-question']], fault);
+  }
+});
+
+// Decision 23 (F053): the 13:45 tick stops #41's grace-stopped implementer on A1, records its metrics, and fails to launch the replacement on A2. At 13:50
+// the job is listed `blocked`, in its native session or in another, and its log is not read; the failed-listing world fails A1's `claude agents` instead.
+// At 13:55 it is listed `stopped` in its own native session again.
+test('#204 decision 23: F053 a failed read keeps a recorded stop, as a failed listing: the replacement launches on A2 at the same attempt, and the stop is measured once', () => {
+  for (const fault of ['logs', 'auth', 'logged out', 'metered']) {
+    for (const native of ['its own', 'another']) {
+      const at = `${fault}, ${native} native session`;
+      const [read, listing] = [fault, 'agents'].map((f) => {
+        const w = graceWorker(graceTranscript(), { accounts: ['A1', 'A2'] });
+        w.launchFails = true;
+        assert.deepEqual([w.tick(T(13, 45)).stopped, w.worker().state, w.worker().limited], [['er-i41a'], 'stopped', 'grace'], at);
+        w.launchFails = false;
+        const listed = w.agents[w.accts[0].dir][0], own = listed.sessionId;
+        Object.assign(listed, { state: 'blocked', ...(native === 'another' && { sessionId: 'session-native-2' }) });
+        const [[launched, stopped, rows, records]] = faultTick([w], [f], T(13, 50));
+        Object.assign(listed, { state: 'stopped', sessionId: own });
+        const r = w.tick(T(13, 55));
+        return [launched, stopped, rows, records.map((x) => x.slice(0, 4)), r.launched, r.stopped,
+          lines(join(w.dir, 'metrics.jsonl')).map((m) => [m.name, m.sessionId === own])];
+      });
+      assert.deepEqual(read, listing, at);
+      assert.deepEqual(read, [['er-i41a2'], [], [[41, 'implementing', 'er-i41a2', '']], [['er-i41a', 1, 'stopped', 'grace'], ['er-i41a2', 1, 'working', null]], [], [],
+        [['er-i41a', true]]], at);
+    }
+  }
+});
+
+// Decision 23 (F053): `launch` stopped #41's grace-stopped worker, which awaits its end and metrics, and the owner then removed its row. At 13:50 the
+// job is listed `blocked` and its log is not read; the failed-listing world fails A1's `claude agents` instead.
+test('#204 decision 23: F053 a failed read ends a stopped record that awaits its first metrics, as a failed listing: the batch completes', () => {
+  for (const fault of ['logs', 'auth']) {
+    const [read, listing] = [fault, 'agents'].map((f) => {
+      const w = graceWorker(graceTranscript());
+      w.tick(T(13, 45));
+      writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.sessions().map((x) => ({ ...x, state: 'stopped' })))); // as `launch` leaves it
+      w.edit((l) => { l.rows.splice(0, 1); });
+      w.set('er-i41a', 'blocked');
+      const clear = readFault(w, f);
+      const r = w.tick(T(13, 50));
+      clear();
+      return [r.complete, w.worker().state, w.worker().endedAt, lines(join(w.dir, 'metrics.jsonl')).map((m) => [m.name, m.outcome])];
+    });
+    assert.deepEqual(read, listing, fault);
+    assert.deepEqual(read, [true, 'stopped', new Date(T(13, 50)).toISOString(), [['er-i41a', 'removed']]], fault);
+  }
+});
+
+// Decision 23 (F051): F046's restart inside the stop of #41's implementer, whose row still waits on input, then `history` changes the facts. At 13:50 its
+// log is not read, or A1's `claude agents` fails; by 13:55 its log asks a question. The control world skips the 13:50 tick.
+test('#204 decision 23: F051 an input row stays as it is while its grace-marked worker is unknown: a question read later keeps the wait, under every fact history, as without the failed tick', () => {
+  const histories = {
+    'unchanged facts': () => {},
+    'an open PR': (w) => { w.issues[41] = { refined: true, pr: { number: 50 } }; },
+    'a new refinement': (w) => { w.issues[41] = {}; },
+    'an owner question': (w) => { w.issues[41] = { refined: true, comments: [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T13:47:00Z')] }; },
+    'a closed issue': (w) => { w.issues[41] = { refined: true, closed: 'NOT_PLANNED' }; },
+  };
+  for (const [history, change] of Object.entries(histories)) {
+    for (const fault of ['logs', 'auth', 'agents']) {
+      const at = `${history}, a failed ${fault}`;
+      const [failed, control] = [0, 1].map(() => { const w = inputAndOrdinary('implement').input; killedInStop(w, 'er-i41a'); change(w); return w; });
+      const [[launched, stopped, rows, records]] = faultTick([failed], [fault], T(13, 50));
+      assert.deepEqual([launched, stopped, rows, records.map((x) => x.slice(0, 4))], [[], [], [[41, 'blocked', 'er-i41a', 'er-i41a needs input']], [['er-i41a', 1, 'unknown', 'grace']]], at);
+      const [a, b] = [failed, control].map((w) => {
+        w.logs[w.worker().id] = 'Which output format should I use?\n';
+        const r = w.tick(T(13, 55));
+        return [r.launched, r.stopped, w.ledger().rows.map((x) => [x.status, x.session, x.next]), since(w)[1], w.sessions().map((x) => [x.name, x.state, x.limited ?? null])];
+      });
+      assert.deepEqual(a, b, at);
+      assert.deepEqual([a[0], a[2]], [[], [['blocked', 'er-i41a', 'er-i41a needs input']]], at);
+    }
+  }
+});
+
+// Decision 23 (F054): #41's worker `name` of `stage` is replaced at 13:45 by `name`2 on A2, and the loop dies once `claude --bg` accepted it or once
+// sessions.json kept its ID, before the ledger names it (`diesBeforeLedger`): Session still names `name`. At 13:52 `name`2 asks for input, and by 13:55 it
+// is listed `working` again, its transcript ending in a grace stop dated 13:53. A3 is eligible.
+test('#204 decision 23: F054 the worker Next names is the one waited on: a replacement grace-stopped after its prompt relaunches at the same attempt while Session names the earlier worker, in every stage', () => {
+  for (const stage of ['implement', 'review', 'merge']) {
+    for (const crash of ['launch', 'saved']) {
+      const at = `${stage}, ${crash}`;
+      const ws = inputAndOrdinary(stage, { accounts: ['A1', 'A2', 'A3'] });
+      const { name, status } = ws;
+      ws.both((w) => diesBeforeLedger(w, crash));
+      assert.deepEqual(tickBoth(ws, T(13, 50), `${at}, 13:50`)[2][0].slice(1, 4), [status, name, ''], at);
+      const replacement = (w) => w.agents[w.accts[1].dir].find((a) => a.name === `${name}2`);
+      ws.both((w) => { replacement(w).state = 'blocked'; w.logs[replacement(w).id] = 'Which output format should I use?\n'; });
+      assert.deepEqual(tickBoth(ws, T(13, 52), `${at}, 13:52`)[2][0].slice(1, 4), ['blocked', name, `${name}2 needs input`], at);
+      ws.both((w) => {
+        const project = join(w.accts[1].dir, 'projects', 'fixture');
+        mkdirSync(project, { recursive: true });
+        writeFileSync(join(project, `${replacement(w).sessionId}.jsonl`), graceTranscript({ note: 'n2', timestamp: '2026-11-19T13:53:00.000Z', limit: SESSION_LIMIT }));
+        replacement(w).state = 'working';
+      });
+      const [launched, stopped, rows, , , records] = tickBoth(ws, T(13, 55), `${at}, 13:55`);
+      assert.deepEqual([launched, stopped, rows[0].slice(1, 4), ws.input.launches().at(-1).cfg], [[`${name}3`], [`${name}2`], [status, `${name}3`, ''], ws.input.accts[2].dir], at);
+      assert.deepEqual(records.map((x) => [x[0], x[2], x[3], x[4]]), [[name, 1, 'A1', 'stopped'], [`${name}2`, 1, 'A2', 'stopped'], [`${name}3`, 1, 'A3', 'working']], at);
+    }
+  }
+});
+
+// Decision 23 (F055): #41's worker `name` of `stage` on A1, its row waiting on input, is found grace-stopped in its native session A at 13:45, and is
+// replaced: `after` a published prompt, that tick finds A2 logged out, so nothing launches, and the worker asks in native session B, read at 13:46; after a
+// restart inside the stop, the row still waits on input. Then it asks in B at 13:50, a tick that GitHub fails: the label read of PR 50 before the session
+// checkpoint (`facts`), or the ledger write after it (`write`). By 13:55 the listing is back in A, whose next grace note, unseen until now, is dated 13:48 or undated.
+test('#204 decision 23: F055 a prompt read in a tick that GitHub aborts keeps its cutoff, native session and narrowed mark: a note dated before it, or undated in another native session, keeps the wait', () => {
+  for (const stage of ['review', 'merge']) {
+    for (const after of ['a published prompt', 'a restart inside the stop']) {
+      for (const [failure, timestamp] of [['facts', '2026-11-19T13:48:00.000Z'], ['facts', null], ['write', '2026-11-19T13:48:00.000Z'], ['write', null]]) {
+        const at = `${stage}, ${after}, a failed ${failure}, a note at ${timestamp}`;
+        const [name, status, pr, issue] = inputStages[stage];
+        const w = neededInput(['A1', 'A2'], { name, stage, pr, rows: [row(1, 41, { status, pr, session: name })], issue: structuredClone(issue) });
+        const listed = w.agents[w.accts[0].dir].find((a) => a.name === name), native = listed.sessionId;
+        const id = w.agent('er-i43a', { alias: 'A1', state: 'working', record: false }); // another worker, which asks nothing
+        writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify([...w.sessions(), { name: 'er-i43a', stage: 'implement', issue: 43, pr: null, attempt: 1, account: 'A1', id,
+          sessionId: `session-${id}`, startedAt: new Date(T(13)).toISOString(), endedAt: null, state: 'working' }]));
+        if (after === 'a published prompt') {
+          w.auth[w.accts[1].dir] = ok({ loggedIn: false });
+          assert.deepEqual([w.tick(T(13, 45)).launched, w.ledger().rows[0].status], [[], status], at);
+          delete w.auth[w.accts[1].dir];
+          Object.assign(listed, { sessionId: 'session-native-2', state: 'blocked' });
+          w.logs[listed.id] = 'Which output format should I use?\n';
+          w.tick(T(13, 46));
+          assert.deepEqual([w.worker().limited, w.worker().promptAt, w.ledger().rows[0].next], [true, new Date(T(13, 46)).toISOString(), `${name} needs input`], at);
+        } else {
+          const claude = w.claude;
+          w.claude = (cmd, args, opts) => { if (args[0] === 'stop') throw new Error('killed'); return claude(cmd, args, opts); };
+          assert.throws(() => w.tick(T(13, 45)), /killed/);
+          w.claude = claude;
+          assert.deepEqual([w.worker().limited, w.ledger().rows[0].next], ['grace', `${name} needs input`], at);
+          Object.assign(listed, { sessionId: 'session-native-2', state: 'blocked' });
+        }
+        w.logs[listed.id] = 'Which test runner should I use?\n';
+        const gh = w.gh;
+        if (failure === 'facts') w.gh = (args) => { // as in F003: the label read of the issue's closing PR fails in step 5
+          const r = gh(args);
+          const data = args[1] === 'graphql' && JSON.parse(r.stdout);
+          const closing = data && data.data.repository?.issue_41?.closedByPullRequestsReferences.nodes[0];
+          if (closing) closing.labels.totalCount = 1;
+          return closing ? ok(data) : r;
+        };
+        w.onLabels = failure === 'facts' ? () => ok([null]) : undefined;
+        if (failure === 'write') Object.assign(w, { writeFails: true }).edit((l) => { l.rows[0].batch = 2; }); // a change to write
+        const other = w.sessions().find((x) => x.name === 'er-i43a');
+        assert.equal(w.tick(T(13, 50)).githubDown, true, at);
+        Object.assign(w, { gh, writeFails: false });
+        delete w.onLabels;
+        assert.deepEqual([w.worker().limited, w.worker().promptAt, w.worker().promptIn], [true, new Date(T(13, 50)).toISOString(), 'session-native-2'], at);
+        if (failure === 'facts') assert.deepEqual(w.sessions().find((x) => x.name === 'er-i43a'), other, at); // nothing else of the aborted tick
+        Object.assign(listed, { sessionId: native, state: 'working' });
+        writeFileSync(w.transcript, graceTranscript({ note: 'n2', timestamp, limit: SESSION_LIMIT }), { flag: 'a' }); // undated: in A, not the native session that asked
+        w.mark = [w.events().length, w.pending().length];
+        keepsWait(w, name, [[13, 55]], at);
+      }
     }
   }
 });

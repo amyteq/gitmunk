@@ -97,11 +97,11 @@ export function deferLaunch(row, facts) {
   return { status: row.status, next: row.status === 'owner' || row.next.startsWith('coordinator PR handoff for ') ? row.next : checkpoint };
 }
 
-// #204, decision 19: a row that waits on input of a grace-stopped worker is an ordinary row of that worker's stage: the prompt was cleared, and a usage limit asks nothing.
-// `prior` is the row before the owner's edits: a hold or deletion of such a row keeps the owner's status.
+// #204, decisions 19, 23: a row that waits on input of a grace-stopped worker, the record its Next names, is an ordinary row of that worker's stage: the prompt was cleared, and a usage limit asks nothing.
+// `prior` is the row before the owner's edits: a hold or deletion of such a row keeps the owner's status. A worker that is `unknown` converts nothing until a tick reads it.
 export function backToStage(row, sessions, prior = row) {
-  const s = prior.status === 'blocked' && row.session && row.next === `${row.session} needs input` && sessions.findLast((x) => x.name === row.session);
-  return s?.limited === 'grace' ? { ...row, status: row.status === 'blocked' ? STATUS_OF[s.stage] : row.status, next: '' } : row;
+  const s = prior.status === 'blocked' && sessions.findLast((x) => row.next === `${x.name} needs input`);
+  return s?.limited === 'grace' && s.state !== 'unknown' ? { ...row, status: row.status === 'blocked' ? STATUS_OF[s.stage] : row.status, next: '' } : row;
 }
 
 const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr: row.pr, head: row.head, next: row.next, actions: [] });
