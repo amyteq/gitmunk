@@ -5604,7 +5604,7 @@ test('#203 a logged-out check that moves the end reports the pool check’s outc
   }
 });
 
-test('#203 an account added to a one-account pool before the end is not used before it, and the same-account rule applies at the end (F026, D2 limit for a pool edit)', () => {
+test('#203 an account added to a one-account pool after the end last moved is not used before it, and the same-account rule applies at the end (F026, D2 limit for a pool edit)', () => {
   const w = resetWorld();
   const old = w.agents[w.accts[0].dir][0].id;
   w.tick(T(12));
@@ -5659,5 +5659,75 @@ test('#203 a retry with an end that an unreleased head wrote for a coordinator w
       assert.equal(w.loop().failover.windows[w.accts[0].dir], RESET);
       assert.equal(w.loop().failover.retry, undefined);
     }
+  }
+});
+
+test('#203 an account added to a one-account pool is first considered when a later full window moves the end, and can take the coordinator then (F026, corrected D2 limit for a pool edit)', () => {
+  const w = resetWorld();
+  const old = w.agents[w.accts[0].dir][0].id;
+  w.tick(T(12));
+  assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [RESET, RESET]);
+  const added = join(w.root, 'A2'); // the owner adds a free A2
+  mkdirSync(added);
+  writeFileSync(join(added, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: 10 } }));
+  w.agents[added] = [];
+  const settings = w.get('settings.json');
+  w.put('settings.json', { ...settings, accounts: [...settings.accounts, { alias: 'A2', dir: added }] });
+  w.tick(T(13, 45));
+  assert.deepEqual(sessionOps(w), []);
+  fullWindows(w, RESET, T(16)); // a second full window, until 16:00
+  w.tick(T(13, 50));
+  assert.deepEqual(sessionOps(w), [['--bg', added, 'er-i40c2'], ['stop', w.accts[0].dir, old]]);
+  assert.deepEqual(deferrals(w).map(e => e.detail).slice(1), [`coordinator handover: limit now ends ${new Date(T(16)).toISOString()}, trying A2`]);
+  assert.equal(w.loop().failover.retry, undefined);
+});
+
+test('#203 a saved retirement never stops the coordinator the owner selected again in its recorded directory after its alias names another one, saved while working or kept after a failed stop (F033, corrected retirement identity)', () => {
+  for (const kept of ['working', 'failed stop']) {
+    const w = resetWorld({ state: kept === 'working' ? 'working' : 'done' });
+    deferUntilReset(w);
+    const old = w.agents[w.accts[0].dir][0].id;
+    w.stopFails = kept === 'failed stop';
+    w.tick(RESET); // AC-3 launch in A1; the retirement of er-i40c is saved
+    w.stopFails = false;
+    assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir], kept);
+    assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old], kept);
+    const settings = w.get('settings.json');
+    w.put('settings.json', { ...settings, paused: true, accounts: [{ alias: 'A9', dir: w.accts[0].dir }] });
+    w.tick(RESET + 5 * MINUTE);
+    // While paused, the owner takes over as that er-i40c in its verified directory under A9, then restores A1 to it, assigns A9 to another directory and resumes.
+    w.put('coordinator.json', { coordinator: 'er-i40c', alias: 'A9', metered: false });
+    w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[0].dir }, selection: 'owner' });
+    const other = join(w.root, 'A9');
+    mkdirSync(other);
+    w.agents[other] = [];
+    w.put('settings.json', { ...settings, accounts: [...settings.accounts, { alias: 'A9', dir: other }] });
+    w.set('er-i40c', 'blocked');
+    const stops = w.claudeCalls.filter(c => c.args[0] === 'stop').length;
+    for (const now of [T(14, 20), T(14, 25)]) w.tick(now);
+    assert.equal(w.claudeCalls.filter(c => c.args[0] === 'stop').length, stops, kept);
+    assert.deepEqual(w.agents[w.accts[0].dir].filter(a => a.id === old).map(a => a.state), ['blocked'], kept);
+    assert.deepEqual(w.loop().failover.retired, [], kept);
+    assert.deepEqual([w.get('coordinator.json').coordinator, w.get('coordinator-display.json').selection], ['er-i40c', 'owner'], kept);
+    assert.equal(w.launches().length, 1, kept);
+  }
+});
+
+test('#203 for a selected coordinator with no recorded directory, a saved retirement goes by its alias’s directory, or the predecessor’s when the alias names no pool account (F033, corrected retirement identity)', () => {
+  for (const alias of ['A2', 'A9']) {
+    const w = resetWorld({ state: 'working', accounts: ['A1', 'A2', 'A3'] });
+    for (const i of [1, 2]) w.usage(i, 100, 100, T(21));
+    const old = w.agents[w.accts[0].dir][0].id;
+    w.tick(T(12));
+    w.tick(RESET); // AC-3 launch in A1 while er-i40c is still working, so its retirement is saved
+    assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old], alias);
+    w.usage(1, 40, 40);
+    w.put('coordinator.json', { coordinator: 'er-i40c', alias, metered: false }); // the owner takes over as er-i40c under `alias`, with no recorded directory
+    w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c' }, selection: 'owner' });
+    w.set('er-i40c', 'blocked');
+    w.tick(RESET + 5 * MINUTE);
+    assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop').map(c => [c.cfg, c.args[1]]), alias === 'A2' ? [[w.accts[0].dir, old]] : [], alias);
+    assert.deepEqual(w.loop().failover.retired, [], alias);
+    assert.equal(w.launches().length, 1, alias);
   }
 });

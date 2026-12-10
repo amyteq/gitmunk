@@ -69,10 +69,10 @@ function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
   return chooseAccount({ accounts, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, now });
 }
 
-function stopRetired({ settings, cli, ev }, state, current) {
+function stopRetired({ settings, display, cli, ev }, state, current) {
   state.retired = state.retired.filter(old => {
     if (!settings.accounts.some(a => a.alias === old.alias && a.dir === old.dir)) return false;
-    if (current.coordinator === old.name && (settings.accounts.find(a => a.alias === current.alias)?.dir ?? old.dir) === old.dir) return false; // #203: never the session the route names: that name in its alias's directory, or in old's when the alias names no pool account
+    if (current.coordinator === old.name && (display.identity?.accountDir ?? settings.accounts.find(a => a.alias === current.alias)?.dir ?? old.dir) === old.dir) return false; // #203: never the selected coordinator: its name in the directory its display records, else its alias's, else old's
     // The old session can resume while the successor is starting.
     const account = cli(old.alias);
     const listing = sessions.listAgents(account);
@@ -146,8 +146,7 @@ export function automaticHandover(ctx) {
     if (idle || text === null) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(until).toISOString()}, ${idle ? 'its account is not a logged-in Claude subscription' : 'its activity could not be read'}`);
   }
 
-  if (claude && sameAccount) {
-    // D15: develop's detection decides a transfer before the end, and its result is the suppression a success stores. D9: a retry's end is the latest of cooling, a blocked coordinator's log, read behind live cooling too, and the snapshot, read whatever the login state; once recorded, only the snapshot moves it (a stale "resets 2pm" reads as tomorrow).
+  if (claude && sameAccount) { // D15: develop's detection decides a transfer before the end, and its result is the suppression a success stores. D9: a retry's end is the latest of cooling, a blocked coordinator's log, read behind live cooling too, and the snapshot, read whatever the login state; once recorded, only the snapshot moves it (a stale "resets 2pm" reads as tomorrow).
     const full = sourceWindow({ alias, account, now, st: { cooling: {} }, accountStatus: () => ({}) });
     const log = own && !retry && st.cooling[alias] > now && sourceWindow({ alias, account, now, st: { cooling: {} }, cli, listed, accountStatus });
     const win = (!retry || Math.max(retry.until, full) > now) && sourceWindow({ alias, account, now, st, cli, listed, accountStatus });
