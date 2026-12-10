@@ -3014,6 +3014,66 @@ function reviewWorld(options = {}) {
   return w;
 }
 
+test('one tick publishes each marked choice in the ledger and one owner notice linking the PR comment', async () => {
+  const w = reviewWorld();
+  const marked = w.report(1, '<!-- dev-review-pr:default F003 -->\nUse one queue.\n\n<!-- dev-review-pr:default F004 -->\nKeep the input order.');
+  w.report(2, 'F005: default in use until the owner changes it.'); // prose alone never announces a default
+  const notices = () => w.events().filter(e => e.type === 'review-default');
+  const entries = () => w.ledger().log.map(e => e.event).filter(line => line.includes(marked.url));
+  w.tick(T(11));
+  assert.equal(w.ledger().rows[0].status, 'reviewing');
+  assert.deepEqual(entries(), [
+    `#41 review default [F003](${marked.url}) — Use one queue.`,
+    `#41 review default [F004](${marked.url}) — Keep the input order.`,
+  ]);
+  assert.doesNotMatch(w.body, /F005/);
+  assert.equal(w.pending().length, 1);
+  const [notice] = w.pending();
+  assert.deepEqual([notice.type, notice.task, notice.stage, notice.detail], ['review-default', 41, 'review',
+    { url: marked.url, choices: [{ id: 'F003', choice: 'Use one queue.' }, { id: 'F004', choice: 'Keep the input order.' }] }]);
+  assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events, [notice]);
+  w.tick(T(11, 5));
+  assert.deepEqual([entries().length, notices().length, w.pending().length], [2, 1, 0]);
+
+  marked.body += '\n\n<!-- dev-review-pr:default F006 -->\nReuse the queue.';
+  w.tick(T(11, 10));
+  assert.deepEqual([entries().length, notices().length, w.pending()[0].detail.choices],
+    [3, 2, [{ id: 'F006', choice: 'Reuse the queue.' }]]);
+});
+
+test('a failed ledger write retries the selected PR default even as the row reaches merge', () => {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50 })] });
+  const marked = roundReport(REPO, 50, 2, 1);
+  marked.body += '\n<!-- dev-review-pr:default F004 -->\nKeep the input order.';
+  const other = roundReport(REPO, 51, 1, 1);
+  other.body += '\n<!-- dev-review-pr:default F005 -->\nSort the inputs.';
+  // The terminal verdict can share the comment that declares a default.
+  marked.body += `\nReviewed head: [head](https://github.com/${REPO}/commit/${HEAD})\nBase: [base](https://github.com/${REPO}/commit/${BASE})\nVerdict: approval-eligible`;
+  w.issues[41] = { pr: { number: 50, reports: [marked] }, mention: { number: 51, reports: [other] } };
+  w.writeFails = true;
+  assert.equal(w.tick(T(11)).wrote, false);
+  assert.deepEqual(w.pending().map(e => e.type), ['review-default']);
+  w.writeFails = false;
+  assert.equal(w.tick(T(11, 5)).wrote, true);
+  assert.equal(w.ledger().rows[0].status, 'merging');
+  assert.equal(w.ledger().log.filter(e => e.event.includes(marked.url)).length, 1);
+  assert.doesNotMatch(w.body, /F005/);
+  assert.equal(w.events().filter(e => e.type === 'review-default').length, 1);
+});
+
+test('a delivered default still reaches the ledger after an interrupted local snapshot', async () => {
+  const w = reviewWorld();
+  const marked = w.report(1, '<!-- dev-review-pr:default F004 -->\nKeep the input order.');
+  const temp = join(w.dir, `ledger.next.md.${process.pid}.tmp`);
+  mkdirSync(temp);
+  assert.throws(() => w.tick(T(11)), { code: 'EISDIR' });
+  assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events.map(e => e.type), ['review-default']);
+  rmSync(temp, { recursive: true });
+  w.tick(T(11, 5));
+  assert.equal(w.ledger().log.filter(e => e.event.includes(marked.url)).length, 1);
+  assert.equal(w.events().filter(e => e.type === 'review-default').length, 1);
+});
+
 test('each long-review threshold fires independently on the first qualifying observation', () => {
   for (const [round, count, settings, alerts] of [
     [5, 0, {}, 1], [3, 2, {}, 1], [4, 1, {}, 0], [7, null, {}, 1],

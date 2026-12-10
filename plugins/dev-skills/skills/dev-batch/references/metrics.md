@@ -36,6 +36,7 @@ Fields that do not apply are absent.
 | `owner-edit` | An owner edit of the region: `order`, `deps`, `batch`, `hold`, `answered`, `release`, `deleted` or `authorization`, with the issue and new value |
 | `owner-question` | A 👤 decision wait. A trusted, unanswered question with a source link on an unheld row is a judgment. Generic waits without a source stay in the log |
 | `owner-interview` | An edit to a current decision needs reconciliation. `detail.url` identifies the original question and `detail.fingerprint` identifies the observed version. The coordinator checks the live record before acting |
+| `review-default` | A trusted PR comment records a new review default. `detail.url` links the comment and `detail.choices` lists the new finding IDs and choices for the owner |
 | `authorization-missing` | A launch waits for the owner's authorization line; the row is 👤. In a `v=2` batch, a recorded line that does not name the row's repository makes it a judgment |
 | `coordinator-handover` | Automatic handover launched the named successor in the target account |
 | `coordinator-failover-deferred` | No target qualifies or the source account is still limited at the retry. The detail gives the next check time |

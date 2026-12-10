@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.32 makes batch reviews publish each adopted default in a marked PR comment before continuing. The batch ledger links each finding and choice to that comment, and the coordinator announces them to the owner. The terminal report and approval-eligible note list the defaults still in use (#212).
+
 - `dev-skills` 0.10.31 stops helpers when `DEV_SKILLS_CONFIG` names a missing file and reports the selected path. The host checker flags the same problem for Claude and Codex. A missing default file still gives empty settings, and an empty selector disables discovery (#209).
 
 - `dev-skills` 0.10.30 makes `dev-batch` init and takeover take a Claude coordinator's session name from its own `claude agents` listing entry or transcript, and its account from `CLAUDE_CONFIG_DIR` matched against the pool and then the settings file. `coordinator.json`, the lease, the display record, the `Active coordinator:` line, the routing marker and the loop's later writes agree after every takeover, on the joining path too. `--session-label` and `--claude-account` become cross-checks reported in `warnings`. A Codex coordinator shows `--codex-profile`. Takeover also warns about hand-written coordinator lines outside the ledger region and leaves them unchanged, and its header edit changes only the header lines: it refuses `ledger-region` and changes nothing when a header line is missing, duplicated or misplaced. A handover whose paused tick cannot publish the ledger launches no successor, and the login warnings name an account by its alias, never its directory (#202). Stop the old loop with `B stop` and run takeover with the updated helper before resuming an existing batch: a loop of an earlier version shows a settings-file account as unknown.
