@@ -5981,3 +5981,190 @@ test('#203 a launch that moves the route to a same-named successor in another ac
     }
   }
 });
+
+test('#203 no launch comes from a retry with an end while the owner has deleted or replaced the authorization line, whether a later end is seen at the old end, after a held tick or after a metered extension; the later end is recorded once and one successor launches at the first tick after the line is restored (F038, owner decision A)', () => {
+  const replaced = AUTH.replace(', and squash merge each approval-eligible PR.', ', and review each PR.');
+  const iso = new Date(T(16)).toISOString();
+  for (const timing of ['at the old end', 'after a held tick', 'after a metered extension']) {
+    for (const revoke of ['deleted', 'replaced']) {
+      const label = `${timing}, ${revoke}`;
+      const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+      const [a1, a2] = w.accts.map(a => a.dir);
+      const old = w.agents[a1][0].id;
+      w.usage(1, 100, 100, T(20)); // A2 is full until 20:00, develop's next pool check
+      w.usage(2, 100, 100, T(21));
+      w.tick(T(12));
+      assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [RESET, RESET], label);
+      w.body = revoke === 'deleted' ? w.body.replace(`${AUTH}\n`, '') : w.body.replace(AUTH, replaced);
+      w.usage(1, 40, 40); // A2 is free
+      let now = RESET;
+      const step = (expectedUntil) => {
+        w.tick(now);
+        assert.deepEqual(sessionOps(w), [], `${label} at ${new Date(now).toISOString()}`);
+        const { until, at, selection } = w.loop().failover.retry ?? {};
+        assert.deepEqual({ until, selection, due: at <= now }, { until: expectedUntil, selection: 'old', due: true }, `${label} at ${new Date(now).toISOString()}`);
+        now += 5 * MINUTE;
+      };
+      if (timing === 'at the old end') fullWindows(w, RESET, T(16));
+      else {
+        step(RESET); // the restart at the old end is held
+        if (timing === 'after a metered extension') {
+          w.auth[a1] = ok({ loggedIn: true, apiProvider: 'bedrock' });
+          fullWindows(w, RESET, T(16));
+          step(T(16)); // the end moves, and the account cannot be checked now
+          delete w.auth[a1]; // the subscription is back
+        } else fullWindows(w, RESET, T(16));
+      }
+      step(T(16)); // the pool check the later end brings forward chooses A2 but is held
+      step(T(16));
+      const detail = timing === 'after a metered extension' ? `coordinator handover: limit now ends ${iso}, the coordinator's account cannot be checked now` : `coordinator handover: limit now ends ${iso}, trying A2`;
+      assert.deepEqual(deferrals(w).map(e => e.detail).slice(1), [detail], label);
+      assert.deepEqual(w.ledger().log.filter(l => l.event.includes(iso)).map(l => l.event), [detail], label);
+      assert.ok(!w.events().some(e => e.type === 'coordinator-handover'), label);
+      w.body = revoke === 'deleted' ? w.body.replace('Roll call:', `${AUTH}\nRoll call:`) : w.body.replace(replaced, AUTH);
+      w.tick(now);
+      assert.deepEqual(sessionOps(w), [['--bg', a2, 'er-i40c2'], ['stop', a1, old]], label);
+      assert.equal(w.events().filter(e => e.type === 'coordinator-handover').length, 1, label);
+      assert.deepEqual(w.get('coordinator.json'), { alias: 'A2', coordinator: 'er-i40c2', metered: false }, label);
+      assert.equal(w.loop().failover.retry, undefined, label);
+      w.tick(now + 5 * MINUTE);
+      assert.equal(w.launches().length, 1, label);
+      assert.equal(deferrals(w).length, 2, label);
+    }
+  }
+});
+
+test('#203 with the authorization line deleted, a handover that no retry this version wrote starts launches as on develop: a fresh cross-account handover, a retry written by develop’s code at the check that records its end, or a retry with an end for a coordinator with no recorded directory (F038 controls)', () => {
+  for (const start of ['fresh', 'develop retry', 'no recorded directory']) {
+    const w = start === 'fresh' ? failoverWorld() : resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+    const [a1, a2, a3] = w.accts.map(a => a.dir);
+    if (start === 'fresh') {
+      w.agent('er-i40c', { record: false });
+      w.usage(0, 100, 10, T(13));
+    } else {
+      if (start === 'no recorded directory') dirFree(w);
+      w.usage(2, 100, 100, T(21)); // A2 is free, A3 capped
+      w.put('loop.json', { failover: { windows: {}, retired: [], retry: { source: a1, at: T(13), failures: 0, ...(start === 'no recorded directory' && { until: RESET, selection: 'old' }) } } });
+    }
+    const old = w.agents[a1][0].id;
+    w.body = w.body.replace(`${AUTH}\n`, '');
+    w.tick(start === 'fresh' ? T(10) : T(13));
+    assert.deepEqual(sessionOps(w), [['--bg', start === 'fresh' ? a3 : a2, 'er-i40c2'], ['stop', a1, old]], start);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-handover').length, 1, start);
+  }
+});
+
+// F033, F035: an account directory reached through a symlink in the test's own scratch root.
+const linkTo = (w, target, name) => {
+  const link = join(w.root, name);
+  fs.symlinkSync(target, link);
+  w.agents[link] = w.agents[target]; // the same account, so the same listing
+  return link;
+};
+
+test('#203 a saved retirement never stops the coordinator the owner selected in the same directory spelled through a symlink, saved while working or kept after a failed stop, while one in a different directory is still stopped (F033, physical directories)', () => {
+  for (const kept of ['working', 'failed stop']) {
+    for (const path of ['selected through a symlink', 'saved through a symlink', 'different directory']) {
+      const label = `${kept}, ${path}`;
+      const w = resetWorld({ state: kept === 'working' ? 'working' : 'done' });
+      const a1 = w.accts[0].dir;
+      const link = linkTo(w, a1, 'A1-link');
+      const settings = w.get('settings.json');
+      if (path === 'saved through a symlink') { // A1 is reached through the link from the start
+        w.put('settings.json', { ...settings, accounts: [{ alias: 'A1', dir: link }] });
+        w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: link }, selection: 'old' });
+      }
+      deferUntilReset(w);
+      const old = w.agents[a1][0].id;
+      w.stopFails = kept === 'failed stop';
+      w.tick(RESET); // AC-3 launch in A1; the retirement of er-i40c is saved
+      w.stopFails = false;
+      assert.deepEqual(w.loop().failover.retired.map(r => [r.dir, r.id]), [[path === 'saved through a symlink' ? link : a1, old]], label);
+      let selected = old;
+      let selectedDir = path === 'saved through a symlink' ? a1 : link;
+      if (path === 'different directory') { // the owner's own er-i40c in another directory
+        selectedDir = join(w.root, 'A1-other');
+        mkdirSync(selectedDir);
+        selected = '0wner';
+        w.agents[selectedDir] = [{ id: selected, sessionId: 'session-owner', name: 'er-i40c', state: 'done', cwd: '/w', startedAt: '' }];
+      }
+      // While paused, the owner points A1 at the selected directory, takes over as er-i40c there, then restores A1 and resumes.
+      const pool = w.get('settings.json').accounts;
+      w.put('settings.json', { ...settings, paused: true, accounts: [{ alias: 'A1', dir: selectedDir }] });
+      w.tick(RESET + 5 * MINUTE);
+      w.put('coordinator.json', { coordinator: 'er-i40c', alias: 'A1', metered: false });
+      w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: selectedDir }, selection: 'owner' });
+      w.put('settings.json', { ...settings, accounts: pool });
+      w.agents[a1].find(a => a.id === old).state = 'blocked';
+      const stops = w.claudeCalls.filter(c => c.args[0] === 'stop').length;
+      for (const now of [T(14, 20), T(14, 25)]) w.tick(now);
+      const after = w.claudeCalls.filter(c => c.args[0] === 'stop').map(c => c.args[1]).slice(stops);
+      assert.deepEqual(after, path === 'different directory' ? [old] : [], label);
+      assert.deepEqual(w.events().filter(e => e.type === 'coordinator-stopped').length, path === 'different directory' ? 1 : 0, label);
+      assert.deepEqual(w.agents[selectedDir].filter(a => a.id === selected).map(a => a.state), [path === 'different directory' ? 'done' : 'blocked'], label);
+      assert.deepEqual(w.loop().failover.retired, [], label);
+      assert.deepEqual([w.get('coordinator.json').coordinator, w.get('coordinator-display.json').selection], ['er-i40c', 'owner'], label);
+      assert.equal(w.launches().length, 1, label);
+    }
+  }
+});
+
+test('#203 two pool aliases for one directory give a predecessor saved through each one stop, one stopped event, or one receipt while it works or after a failed stop (F035, physical directories)', () => {
+  for (const kept of ['idle', 'working', 'failed stop']) {
+    const w = resetWorld({ state: 'working' });
+    deferUntilReset(w);
+    const a1 = w.accts[0].dir;
+    const old = w.agents[a1][0].id;
+    w.tick(RESET); // AC-3 launch in A1 while er-i40c is still working, so its retirement is saved
+    assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old], kept);
+    // The owner adds A2, a symlink to A1's directory, and a free A3, and selects er-i40c through A2.
+    const link = linkTo(w, a1, 'A2');
+    const a3 = join(w.root, 'A3');
+    mkdirSync(a3);
+    writeFileSync(join(a3, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: 10 } }));
+    w.agents[a3] = [];
+    const settings = w.get('settings.json');
+    w.put('settings.json', { ...settings, accounts: [...settings.accounts, { alias: 'A2', dir: link }, { alias: 'A3', dir: a3 }] });
+    w.put('coordinator.json', { coordinator: 'er-i40c', alias: 'A2', metered: false });
+    w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: link }, selection: 'owner' });
+    w.usage(0, 100, 10, T(19)); // a new limit of that directory
+    if (kept !== 'working') w.set('er-i40c', 'done');
+    w.stopFails = kept === 'failed stop';
+    const ops = sessionOps(w).length;
+    w.tick(T(14, 30)); // the transfer to A3 saves er-i40c again, through A2
+    w.stopFails = false;
+    assert.deepEqual(sessionOps(w).slice(ops), [['--bg', a3, 'er-i40c3'], ...(kept === 'working' ? [] : [['stop', a1, old]])], kept);
+    assert.equal(w.loop().failover.retired.length, kept === 'idle' ? 0 : 1, kept);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, kept === 'idle' ? 1 : 0, kept);
+    w.set('er-i40c', 'done');
+    w.tick(T(14, 35));
+    assert.deepEqual(sessionOps(w).slice(ops + 1), kept === 'failed stop' ? [['stop', a1, old], ['stop', a1, old]] : [['stop', a1, old]], kept);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 1, kept);
+    assert.deepEqual(w.loop().failover.retired, [], kept);
+  }
+});
+
+test('#203 retirement compares a directory it cannot resolve by its recorded path, so the tick does not throw, a receipt saved twice there is stopped once, and receipts or a selected coordinator in two such directories stay apart (F033, F035, fallback)', () => {
+  for (const selected of ['elsewhere', 'in the second']) {
+    const w = failoverWorld();
+    const [gone4, gone5] = ['gone4', 'gone5'].map(d => join(w.root, d)); // pool directories missing on disk
+    const settings = w.get('settings.json');
+    w.put('settings.json', { ...settings, accounts: [...settings.accounts, { alias: 'A4', dir: gone4 }, { alias: 'A5', dir: gone5 }] });
+    const session = id => ({ id, sessionId: `session-${id}`, name: 'er-i40c', state: 'done', cwd: '/w', startedAt: '' });
+    w.agents[gone4] = [session('c0000001')];
+    w.agents[gone5] = [session(selected === 'elsewhere' ? 'c0000001' : 'c0000002')];
+    if (selected === 'in the second') {
+      w.put('coordinator.json', { alias: 'A5', coordinator: 'er-i40c', metered: false });
+      w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: gone5 }, selection: 'owner' });
+    } else {
+      w.put('coordinator.json', { alias: 'A3', coordinator: 'er-i40c2', metered: false });
+      w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c2', accountDir: w.accts[2].dir }, selection: 'next' });
+    }
+    const receipt = (alias, dir) => ({ alias, dir, name: 'er-i40c', id: w.agents[dir][0].id, sessionId: w.agents[dir][0].sessionId });
+    w.put('loop.json', { failover: { windows: {}, retired: [receipt('A4', gone4), receipt('A4', gone4), receipt('A5', gone5)] } });
+    w.tick(T(10));
+    assert.deepEqual(sessionOps(w), selected === 'elsewhere' ? [['stop', gone4, 'c0000001'], ['stop', gone5, 'c0000001']] : [['stop', gone4, 'c0000001']], selected);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, selected === 'elsewhere' ? 2 : 1, selected);
+    assert.deepEqual(w.loop().failover.retired, [], selected);
+  }
+});

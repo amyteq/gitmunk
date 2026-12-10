@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { coordinatorName, nextFreeName } from '../../../scripts/session.mjs';
 import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
@@ -69,17 +70,17 @@ function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
   return chooseAccount({ accounts, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, now });
 }
 
-function stopRetired({ settings, route, display, cli, ev }, state, current, seen = new Set()) {
+function stopRetired({ settings, route, display, cli, ev }, state, current, seen = new Set(), real = (dir) => { try { return realpathSync(dir); } catch { return dir; } }) {
   state.retired = state.retired.filter(old => {
     if (!settings.accounts.some(a => a.alias === old.alias && a.dir === old.dir)) return false;
-    if (current.coordinator === old.name && ((current === route && display.identity?.accountDir) || settings.accounts.find(a => a.alias === current.alias)?.dir || old.dir) === old.dir) return false; // #203: never the selected coordinator: its name in the directory this tick launched it in, else the one its display records, else its alias's, else old's (D4)
+    if (current.coordinator === old.name && real((current === route && display.identity?.accountDir) || settings.accounts.find(a => a.alias === current.alias)?.dir || old.dir) === real(old.dir)) return false; // #203: never the selected coordinator: its name in the directory this tick launched it in, else the one its display records, else its alias's, else old's (D4), compared as physical directories (F033)
     // The old session can resume while the successor is starting.
     const account = cli(old.alias);
     const listing = sessions.listAgents(account);
     if (!Array.isArray(listing)) return false;
     const named = listing.filter(a => a.name === old.name && sessions.inCheckout(settings.cwd, a));
     if (named.length !== 1 || named[0].id !== old.id || !named[0].state
-      || (old.sessionId && old.sessionId !== named[0].sessionId) || seen.size === seen.add(`${old.dir}\n${old.id}`).size) return false; // #203: a session saved twice is stopped once, and one receipt stays while it works or after a failed stop (F035)
+      || (old.sessionId && old.sessionId !== named[0].sessionId) || seen.size === seen.add(`${real(old.dir)}\n${old.id}`).size) return false; // #203: a session saved twice, by its physical directory and CLI ID, is stopped once, and one receipt stays while it works or after a failed stop (F035)
     if (named[0].state === 'working' || !sessions.stop(account, old.id)) return true;
     ev({ type: 'coordinator-stopped', account: old.alias, session: old.name, detail: 'stopped after automatic handover' });
     return false;
@@ -111,8 +112,7 @@ export function automaticHandover(ctx) {
     const failures = state.retry?.source === source ? state.retry.failures : 0;
     const choice = fixed || targetChoice(ctx, alias);
     if (!choice.alias) {
-      let at = choice.waitUntil ?? now + HOUR;
-      if (until) at = settings.accounts.length > 1 ? Math.min(at, until) : until;
+      const at = until && settings.accounts.length === 1 ? until : Math.min(choice.waitUntil ?? now + HOUR, until || Infinity);
       const detail = fixed ? `coordinator handover: limit now ends ${new Date(until).toISOString()}, the coordinator's account cannot be checked now` : `coordinator handover: no eligible Claude account, retry at ${new Date(at).toISOString()}${until > at ? `, limit ends ${new Date(until).toISOString()}` : ''}`;
       state.retry = { source, at, failures, ...kept };
       ev({ type: 'coordinator-failover-deferred', detail }, detail);
@@ -120,6 +120,7 @@ export function automaticHandover(ctx) {
     }
     const target = settings.accounts.find(a => a.alias === choice.alias);
     if (state.retry?.until < until) { const detail = `coordinator handover: limit now ends ${new Date(until).toISOString()}, trying ${publicName(target.alias) ?? 'unknown'}`; ev({ type: 'coordinator-failover-deferred', detail }, detail); } // D9's later end, once whatever the launch's outcome
+    if (retry && !ctx.lineOk) return void Object.assign(retry, kept); // #203: no launch from a retry this version wrote while the authorization line does not match; it stays due, a later end recorded once
     const launch = launchSuccessor({ dir, settings, route, display, agents, target, metered: false, cli: cli(target.alias), automatic: true });
     if (launch.error) {
       state.retry = { source, failures: failures + 1, at: Math.min(now + Math.min(5 * 2 ** failures, 60) * 60_000, until > now ? until : Infinity), ...kept };
@@ -140,7 +141,7 @@ export function automaticHandover(ctx) {
     try { const path = listed?.sessionId && sessions.transcriptPath(account.dir, listed.sessionId); if (path) text = read(path); } catch { /* an unreadable `projects` directory */ }
     const idle = text !== null && !text.split('\n').some(line => { try { return Date.parse(JSON.parse(line).timestamp) >= until; } catch { return false; } });
     const { loggedIn, metered, authMethod } = accountStatus(alias, true);
-    if (idle && loggedIn && !metered && authMethod !== 'api_key') return ctx.lineOk && transfer(account.dir, null, until, { alias }); // a launch needs the live authorization line; without it the retry stays due
+    if (idle && loggedIn && !metered && authMethod !== 'api_key') return transfer(account.dir, null, until, { alias });
     delete st.failover.retry;
     if (idle || text === null) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(until).toISOString()}, ${idle ? 'its account is not a logged-in Claude subscription' : 'its activity could not be read'}`);
   }
