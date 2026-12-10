@@ -399,7 +399,7 @@ export function tick(ctx) {
     if (agent?.state === 'working') { // listed as resumed (not merely registering): a later end is its own
       rec.endedAt = null;
       delete rec.limited;
-    }
+    } else if (agent?.state === 'blocked' && rec.limited === 'grace') rec.limited = true; // #204, decision 20: a new prompt; a grace mark covers only the input wait its stop interrupted
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
     let until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
@@ -468,7 +468,7 @@ export function tick(ctx) {
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
   const decideRow = (row) => {
     const k = keyOf(row);
-    row = backToStage(row, records.filter((x) => keyOf(x) === k)); // #204, decision 19: before anything decides on it or writes it
+    row = backToStage(row, records.filter((x) => keyOf(x) === k), base.rows.find((x) => keyOf(x) === k)); // #204, decision 19: before anything decides on it or writes it
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);

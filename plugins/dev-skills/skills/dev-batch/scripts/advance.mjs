@@ -98,9 +98,10 @@ export function deferLaunch(row, facts) {
 }
 
 // #204, decision 19: a row that waits on input of a grace-stopped worker is an ordinary row of that worker's stage: the prompt was cleared, and a usage limit asks nothing.
-export function backToStage(row, sessions) {
-  const s = row.status === 'blocked' && row.session && row.next === `${row.session} needs input` && sessions.findLast((x) => x.name === row.session);
-  return s?.limited === 'grace' ? { ...row, status: STATUS_OF[s.stage], next: '' } : row;
+// `prior` is the row before the owner's edits: a hold or deletion of such a row keeps the owner's status.
+export function backToStage(row, sessions, prior = row) {
+  const s = prior.status === 'blocked' && row.session && row.next === `${row.session} needs input` && sessions.findLast((x) => x.name === row.session);
+  return s?.limited === 'grace' ? { ...row, status: row.status === 'blocked' ? STATUS_OF[s.stage] : row.status, next: '' } : row;
 }
 
 const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr: row.pr, head: row.head, next: row.next, actions: [] });

@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
-import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
+import { backToStage, dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
 import { BATCH_ALIASES, InputError, ROLE_ACCOUNT_KEYS, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, roleAccountSettings, roleAccountSources, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import { decision, digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -668,7 +668,8 @@ function launchStage(dir, flags) {
       const holds = current.labelHolds ?? (assigned && request ? launchHolds({ gh, repo, issue, prs: [row.pr, pr] }) : []);
       if (holds.length) refuse('hold-label', { detail: holds.join(', '), tick });
       if (request?.state === 'working') return { assignment: request.event.type, task: issue, receipt: request.event, tick };
-      if (current.status === row.status && current.next === row.next) refuse('launch-refused', { detail: `${ref} has no current refinement request`, tick });
+      const prior = backToStage(row, codex.records(dir).filter(same)); // #204: the row as the tick read it, after its reconciliation
+      if (current.status === prior.status && current.next === prior.next) refuse('launch-refused', { detail: `${ref} has no current refinement request`, tick });
       return { reconciled: rowKey(current), status: current.status, next: current.next, tick };
     }
     if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });

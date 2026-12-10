@@ -2106,6 +2106,65 @@ test('#204 decision 19: F042 a listed replacement without a job ID is decided as
   }
 });
 
+// F045: the owner holds or deletes #41's row while it still reads `er-i41a needs input`, after the loop saved er-i41a's grace mark and before it
+// published the row back in its stage: before the 13:45 tick that first finds the stop, or after a restart from that tick's session checkpoint. An edit
+// during that tick's ledger write or after its publication is the control. #43 is held, so the batch stays open.
+test('#204 decision 19: F045 a hold or deletion of the needs-input row of a grace-stopped worker keeps the owner\'s status and clears Next, as for an ordinary row', () => {
+  const edits = { hold: (l) => { l.rows[0].status = 'hold'; }, deletion: (l) => { l.rows.splice(0, 1); } };
+  for (const [edit, fn] of Object.entries(edits)) {
+    for (const when of ['before the tick', 'after a restart', 'during the ledger write', 'after publication']) {
+      const at = `${edit}, ${when}`;
+      const ws = inputAndOrdinary('implement', { accounts: ['A1'], rows: [row(2, 43, { status: 'hold' })] });
+      if (when === 'before the tick') ws.both((w) => w.edit(fn));
+      if (when === 'during the ledger write') ws.both((w) => { const n = w.reads + 2; w.onRead = (k) => { if (k === n) w.edit(fn); }; });
+      if (when === 'after a restart') ws.both((w) => diesBeforeLedger(w, 'saved'));
+      else if (when === 'during the ledger write') ws.both((w) => w.tick(T(13, 45))); // GitHub keeps the owner's edit until the next write
+      else tickBoth(ws, T(13, 45), `${at}, 13:45`);
+      if (when === 'after a restart' || when === 'after publication') ws.both((w) => w.edit(fn));
+      for (const m of [50, 55]) {
+        const [, , rows] = tickBoth(ws, T(13, m), `${at}, 13:${m}`);
+        assert.deepEqual(rows[0].slice(0, 4), [41, edit === 'hold' ? 'hold' : 'removed', 'er-i41a', ''], `${at}, 13:${m}`);
+      }
+    }
+  }
+});
+
+// Decision 20: #41's implementer er-i41a on A1, the only account. In `input` its row waits on input since 13:35, and the 13:45 tick finds it grace-stopped
+// (`neededInput`). In `ordinary`, as on `develop`, the worker of its implementing row is listed `blocked` on a usage limit at 13:45, with the same reset.
+// Before 13:50 each worker resumes and asks something new: listed `blocked`, with no limit in its log. Each world's `mark` counts from then.
+function askedAgain() {
+  const input = neededInput(['A1']);
+  const ordinary = graceWorker(null, { accounts: ['A1'] });
+  ordinary.set('er-i41a', 'blocked');
+  ordinary.logs[ordinary.worker().id] = "You've hit your session limit · resets 3:10pm (UTC)\n";
+  const ws = { input, ordinary, both: (fn) => [input, ordinary].forEach(fn) };
+  ws.both((w) => w.tick(T(13, 45)));
+  assert.deepEqual([input, ordinary].map((w) => [w.worker().state, w.loop().cooling, w.ledger().rows[0].status, w.ledger().rows[0].next]),
+    [['limited', { A1: T(15, 10) }, 'implementing', ''], ['limited', { A1: T(15, 10) }, 'implementing', '']]);
+  ws.both((w) => { w.set('er-i41a', 'blocked'); w.logs[w.worker().id] = 'Which output format should I use?\n'; w.mark = [w.events().length, w.pending().length]; });
+  return ws;
+}
+
+test('#204 decision 20: F043 a grace-stopped worker that asks again waits on input as an ordinary row: one judgment, and no launch or extra stop when it ends, gains a PR or asks the owner', () => {
+  const histories = { // what changes after the 13:50 tick showed the new prompt
+    'nothing more': () => {},
+    'a done listing': (w) => w.set('er-i41a', 'done'),
+    'a new PR': (w) => { w.issues[41] = { refined: true, pr: { number: 50 } }; },
+    'an owner question': (w) => { w.issues[41].comments = [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T13:52:00Z')]; },
+  };
+  for (const [history, then] of Object.entries(histories)) {
+    const ws = askedAgain();
+    const [, , rows] = tickBoth(ws, T(13, 50), `${history}, 13:50`);
+    assert.deepEqual([rows[0].slice(1, 4), ws.input.worker().limited], [['blocked', 'er-i41a', 'er-i41a needs input'], true], history);
+    ws.both(then);
+    for (const [h, m] of [[13, 55], [14, 0], [15, 10]]) {
+      const [launched, , after] = tickBoth(ws, T(h, m), `${history}, ${h}:${m}`); // a PR finishes the implement stage: `develop` stops the blocked worker
+      assert.deepEqual([launched, after[0].slice(1, 4)], [[], ['blocked', 'er-i41a', 'er-i41a needs input']], `${history}, ${h}:${m}`);
+    }
+    assert.deepEqual(since(ws.input)[1].filter(([type]) => type === 'session-blocked'), [['session-blocked', 41]], history);
+  }
+});
+
 test('metrics report the effort and autocompact a session launched with, not later settings (§16)', () => {
   const w = world({ rows: [row(1, 41)] });
   assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
