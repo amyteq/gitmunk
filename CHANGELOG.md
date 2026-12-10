@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.32 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
+- `dev-skills` 0.10.33 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
 
 - `dev-skills` 0.10.32 shows the active Claude coordinator’s recorded model and effort in the `dev-batch` ledger. The usage-cap bullet also shows the batch’s effective autocompact window and coordinator failover setting (#207).
 
