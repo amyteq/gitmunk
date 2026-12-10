@@ -3,13 +3,16 @@ import { LIMIT_DIAGNOSTIC, PROFILE_NAME, activeCooling, codexHome, coolUntil, lo
 export { readToml, resolveCodex } from '../../../scripts/codex-profiles.mjs';
 import { LIMIT, claudeCompaction, claudeEnvironment, codexCompaction, integerLimit } from '../../../scripts/compaction.mjs';
 import { chooseAccount, isMetered, readSnapshot } from '../../../scripts/account-usage.mjs';
-import { accountLogin, currentAccountDir } from '../../../scripts/session.mjs';
+import { accountLogin, backgroundArgs, currentAccountDir, launchReceipt, parseAgentListing } from '../../../scripts/session.mjs';
+import { transcriptPath } from '../../dev-batch/scripts/sessions.mjs';
 import { parseProfile, readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
 import { spawn } from 'node:child_process';
-import { accessSync, closeSync, constants, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+import { createHash } from 'node:crypto';
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import nativePath, { basename, dirname, isAbsolute, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 // Launches one dev-review-pr phase on an explicitly selected route and writes its phase record.
@@ -27,12 +30,9 @@ const CLAUDE_ROUTE = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_
 // Claude Code's sandbox prevents new user namespaces, so the bounded shell's bwrap cannot start inside it.
 const CLAUDE_CHILD_SETTINGS = { disableAllHooks: true, sandbox: { enabled: false } };
 const NAMESPACE_ERROR = 'No permissions to create a new namespace';
-const GRACE_MS = 2000;
 const STREAM_LIMIT = 4 << 20;
 // A detached group survives its launcher, so a signal to the helper stops every group still live.
 const groups = new Set();
-// An expired subprocess answers nothing, so its phase ends as a timeout instead of continuing from a missing answer.
-const timeouts = [];
 const killGroup = (pid, signal) => { try { process.kill(-pid, signal); } catch { /* the group has already gone */ } };
 const stopGroups = (signal) => { for (const pid of groups) killGroup(pid, 'SIGKILL'); process.exit(signal === 'SIGINT' ? 130 : 143); };
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, stopGroups);
@@ -63,17 +63,22 @@ function lineReader(onLine) {
   };
 }
 
-// Every probe and phase runs as its own process group, so a timeout, or the end of the phase,
-// stops the whole tree, including children that outlive their parent.
-function runBounded(command, args, { cwd, env, promptPath, timeoutSeconds, label, onLine }) {
+// Each subprocess has its own group. Only a background launch can leave a session running after exit.
+function runBounded(command, args, { cwd, env, input, timeoutSeconds, deadline = Infinity, label, onLine, keepSession = false }) {
   return new Promise((resolve) => {
     const started = Date.now();
+    const bound = Math.min(deadline, started + timeoutSeconds * 1000);
+    if (bound <= started) {
+      resolve({ stdout: '', stderr: '', code: null, timedOut: true, elapsedMs: 0, timeout: `${label} did not start: the deadline had passed` });
+      return;
+    }
     const out = [];
     const err = [];
+    let truncated = false;
     let timedOut = false;
     let settled = false;
     const lines = onLine && lineReader(onLine);
-    const child = spawn(command, args, { cwd, env, detached: true, stdio: [promptPath ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { cwd, env, detached: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     groups.add(child.pid);
     const signalGroup = (signal) => killGroup(child.pid, signal);
     const finish = (fields) => {
@@ -81,47 +86,47 @@ function runBounded(command, args, { cwd, env, promptPath, timeoutSeconds, label
       settled = true;
       lines?.end();
       clearTimeout(timer); groups.delete(child.pid);
-      if (timedOut) timeouts.push(`${label} timed out after ${Math.round((Date.now() - started) / 1000)}s`);
+      const elapsedMs = Date.now() - started;
+      if (Date.now() >= bound) timedOut = true;
       resolve({ stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
-        timedOut, elapsedMs: Date.now() - started, ...fields });
+        timedOut, elapsedMs, truncated, timeout: timedOut ? `${label} timed out after ${Math.round(elapsedMs / 1000)}s` : null, ...fields });
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      signalGroup('SIGTERM');
-      setTimeout(() => {
-        signalGroup('SIGKILL');
-        child.stdout.destroy();
-        child.stderr.destroy();
-      }, GRACE_MS).unref();
-    }, timeoutSeconds * 1000);
+      signalGroup('SIGKILL');
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, Math.max(0, bound - Date.now()));
     // Each stream is capped, so a flooding or malfunctioning CLI cannot exhaust the helper before its timeout.
     const capture = (sink) => { let size = 0; return (chunk) => { if (size > STREAM_LIMIT) return; size += chunk.length;
+      if (size > STREAM_LIMIT) truncated = true;
       sink.push(size <= STREAM_LIMIT ? chunk : Buffer.concat([chunk.subarray(0, STREAM_LIMIT + chunk.length - size), Buffer.from('\n[stream truncated]\n')])); }; };
     const keep = capture(out);
     child.stdout.on('data', (chunk) => { lines?.write(chunk); keep(chunk); });
     child.stderr.on('data', capture(err));
     child.on('error', (error) => finish({ code: null, signal: null, spawnError: error.code ?? error.message }));
-    child.on('exit', () => signalGroup('SIGKILL'));
+    // An acknowledged background launch can leave its session daemon in this group.
+    if (!keepSession) child.on('exit', () => signalGroup('SIGKILL'));
     child.on('close', (code, signal) => finish({ code, signal }));
-    if (promptPath) {
+    if (input) {
       child.stdin.on('error', () => {});
-      const prompt = createReadStream(promptPath);
-      prompt.on('error', () => child.stdin.end());
-      prompt.on('end', () => child.stdin.end(`\n\n${QUOTE_HANDOFF}\n`));
-      prompt.pipe(child.stdin, { end: false });
+      child.stdin.end(input);
     }
   });
 }
 
-const git = async (worktree, args, timeoutSeconds) => {
-  const result = await runBounded('git', ['-C', worktree, ...args], { env: process.env, timeoutSeconds, label: `git ${args[0]}` });
-  return result.code === 0 ? result.stdout.trim() : null; };
+const git = async (worktree, args, timeoutSeconds, call = runBounded) => {
+  const result = await call('git', ['-C', worktree, ...args], { env: process.env, timeoutSeconds, label: `git ${args[0]}` });
+  return result.code === 0 && !result.timedOut ? result.stdout.trim() : null; };
 
 // ---- The bounded worker: every model-directed read, edit and command runs apart from the logged-in CLI. ----
 
 export const BOUNDED_SHELL = fileURLToPath(new URL('./bounded-shell.sh', import.meta.url));
 const real = (path) => { try { return realpathSync(path); } catch { return null; } };
-const covers = (outer, inner) => outer === inner || inner.startsWith(`${outer}/`);
+export function covers(outer, inner, path = nativePath) {
+  const relative = path.relative(outer, inner);
+  return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
 
 // Read-only toolchain mounts: each absolute PATH directory and, for a `bin` directory deeper than a home subdirectory such
 // as ~/.local, its installation prefix. A directory that is or holds the home directory or a CLI login is never mounted.
@@ -412,8 +417,8 @@ const writable = (path) => { try { accessSync(path, constants.W_OK); return true
 // permission the helper cannot observe. A writer's Git metadata is read-only in the bounded worker, so the coordinator
 // commits its change. No local check
 // reaches a push transport, so a push is never reported as permitted. Only an unwritable worktree refuses.
-async function writerPermissions(request, probeSeconds) {
-  const remote = request.push && await git(request.worktree, ['remote', 'get-url', '--push', request.push], probeSeconds);
+async function writerPermissions(request, gitIn) {
+  const remote = request.push && await gitIn(['remote', 'get-url', '--push', request.push]);
   return { edit: writable(request.worktree) ? 'writable' : 'not-writable', commit: 'coordinator-required',
     push: !request.push ? 'not-granted' : remote ? 'granted-transport-unverified' : 'no-such-remote' };
 }
@@ -438,36 +443,205 @@ function verify(request, requested, observed) {
 const errorLines = (stderr) => stderr.split(/\r\n|\n|\r/)
   .filter((line) => /^(?:\S+Z\s+)?ERROR\b|^Error:|stream disconnected|error sending request/.test(line)).slice(0, 3).map((line) => line.slice(0, 240));
 
-async function runPhase(request) {
+// Read each source once. Both the phase input and its manifest use these same bytes.
+function preparePacket(request, record) {
+  const paths = [request.prompt];
+  if (request.evidence) {
+    const names = readdirSync(request.evidence, { withFileTypes: true }).filter(e => e.isFile()).map(e => e.name).sort();
+    paths.push(...names.map(name => join(request.evidence, name)));
+  }
+  const parts = [];
+  for (const path of paths) {
+    const bytes = readRegularFile(path);
+    record.packet.push({ path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
+    if (parts.length) parts.push(Buffer.from('\n\n## ' + basename(path) + '\n\n'));
+    parts.push(bytes);
+  }
+  if (request.background) {
+    const bytes = record.packet.reduce((sum, file) => sum + file.bytes, 0);
+    const estimate = Math.ceil(bytes / 2);
+    record.token_budget = { bytes, estimate, budget: request.budget };
+    if (estimate > request.budget) {
+      record.blockers.push(`packet: estimate ${estimate} tokens exceeds the budget of ${request.budget}`);
+      return null;
+    }
+  }
+  return Buffer.concat([...parts, Buffer.from('\n\n' + QUOTE_HANDOFF + '\n')]);
+}
+
+function readRegularFile(path, encoding) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(path + ' must be a regular file');
+    return readFileSync(fd, encoding);
+  } finally { closeSync(fd); }
+}
+
+const tokenKeys = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'];
+const modelMessage = entry => entry?.type === 'assistant' && entry.message && !entry.isApiErrorMessage && entry.message.model !== '<synthetic>';
+
+// A message can span several JSONL entries with a shared id and cumulative counts. A user turn
+// invalidates the earlier answer even when no new model message follows it.
+function readTranscript(env, session) {
+  const empty = { stdout: '', tokens: usageOf([], {}), text: '', model: null };
+  if (typeof session !== 'string' || !/^\w[\w-]*$/.test(session)) return { ...empty, error: 'transcript: session ID unavailable' };
+  let stdout;
+  try {
+    const path = transcriptPath(currentAccountDir(env), session);
+    if (!path) return { ...empty, error: 'transcript: no transcript of session ' + session };
+    stdout = readRegularFile(path, 'utf8');
+  } catch (error) { return { ...empty, error: 'transcript: cannot read session ' + session + ' (' + (error.code ?? error.message) + ')' }; }
+
+  const messages = new Map();
+  let text = '', lastId, model = null, cost = null, malformed = false;
+  for (const line of stdout.split('\n')) {
+    if (!line.trim()) continue;
+    const entry = streamEvent(line);
+    if (!entry) return { ...empty, stdout, error: 'transcript: invalid JSON entry for session ' + session, tokens: usageOf(null, {}) };
+    if (entry.type === 'user') { text = ''; lastId = undefined; model = null; }
+    if (entry.type === 'cost-state' && Number.isFinite(entry.totalCostUSD) && entry.totalCostUSD >= 0) cost = entry.totalCostUSD;
+    if (!modelMessage(entry)) continue;
+    const { id, content, usage } = entry.message;
+    if (!id || id !== lastId) text = '';
+    lastId = id;
+    model = entry.message.model;
+    text += typeof content === 'string' ? content : (Array.isArray(content) ? content : [])
+      .filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('');
+
+    const key = id || entry.uuid || entry.timestamp;
+    if (!id && messages.has(key)) malformed = true;
+    const row = messages.get(key);
+    if (usage != null) {
+      const counts = tokenKeys.map(k => usage[k]);
+      if (!counts.every(count)) malformed = true;
+      messages.set(key, row ? counts.map((n, i) => Math.max(n, row[i])) : counts);
+    } else if (!messages.has(key)) messages.set(key, null);
+  }
+  const rows = [...messages.values()];
+  const tokens = usageOf(malformed || rows.includes(null) ? null : rows, { source: 'claude:transcript', cost_usd: cost });
+  if (tokens.usage) tokens.usage.input += tokens.usage.cached_input + tokens.usage.cache_write;
+  return { stdout, tokens, text, model };
+}
+
+async function backgroundReview(request, record, scratch, packet, env, deadline, probeSeconds) {
+  const name = [request.runId, 'r' + request.round, request.phase, request.attempt].join('-');
+  const bg = record.background = { name };
+  const args = backgroundArgs({ name, model: request.model, effort: request.effort, autocompact: request.compaction.window,
+    permissionMode: 'dontAsk', remoteControl: true, mcp: 'none', prompt: 'Review the supplied packet and return your report.' });
+  args.splice(args.indexOf('--'), 0, '--tools', '', '--setting-sources', 'user', '--settings', '{"disableAllHooks":true}',
+    '--append-system-prompt-file', packet);
+  const probe = (args, options = {}) => runBounded('claude', args, { cwd: scratch, env, deadline, timeoutSeconds: probeSeconds,
+    label: 'claude ' + args[0], ...options });
+  const launch = await probe(args, { keepSession: true });
+  const receipt = launchReceipt(launch, { allowFailedExit: true });
+  if (receipt.id) bg.id = receipt.id;
+  if (launch.timedOut) (record.timeouts ??= []).push(launch.timeout);
+  let timedOut = launch.timedOut;
+  let failure = launch.code !== 0 || receipt.error ? 'claude --bg: ' + (launch.stderr.trim() || receipt.error || launch.spawnError || 'exit ' + launch.code) : null;
+  let terminal = false, stopped = false, transcript;
+  while (!timedOut && !failure && Date.now() < deadline) {
+    const list = await probe(['agents', '--json', '--all', '--cwd', scratch]);
+    if (Date.now() >= deadline) {
+      if (list.timedOut) (record.timeouts ??= []).push(list.timeout);
+      break;
+    }
+    const entries = list.timedOut ? { error: list.timeout } : parseAgentListing(list);
+    if (entries.error) bg.listing_error = entries.error;
+    const entry = Array.isArray(entries) && entries.find(e => e.id === bg.id);
+    if (entry) {
+      bg.state = entry.state;
+      if (entry.sessionId) bg.session = entry.sessionId;
+      terminal = ['done', 'stopped', 'failed'].includes(entry.state);
+      if (terminal || ['idle', 'blocked'].includes(entry.state)) {
+        transcript = readTranscript(env, bg.session);
+        const report = unwrapReport(transcript.text);
+        if (terminal || report.blocker || report.text.trim()) break;
+      }
+    }
+    await delay(Math.min(5000, Math.max(0, deadline - Date.now())));
+  }
+  // A late transcript can supply usage, but only a listing received in time can authorize a report.
+  if (!failure && !terminal && Date.now() >= deadline) timedOut = true;
+  if (bg.id && !terminal) {
+    const stop = await probe(['stop', bg.id], { deadline: timedOut || Date.now() >= deadline ? deadline + probeSeconds * 1000 : deadline });
+    stopped = stop.code === 0 && !stop.timedOut;
+    if (stopped) transcript = readTranscript(env, bg.session);
+    else bg.stop_error = stop.timeout || stop.stderr.trim() || stop.spawnError || 'exit ' + stop.code;
+    if (stop.timedOut) (record.timeouts ??= []).push(stop.timeout);
+  }
+  const retain = !terminal && !stopped;
+  if (retain) record.blockers.push('background: session ' + name + ' (' + (bg.id || 'no receipt') + ') may still be running. Stop it, then remove ' + scratch);
+  transcript ??= { stdout: '', text: '', model: null, tokens: usageOf([], {}) };
+  if (!timedOut && !failure && !retain) {
+    const report = unwrapReport(transcript.text);
+    failure = transcript.error ?? (!report.blocker && !report.text.trim() ? 'report: the session ended (' + bg.state + ') without a final answer' : null);
+  }
+  const observed = { provider: 'claude', session: bg.session ?? null, model: transcript.model, reported_model: transcript.model,
+    effort: /Unknown --effort value/.test(launch.stderr) ? 'rejected' : null, context: 'N/A (not emitted)', completed: !failure && !timedOut,
+    text: transcript.text, tokens: transcript.tokens };
+  return { ...launch, timedOut, failure, retain, stdout: transcript.stdout, observed };
+}
+
+
+async function runPhase(request, secrets) {
   const route = ROUTES[request.provider];
   const probeSeconds = Math.min(PROBE_SECONDS, request.timeout);
+  const started = Date.now();
+  const deadline = started + request.timeout * 1000;
+  let callDeadline = deadline;
+  const timeouts = [];
+  const call = async (command, args, options) => {
+    const result = await runBounded(command, args, { ...options, deadline: callDeadline });
+    if (result.timedOut) timeouts.push(result.timeout);
+    return result;
+  };
+  const gitIn = args => git(request.worktree, args, probeSeconds, call);
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
     !SESSION_VARIABLE.test(name) || (route.cli === 'claude' && CLAUDE_ROUTE.test(name))));
   const record = { run_id: request.runId, round: request.round, phase: request.phase, attempt: request.attempt,
     role: request.role, provider: route.cli, route: Array.isArray(request.profile) ? null : request.profile ? `profile:${request.profile}` : 'cli-configured',
-    worktree: request.worktree,
+    worktree: request.worktree, packet: [],
     requested: { model: request.model ?? null, effort: request.effort ?? null, profile: request.profile ?? null },
-    started_at: new Date().toISOString(), blockers: [], coordinator: [], usage: null, usage_reason: 'not-run' };
-  const secrets = Object.entries(env).filter(([name, value]) => /(?:API_KEY|TOKEN|SECRET|PASSWORD)$/.test(name) && value.length >= 8).map(([, value]) => value);
+    started_at: new Date(started).toISOString(), blockers: [], coordinator: [], usage: null, usage_reason: 'not-run' };
+  if (request.background) record.route = 'background';
   let scratch;
   let lastDir;
   const finish = (status, fields = {}) => {
     for (const dir of [scratch, lastDir]) if (dir) rmSync(dir, { recursive: true, force: true });
-    if (timeouts.length) { status = 'timeout'; fields = { timeouts, transport_failure: timeouts[0], ...fields }; }
+    if (timeouts.length || record.timeouts?.length) {
+      record.timeouts = [...(record.timeouts ?? []), ...timeouts];
+      if (status !== 'failed') { status = 'timeout'; fields = { transport_failure: record.timeouts[0], ...fields }; }
+    }
     Object.assign(record, fields, { status, ended_at: record.ended_at ?? new Date().toISOString() });
-    return { status, record, secrets }; };
+    return { status, record }; };
 
-  record.head_before = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
+  let input;
+  try { input = preparePacket(request, record); } catch (error) { record.blockers.push('packet: ' + error.message); }
+  if (!input) return finish('refused');
+  // The bounded worker is built on Linux namespaces, bubblewrap for Claude and Codex's Linux sandbox; elsewhere no role runs.
+  if (!request.background && process.platform !== 'linux') record.blockers.push(`bounded-tools: role tools run only in the Linux bounded worker, not on ${process.platform}`);
+  const tmpParent = request.background ? realpathSync(tmpdir()) : tmpdir();
+  if (request.background) {
+    const worktree = realpathSync(request.worktree);
+    if (covers(dotGitAbove(worktree) ?? worktree, tmpParent)) {
+      record.blockers.push('background: TMPDIR is inside the PR worktree. Choose a private scratch location outside it');
+    }
+    if (process.platform === 'win32') record.blockers.push('background: bounded process groups require a POSIX host');
+  }
+  if (record.blockers.length) return finish('refused');
+  record.head_before = await gitIn(['rev-parse', 'HEAD']);
   if (record.head_before !== request.expectedHead) {
     record.blockers.push(`head-mismatch: worktree HEAD ${record.head_before ?? 'unreadable'} differs from expected ${request.expectedHead}`);
-  } else if ((await git(request.worktree, ['status', '--porcelain'], probeSeconds)) !== '') {
+  } else if ((await gitIn(['status', '--porcelain'])) !== '') {
     record.blockers.push('dirty-worktree: the worktree has uncommitted changes or its status is unreadable');
   }
-  // The bounded worker is built on Linux namespaces, bubblewrap for Claude and Codex's Linux sandbox; elsewhere no role runs.
-  if (process.platform !== 'linux') record.blockers.push(`bounded-tools: role tools run only in the Linux bounded worker, not on ${process.platform}`);
   const home = codexHome(env);
   const resolved = route.cli === 'codex' ? resolveCodex(env.PATH ?? '', env) : {};
-  const readUsage = () => readCodexUsage(resolved.exe, env, Date.now(), Math.min(5000, probeSeconds * 1000));
+  const readUsage = () => {
+    const now = Date.now();
+    const remaining = deadline - now;
+    return remaining > 0 ? readCodexUsage(resolved.exe, env, now, Math.min(5000, remaining)) : { at: new Date(now).toISOString(), error: 'timeout' };
+  };
   const coolingFile = join(dirname(request.record), 'codex-cooling.json');
   let cooling, metered;
   if (Array.isArray(request.profile)) {
@@ -490,11 +664,11 @@ async function runPhase(request) {
   const codex = route.cli === 'codex' ? codexSettings(home, request) : {};
   if (codex.blocker) record.blockers.push(codex.blocker);
   for (const name of codex.credentialNames ?? []) if (typeof env[name] === 'string' && env[name]) secrets.push(env[name]);
-  if (route.cli === 'claude') {
+  if (route.cli === 'claude' && !request.background) {
     const blocker = managedSandboxBlocker(env.DEV_REVIEW_PR_MANAGED_SETTINGS_DIR || '/etc/claude-code');
     if (blocker) record.blockers.push(blocker);
   }
-  if (!record.blockers.length && request.role === 'writer') record.permissions = await writerPermissions(request, probeSeconds);
+  if (!record.blockers.length && request.role === 'writer') record.permissions = await writerPermissions(request, gitIn);
   if (record.permissions?.edit === 'not-writable') record.blockers.push('writer-permission: the worktree is not writable, so the phase could produce no change');
   if (timeouts.length || record.blockers.length) return finish('refused');
 
@@ -502,69 +676,80 @@ async function runPhase(request) {
   // Without one, a PATH lookup of `codex` would search the relative components resolveCodex skips.
   if (resolved.exe === null) { record.blockers.push('codex: no executable codex in an absolute PATH directory; check the installed CLI'); return finish('refused'); }
   const cli = resolved.exe ?? route.cli;
-  const version = await runBounded(cli, ['--version'], { env, timeoutSeconds: probeSeconds, label: `${route.cli} --version` });
+  scratch = mkdtempSync(join(tmpParent, 'dev-review-pr-'));
+  const version = await call(cli, ['--version'], { env, cwd: request.background ? scratch : undefined, timeoutSeconds: probeSeconds, label: `${route.cli} --version` });
   record.cli_version = version.code === 0 ? version.stdout.trim().split('\n').at(-1) : 'unverified';
   if (timeouts.length) return finish('timeout');
   if (version.code !== 0) { record.blockers.push(`${route.cli}: version probe failed; check the installed CLI`); return finish('refused'); }
-  scratch = mkdtempSync(join(tmpdir(), 'dev-review-pr-'));
-  const gitDirs = await git(request.worktree, ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], probeSeconds);
-  const bounds = { scratch, path: env.PATH ?? '', read: [...toolchainDirs(env.PATH ?? '', process.env), ...(resolved.release ? [resolved.release] : [])],
-    git: [...new Set((gitDirs ?? '').split('\n').filter(Boolean))] };
-  if (route.cli === 'codex') {
-    // The CLI writes -o as a host process, so a path the worker could reach would let a role plant the report or redirect the write.
-    lastDir = mkdtempSync(join(tmpdir(), 'dev-review-pr-last-'));
-    bounds.last = join(lastDir, 'last-message.md');
-    const inside = [request.worktree, scratch, ...bounds.read, ...bounds.git].map(real).find((mount) => mount && covers(mount, real(lastDir)));
-    if (inside) { record.blockers.push(`bounded-tools: the last-message directory lies inside the worker mount ${inside}; set TMPDIR outside it`); return finish('refused'); }
-  }
-  if (route.cli === 'codex') {
-    try {
-      const { settings, evidence } = codexCompaction({ ...codex.sizing, executable: cli }, env, Math.min(3000, probeSeconds * 1000));
-      Object.assign(codex.settings, settings);
-      request.compaction = evidence;
-    } catch (error) {
-      record.blockers.push(`codex-config: ${error.message}`);
-      return finish('refused');
-    }
-  }
-  const { args, env: workerEnv, profile } = launchCommand(request, bounds, codex.settings);
-  const phaseEnv = { ...(route.cli === 'claude' ? claudeEnvironment(env, request.compaction) : env), ...workerEnv };
-  if (route.cli === 'claude') {
-    const probe = await runBounded(BOUNDED_SHELL, ['true'], { cwd: request.worktree, env: phaseEnv, timeoutSeconds: probeSeconds, label: 'bounded-shell probe' });
-    if (timeouts.length) return finish('timeout');
-    if (probe.code !== 0) {
-      record.blockers.push(`bounded-shell: the worker could not start (${probe.stderr.trim().split('\n')[0]?.slice(0, 160) || `exit ${probe.code}`}); it needs bubblewrap and unprivileged user namespaces`);
-      return finish('refused');
-    }
-  } else {
-    // `codex sandbox` has no --ignore-user-config, so it gets an empty CODEX_HOME: configuration the phase ignores cannot
-    // change its result. Only exit 0 lets the phase start, so a CLI whose `codex sandbox` differs fails closed.
-    const home = mkdtempSync(join(tmpdir(), 'dev-review-pr-codex-home-'));
-    const probe = await runBounded(cli, ['sandbox', ...profile, '--', 'true'], { cwd: request.worktree, env: { ...phaseEnv, CODEX_HOME: home },
-      timeoutSeconds: probeSeconds, label: 'codex sandbox probe' });
-    rmSync(home, { recursive: true, force: true });
-    if (timeouts.length) return finish('timeout');
-    if (probe.code !== 0) {
-      // Codex warns first when CODEX_HOME is a temporary directory, so the first line that is not a warning follows the first line.
-      const lines = probe.stderr.trim().split('\n');
-      const cause = [...new Set([lines[0], lines.find((line) => !line.startsWith('WARNING:'))])].filter(Boolean)
-        .map((line) => line.slice(0, 160)).join('; ') || `exit ${probe.code}`;
-      record.blockers.push(`bounded-tools: codex sandbox could not run a command under the phase's permission profile (${cause})`);
-      return finish('refused');
-    }
-  }
   const link = gitLink(request.worktree);
-  record.started_at = new Date().toISOString();
   const isCodex = route.cli === 'codex';
   const events = isCodex ? codexEvents() : claudeEvents();
+  let phase, lastPath;
+  if (request.background) {
+    const packet = join(scratch, 'packet.md');
+    try { writeFileSync(packet, input, { mode: 0o600, flag: 'wx' }); }
+    catch (error) { record.blockers.push('packet: ' + error.message); return finish('refused'); }
+    const phaseEnv = claudeEnvironment({ ...env, CLAUDE_CONFIG_DIR: currentAccountDir(env) }, request.compaction);
+    phase = await backgroundReview(request, record, scratch, packet, phaseEnv, deadline, probeSeconds);
+    if (phase.retain) scratch = undefined;
+    if (phase.timedOut) callDeadline = deadline + probeSeconds * 1000;
+  } else {
+    const gitDirs = await gitIn(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
+    if (timeouts.length) return finish('timeout');
+    const bounds = { scratch, path: env.PATH ?? '', read: [...toolchainDirs(env.PATH ?? '', process.env), ...(resolved.release ? [resolved.release] : [])],
+      git: [...new Set((gitDirs ?? '').split('\n').filter(Boolean))] };
+    if (route.cli === 'codex') {
+      // The CLI writes -o as a host process, so a path the worker could reach would let a role plant the report or redirect the write.
+      lastDir = mkdtempSync(join(tmpdir(), 'dev-review-pr-last-'));
+      lastPath = join(lastDir, 'last-message.md');
+      bounds.last = lastPath;
+      const inside = [request.worktree, scratch, ...bounds.read, ...bounds.git].map(real).find((mount) => mount && covers(mount, real(lastDir)));
+      if (inside) { record.blockers.push(`bounded-tools: the last-message directory lies inside the worker mount ${inside}; set TMPDIR outside it`); return finish('refused'); }
+      try {
+        const { settings, evidence } = codexCompaction({ ...codex.sizing, executable: cli }, env, Math.max(1, Math.min(3000, deadline - Date.now())));
+        Object.assign(codex.settings, settings);
+        request.compaction = evidence;
+      } catch (error) {
+        record.blockers.push(`codex-config: ${error.message}`);
+        return finish('refused');
+      }
+    }
+    const { args, env: workerEnv, profile } = launchCommand(request, bounds, codex.settings);
+    const phaseEnv = { ...(route.cli === 'claude' ? claudeEnvironment(env, request.compaction) : env), ...workerEnv };
+    if (route.cli === 'claude') {
+      const probe = await call(BOUNDED_SHELL, ['true'], { cwd: request.worktree, env: phaseEnv, timeoutSeconds: probeSeconds, label: 'bounded-shell probe' });
+      if (timeouts.length) return finish('timeout');
+      if (probe.code !== 0) {
+        record.blockers.push(`bounded-shell: the worker could not start (${probe.stderr.trim().split('\n')[0]?.slice(0, 160) || `exit ${probe.code}`}); it needs bubblewrap and unprivileged user namespaces`);
+        return finish('refused');
+      }
+    } else {
+      // `codex sandbox` has no --ignore-user-config, so it gets an empty CODEX_HOME: configuration the phase ignores cannot
+      // change its result. Only exit 0 lets the phase start, so a CLI whose `codex sandbox` differs fails closed.
+      const home = mkdtempSync(join(tmpdir(), 'dev-review-pr-codex-home-'));
+      const probe = await call(cli, ['sandbox', ...profile, '--', 'true'], { cwd: request.worktree, env: { ...phaseEnv, CODEX_HOME: home },
+        timeoutSeconds: probeSeconds, label: 'codex sandbox probe' });
+      rmSync(home, { recursive: true, force: true });
+      if (timeouts.length) return finish('timeout');
+      if (probe.code !== 0) {
+        // Codex warns first when CODEX_HOME is a temporary directory, so the first line that is not a warning follows the first line.
+        const lines = probe.stderr.trim().split('\n');
+        const cause = [...new Set([lines[0], lines.find((line) => !line.startsWith('WARNING:'))])].filter(Boolean)
+          .map((line) => line.slice(0, 160)).join('; ') || `exit ${probe.code}`;
+        record.blockers.push(`bounded-tools: codex sandbox could not run a command under the phase's permission profile (${cause})`);
+        return finish('refused');
+      }
+    }
+    phase = await call(cli, args, { cwd: request.worktree, env: phaseEnv, input,
+      timeoutSeconds: request.timeout, label: `the ${request.role} phase`, onLine: events.line });
+  }
   record.compaction = request.compaction;
-  const phase = await runBounded(cli, args, { cwd: request.worktree, env: phaseEnv, promptPath: request.prompt,
-    timeoutSeconds: request.timeout, label: `the ${request.role} phase`, onLine: events.line });
   record.ended_at = new Date().toISOString();
-  record.elapsed_seconds = Math.round(phase.elapsedMs / 1000);
+  record.elapsed_seconds = Math.round((Date.now() - started) / 1000);
   record.exit_code = phase.code;
   // Codex reports no denials; its uncommitted change is the coordinator's to commit, never a denial.
-  const { denied = [], toolBlocker, text, tokens, ...observed } = isCodex ? codexObserved(events, codex.identity) : claudeObserved(events, phase, request);
+  const { denied = [], toolBlocker, text, tokens, ...observed } = phase.observed
+    ?? (isCodex ? codexObserved(events, codex.identity) : claudeObserved(events, phase, request));
   record.observed = observed;
   Object.assign(record, tokens);
   // A failed --json run reports its cause as events and may leave stderr empty.
@@ -573,10 +758,10 @@ async function runPhase(request) {
     record.blockers.push('git-metadata: the phase changed the worktree\'s .git entry, so no Git command runs in it; inspect it before any commit');
     return { ...finish('blocked'), output: { output: phase.stdout, meta: phase.stderr } };
   }
-  record.head_after = await git(request.worktree, ['rev-parse', 'HEAD'], probeSeconds);
-  record.dirty_after = (await git(request.worktree, ['status', '--porcelain'], probeSeconds)) !== '';
+  record.head_after = await gitIn(['rev-parse', 'HEAD']);
+  record.dirty_after = (await gitIn(['status', '--porcelain'])) !== '';
   record.commits = record.head_after && record.head_after !== record.head_before
-    ? ((await git(request.worktree, ['log', '--format=%H%x09%an <%ae>%x09%cn <%ce>', `${record.head_before}..${record.head_after}`], probeSeconds)) ?? '')
+    ? ((await gitIn(['log', '--format=%H%x09%an <%ae>%x09%cn <%ce>', `${record.head_before}..${record.head_after}`])) ?? '')
       .split('\n').filter(Boolean).map((line) => { const [sha, author, committer] = line.split('\t'); return { sha, author, committer }; }) : [];
   record.denied = denied;
   const output = { output: phase.stdout, meta: phase.stderr };
@@ -593,11 +778,11 @@ async function runPhase(request) {
         renameSync(temp, coolingFile);
       }
     }
-    return { ...finish('failed', { transport_failure: record.errors[0] ?? phase.spawnError ?? `exit ${phase.code}${phase.signal ? ` (${phase.signal})` : ''}` }), output };
+    return { ...finish('failed', { transport_failure: phase.failure ?? record.errors[0] ?? phase.spawnError ?? `exit ${phase.code}${phase.signal ? ` (${phase.signal})` : ''}` }), output };
   }
   record.blockers.push(...verify(request, record.requested, observed));
   if (toolBlocker) record.blockers.push(toolBlocker);
-  const report = isCodex ? lastMessage(bounds.last) : unwrapReport(text);
+  const report = isCodex ? lastMessage(lastPath) : unwrapReport(text);
   if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
   if (request.role === 'reviewer' && (record.head_after !== record.head_before || record.dirty_after)) record.blockers.push('read-only violation: the reviewer changed the worktree');
   return { ...finish(record.blockers.length ? 'blocked' : 'completed'), output };
@@ -612,7 +797,7 @@ async function attribute({ record: path, operation, sha }) {
   }
   const descends = await runBounded('git', ['-C', record.worktree, 'merge-base', '--is-ancestor', record.head_before, sha],
     { env: process.env, timeoutSeconds: PROBE_SECONDS, label: 'git merge-base' });
-  if (descends.code !== 0) return [false, [timeouts[0] ?? `${sha} is not a commit descending from ${record.head_before}`]];
+  if (descends.code !== 0 || descends.timedOut) return [false, [descends.timeout ?? `${sha} is not a commit descending from ${record.head_before}`]];
   record.coordinator.push({ actor: 'coordinator', operation, sha, recorded_at: new Date().toISOString() });
   writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`);
   return [true, [`${path}: coordinator ${operation} ${sha}`]];
@@ -751,7 +936,7 @@ function readInput(argv) {
   const given = {};
   for (let index = 0; index < args.length; index += 2) {
     const flag = String(args[index]).replace(/^--/, '');
-    const allowed = [...FLAGS[command], ...(command === 'run' ? ['model', 'effort', 'profile', 'push', 'model-auto-compact-token-limit'] : [])];
+    const allowed = [...FLAGS[command], ...(command === 'run' ? ['model', 'effort', 'profile', 'push', 'model-auto-compact-token-limit', 'route', 'evidence', 'token-budget'] : [])];
     if (!args[index].startsWith('--') || !allowed.includes(flag) || Object.hasOwn(given, flag) || index + 1 >= args.length) {
       fail(`${command} does not accept ${args[index]} here`);
     }
@@ -766,13 +951,18 @@ function readInput(argv) {
   if (!Object.hasOwn(ROUTES, given.provider)) fail(`unknown provider "${given.provider}": use codex or claude`);
   if (!Object.hasOwn(PHASES, given.role)) fail('--role must be reviewer or writer');
   if (!PHASES[given.role].includes(given.phase)) fail(`--phase for a ${given.role} must be ${PHASES[given.role].join(', ')}`);
+  if (given.route !== undefined && !['foreground', 'background'].includes(given.route)) fail('--route must be foreground or background');
+  const background = given.route === 'background';
+  if (background && (given.provider !== 'claude' || given.role !== 'reviewer')) fail('--route background runs only a Claude reviewer phase');
+  if (!background && (given.evidence !== undefined || given['token-budget'] !== undefined)) fail('--evidence and --token-budget require --route background');
   if (!RUN_ID.test(given['run-id'])) fail('--run-id must be 1-64 letters, digits, dots, dashes or underscores');
   if (!/^[0-9a-f]{40}$/.test(given['expected-head'])) fail('--expected-head must be a full 40-character commit SHA');
   if (!existsSync(absolute(given.worktree, 'worktree')) || !statSync(given.worktree).isDirectory()) fail('--worktree must be an existing directory');
   if (!existsSync(absolute(given.prompt, 'prompt')) || !statSync(given.prompt).isFile()) fail('--prompt must be an existing file');
   checkRoute(given);
   if (Object.hasOwn(given, 'push') && (given.role !== 'writer' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(given.push))) fail('--push names one remote a writer phase is authorized to push to');
-  return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'],
+  return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'], background,
+    evidence: given.evidence === undefined ? undefined : absolute(given.evidence, 'evidence'), budget: positive(given['token-budget'] ?? '100000', 'token-budget'),
     round: positive(given.round, 'round'), attempt: positive(given.attempt, 'attempt'), timeout: positive(given.timeout, 'timeout'),
     worktree: given.worktree, expectedHead: given['expected-head'], prompt: given.prompt, push: given.push,
     output: destination(given.output, 'output'), meta: destination(given.meta, 'meta'), record: destination(given.record, 'record'),
@@ -780,10 +970,26 @@ function readInput(argv) {
     model: given.model, effort: given.effort, profile: given.profile, limit: given['model-auto-compact-token-limit'] };
 }
 
-const redact = (text, secrets) => secrets.reduce((value, secret) => value.split(secret).join('<redacted>'), text);
+function redactor(secrets) {
+  const forms = new Set(secrets);
+  let previous = forms;
+  for (let depth = 0; depth < 2; depth++) {
+    const next = new Set();
+    for (const form of previous) {
+      const js = JSON.stringify(form).slice(1, -1);
+      next.add(js);
+      next.add(js.replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')));
+    }
+    for (const form of next) forms.add(form);
+    previous = next;
+  }
+  const ordered = [...forms].sort((a, b) => b.length - a.length);
+  return text => ordered.reduce((s, secret) => s.replaceAll(secret, '<redacted>'), text);
+}
 
 async function main(argv) {
   let request;
+  const secrets = Object.entries(process.env).filter(([name, value]) => /(?:API_KEY|TOKEN|SECRET|PASSWORD)$/.test(name) && value.length >= 8).map(([, value]) => value);
   try {
     const settings = readSettings();
     const file = settings['dev-review-pr'];
@@ -813,21 +1019,27 @@ async function main(argv) {
     if (request.provider === 'claude') {
       request.compaction = claudeCompaction(flag ?? (env.DEV_REVIEW_PR_CLAUDE_AUTOCOMPACT || undefined) ?? request.limit ?? request.preset);
     }
-    const { status, record, secrets, output } = await runPhase(request);
-    if (output) {
-      writeFileSync(request.output, redact(output.output, secrets));
-      writeFileSync(request.meta, redact(output.meta, secrets));
-      if (output.report !== undefined) writeFileSync(request.report, redact(output.report, secrets));
+    const { status, record, output } = await runPhase(request, secrets);
+    const redact = redactor(secrets);
+    const valueReplacer = (_, value) => typeof value === 'string' ? redact(value) : value;
+    if (record.token_budget?.estimate > record.token_budget?.budget) {
+      for (const file of record.packet) console.error(redact(`${file.path}: ${file.bytes} bytes`));
+      console.error(redact(record.blockers.join('\n')));
     }
-    writeFileSync(request.record, redact(`${JSON.stringify(record, null, 2)}\n`, secrets));
-    console.log(JSON.stringify({ status, record: request.record, blockers: redact(JSON.stringify(record.blockers), secrets) }));
+    if (output) {
+      writeFileSync(request.output, redact(output.output), { mode: 0o600 });
+      writeFileSync(request.meta, redact(output.meta), { mode: 0o600 });
+      if (output.report !== undefined && (!request.background || status === 'completed')) writeFileSync(request.report, redact(output.report), { mode: 0o600 });
+    }
+    writeFileSync(request.record, JSON.stringify(record, valueReplacer, 2) + '\n', { mode: 0o600 });
+    console.log(JSON.stringify({ status, record: request.record, blockers: JSON.stringify(record.blockers, valueReplacer) }, valueReplacer));
     return status === 'completed' ? 0 : 1;
   } catch (error) {
     // A usage, read or write failure is a phase that did not run, never a pass.
-    console.error(`launch-phase: ${error.message}`);
+    console.error(redactor(secrets)(`launch-phase: ${error.message}`));
     if (error instanceof AccountUnavailable) return 1;
     if (error instanceof InputError) {
-      console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE]`);
+      console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE] [--route background] [--evidence DIR] [--token-budget N]`);
       console.error('       node launch-phase.mjs attribute --record PATH --operation commit|push --sha SHA');
       console.error('       node launch-phase.mjs settings [pr=<n>] [rounds] [reviewer] [fixer]');
     }

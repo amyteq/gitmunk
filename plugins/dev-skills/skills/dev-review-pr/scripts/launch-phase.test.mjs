@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { after } from 'node:test';
 import { BOUNDED_SHELL, readToml, resolveCodex, toolchainDirs } from './launch-phase.mjs';
@@ -45,6 +46,48 @@ appendFileSync(env.STUB_LOG, JSON.stringify({ cli, bin: process.argv[1], argv, m
   session: Object.fromEntries(Object.keys(env).filter((n) => /^(CLAUDE|CODEX_COMPANION_)/.test(n) && n !== 'CLAUDE_CODE_SHELL_PREFIX').sort()
     .map((n) => [n, env[n] === 'sentinel:' + n])) }) + '\\n');
 const after = (flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
+if (argv.includes('--version') && env.STUB_REWRITE) writeFileSync(env.STUB_REWRITE, 'changed after preparation');
+if (env.STUB_BG) {
+  const bg = JSON.parse(env.STUB_BG);
+  const fs = require('node:fs');
+  const dir = (env.CLAUDE_CONFIG_DIR || env.HOME + '/.claude') + '/projects/session-dir';
+  const id = 'deaf1234';
+  const sessionId = '3b56d0fd-27bb-4891-a6cb-aa930394a3b0';
+  const transcript = dir + '/' + sessionId + '.jsonl';
+  const lines = entries => entries.map(e => JSON.stringify(e) + '\\n').join('');
+  if (argv[0] === '--bg') {
+    const path = after('--append-system-prompt-file');
+    fs.copyFileSync(path, env.STUB_LOG + '.packet');
+    writeFileSync(env.STUB_LOG + '.cwd', JSON.stringify({ cwd: process.cwd(), mode: fs.statSync(process.cwd()).mode & 511,
+      packetMode: fs.statSync(path).mode & 511, path }));
+    if (bg.transcript !== null) {
+      fs.mkdirSync(dir, { recursive: true });
+      if (bg.unreadable) fs.mkdirSync(transcript);
+      else writeFileSync(transcript, lines(bg.transcript));
+    }
+    console.log(bg.receipt ?? ('backgrounded · ' + id + ' · review'));
+    if (bg.oversizedReceipt) process.stdout.write('x'.repeat(4 << 20) + '\\nbackgrounded · 0123abcd\\n');
+    if (bg.stderr) console.error(bg.stderr);
+    if (bg.hangLaunch) { process.on('SIGTERM', () => {}); setInterval(() => {}, 10000); }
+    process.exitCode = bg.exit ?? 0;
+    return;
+  }
+  if (argv[0] === 'agents') {
+    const n = readFileSync(env.STUB_LOG, 'utf8').split('\\n').filter(l => l && JSON.parse(l).argv[0] === 'agents').length;
+    const state = bg.finishAfterMs ? (Date.now() >= fs.statSync(env.STUB_LOG + '.cwd').mtimeMs + bg.finishAfterMs ? 'done' : 'working')
+      : bg.states[Math.min(n, bg.states.length) - 1];
+    if (state === 'hang') { process.on('SIGTERM', () => {}); setInterval(() => {}, 10000); return; }
+    if (state === 'error') { console.error('listing unavailable'); process.exitCode = 1; return; }
+    console.log(JSON.stringify(state === 'missing' ? [] : [{ id, state, sessionId }]));
+    return;
+  }
+  if (argv[0] === 'stop') {
+    writeFileSync(env.STUB_LOG + '.stop', String(Date.now()));
+    if (bg.append) appendFileSync(transcript, lines(bg.append));
+    process.exitCode = bg.stopExit ?? 0;
+    return;
+  }
+}
 if (env.STUB_HANG && argv.includes(env.STUB_HANG)) { setTimeout(() => {}, 30000); return; }
 if (argv[0] === 'debug' && argv.slice(1).join(' ') === 'models --bundled') { console.log(env.STUB_CATALOG ?? '{"models":[]}'); process.exit(0); }
 if (argv[0] === 'app-server') {
@@ -1074,8 +1117,9 @@ test('a fake codex under a fake CODEX_HOME runs with its release mounted, and is
     if (layout === 'login-bin') {
       assert.deepEqual([run.code, run.record.status, run.exec, run.log.map((entry) => entry.argv[0])], [1, 'refused', undefined, ['--version', 'debug', 'sandbox']]);
       assert.deepEqual(run.record.blockers, [run.record.blockers[0]]);
+      const diagnostic = `bwrap: execvp ${realpathSync(target)}: No such file or directory`.slice(0, 160);
       assert.ok(run.record.blockers[0].startsWith('bounded-tools: ')
-        && run.record.blockers[0].includes(`(bwrap: execvp ${realpathSync(target)}: No such file or directory)`), run.record.blockers[0]);
+        && run.record.blockers[0].includes(`(${diagnostic})`), run.record.blockers[0]);
       continue;
     }
     assert.deepEqual([run.code, run.record.status], [0, 'completed'], `${layout}: ${run.recordText}`);
@@ -1761,4 +1805,310 @@ test('failed readings prefer a free subscription, and fixed and metered-only pha
   assert.equal(wait.record.status, 'refused');
   assert.ok(wait.record.blockers.join(' ').includes(new Date(reset * 1000).toISOString()));
   assert.ok(wait.log.every(x => x.argv[0] === 'app-server'));
+});
+
+const bgModel = 'fixture-reviewer';
+const bgId = 'deaf1234';
+const bgSession = '3b56d0fd-27bb-4891-a6cb-aa930394a3b0';
+const question = { type: 'user', message: { role: 'user', content: 'Review the changes.' } };
+const counts = { input_tokens: 7, cache_read_input_tokens: 2, cache_creation_input_tokens: 3, output_tokens: 5 };
+const answer = (text, id = 'message-1', usage = counts) => ({
+  type: 'assistant', message: { model: bgModel, id, content: [{ type: 'text', text }], usage },
+});
+function background(f, { flags = {}, bg = {}, env = {}, ...options } = {}) {
+  return launch(f, { provider: 'claude', ...options, flags: { route: 'background', ...flags },
+    env: { TMPDIR: f.root, STUB_BG: JSON.stringify({ states: ['done'], transcript: [question, answer('Review complete.')], ...bg }), ...env } });
+}
+const bgCalls = (run, arg) => run.log.filter(({ argv }) => argv[0] === arg).map(({ argv }) => argv);
+
+test('a working listing before expiry decides the outcome, including when the next poll would be done', () => {
+  for (const [timeout, expected] of [['2', 'timeout'], ['8', 'completed']]) {
+    const f = fixture();
+    const run = background(f, { flags: { timeout }, bg: { finishAfterMs: 900 } });
+    assert.equal(run.record?.status, expected, run.stderr + run.recordText);
+    assert.equal(run.report, expected === 'completed' ? 'Review complete.' : '');
+    if (expected === 'timeout') {
+      assert.deepEqual(bgCalls(run, 'stop'), [['stop', bgId]]);
+      const lag = Number(readFileSync(join(f.root, 'stub.log.stop'))) - Date.parse(run.record.started_at) - Number(timeout) * 1000;
+      assert.ok(lag >= 0 && lag < 1000, 'stop lag in milliseconds: ' + lag);
+      assert.ok(statSync(join(f.root, 'stub.log.cwd')).mtimeMs + 900 < Date.parse(run.record.started_at) + 2000);
+      assert.equal(run.record.usage.output, 5);
+    }
+  }
+});
+
+test('a hung listing is killed at the phase bound, and an earlier probe expiry allows the next listing', () => {
+  for (const [timeout, expected] of [['2', 'timeout'], ['75', 'completed']]) {
+    const f = fixture();
+    const run = background(f, { flags: { timeout }, bg: { states: ['hang', 'done'] } });
+    assert.equal(run.record?.status, expected, run.stderr + run.recordText);
+    if (expected === 'completed') {
+      assert.match(run.record.background.listing_error, /timed out/);
+      assert.equal(bgCalls(run, 'agents').length, 2);
+    } else {
+      const lag = Number(readFileSync(join(f.root, 'stub.log.stop'))) - Date.parse(run.record.started_at) - 2000;
+      assert.ok(lag >= 0 && lag < 1000, 'in-flight stop lag in milliseconds: ' + lag);
+    }
+  }
+});
+
+test('a missing later listing preserves the last session ID for usage after timeout-stop', () => {
+  const f = fixture();
+  const run = background(f, { flags: { timeout: '7' }, bg: { states: ['working', 'missing'], append: [question, answer('Late.', 'm2')] } });
+  assert.deepEqual([run.record?.status, run.report, run.record?.usage?.output], ['timeout', '', 10], run.stderr);
+});
+
+test('preflight shares the phase deadline across Git and the foreground and background routes', () => {
+  for (const opts of [{ provider: 'codex' }, { provider: 'claude' }, { provider: 'claude', route: 'background' }]) {
+    const f = fixture();
+    const git = join(f.bin, 'git');
+    writeFileSync(git, '#!/bin/sh\nsleep 0.65\nexec ' + GIT + ' "$@"\n', { mode: 0o755 });
+    const run = launch(f, { provider: opts.provider, flags: { route: opts.route, timeout: '1' } });
+    assert.equal(run.record?.status, 'timeout', run.stderr);
+    assert.deepEqual(run.log, []);
+  }
+});
+
+test('a terminal transcript failure survives a post-phase Git timeout', () => {
+  const f = fixture();
+  writeFileSync(join(f.bin, 'git'), '#!/bin/sh\nif [ "$3" = status ] && [ -f "$STUB_LOG.packet" ]; then sleep 10; fi\nexec ' + GIT + ' "$@"\n', { mode: 0o755 });
+  const run = background(f, { flags: { timeout: '2' }, bg: { transcript: null } });
+  assert.equal(run.record?.status, 'failed', run.stderr);
+  assert.match(run.record.transport_failure, /transcript/);
+  assert.ok(run.record.timeouts.some(s => s.includes('git status')));
+});
+
+test('incomplete counts and indistinguishable messages give malformed background usage', () => {
+  const unknown = { ...answer('First'), message: { ...answer('First').message, id: null } };
+  for (const transcript of [[question, answer('OK', 'm1', { input_tokens: 10 })],
+    [question, unknown, question, unknown], [question, answer('First'), question, answer('OK', 'm2', null)]]) {
+    const run = background(fixture(), { bg: { transcript } });
+    assert.deepEqual([run.code, run.record?.usage, run.record?.usage_reason], [0, null, 'malformed'], run.stderr);
+  }
+});
+
+test('background scratch containment follows native separators, volumes and real paths', async () => {
+  const { covers } = await import('./launch-phase.mjs');
+  for (const [path, expected] of [['c:/WORK/repo/..private', true], ['C:\\work\\other', false], ['D:\\work\\repo', false]]) {
+    assert.equal(covers('C:\\work\\repo', path, win32), expected);
+  }
+  const f = fixture();
+  symlinkSync(f.repo, join(f.root, 'tmp-link'), 'dir');
+  const run = background(f, { env: { TMPDIR: join(f.root, 'tmp-link') } });
+  assert.equal(run.record.status, 'refused', run.recordText);
+  assert.deepEqual(bgCalls(run, '--bg'), []);
+  assert.equal(f.gitIn('status', '--porcelain'), '');
+});
+
+test('all routes redact known values in raw, JS, ASCII-only and mixed nested JSON forms', () => {
+  const secret = 'example-é😀"\\value';
+  const js = s => JSON.stringify(s).slice(1, -1);
+  const ascii = s => js(s).replace(/[\u007f-\uffff]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  const forms = [secret, js(secret), ascii(secret), js(js(secret)), ascii(js(secret)), js(ascii(secret)), ascii(ascii(secret))];
+  const text = forms.join('\n');
+  for (const route of ['background', 'claude', 'codex']) {
+    const f = fixture();
+    const record = join(f.root, js(secret) + '.json');
+    const env = { SYNTHETIC_PASSWORD: secret, STUB_RESULT: JSON.stringify(text), STUB_LAST: text };
+    const run = route === 'background' ? background(f, { flags: { record }, bg: { transcript: [question, answer(text)], stderr: text }, env })
+      : launch(f, { provider: route, flags: { record }, env });
+    assert.equal(run.code, 0, run.stderr);
+    const stored = readFileSync(record, 'utf8');
+    assert.equal(JSON.parse(stored).status, 'completed');
+    assert.ok(JSON.parse(run.stdout).record.includes('<redacted>'));
+    for (const form of forms) {
+      for (const artifact of [JSON.parse(run.stdout).record, run.report, run.output, run.meta, stored, run.stdout, run.stderr]) {
+        assert.ok(!artifact.includes(form), route + ' leaked ' + form);
+      }
+    }
+  }
+  const preserved = background(fixture(), { env: { SYNTHETIC_PASSWORD: bgModel + '",' } });
+  assert.equal(preserved.record.observed.model, bgModel);
+});
+
+const manifestEntry = (path, data) => ({ path, bytes: Buffer.byteLength(data), sha256: createHash('sha256').update(data).digest('hex') });
+
+test('a blocked session without a model answer waits, and a failed timeout-stop leaves its packet for recovery', () => {
+  const f = fixture();
+  const run = background(f, { flags: { timeout: '1' }, bg: { states: ['blocked'], transcript: [question], stopExit: 7 } });
+  const { path, cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+  assert.deepEqual([run.code, run.record.status, run.report, bgCalls(run, 'stop')], [1, 'timeout', '', [['stop', bgId]]]);
+  assert.ok(Number(readFileSync(join(f.root, 'stub.log.stop'))) >= Date.parse(run.record.started_at) + 1000);
+  assert.ok(existsSync(path) && run.record.blockers.some(b => b.includes(cwd) && b.includes(run.record.background.name)));
+});
+
+test('a refused UTF-8 packet reports byte counts, and unreadable evidence prevents a CLI call', () => {
+  const f = fixture();
+  writeFileSync(join(f.root, 'prompt.md'), '猫'.repeat(5));
+  const low = background(f, { flags: { 'token-budget': '7' } });
+  assert.deepEqual([low.code, low.log, low.record.packet[0].bytes, low.record.token_budget.estimate], [1, [], 15, 8]);
+  const missing = background(f, { flags: { evidence: join(f.root, 'missing') } });
+  assert.equal(missing.code, 1);
+  assert.deepEqual(missing.log, []);
+  assert.match(missing.record.blockers.join(' '), /missing/);
+});
+
+test('a completed background session must pass model and effort verification before its report is written', () => {
+  const run = background(fixture(), { flags: { model: 'other-model', effort: 'high' }, bg: { stderr: 'Unknown --effort value' } });
+  assert.deepEqual([run.code, run.record.status, run.report], [1, 'blocked', '']);
+  assert.match(run.record.blockers.join('\n'), /model mismatch:[^\n]+\neffort mismatch/);
+});
+
+test('a launch killed at its bound still owns the ID it printed', () => {
+  const f = fixture();
+  const run = background(f, { flags: { timeout: '1' }, bg: { hangLaunch: true } });
+  const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+  assert.deepEqual([run.code, run.record.status, run.record.background.id, run.report], [1, 'timeout', bgId, '']);
+  assert.deepEqual(bgCalls(run, 'stop'), [['stop', bgId]]);
+  assert.equal(existsSync(cwd), false);
+});
+
+
+test('AC-1/3/6: 307200 bytes travel in a private file in order, with a fixed first message and no tools', () => {
+  const f = fixture();
+  const evidence = join(f.root, 'evidence');
+  mkdirSync(evidence);
+  const parts = [[join(f.root, 'prompt.md'), 'distinct-brief'], [join(evidence, 'a.md'), 'distinct-first'], [join(evidence, 'z.md'), 'distinct-last']]
+    .map(([path, marker]) => ({ path, marker, data: marker.padEnd(102400, marker.at(-1)) }));
+  for (const { path, data } of [...parts].reverse()) writeFileSync(path, data);
+  const run = background(f, { flags: { evidence, 'token-budget': '153600' }, env: { STUB_REWRITE: parts[0].path } });
+  assert.equal(run.code, 0, run.stderr + run.recordText);
+  const [argv] = bgCalls(run, '--bg');
+  assert.equal(bgCalls(run, '--bg').length, 1);
+  assert.deepEqual(argv.slice(argv.indexOf('--') + 1), ['Review the supplied packet and return your report.']);
+  assert.ok(argv.every(arg => Buffer.byteLength(arg) < 131072 && parts.every(({ marker }) => !arg.includes(marker))));
+  const captured = readFileSync(join(f.root, 'stub.log.packet'), 'utf8');
+  let previous = -1;
+  for (const { data } of parts) {
+    const position = captured.indexOf(data);
+    assert.ok(position > previous);
+    previous = position;
+  }
+  assert.match(captured, /check-text\.mjs/);
+  assert.deepEqual(run.record.packet, parts.map(({ path, data }) => manifestEntry(path, data)));
+  const capture = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+  assert.equal(capture.mode, 0o700);
+  assert.equal(capture.packetMode, 0o600);
+  assert.equal(dirname(capture.path), capture.cwd);
+  assert.ok(hasPair(bgCalls(run, 'agents')[0], '--cwd', capture.cwd));
+  assert.ok(!capture.cwd.startsWith(f.repo + '/') && !existsSync(capture.cwd));
+  for (const [key, val] of [['--name', run.record.background.name], ['--remote-control', run.record.background.name],
+    ['--tools', ''], ['--setting-sources', 'user'], ['--mcp-config', '{"mcpServers":{}}']]) assert.ok(hasPair(argv, key, val), key);
+  assert.ok(run.record.background.name && argv.includes('--strict-mcp-config'));
+  assert.equal(JSON.parse(argv[argv.indexOf('--settings') + 1]).disableAllHooks, true);
+  for (const phase of ['closing-review', 'final-review']) {
+    const other = background(fixture(), { phase });
+    assert.equal(other.code, 0, other.stderr);
+    assert.equal(bgCalls(other, '--bg')[0].at(-1), argv.at(-1));
+  }
+});
+
+test('AC-2/3: staged round-3 evidence fits at 84306 tokens and every refused file is measured', () => {
+  for (const [staged, budget, admitted] of [[false, undefined, false], [true, undefined, true], [true, '84305', false], [true, '84306', true]]) {
+    const f = fixture();
+    const dir = join(f.root, 'evidence');
+    mkdirSync(dir);
+    const sizes = { ci: staged ? 8000 : 51000, diff: 18000, latest: 24500, other: 78384, task: 24000,
+      ...(staged ? {} : { history: 22500, issue: 20000 }) };
+    const parts = [[join(f.root, 'prompt.md'), 'x'.repeat(15727)], ...Object.keys(sizes).sort().map(name => {
+      const link = staged && name === 'ci' ? '\nhttps://github.com/example-org/example-repo/actions/runs/1' : '';
+      return [join(dir, name), name.padEnd(sizes[name] - link.length, '.') + link];
+    })];
+    for (const [path, data] of parts) writeFileSync(path, data);
+    const run = background(f, { flags: { evidence: dir, 'token-budget': budget } });
+    assert.equal(run.code, admitted ? 0 : 1, run.stderr + run.recordText);
+    assert.equal(run.record.status, admitted ? 'completed' : 'refused');
+    assert.deepEqual(run.record.token_budget, { bytes: staged ? 168611 : 254111, estimate: staged ? 84306 : 127056, budget: Number(budget ?? 100000) });
+    assert.equal(bgCalls(run, '--bg').length, admitted ? 1 : 0);
+    assert.deepEqual(run.record.packet, parts.map(([path, data]) => manifestEntry(path, data)));
+    assert.equal(parts.reduce((n, [, data]) => n + data.length, 0), staged ? 168611 : 254111);
+    if (!admitted) {
+      assert.deepEqual(run.log, []);
+      const lines = run.stderr.trim().split('\n');
+      for (const [i, [path, data]] of parts.entries()) assert.ok(lines[i].includes(path) && lines[i].includes(String(data.length)), run.stderr);
+      assert.ok(lines.at(-1).includes(String(staged ? 84306 : 127056)) && lines.at(-1).includes(budget ?? '100000'), run.stderr);
+    }
+  }
+});
+
+test('AC-3: foreground stdin and the per-file record use the same snapshot across preflight', () => {
+  for (const provider of ['claude', 'codex']) {
+    const f = fixture();
+    const path = join(f.root, 'prompt.md');
+    const data = 'Review résumé.\n';
+    writeFileSync(path, data);
+    const received = join(f.root, 'stdin');
+    const run = launch(f, { provider, env: { STUB_PROMPT: received, STUB_REWRITE: path } });
+    assert.equal(run.code, 0, run.stderr);
+    assert.deepEqual(run.record.packet, [manifestEntry(path, data)]);
+    assert.ok(readFileSync(received, 'utf8').startsWith(data));
+  }
+});
+
+test('AC-5: terminal listing yields the final model answer, its model and distinct-message usage', () => {
+  for (const state of ['done', 'stopped', 'failed']) {
+    const transcript = [question, answer('Earlier reply', 'earlier'), question, answer('~~~md\nReview '), answer('complete.\n~~~\n'),
+      { type: 'cost-state', totalCostUSD: 0.25 }];
+    const run = background(fixture(), { bg: { states: [state], transcript } });
+    assert.equal(run.code, 0, run.stderr + run.recordText);
+    assert.deepEqual([run.record.status, run.record.observed.session, run.record.observed.model, run.report],
+      ['completed', bgSession, bgModel, 'Review complete.\n']);
+    assert.deepEqual(run.record.usage, { input: 24, cached_input: 4, cache_write: 6, output: 10, source: 'claude:transcript', cost_usd: 0.25 });
+    assert.equal(bgCalls(run, 'stop').length, 0);
+  }
+});
+
+test('AC-5: terminal transcript discovery, read and final-turn failures are final', () => {
+  for (const [bg, cause] of [[{ transcript: null }, /transcript/i], [{ unreadable: true }, /transcript/i],
+    [{ transcript: [question, answer('Earlier'), question, { ...answer('API error'), isApiErrorMessage: true },
+      { type: 'assistant', message: { model: '<synthetic>', content: 'No response requested.' } }] }, /final answer/i],
+    [{ transcript: [question, answer('~~~md\n \n~~~')] }, /final answer/i]]) {
+    const f = fixture();
+    const run = background(f, { bg });
+    assert.equal(run.code, 1, run.stderr);
+    assert.equal(run.record.status, 'failed');
+    assert.match(run.record.transport_failure, cause);
+    assert.equal(bgCalls(run, 'agents').length, 1);
+    assert.equal(existsSync(join(f.root, 'report.md')), false);
+  }
+});
+
+test('AC-5: after stopping an answered active session the last turn determines the report and usage', () => {
+  for (const answered of [false, true]) {
+    const append = answered ? [question, answer('Updated.', 'message-2')] : [question];
+    const run = background(fixture(), { bg: { states: ['blocked'], append } });
+    assert.deepEqual(bgCalls(run, 'stop'), [['stop', bgId]], run.stderr);
+    assert.deepEqual([run.code, run.record.status, run.report, run.record.usage.output],
+      answered ? [0, 'completed', 'Updated.', 10] : [1, 'failed', '', 5]);
+  }
+});
+
+test('AC-5: nonzero launches stop a unique legacy or colored receipt, and ambiguous ownership retains the packet', () => {
+  for (const [receipt, known, stopExit] of [[bgId, true, 0], ['Started background session ' + bgId, true, 0],
+    ['\x1b[32mbackgrounded · ' + bgId + ' · session\x1b[0m', true, 7], ['registered', false, 0],
+    ['backgrounded · ' + bgId + '\nbackgrounded · 0123abcd', false, 0],
+    ['Started background session 0123abcd\nbackgrounded · ' + bgId, false, 0]]) {
+    const f = fixture();
+    const run = background(f, { bg: { receipt, exit: 6, stderr: 'launch interrupted', stopExit } });
+    assert.equal(run.code, 1, run.stderr);
+    assert.deepEqual([run.record.status, run.report], ['failed', '']);
+    assert.match(run.record.transport_failure, /launch interrupted/);
+    assert.deepEqual(bgCalls(run, 'stop'), known ? [['stop', bgId]] : []);
+    const { path } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+    assert.equal(existsSync(path), !known || !!stopExit);
+    if (existsSync(path)) assert.ok(run.record.blockers.some(b => b.startsWith('background:') && b.includes(run.record.background.name) && b.includes(dirname(path))));
+  }
+  const noReceipt = background(fixture(), { bg: { receipt: 'no confirmation' } });
+  assert.deepEqual([noReceipt.code, noReceipt.record.status, noReceipt.report, bgCalls(noReceipt, 'stop')], [1, 'failed', '', []]);
+  const truncated = background(fixture(), { bg: { oversizedReceipt: true } });
+  assert.deepEqual([truncated.code, truncated.record.status, bgCalls(truncated, 'stop')], [1, 'failed', []]);
+});
+
+test('AC-6: background routing refuses writers and Codex before any CLI call', () => {
+  for (const opts of [{ role: 'writer', phase: 'writer' }, { role: 'writer', phase: 'closing-writer' }, { provider: 'codex' }]) {
+    const run = background(fixture(), opts);
+    assert.notEqual(run.code, 0);
+    assert.match(run.stderr, /background.*claude reviewer/i);
+    assert.deepEqual(run.log, []);
+  }
 });

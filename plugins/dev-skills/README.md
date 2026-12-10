@@ -34,6 +34,8 @@ To install the plugin in Claude Code or Codex, see the [install guide](../../doc
 
 The skills also need `gh` (authenticated), and `dev-review-pr` needs the `claude` and/or `codex` CLI for the sessions it launches. `dev-merge` reads `dev-review-pr`'s review reports (or a formal approval) as its merge evidence; `dev-hooks`' `guard_pr_merge` still blocks merging a PR the signed-in account did not author.
 
+For a Claude reviewer, `dev-review-pr` can launch a named Remote Control session with a private local packet. Its default budget is 100,000 estimated tokens. [Background reviewer route](skills/dev-review-pr/references/agents.md#background-reviewer-route)
+
 ## Shared JSON settings
 
 With `DEV_SKILLS_CONFIG` unset, helpers read `${XDG_CONFIG_HOME:-~/.config}/gitmunk/dev-skills.json`. Set the variable to an explicit path to select another file, or to an empty string to disable discovery. A missing selected file uses defaults. An unreadable or malformed file, an unknown key anywhere, or a value of the wrong type stops the operation.
