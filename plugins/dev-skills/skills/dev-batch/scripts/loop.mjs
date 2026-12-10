@@ -354,6 +354,7 @@ export function tick(ctx) {
   const ended = []; // ended by themselves this tick: metrics in step 6
   const graced = []; // #204: grace stops' `limit` events with their resets, named with the account's cooling as dispatch sees it, automatic handover's included
   const prompted = []; // #204, decision 23: records whose log showed a prompt this tick
+  const unread = new Set(), asking = new Set(); // #204, decision 24: accounts of a failed read, which take no new session this tick; records whose saved prompt no ledger showed
   for (const rec of records) {
     if (rec.transport === 'codex') {
       const was = rec.state;
@@ -387,6 +388,7 @@ export function tick(ctx) {
     const blocked = agent?.state === 'blocked' ? accountStatus(rec.account, true) : null;
     const log = blocked?.loggedIn && !blocked.metered ? sessions.logs(cli(rec.account), agent.id ?? rec.id ?? rec.name) : null;
     if (!list || (blocked && !log?.read && rec.limited === 'grace')) { // unreadable: its sessions are unknown, but one already stopped (`rm --stop`, `launch`) ends without a listing (§16); #204, decisions 22, 23: so is a grace-marked worker listed `blocked` whose log was not read, no evidence of a prompt or a limit
+      unread.add(rec.account); // #204, decision 24: as an account `claude agents` did not list, it is chosen for no launch this tick
       if (!ENDED.has(rec.state)) rec.state = 'unknown';
       else if (!rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
       continue;
@@ -435,6 +437,8 @@ export function tick(ctx) {
         if (grace) graced.push([queued.at(-1), until]);
       }
     } else if (log?.read) prompted.push(Object.assign(rec, { promptAt: iso(now), promptIn: agent.sessionId }, mark === 'grace' && { limited: true })); // #204, decisions 20 – 23: a prompt, with no limit in the log the loop read, and the native session asking; a grace mark covers only the input wait its stop interrupted
+    if (rec.unshown && rec.state !== 'working' && rec.limited !== 'grace') asking.add(rec); // #204, decision 24: a prompt an aborted tick read, which no later note superseded, is decided as that tick saw it
+    delete rec.unshown;
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
   st.cooling = recordCooling(st.cooling, records, now); // #204: every recorded reset that has not passed, this tick's included
@@ -457,8 +461,8 @@ export function tick(ctx) {
   const byKey = new Map(rows.map((r) => [keyOf(r), r]));
   const checked = guard(() => new Map(active.map((r) => [keyOf(r), issueFacts(rawOf(repoOf(r)), r.issue, { repo: repoOf(r), login: s.login, pr: r.pr, held: isHeld(r), gh,
     sessions: records.filter((x) => keyOf(x) === keyOf(r)) })])));
-  // #204, decision 23: an aborted tick keeps what it read of a prompt (the cutoff, the native session asking, a grace mark narrowed), as it keeps its cooling (decision 7); the lease keeps commands out of a tick, so sessions.json is as step 3 read it
-  if (checked.down && prompted.length) writeJson(at('sessions.json'), readJson(at('sessions.json')).map((x) => Object.assign(x, ...prompted.filter((r) => r.name === x.name).map(({ promptAt, promptIn, limited }) => ({ promptAt, promptIn, limited })))));
+  // #204, decisions 23, 24: an aborted tick keeps what it read of a prompt (the cutoff, the native session asking, a grace mark narrowed, and that no ledger showed it), as it keeps its cooling (decision 7); the lease keeps commands out of a tick, so sessions.json is as step 3 read it
+  if (checked.down && prompted.length) writeJson(at('sessions.json'), readJson(at('sessions.json')).map((x) => Object.assign(x, ...prompted.filter((r) => r.name === x.name).map(({ promptAt, promptIn, limited }) => ({ promptAt, promptIn, limited, unshown: true })))));
   if (checked.down) return checked.down;
   const facts = checked.value;
   if (s.coordinator_failover === 'on' && !s.paused) {
@@ -491,7 +495,7 @@ export function tick(ctx) {
     const requestRefine = ctx.refine === k;
     const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(recheckName(f.ownerQuestion.url));
     if (retry && existsSync(retry)) row.recheck = retry;
-    let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
+    let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k).map((x) => (asking.has(x) ? { ...x, state: 'blocked' } : x)), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
     if ((assignment || prior || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
@@ -668,7 +672,7 @@ export function tick(ctx) {
     if (needsAccount && !choosable) {
       snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
       choosable = s.accounts.map(({ alias }) => {
-        const { loggedIn, metered } = accountStatus(alias, true);
+        const { loggedIn, metered } = accountStatus(unread.has(alias) ? null : alias, true); // #204, decision 24: an account of a failed read as one not listed
         // Records were just reconciled, including successful stops. Only unrecorded listings add occupancy.
         const known = new Set(records.filter((r) => r.account === alias).map((r) => r.id));
         return { alias, loggedIn, metered, listedWorker: metered && hasListedWorker(agents[alias], known) };

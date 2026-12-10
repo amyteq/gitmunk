@@ -2619,6 +2619,153 @@ test('#204 decision 23: F055 a prompt read in a tick that GitHub aborts keeps it
   }
 });
 
+// GitHub fails `w`'s next tick after reconciliation, at step 5's label read of #41's closing PR (as in F003). Returns the function that ends the failure.
+function labelReadFails(w) {
+  const gh = w.gh;
+  w.gh = (args) => {
+    const r = gh(args);
+    const data = args[1] === 'graphql' && JSON.parse(r.stdout);
+    const closing = data && data.data.repository?.issue_41?.closedByPullRequestsReferences.nodes[0];
+    if (closing) closing.labels.totalCount = 1;
+    return closing ? ok(data) : r;
+  };
+  w.onLabels = () => ok([null]);
+  return () => { w.gh = gh; delete w.onLabels; };
+}
+// Decision 24 (F056): #41's worker `name` of `stage` on A1, with A2 eligible, asks for input at 13:50 in native session B. With `aborted`, GitHub aborts that
+// tick after reconciliation, so no ledger shows the wait; the control world completes it. Before, the worker asked nothing (`first`), or the 13:45 tick
+// found it grace-stopped after its row needed input, which returned the row to its stage while A2 was logged out (`after a grace stop`).
+function askedUnseen(stage, before, aborted) {
+  const [name, status, pr, issue] = inputStages[stage];
+  const opts = { accounts: ['A1', 'A2'], name, stage, pr, rows: [row(1, 41, { status, pr, session: name })] };
+  const w = before === 'first' ? graceWorker(null, opts) : neededInput(['A1', 'A2'], { ...opts, issue: structuredClone(issue) });
+  w.issues[41] = structuredClone(issue);
+  if (before !== 'first') w.auth[w.accts[1].dir] = ok({ loggedIn: false });
+  w.tick(T(13, 45));
+  delete w.auth[w.accts[1].dir];
+  assert.deepEqual([w.ledger().rows[0].status, w.ledger().rows[0].next, w.worker().limited], [status, '', before === 'first' ? undefined : 'grace'], stage);
+  w.mark = [w.events().length, w.pending().length];
+  w.listed = w.agents[w.accts[0].dir].find((a) => a.name === name);
+  w.native = w.listed.sessionId;
+  Object.assign(w.listed, { sessionId: 'session-native-2', state: 'blocked' });
+  w.logs[w.listed.id] = 'Which test runner should I use?\n';
+  const end = aborted ? labelReadFails(w) : () => {};
+  assert.equal(!!w.tick(T(13, 50)).githubDown, aborted, stage);
+  end();
+  return w;
+}
+// What a tick did and left: launches and stops, rows, records with their marks and cutoffs, every `limit`, `stop` and `launch` event, and the cooling.
+const left = (w, r) => [r.launched, r.stopped, w.ledger().rows.map((x) => [x.status, x.session, x.next]),
+  w.sessions().map((x) => [x.name, x.account, x.attempt, x.state, x.limited ?? null, x.promptAt ?? null, x.promptIn ?? null, x.unshown ?? null]),
+  w.events().filter((e) => ['limit', 'stop', 'launch'].includes(e.type)).map((e) => [e.type, e.session]), w.loop().cooling];
+
+test('#204 decision 24: F056 a prompt read in a tick that GitHub aborts before any ledger shows it is decided at the next tick as that tick would have: a note dated before it, at it, undated in another native session or already handled keeps the wait, in two stages', () => {
+  const thens = { // by 13:55: the listing is back in native session A, whose next grace note, unseen until now, is dated as given; or it ...
+    'a note at 13:48': (w) => writeFileSync(w.transcript, graceTranscript({ note: 'n2', timestamp: '2026-11-19T13:48:00.000Z', limit: SESSION_LIMIT }), { flag: 'a' }),
+    'a note at 13:50': (w) => writeFileSync(w.transcript, graceTranscript({ note: 'n2', timestamp: '2026-11-19T13:50:00.000Z', limit: SESSION_LIMIT }), { flag: 'a' }),
+    'an undated note': (w) => writeFileSync(w.transcript, graceTranscript({ note: 'n2', limit: SESSION_LIMIT }), { flag: 'a' }),
+    'the note already handled': () => {}, // ... still ends at the grace stop of 13:45
+    'a note at 13:52': (w) => writeFileSync(w.transcript, graceTranscript({ note: 'n2', timestamp: '2026-11-19T13:52:00.000Z', limit: SESSION_LIMIT }), { flag: 'a' }), // a later stop
+    'work in B': () => {}, // ... is listed `working` in B, which has no grace stop
+  };
+  for (const stage of ['review', 'merge']) {
+    for (const before of ['first', 'after a grace stop']) {
+      for (const [then, change] of Object.entries(thens)) {
+        if (before === 'first' && then === 'the note already handled') continue;
+        const at = `${stage}, ${before}, ${then}`;
+        const [name, status] = inputStages[stage];
+        const [aborted, control] = [true, false].map((x) => askedUnseen(stage, before, x));
+        assert.deepEqual([aborted.ledger().rows[0].next, control.ledger().rows[0].next, aborted.worker().promptAt], ['', `${name} needs input`, new Date(T(13, 50)).toISOString()], at);
+        const [a, b] = [aborted, control].map((w) => {
+          if (then !== 'work in B') Object.assign(w.listed, { sessionId: w.native });
+          w.listed.state = 'working';
+          change(w);
+          return left(w, w.tick(T(13, 55)));
+        });
+        assert.deepEqual(a, b, at);
+        const waits = then !== 'a note at 13:52' && then !== 'work in B';
+        const expected = then === 'a note at 13:52' ? [[`${name}2`], [name], [status, `${name}2`, '']] : waits ? [[], [], ['blocked', name, `${name} needs input`]] : [[], [], [status, name, '']];
+        assert.deepEqual([a[0], a[1], a[2][0]], expected, at);
+        // One judgment for the question, raised when a ledger first shows it; the aborted tick raised none, so after a later stop or work the question has none.
+        assert.deepEqual([since(aborted)[1], since(control)[1]], [waits ? [['session-blocked', 41]] : [], [['session-blocked', 41]]], at);
+        const [c, d] = [aborted, control].map((w) => { // at 14:00 the worker has ended after asking the owner
+          if (then !== 'a note at 13:52') w.listed.state = 'done';
+          w.issues[41].comments = [ask('<!-- dev-batch:owner issue=41 -->\nWhich runner?', '2026-11-19T13:58:00Z')];
+          return left(w, w.tick(T(14)));
+        });
+        assert.deepEqual(c, d, `${at}, 14:00`);
+        assert.deepEqual(since(aborted)[1].slice(waits ? 1 : 0), since(control)[1].slice(1), `${at}, 14:00`);
+        if (then !== 'a note at 13:52') assert.equal(c[2][0][0], 'owner', `${at}, 14:00`);
+      }
+    }
+  }
+});
+
+// Decision 24 (F057 – F059): the 15:10 reset tick stops #41's grace-stopped worker on A1 (`name` of `stage`), and its replacement fails to launch. Then
+// `change` alters the world, and at 15:15 A1 lists the stopped job in native session B as `blocked`, its log not read (`fault`, `readFault`'s). A2 is offline
+// (its `claude agents` fails) until 15:15, then as `a2` says (`none`: a one-account pool). Returns `faultTick`'s view of that tick, the accounts of its
+// launches, and the issue that holds the merge lock.
+function failedReadAfterStop(fault, { a2 = 'offline', issues = () => {}, change = () => {}, ...opts } = {}) {
+  const name = opts.name ?? 'er-i41a';
+  const w = graceWorker(graceTranscript(), { accounts: a2 === 'none' ? ['A1'] : ['A1', 'A2'], ...opts });
+  issues(w);
+  if (a2 !== 'none') w.unreadable.add(w.accts[1].dir);
+  w.tick(T(13, 45));
+  w.launchFails = true;
+  assert.deepEqual(w.tick(T(15, 10)).stopped, [name], fault);
+  w.launchFails = false;
+  if (a2 === 'eligible') w.unreadable.delete(w.accts[1].dir);
+  change(w);
+  Object.assign(w.agents[w.accts[0].dir].find((a) => a.name === name), { state: 'blocked', sessionId: 'session-native-2' });
+  const before = w.launches().length;
+  const [observed] = faultTick([w], [fault], T(15, 15));
+  return [...observed, w.launches().slice(before).map((c) => w.accts.find((x) => x.dir === c.cfg).alias), existsSync(w.lock) ? JSON.parse(readFileSync(w.lock, 'utf8')).issue : null];
+}
+const FAULTS = ['logs', 'metered', 'auth', 'logged out'];
+
+test('#204 decision 24: F057 after a failed read, the replacement of the stopped worker launches on no account that lists it, as a failed listing: none with one account or A2 offline, on A2 once it is eligible', () => {
+  for (const a2 of ['none', 'offline', 'eligible']) {
+    for (const fault of FAULTS) {
+      const at = `A2 ${a2}, a failed ${fault}`;
+      const [read, listing] = [fault, 'agents'].map((f) => failedReadAfterStop(f, { a2 }));
+      assert.deepEqual(read, listing, at);
+      assert.deepEqual([read[0], read[1], read[2], read[4]], a2 === 'eligible' ? [['er-i41a2'], [], [[41, 'implementing', 'er-i41a2', '']], ['A2']]
+        : [[], [], [[41, 'implementing', 'er-i41a', '']], []], at);
+      assert.deepEqual(read[3][0].slice(0, 4), ['er-i41a', 1, 'stopped', 'grace'], at);
+    }
+  }
+});
+
+test('#204 decision 24: F058 after a failed read, no other row launches on the account that lists the stopped worker, as a failed listing, under a batch cap of one', () => {
+  for (const fault of FAULTS) {
+    const opts = { cap: 1, rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43)],
+      issues: (w) => { w.issues[43] = { refined: true, labels: ['hold'] }; }, // #43 is held until 15:15
+      change: (w) => { w.issues[41] = { refined: true, labels: ['hold'] }; w.issues[43] = { refined: true }; } }; // then #41 is held and #43 released
+    const [read, listing] = [fault, 'agents'].map((f) => failedReadAfterStop(f, opts));
+    assert.deepEqual(read, listing, fault);
+    assert.deepEqual([read[0], read[1], read[4]], [[], [], []], fault);
+    assert.deepEqual(read[2].map((x) => x.slice(0, 3)), [[41, 'implementing', 'er-i41a'], [43, 'queued', null]], fault);
+  }
+});
+
+test('#204 decision 24: F059 after a failed read, no merger launches on the account that lists the stopped merger, as a failed listing, once its row is held or removed', () => {
+  for (const holder of ['held', 'removed']) {
+    for (const fault of FAULTS) {
+      const at = `${holder}, a failed ${fault}`;
+      const opts = { name: 'er-pr50m', stage: 'merge', pr: 50, rows: [row(1, 41, { status: 'merging', pr: 50, session: 'er-pr50m' }), row(2, 43, { status: 'reviewing', pr: 51 })],
+        issues: (w) => { w.issues[41] = { refined: true, pr: { number: 50, approved: true } }; w.issues[43] = { refined: true, pr: { number: 51, approved: true } }; },
+        change: (w) => {
+          assert.deepEqual(w.ledger().rows.map((x) => [x.issue, x.status, x.next]), [[41, 'merging', ''], [43, 'reviewing', 'waiting for the merge lock']], at);
+          if (holder === 'held') w.issues[41].labels = ['hold'];
+          else w.edit((l) => { l.rows.splice(0, 1); });
+        } };
+      const [read, listing] = [fault, 'agents'].map((f) => failedReadAfterStop(f, opts));
+      assert.deepEqual(read, listing, at);
+      assert.deepEqual([read[0], read[1], read[4]], [[], [], []], at);
+    }
+  }
+});
+
 test('metrics report the effort and autocompact a session launched with, not later settings (§16)', () => {
   const w = world({ rows: [row(1, 41)] });
   assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
