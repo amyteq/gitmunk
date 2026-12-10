@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.27 redelivers #196, #198 and #181, which merged under 0.10.23 after some hosts had already cached that version, so a beta update now installs `dev-batch`'s coordinator failover (`handover.mjs`) too. `/dev-merge`'s gate stops a PR that changes a plugin's files without raising its `version` above the base branch's current version, and names the plugin, both versions and the next free patch. Every snapshot, including the one right before the merge, collects these facts with `check-merge.mjs plugins` (#200).
+
 - `dev-skills` 0.10.26 adds a background route to `dev-review-pr`'s phase launcher. `run --route background` runs a Claude reviewer phase as a named background session with no tools: the brief (`--prompt`) and the evidence files (`--evidence DIR`) go in one appended system-prompt file, and the only prompt argument is a fixed first message. Before any launch the helper refuses a packet whose estimate, its UTF-8 bytes divided by 2, is over the token budget (100,000 by default, `--token-budget TOKENS`), and lists each file's size. It then waits for the session and writes the report and record from its transcript. Every phase record now lists each packet file's size and SHA-256 in `packet`, a foreground phase receives exactly the brief bytes its record hashes, and every route also redacts a known secret where JSON escapes it (#208).
+
+- `dev-skills` 0.10.26 makes the `dev-batch` loop log `ledger-unreadable-row` once per problem (its row and reason) instead of on every tick. A changed reason or a problem that returns after a fix is logged again. After updating, the first tick that writes its events logs each current problem once (#206).
 
 - `dev-skills` 0.10.25 lets `/dev-batch config` show, set and clear a batch's Claude role account lists after `init` as `impl_accounts`, `reviewer_accounts` and `fixer_accounts`: `none`, or distinct aliases of the batch pool for a role on `claude`. `config` with no keys shows each list and its source, and a pool change that leaves a stage without an account names these keys (#201).
 
