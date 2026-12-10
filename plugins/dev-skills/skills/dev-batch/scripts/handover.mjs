@@ -89,11 +89,11 @@ function retryAfterReset(ctx, retry, alias, listed) {
   ev({ type: 'coordinator-resume-failed', account: alias, session, detail: line }, line);
 }
 
-function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
+function targetChoice({ settings: s, now, st, accountStatus, unread }, sourceAlias) {
   const snapshots = Object.create(null);
   const accounts = [];
   for (const a of s.accounts) {
-    if (a.alias === sourceAlias) continue;
+    if (a.alias === sourceAlias || unread.has(a.alias)) continue; // #204, decision 26: an account of a failed worker read, as one `claude agents` did not list
     const auth = accountStatus(a.alias, true);
     if (!auth.loggedIn || auth.metered) continue;
     const reading = readSnapshot(a.dir, now);

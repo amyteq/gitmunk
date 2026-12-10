@@ -344,14 +344,15 @@ export function tick(ctx) {
   const accountStatus = (alias, fresh, grace) => {
     if (!account.has(alias) || !agents[alias]) return { loggedIn: false, metered: false };
     const { dir } = account.get(alias);
-    const cached = st.login[alias];
+    const cached = !grace && graceOnly.has(alias) ? graceOnly.get(alias) : st.login[alias]; // #204, F066: an ordinary caller decides from the cache develop has
     // A routing change can make a second worker billable. Only display can reuse an earlier tick's probe.
-    if (!probed.has(alias) && (fresh || cached?.dir !== dir || !(now - cached.at < HOUR))) {
+    const probe = fresh || cached?.dir !== dir || !(now - cached.at < HOUR);
+    if (!probed.has(alias) && probe) {
       if (grace) graceOnly.set(alias, cached);
       st.login[alias] = { ...sessions.authStatus(cli(alias)), dir, at: now };
       probed.add(alias);
-    } else if (!grace) graceOnly.delete(alias); // an ordinary caller's probe, which develop makes and keeps
-    const auth = st.login[alias];
+    } else if (!grace && probe) graceOnly.delete(alias); // an ordinary caller's probe, which develop makes and keeps; a cache hit leaves the entry to restore
+    const auth = probe ? st.login[alias] : cached;
     return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
   };
   const ended = []; // ended by themselves this tick: metrics in step 6
@@ -464,7 +465,7 @@ export function tick(ctx) {
   if (checked.down) return checked.down;
   const facts = checked.value;
   if (s.coordinator_failover === 'on' && !s.paused) {
-    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev, lineOk });
+    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, unread, cli, now, st, ev, lineOk });
   }
   for (const [e, until] of graced) e.detail = `usage-limit grace stop; ${e.account} cools until ${iso(Math.max(st.cooling[e.account] ?? until, until))}`;
   const display = coordinatorDisplay(dir, s);

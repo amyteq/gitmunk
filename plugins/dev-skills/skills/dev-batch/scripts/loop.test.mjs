@@ -2738,6 +2738,14 @@ test('#204 decision 25: accepted limitation: a grace note older than a prompt on
   }
 });
 
+// `status --batch`'s account of each session in `w`.
+function statusAccounts(w) {
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DEV_BATCH_|CLAUDE_|DEV_SKILLS_)/.test(k))), HOME: w.root };
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('./batch.mjs', import.meta.url)), 'status', '--batch', w.dir], { cwd: w.root, env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  return JSON.parse(r.stdout).sessions.map((x) => [x.name, x.account]);
+}
+
 // F066: #41's implementer er-i41a runs on A2, a metered account, beside #42's reviewer er-pr52, listed `blocked` there; the coordinator's account is A1.
 // The 13:47 tick shows A2 metered. At 13:50 er-i41a is listed `working`, its transcript holds a grace note (`grace`) or not, A2's auth probe fails,
 // and #42's PR label read aborts the tick. er-pr52 is listed `working` again, so only a grace check probes A2, or `blocked`, which probes A2 on develop too.
@@ -2749,12 +2757,7 @@ test('#204 F066 a tick that GitHub aborts keeps no auth probe only a grace check
       w.issues[42] = { refined: true, pr: { number: 52 } };
       w.agent('er-pr52', { alias: 'A2', state: 'blocked', stage: 'review', issue: 42, pr: 52 });
       w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
-      const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(DEV_BATCH_|CLAUDE_|DEV_SKILLS_)/.test(k))), HOME: w.root };
-      const accounts = () => { // `status --batch`'s account of each session
-        const r = spawnSync(process.execPath, [fileURLToPath(new URL('./batch.mjs', import.meta.url)), 'status', '--batch', w.dir], { cwd: w.root, env, encoding: 'utf8' });
-        assert.equal(r.status, 0, r.stdout + r.stderr);
-        return JSON.parse(r.stdout).sessions.map((x) => [x.name, x.account]);
-      };
+      const accounts = () => statusAccounts(w);
       assert.equal(!!w.tick(T(13, 47)).githubDown, false, at);
       assert.deepEqual(accounts(), [['er-i41a', 'A2 metered'], ['er-pr52', 'A2 metered']], at);
       if (grace) writeFileSync(w.transcript, graceTranscript());
@@ -2793,6 +2796,41 @@ test('#204 F066 after a tick that GitHub aborts, the next healthy poll still sho
     writeFileSync(w.transcript, `${JSON.stringify(userEntry)}\n`, { flag: 'a' });
     assert.equal(w.tick(T(13, 55)).githubDown, undefined, String(grace));
     assert.deepEqual([...shown(), w.worker().state, w.limits(), w.loop().cooling], [true, true, 'working', [], {}], String(grace));
+  }
+});
+
+// F066, a display cache hit: as above, but at 13:50 #42's reviewer er-pr52 on A2 asks for input, so both worlds write the ledger, and the tick's second read
+// of the source (`reread`) or its ledger PATCH (`patch`) fails after the coordinator display has read A1, which only a grace check probed; or (`late`) #43,
+// held by its label until then and refined by the coordinator, launches and its hold-label read fails, which the tick reports after its ledger write.
+test('#204 F066 a display cache hit after a grace check\'s auth probe keeps the coordinator\'s account metered when the ledger reread, the PATCH or a later label read aborts the tick, as on develop', () => {
+  for (const abort of ['reread', 'patch', 'late']) {
+    const [graced, control] = [true, false].map((grace) => { // false: no grace check, as on develop
+      const w = graceWorker(null, { accounts: ['A1', 'A2'], rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42, { status: 'reviewing', pr: 52, session: 'er-pr52' }), ...(abort === 'late' ? [row(3, 43)] : [])] });
+      Object.assign(w.issues, { 42: { refined: true, pr: { number: 52 } }, 43: { labels: ['hold'] } });
+      const reviewer = w.agent('er-pr52', { alias: 'A2', state: 'working', stage: 'review', issue: 42, pr: 52 });
+      writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[0].dir }, ...(abort === 'late' && { refineOwner: 'coordinator' }) }));
+      w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'vertex' });
+      const shown = () => [JSON.parse(readFileSync(join(w.dir, 'coordinator.json'), 'utf8')).metered, w.ledger().summary.some((l) => l.includes('Claude account A1 (metered)'))];
+      w.tick(T(13, 47));
+      assert.deepEqual(shown(), [true, true], abort);
+      w.issues[43] = {};
+      if (grace) writeFileSync(w.transcript, graceTranscript());
+      w.auth[w.accts[0].dir] = { code: 1, stdout: '', stderr: 'auth status failed' };
+      w.set('er-pr52', 'blocked');
+      w.logs[reviewer] = 'Which test runner should I use?\n';
+      const [gh, edits] = [w.gh, w.edits.length];
+      let reads = 0;
+      const fails = { reread: (args) => args[1] === `repos/${REPO}/issues/40` && ++reads === 2, patch: (args) => args[2] === 'PATCH', late: (args) => args.at(-1).includes('/issues/43/labels') }[abort];
+      w.gh = (args) => (fails(args) ? { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' } : gh(args));
+      assert.equal(w.tick(T(13, 50)).githubDown, true, abort);
+      w.gh = gh;
+      const aborted = [w.edits.length - edits, ...shown(), statusAccounts(w)];
+      writeFileSync(w.transcript, `${JSON.stringify(userEntry)}\n`, { flag: 'a' });
+      assert.equal(w.tick(T(13, 55)).githubDown, undefined, abort);
+      return [...aborted, ...shown(), w.ledger().rows.map((r) => [r.issue, r.status, r.next]), w.worker().state, w.limits(), w.loop().cooling];
+    });
+    assert.deepEqual(graced, control, abort);
+    assert.deepEqual(graced.slice(0, 6), [abort === 'late' ? 1 : 0, true, true, [['er-i41a', 'A1 metered'], ['er-pr52', 'A2']], true, true], abort); // `late` wrote the ledger
   }
 });
 
@@ -2857,6 +2895,43 @@ test('#204 decision 24: F059 after a failed read, no merger launches on the acco
       const [read, listing] = [fault, 'agents'].map((f) => failedReadAfterStop(f, opts));
       assert.deepEqual(read, listing, at);
       assert.deepEqual([read[0], read[1], read[4]], [[], [], []], at);
+    }
+  }
+});
+
+// Decision 26 (F067): #41's worker er-i41a on A1 is grace-stopped at 13:45, and A1 cools until 15:10. A2, the coordinator's account, is above the cap, so the
+// worker keeps its slot. At 15:11 A1 lists the worker `blocked` and reading it fails (`fault`, `readFault`'s; `agents` is the failed-listing control), and A2 is
+// at 100% until 16:00. `path`: `transfer`, the Claude coordinator on A2 hands over at once; `retry`, it was deferred at 13:45 to A2's window end at 15:05,
+// which 15:11 finds extended; `codex`, a Codex coordinator's wake is usage-limited at 15:11. Returns `faultTick`'s view of 15:11, the accounts of its
+// takeover launches, its `coordinator-failover-deferred` events and whether the coordinator route is unchanged.
+function handoverAfterFailedRead(fault, path) {
+  const w = graceWorker(graceTranscript(), { accounts: ['A1', 'A2'] });
+  const file = (name) => join(w.dir, name);
+  const put = (name, value) => writeFileSync(file(name), JSON.stringify(value));
+  const a2 = (five, reset) => writeFileSync(join(w.accts[1].dir, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: five, resets_at: reset / 1000 }, seven_day: { used_percentage: 10 } }));
+  const deferred = () => w.events().filter((e) => e.type === 'coordinator-failover-deferred').length;
+  put('settings.json', { ...JSON.parse(readFileSync(file('settings.json'), 'utf8')), coordinator_failover: 'on' });
+  put('coordinator.json', { coordinator: 'er-i40c', alias: 'A2', metered: false });
+  put('coordinator-display.json', { identity: path === 'codex' ? { agent: 'codex', label: 'lead' } : { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[1].dir }, selection: 'old' });
+  a2(path === 'retry' ? 100 : 90, T(15, 5));
+  w.tick(T(13, 45));
+  assert.deepEqual([w.worker().state, w.loop().cooling.A1, deferred(), w.launches().length], ['limited', T(15, 10), path === 'retry' ? 1 : 0, 0], path);
+  a2(100, T(16));
+  if (path === 'codex') put('wake-binding.json', { host: hostname(), cwd: w.root, threadId: '00000000-0000-4000-8000-000000000001', socket: join(w.root, 'socket'), limitedTurn: 'limited' });
+  w.set('er-i41a', 'blocked');
+  const [route, before] = [readFileSync(file('coordinator.json'), 'utf8'), deferred()];
+  const [observed] = faultTick([w], [fault], T(15, 11));
+  return [...observed, w.launches().map((c) => w.accts.find((x) => x.dir === c.cfg).alias), deferred() - before, readFileSync(file('coordinator.json'), 'utf8') === route];
+}
+
+test('#204 decision 26: F067 after a failed read, automatic coordinator handover launches no coordinator on that account, as a failed listing: it defers and keeps the route, on a transfer, an extended retry and a Codex wake', () => {
+  for (const path of ['transfer', 'retry', 'codex']) {
+    for (const fault of FAULTS) {
+      const at = `${path}, a failed ${fault}`;
+      const [read, listing] = [fault, 'agents'].map((f) => handoverAfterFailedRead(f, path));
+      assert.deepEqual(read, listing, at);
+      assert.deepEqual([read[0], read[1], read[2], read[4], read[5], read[6]], [[], [], [[41, 'implementing', 'er-i41a', '']], [], 1, true], at);
+      assert.deepEqual(read[3][0].slice(0, 4), ['er-i41a', 1, 'unknown', 'grace'], at);
     }
   }
 });
