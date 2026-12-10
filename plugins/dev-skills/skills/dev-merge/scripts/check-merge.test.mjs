@@ -420,20 +420,23 @@ test('#200 the gate needs the plugin version facts of its own head and main', ()
 });
 
 /**
- * D6: until the test ends, Git (fixtures, controls and the collector) sees no inherited GIT_* variable and no global or system config,
- * so a contributor's signing, hash default, hooks, templates, tracing or replacement settings cannot decide a #200 test. Call it once per test.
+ * D6 and D7: until the test ends, Git (fixtures, controls and the collector) sees no inherited GIT_* variable, no global or system config, no
+ * per-user or system ignore or attributes file and no template directory, so a contributor's signing, hash default, hooks, templates, ignores,
+ * encodings, tracing or replacement settings cannot decide a #200 test. HOME and XDG_CONFIG_HOME are `home`, a new empty directory. Call it once per test.
  */
-const isolate = (t) => {
+const isolate = (t, home) => {
   const saved = { ...process.env };
   for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
-  Object.assign(process.env, { GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' });
+  mkdirSync(home);
+  // An empty GIT_TEMPLATE_DIR makes git init copy no template, not even the installation's default (its info/exclude and hooks).
+  Object.assign(process.env, { GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1', GIT_TEMPLATE_DIR: '', HOME: home, XDG_CONFIG_HOME: home });
   t.after(() => { for (const key of Object.keys(process.env)) delete process.env[key]; Object.assign(process.env, saved); });
 };
-/** A throwaway repository for the plugin facts in the D6 environment: commit() writes text or bytes, commits them and returns the SHA. */
+/** A throwaway repository for the plugin facts in the D6 and D7 environment: commit() writes text or bytes, commits them and returns the SHA. */
 const pluginRepo = (t, format = 'sha1') => {
-  isolate(t);
   const root = mkdtempSync(join(tmpdir(), 'dev-merge-versions-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  isolate(t, join(root, 'home'));
   const repo = join(root, 'repo');
   git(root, 'init', '-q', '-b', 'main', `--object-format=${format}`, repo);
   const run = (...args) => git(repo, ...args);
