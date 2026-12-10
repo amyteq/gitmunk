@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.28 treats a `dev-batch` worker that Claude Code stopped with its usage-limit grace note as `limited`, although `claude agents` still lists it `working`. The loop reads the stop from the worker's transcript, cools its account until the reset stated in that turn, else the latest reset of a usage window at 100%, else one hour, and relaunches the stage at the same attempt: at once on another eligible account, or after the cooling ends in a one-account pool (#204).
+- `dev-skills` 0.10.30 treats a `dev-batch` worker that Claude Code stopped with its usage-limit grace note as `limited`, although `claude agents` still lists it `working`. The loop reads the stop from the worker's transcript, cools its account until the reset stated in that turn, else the latest reset of a usage window at 100%, else one hour, and relaunches the stage at the same attempt: at once on another eligible account, or after the cooling ends in a one-account pool (#204).
 
 - `dev-skills` 0.10.29 makes `/dev-batch` retry a deferred Claude coordinator handover by the source account’s usage reset. If the coordinator is still idle and its transcript has no entry since the reset, the loop stops it and resumes the same session with `continue`. Its name, history and event-wait selection survive the reset (#203).
 
