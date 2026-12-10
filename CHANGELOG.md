@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.32 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
+- `dev-skills` 0.10.33 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
 
 - `dev-skills` 0.10.32 shows the active Claude coordinator’s recorded model and effort in the `dev-batch` ledger. The usage-cap bullet also shows the batch’s effective autocompact window and coordinator failover setting (#207).
 
