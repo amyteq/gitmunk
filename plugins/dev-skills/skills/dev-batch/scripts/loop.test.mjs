@@ -134,6 +134,13 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
     if (args[0] === 'auth') return w.auth[cfg] ?? ok({ loggedIn: true });
     if (args[0] === 'logs') return { code: 0, stdout: w.logs[args[1]] ?? '', stderr: '' };
     if (args[0] === 'stop') { if (w.stopFails) return { code: 1, stdout: '', stderr: 'stop failed' }; const a = list.find((x) => x.id === args[1]); if (a) a.state = 'stopped'; return { code: a ? 0 : 1, stdout: '', stderr: '' }; }
+    if (args[0] === '--bg' && args[1] === '--resume') {
+      const a = list.find(x => x.sessionId === args[2]);
+      if (a?.state !== 'stopped') return { code: 1, stderr: 'expected a stopped session' };
+      if (w.onResume) return w.onResume(a);
+      a.state = 'working';
+      return { code: 0, stdout: `note: woke session ${a.id} with its saved options\nbackgrounded · ${a.id} · ${a.name}\n` };
+    }
     if (args[0] === '--bg') {
       w.onLaunch?.(args[args.indexOf('--name') + 1]);
       if (w.launchFails) return { code: 1, stdout: '', stderr: 'launch failed' };
@@ -4279,8 +4286,8 @@ test('a malformed saved cooldown stops dispatch before the loop can discard it',
   assert.equal(calls(), 0);
 });
 
-function failoverWorld({ setting = 'on', rows = [], paused = false } = {}) {
-  const w = world({ rows, accounts: ['A1', 'A2', 'A3'] });
+function failoverWorld({ setting = 'on', rows = [], paused = false, accounts = ['A1', 'A2', 'A3'] } = {}) {
+  const w = world({ rows, accounts });
   w.put = (file, value) => writeFileSync(join(w.dir, file), JSON.stringify(value));
   w.get = file => JSON.parse(readFileSync(join(w.dir, file)));
   const settings = w.get('settings.json');
@@ -4295,8 +4302,8 @@ function failoverWorld({ setting = 'on', rows = [], paused = false } = {}) {
   w.put('lease.json', { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c', alias: 'A1' });
   w.usage = (index, five, seven, reset) => writeFileSync(join(w.accts[index].dir, 'dev-batch-usage.json'),
     JSON.stringify({ five_hour: { used_percentage: five, resets_at: reset && reset / 1000 }, seven_day: { used_percentage: seven, resets_at: reset && reset / 1000 } }));
-  w.usage(1, 40, 40);
-  w.usage(2, 20, 20);
+  if (accounts.length > 1) w.usage(1, 40, 40);
+  if (accounts.length > 2) w.usage(2, 20, 20);
   w.handoffs = () => w.launches().filter(c => c.args.at(-1).startsWith('/dev-batch takeover '));
   return w;
 }
@@ -4491,6 +4498,333 @@ test('retirement rechecks the checkout before stopping a previously listed coord
   w.tick(T(10, 5));
   assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop'), []);
   assert.deepEqual(w.loop().failover.retired, []);
+});
+
+const reset = T(12);
+const resetIso = '2026-11-19T12:00:00.000Z';
+const coordinatorFiles = ['coordinator.json', 'coordinator-display.json', 'lease.json'];
+
+function resumeWorld(options = {}) {
+  const w = failoverWorld({ accounts: ['A1'], ...options });
+  const cfg = w.accts[0].dir;
+  const id = w.agent('er-i40c', { record: false });
+  const agent = w.agents[cfg][0];
+  const project = join(cfg, 'projects', 'checkout');
+  mkdirSync(project, { recursive: true });
+  w.transcript = join(project, agent.sessionId + '.jsonl');
+  writeFileSync(w.transcript, JSON.stringify({ timestamp: '2026-11-19T11:59:00Z' }) + '\n');
+  w.usage(0, 100, 10, reset);
+  w.actions = () => w.claudeCalls.filter(c => c.args[0] === 'stop' || c.args[0] === '--bg');
+  w.coordinatorFiles = () => coordinatorFiles.map(file => readFileSync(join(w.dir, file), 'utf8'));
+  w.resumeCalls = [
+    { cfg, cwd: '/w', args: ['stop', id] },
+    { cfg, cwd: '/w', args: ['--bg', '--resume', agent.sessionId, '--', 'continue'] },
+  ];
+  return w;
+}
+
+test('#203 AC-1: off and legacy batches do nothing across the only account’s reset', () => {
+  for (const setting of ['off', 'legacy']) {
+    const w = resumeWorld({ setting });
+    const before = w.coordinatorFiles();
+    for (const now of [T(10), reset, T(13)]) {
+      w.tick(now);
+      assert.deepEqual(w.coordinatorFiles(), before);
+      assert.equal(Object.hasOwn(w.loop(), 'failover'), false);
+    }
+    assert.deepEqual(w.actions(), []);
+    assert.ok(!w.events().some(e => /failover|handover|resum/i.test(e.type)));
+    assert.ok(!w.ledger().log.some(l => /failover|handover|resum/i.test(l.event)));
+  }
+});
+
+test('#203 AC-2: a one-account deferral is logged once and stays quiet until the reset', () => {
+  const w = resumeWorld();
+  for (const now of [T(10), T(11), reset - 1]) {
+    w.tick(now);
+    assert.deepEqual(w.actions(), []);
+    const reports = w.events().filter(e => e.type === 'coordinator-failover-deferred');
+    assert.equal(reports.length, 1);
+    assert.ok(reports[0].detail.includes(resetIso));
+    assert.equal(w.ledger().log.length, 1);
+    assert.ok(w.ledger().log[0].event.includes(resetIso));
+    assert.equal(w.loop().failover.retry.at, reset);
+  }
+});
+
+test('#203 AC-2: an earlier target reset keeps its handover, a later one is capped at the source reset', () => {
+  for (const otherReset of [T(11), T(13)]) {
+    const w = resumeWorld({ accounts: ['A1', 'A2'] });
+    w.usage(1, 100, 10, otherReset);
+    w.tick(T(10));
+    assert.equal(w.loop().failover.retry.at, Math.min(otherReset, reset));
+    if (otherReset < reset) {
+      w.edit(l => { l.authorization = null; });
+      w.tick(otherReset);
+      assert.deepEqual(w.actions(), []);
+      w.edit(l => { l.authorization = AUTH; });
+      w.tick(otherReset + 1);
+      assert.equal(w.handoffs().length, 1);
+      assert.equal(w.handoffs()[0].cfg, w.accts[1].dir);
+    } else {
+      w.tick(reset);
+      assert.deepEqual(w.actions(), w.resumeCalls);
+    }
+  }
+});
+
+test('#203 D2: a later source window still hands over at the earlier target reset', () => {
+  const w = resumeWorld({ accounts: ['A1', 'A2'] });
+  w.put('loop.json', { cooling: { A1: reset } });
+  w.usage(0, 100, 10, T(15));
+  w.usage(1, 100, 10, T(13));
+  w.tick(T(10));
+  w.tick(reset);
+  assert.deepEqual(w.actions(), []);
+  assert.equal(w.loop().failover.retry.at, T(13));
+  w.tick(T(13, 1));
+  assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[1].dir]);
+});
+
+test('#203 D2: a failed handover at the old reset backs off within the later source window', () => {
+  const w = resumeWorld({ accounts: ['A1', 'A2'] });
+  w.usage(1, 100, 10, reset);
+  w.tick(T(10));
+  w.put('loop.json', { ...w.loop(), cooling: { A1: T(15) } });
+  w.launchFails = true;
+  w.tick(reset);
+  assert.equal(w.handoffs().length, 1);
+  assert.equal(w.loop().failover.retry.at, T(12, 5));
+  w.tick(T(12, 4));
+  assert.equal(w.handoffs().length, 1);
+  w.launchFails = false;
+  w.tick(T(12, 5));
+  assert.equal(w.get('coordinator.json').alias, 'A2');
+});
+
+test('#203 AC-4: a timestamp at or after reset or a working coordinator clears the retry silently', () => {
+  for (const activity of ['2026-11-19T12:01:00Z', resetIso, 'working']) {
+    const w = resumeWorld();
+    w.tick(T(10));
+    if (activity === 'working') w.set('er-i40c', 'working');
+    else fs.appendFileSync(w.transcript, JSON.stringify({ timestamp: activity }) + '\n{"type":"metadata"}\n');
+    const before = w.events();
+    for (const now of [activity === 'working' ? reset : T(12, 1), T(12, 5), T(13)]) {
+      w.tick(now);
+      assert.equal(w.loop().failover.retry, undefined);
+    }
+    assert.deepEqual(w.actions(), []);
+    assert.deepEqual(w.events(), before);
+  }
+});
+
+test('#203 AC-6: unreadable coordinator activity clears once and leaves every session alone', () => {
+  for (const condition of ['unlisted', 'duplicate', 'missing checkout', 'failed listing', 'other checkout', 'missing transcript', 'malformed transcript', 'missing sessionId', 'invalid ID', 'unknown state']) {
+    const w = resumeWorld();
+    const cfg = w.accts[0].dir;
+    const agent = w.agents[cfg][0];
+    w.tick(T(10));
+    switch (condition) {
+      case 'unlisted': w.agents[cfg] = []; break;
+      case 'duplicate': w.agent(agent.name, { record: false }); break;
+      case 'missing checkout': w.agent(agent.name, { record: false, cwd: null }); break;
+      case 'failed listing': w.unreadable.add(cfg); break;
+      case 'other checkout': agent.cwd = '/elsewhere'; break;
+      case 'missing transcript': rmSync(w.transcript); break;
+      case 'malformed transcript': fs.appendFileSync(w.transcript, '{'); break;
+      case 'missing sessionId': delete agent.sessionId; break;
+      case 'invalid ID': agent.id = 12345678; break;
+      case 'unknown state': agent.state = 'unknown'; break;
+    }
+    w.tick(reset);
+    assert.equal(w.loop().failover.retry, undefined, condition);
+    w.tick(T(13));
+    assert.deepEqual(w.actions(), [], condition);
+    const lines = w.ledger().log.filter(l => l.event.includes('activity could not be read'));
+    assert.equal(lines.length, 1, condition);
+    assert.ok(lines[0].event.includes(resetIso), condition);
+  }
+});
+
+test('#203 AC-7a–d: stop and resume the same selected session once, including on a late tick', async () => {
+  for (const firstTick of [reset, T(14)]) {
+    const w = resumeWorld();
+    w.tick(T(10));
+    const before = w.coordinatorFiles();
+    const start = w.claudeCalls.length;
+    w.tick(firstTick);
+    assert.equal(w.claudeCalls.slice(start).filter(c => c.args[0] === 'agents').length, 1);
+    assert.equal(w.loop().failover.retry, undefined);
+    assert.deepEqual(w.actions(), w.resumeCalls);
+    assert.deepEqual(w.coordinatorFiles(), before);
+    const event = w.events().filter(e => e.type === 'coordinator-resumed');
+    assert.equal(event.length, 1);
+    assert.equal(event[0].session, 'er-i40c');
+    assert.ok(event[0].detail.includes(resetIso));
+    const log = w.ledger().log.filter(l => l.event.includes('er-i40c') && /resumed/.test(l.event));
+    assert.equal(log.length, 1);
+    assert.ok(log[0].event.includes(resetIso));
+    queueJudgment(w.dir, { type: 'stall', task: 41 });
+    const claimed = await wait(w.dir, { selection: 'old', timeoutSeconds: 0 });
+    assert.equal(claimed.code, 0);
+    assert.deepEqual(claimed.events.map(e => e.type), ['stall']);
+    w.set('er-i40c', 'done');
+    for (const delay of [5, 60]) w.tick(firstTick + delay * 60_000);
+    assert.deepEqual(w.actions(), w.resumeCalls);
+  }
+});
+
+test('#203 AC-7: an interrupted resume recovers from the listed session state on the next tick', () => {
+  for (const accepted of [false, true]) {
+    const w = resumeWorld();
+    w.tick(T(10));
+    w.onResume = agent => {
+      if (accepted) agent.state = 'working';
+      throw new Error('interrupted at resume');
+    };
+    assert.throws(() => w.tick(reset), /interrupted at resume/);
+    assert.equal(w.loop().failover.retry?.at, reset);
+    const calls = w.actions().length;
+    w.onResume = null;
+    w.tick(T(12, 1));
+    w.tick(T(12, 5));
+    assert.deepEqual(w.actions().slice(calls), accepted ? [] : w.resumeCalls);
+    assert.equal(w.loop().failover.retry, undefined);
+  }
+});
+
+test('#203 AC-7e: a retry stays due until the edited authorization is re-recorded', () => {
+  const w = resumeWorld();
+  w.tick(T(10));
+  const grant = AUTH.replace('09:00', '11:59');
+  w.edit(l => { l.authorization = grant; });
+  w.tick(reset - 1); // The tick records the owner edit independently of failover.
+  const before = w.events();
+  for (const now of [reset, T(13)]) {
+    w.tick(now);
+    assert.deepEqual(w.actions(), []);
+    assert.deepEqual(w.events(), before);
+    assert.ok(w.loop().failover.retry.at <= now);
+  }
+  // config --authorization saves the grant in settings and publishes the same line in the ledger.
+  w.put('settings.json', { ...w.get('settings.json'), authorization: grant });
+  assert.equal(w.ledger().authorization, grant);
+  w.tick(T(13, 1));
+  assert.deepEqual(w.actions(), w.resumeCalls);
+  assert.equal(w.loop().failover.retry, undefined);
+});
+
+test('#203 AC-7e: the metered marker follows the account during an authorization hold', () => {
+  const w = resumeWorld();
+  w.tick(T(10));
+  w.edit(l => { l.authorization = null; });
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'foundry' });
+  w.tick(reset);
+  assert.equal(w.get('coordinator.json').metered, true);
+  assert.equal(w.loop().failover.retry.at, reset);
+  assert.deepEqual(w.actions(), []);
+});
+
+test('#203 AC-7f: failed stops, failed resumes and copy receipts back off to one hour', () => {
+  for (const failure of ['stop', 'resume', 'copy', 'missing receipt']) {
+    const w = resumeWorld();
+    w.tick(T(10));
+    const cfg = w.accts[0].dir;
+    const copy = 'c0000001';
+    if (failure === 'stop') w.stopFails = true;
+    if (failure === 'resume') w.onResume = a => ({ code: 1, stdout: 'backgrounded · ' + a.id });
+    if (failure === 'missing receipt') w.onResume = () => ({ code: 0, stdout: 'note: woke session without a receipt' });
+    if (failure === 'copy') w.onResume = a => {
+      w.agents[cfg].push({ ...a, id: copy, sessionId: 'session-copy', state: 'working' });
+      return { code: 0, stdout: `backgrounded · ${copy} · ${a.name}\n` };
+    };
+    const expected = failure === 'stop' ? w.resumeCalls.slice(0, 1) : [...w.resumeCalls];
+    if (failure === 'copy') expected.push({ cfg, cwd: '/w', args: ['stop', copy] });
+    let now = reset;
+    for (const [index, delay] of [5, 10, 20, 40, 60, 60].entries()) {
+      const calls = w.actions().length;
+      w.tick(now);
+      assert.deepEqual(w.actions().slice(calls), expected, failure);
+      // Each retry starts with just the original in the listing (AC-6 covers a copy still listed).
+      if (failure === 'copy') assert.equal(w.agents[cfg].pop().state, 'stopped');
+      now += delay * 60_000;
+      assert.equal(w.loop().failover.retry.at, now);
+      const iso = new Date(now).toISOString();
+      const events = w.events().filter(e => e.type === 'coordinator-resume-failed');
+      assert.equal(events.length, index + 1);
+      assert.ok(events.at(-1).detail.includes(iso));
+      assert.equal(w.ledger().log.filter(l => l.event.includes(iso) && /failed/i.test(l.event)).length, 1);
+      w.tick(now - 1);
+      assert.deepEqual(w.actions().slice(calls), expected);
+    }
+    w.stopFails = false;
+    w.onResume = null;
+    const calls = w.actions().length;
+    w.tick(now);
+    assert.deepEqual(w.actions().slice(calls), w.resumeCalls);
+    assert.equal(w.loop().failover.retry, undefined);
+  }
+});
+
+test('#203 AC-7f: a failed stop does not save partial tick state ahead of its event', () => {
+  const w = resumeWorld();
+  w.tick(T(10));
+  const before = w.loop();
+  w.stopFails = true;
+  const journal = join(w.dir, 'events.jsonl');
+  rmSync(journal);
+  mkdirSync(journal);
+  assert.throws(() => w.tick(reset), { code: 'EISDIR' });
+  assert.deepEqual(w.loop(), before);
+});
+
+test('#203 AC-7g: a later saturated window defers once and moves the activity cutoff', () => {
+  const w = resumeWorld();
+  w.tick(T(10));
+  w.usage(0, 100, 10, T(14));
+  fs.appendFileSync(w.transcript, JSON.stringify({ timestamp: resetIso }) + '\n');
+  for (const now of [reset, T(13)]) {
+    w.tick(now);
+    assert.deepEqual(w.actions(), []);
+    const reports = w.events().filter(e => e.type === 'coordinator-failover-deferred');
+    assert.equal(reports.length, 2);
+    assert.ok(reports[1].detail.includes('2026-11-19T14:00:00.000Z'));
+    assert.equal(w.ledger().log.filter(l => l.event.includes('2026-11-19T14:00:00.000Z')).length, 1);
+  }
+  w.tick(T(14));
+  assert.deepEqual(w.actions(), w.resumeCalls);
+  assert.ok(w.events().find(e => e.type === 'coordinator-resumed').detail.includes('2026-11-19T14:00:00.000Z'));
+});
+
+test('#203 AC-7h: a logged-out or metered source clears the retry with a ledger entry', () => {
+  for (const auth of [{ loggedIn: false }, { loggedIn: true, apiProvider: 'foundry' }]) {
+    const w = resumeWorld();
+    w.tick(T(10));
+    w.auth[w.accts[0].dir] = ok(auth);
+    w.tick(reset);
+    assert.deepEqual(w.actions(), []);
+    assert.equal(w.loop().failover.retry, undefined);
+    const log = w.ledger().log.filter(l => l.event.includes('cannot resume the coordinator'));
+    assert.equal(log.length, 1);
+    assert.ok(log[0].event.includes(resetIso));
+  }
+});
+
+test('#203 AC-7i: a takeover cancels the old coordinator’s retry', () => {
+  for (const sameName of [false, true]) {
+    const w = resumeWorld();
+    w.tick(T(10));
+    const display = w.get('coordinator-display.json');
+    display.selection = 'new';
+    if (!sameName) display.identity.locator = 'er-i40c2';
+    w.put('coordinator-display.json', display);
+    w.put('coordinator.json', { ...w.get('coordinator.json'), coordinator: display.identity.locator });
+    w.tick(reset - 1);
+    assert.equal(w.loop().failover.retry, undefined);
+    w.tick(reset);
+    assert.deepEqual(w.actions(), []);
+    assert.equal(w.loop().failover.retry, undefined);
+  }
 });
 
 function codexFailoverWorld(setting) {

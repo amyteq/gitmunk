@@ -39,8 +39,8 @@ Use this rubric for the review loop: a coverage, consistency or decision gap is 
 |---|---|---|
 | **P0** | Irreversible harm or an action outside authority on a realistic path: permanent data loss, an exposed secret, a write to the wrong repository or branch, a merge, force-push or destructive operation, an auth/RLS bypass | Yes |
 | **P1** | On a realistic path: a wrong authorized write, human data loss that needs manual recovery, or a listed acceptance case that fails. Also: a required test or check fails at the exact head; a fixed P0/P1 has no regression test; a listed AC case whose only test is missing or cannot fail | Yes |
-| **P2** | Recoverable wrong output, such as a duplicate comment, over-reporting or a misleading message; a missing edge-case test | No; the writer dispositions it |
-| **P3** | Crafted or improbable input, precision, naming, wording | No |
+| **P2** | Recoverable wrong output, such as a duplicate comment, over-reporting or a misleading message; a missing edge-case test | No. It is recorded `residual` when a closing full review leaves no valid P0/P1 or `requirement-gap` open, or when a verification-only review first raises it ([routing](../SKILL.md#findings-and-dispositions)); otherwise, while still `open` after a numbered round's review, it starts that round's writer phase, which dispositions it; once `residual`, it reaches a writer only after new evidence reopens it |
+| **P3** | Crafted or improbable input, precision, naming, wording | No. It is recorded `residual` when only P3s are open and nothing is pending after a numbered round's adjudication, when a closing full review leaves no valid P0/P1 or `requirement-gap` open, or when a verification-only review first raises it; otherwise, while still `open`, it goes to the writer phase that a P0, P1 or P2 starts in a numbered round; once `residual`, it reaches a writer only after new evidence reopens it |
 
 - A P0/P1 defect states actor → steps → harm on a realistic path; without one it is capped at P3. The evidence P1s — a failing required check, a missing regression test, an unevidenced AC case — cite the check output or the AC case instead; for a change with no executable surface, a recorded walkthrough of the case is its test.
 - Test code is evidence, not product: raise no finding on its quality, structure, naming or duplication beyond the test rows above.
@@ -48,6 +48,27 @@ Use this rubric for the review loop: a coverage, consistency or decision gap is 
 - A merge conflict with the base is a blocking gate routed to the writer, not a severity.
 
 Use `requirement-gap` in the finding column when the approved AC leaves the required ordering unspecified. Give the gap a dash in Priority. Assign each independently evidenced defect its own ID and priority under the rubric. Show both orderings and the owner question under the gap ID, as in the [reviewer packet](agents.md#handoff-packet-both-roles).
+
+### Residual after a clean delta
+
+In round 4 of 10, a delta review verifies the fix for F009, the last open finding. It leaves no open or pending work and no valid P0/P1, so it would end the loop, and the round's step 2 runs the closing full review of that same base/head. That review raises one new P2, F011, a missing test for an empty list, and no P0/P1 or `requirement-gap`. The coordinator records F011 `residual` under the [routing rules](../SKILL.md#findings-and-dispositions) and goes to the terminal approval check. No writer phase starts after that review. Step 3 then publishes one round 4 report, which also records the delta's settlement of F009:
+
+```markdown
+<!-- dev-review-pr: sample round=4 phase=review -->
+## PR review — round 4 / 10 — full
+
+Base: [bbbbbbb](https://github.com/example-org/example-repo/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb) · Reviewed head: [ccccccc](https://github.com/example-org/example-repo/commit/cccccccccccccccccccccccccccccccccccccccc) · [Scope / AC](https://github.com/example-org/example-repo/issues/1)
+
+| ID | Priority | Finding / concrete impact / smallest remedy | Evidence at reviewed head | Ledger state / adjudication |
+|---|---|---|---|---|
+| F011 | P2 | No test covers an empty list; add one. | [`list.test.mjs`](https://github.com/example-org/example-repo/blob/cccccccccccccccccccccccccccccccccccccccc/list.test.mjs#L1-L20) has no empty-list case. | residual |
+
+Ledger: F009 reopens=0 resolved by this round's delta · F011 reopens=0 residual
+Verdict: approval-eligible
+Unresolved P0/P1: none. Residual P2/P3: F011.
+```
+
+In the control case the same closing full review also raises F012, a valid P1. F011 then stays `open`, the verdict is `continue`, and round 4's writer phase starts for F012 and takes F011 with it. The run reaches the terminal approval check only after a later full review of the latest writer's result head leaves no valid P0/P1 open: round 5's closing full review when its delta would end the loop, or step 6's verification-only review after the last writer phase.
 
 ## Growth
 
