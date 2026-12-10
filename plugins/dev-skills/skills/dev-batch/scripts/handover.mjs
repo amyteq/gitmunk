@@ -6,7 +6,7 @@ import { sourceUrl } from './facts.mjs';
 import { appendedScope } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import { recordRoute, saveDisplay } from './state.mjs';
-import { publicAccount, publicLocator, publicName } from './summary.mjs';
+import { coordinatorOptions, publicAccount, publicLocator, publicName } from './summary.mjs';
 import { invalidateWake, withLimitedWake } from './wake.mjs';
 
 const HOUR = 3_600_000;
@@ -20,13 +20,14 @@ export function launchSuccessor({ dir, settings: s, route, display, agents, targ
   const listed = new Set(Object.values(agents).filter(Array.isArray).flat().map(a => a.name));
   const name = nextFreeName(first, listed, k + 1);
   const compaction = stageCompaction(s, false);
-  const launched = sessions.launch({ ...cli, cwd: s.cwd }, { name, model: s.model, effort: s.effort, compaction, mcp: 'inherit',
+  const options = { model: s.model, effort: s.effort };
+  const launched = sessions.launch({ ...cli, cwd: s.cwd }, { name, ...options, compaction, mcp: 'inherit',
     scope: appendedScope({ settings: s, authorization: s.authorization, extra: s.extra, coordinator: true })
       + `\n\nFor this named handover, pass --coordinator claude --session-label ${name} to the takeover helper.`,
     prompt: `/dev-batch takeover src=${sourceUrl(s.repo, s.src)}` });
   if (launched.error) return launched;
   if (automatic && display.identity?.agent === 'claude') invalidateWake(dir);
-  const identity = { agent: 'claude', locator: name, accountDir: resolve(target.dir) };
+  const identity = { agent: 'claude', locator: name, accountDir: resolve(target.dir), launch: { id: launched.id, ...coordinatorOptions(options) } };
   const next = { alias: target.alias, coordinator: name, metered };
   recordRoute(dir, next);
   saveDisplay(dir, { identity, handedOver: true, refineOwner: display.refineOwner === 'coordinator' ? 'unknown' : display.refineOwner });

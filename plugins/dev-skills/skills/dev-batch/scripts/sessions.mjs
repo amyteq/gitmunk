@@ -67,6 +67,7 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
+<<<<<<< HEAD
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function textLines(value) {
   if (typeof value === 'string') return value.split(/\r\n|\r|\n/);
@@ -123,23 +124,32 @@ export function workerGraceStop(dir, sessionId, now) {
 
 // Each transcript copy contributes its latest name for this session.
 export function transcriptName(configDir, sessionId) {
+=======
+// Each transcript copy contributes its latest evidence for each field independently.
+export function transcriptIdentity(configDir, sessionId) {
+>>>>>>> 85ff3106ce46dcb1f85f91670639061d56982c43
   try {
-    const root = join(configDir, 'projects'), names = new Set();
+    const root = join(configDir, 'projects');
+    const values = { name: new Set(), model: new Set() };
     for (const slug of readdirSync(root)) {
       const path = join(root, slug, `${sessionId}.jsonl`);
       if (!existsSync(path)) continue;
-      let name = null;
+      const latest = {};
       for (const line of readFileSync(path, 'utf8').split('\n')) {
-        if (!line.includes('"agent-name"')) continue;
+        if (!line.includes('"agent-name"') && !line.includes('"assistant"')) continue;
         try {
           const entry = JSON.parse(line);
-          if (entry?.type === 'agent-name' && (entry.sessionId ?? sessionId) === sessionId) name = typeof entry.agentName === 'string' ? entry.agentName : null;
+          if (!entry || (entry.sessionId ?? sessionId) !== sessionId) continue;
+          if (entry.type === 'agent-name') latest.name = entry.agentName;
+          if (entry.type === 'assistant' && !entry.isSidechain && !entry.agentId && !entry.isApiErrorMessage && entry.message?.model !== '<synthetic>') {
+            if (entry.message?.model != null) latest.model = entry.message.model;
+          }
         } catch { /* a partial line */ }
       }
-      if (name !== null) names.add(name);
+      for (const [key, value] of Object.entries(latest)) if (typeof value === 'string') values[key].add(value);
     }
-    return names.size === 1 ? [...names][0] : null;
-  } catch { return null; }
+    return Object.fromEntries(Object.entries(values).map(([key, set]) => [key, set.size === 1 ? [...set][0] : null]));
+  } catch { return {}; }
 }
 
 // A missing or unreadable entry cannot establish that it is safe to interrupt the coordinator.

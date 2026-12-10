@@ -193,6 +193,7 @@ const holdNote = (r) => r.labelHolds?.length ? `Hold label on ${r.labelHolds.joi
 /** Read one region. A refused header or ambiguous legacy Log prevents a rewrite. */
 export function parseLedger(regionText, { repo, previous, src, headerOnly = false } = {}) {
   const lines = regionText.split(/\r?\n/);
+  const summaryLines = headerOnly ? [] : null;
   const v2 = lines[0]?.trim() === OPEN2;
   // A v=2 conversion carries legacy inspection rows. A newly listed repository must not activate one by coincidence.
   const inspected = new Map([...regionText.matchAll(/^- Inspect row (\d+): (.*)$/gm)].map((m) => [Number(m[1]), m[2].trimEnd().replace(/\.$/, '')]));
@@ -212,6 +213,7 @@ export function parseLedger(regionText, { repo, previous, src, headerOnly = fals
     }
     if (!fold && !h && (line.startsWith('Active coordinator:') || (ledger.summary && /^- (?:Refine:|Implement:|Review session:|Reviewer:|Fixer:|Merge:|Claude usage cap )/.test(line)))) {
       (ledger.summary ??= []).push(line);
+      summaryLines?.push(i);
     } else if (!h && !fold && (line.startsWith('Coordinator:') || line.startsWith('Batch:'))) {
       const fields = line.slice(line.indexOf(':') + 1).trimStart().split(' · ');
       batchLine = line.startsWith('Batch:');
@@ -245,7 +247,7 @@ export function parseLedger(regionText, { repo, previous, src, headerOnly = fals
       const raw = rawCells(line);
       const c = raw.map(cellText);
       if (c[0] === '#' && !fold) { // the task table's header row (D12)
-        if (headerOnly) return { ledger, problems, prefix: regionText.split(/(?<=\n)/, i).join('') };
+        if (headerOnly) return { ledger, problems, summaryLines, prefix: regionText.split(/(?<=\n)/, i).join('') };
         h = readHeader(c);
         if (h.refused) return { ledger, problems, refused: h.refused };
         if (h.extras.length) ledger.columns = h.names;
@@ -361,7 +363,9 @@ export function coordinatorHeader(region, route, summary, addRefine = false) {
   const active = lines.findIndex(l => l.startsWith('Active coordinator:'));
   const legacy = lines.findIndex(l => l.startsWith('Coordinator:'));
   if (active >= 0) {
+    const { summaryLines = [] } = parseLedger(region, { headerOnly: true }); // exclude folded owner notes and everything below the header
     lines[active] = summary[0];
+    for (const i of summaryLines) if (lines[i].startsWith('- Claude usage cap ')) lines[i] = summary.at(-1);
     const refine = lines.findIndex(l => l.startsWith('- Refine:'));
     if (refine >= 0) lines[refine] = summary[1];
     else if (addRefine) lines.splice(active + 1, 0, summary[1]); // #202 F035: only an explicit --refine-owner
