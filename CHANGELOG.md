@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.32 makes batch reviews publish each adopted default in a marked PR comment before continuing. The batch ledger links each finding and choice to that comment, and the coordinator announces them to the owner. The terminal report and approval-eligible note list the defaults still in use (#212).
+- `dev-skills` 0.10.33 makes batch reviews publish each adopted default in a marked PR comment before continuing. The batch ledger links each finding and choice to that comment, and the coordinator announces them to the owner. The terminal report and approval-eligible note list the defaults still in use (#212).
 
 - `dev-skills` 0.10.32 shows the active Claude coordinator’s recorded model and effort in the `dev-batch` ledger. The usage-cap bullet also shows the batch’s effective autocompact window and coordinator failover setting (#207).
 
