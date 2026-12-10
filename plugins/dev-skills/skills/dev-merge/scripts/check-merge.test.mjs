@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   cleanupOutcome, collectPlugins, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
-  renderCi, renderCloseout, renderReport, resolvePr, t, verifyMerge, warningText,
+  renderCi, renderCloseout, renderReport, resolvePr, reviewEvidence, t, verifyMerge, warningText,
 } from './check-merge.mjs';
 import {
   PROTECTED, REBUILDABLE, SCRATCH, apply, commandFor, deniedResults, dirtyOf, execute, ignoredEntries, ignoredOf, listsFrom, matches, mergeResults, parseWorktrees,
@@ -289,6 +289,29 @@ test('AC-3d the real verdict decides: a fenced example, a missing one or two of 
   // A report quoted whole inside a fence supplies neither a verdict nor a reviewed head.
   const quoted = { ...terminal(), body: `<!-- review-pr: run1 round=2 phase=review -->\n\n\`\`\`\n${terminal().body.split('\n').slice(1).join('\n')}\n\`\`\`\n` };
   assert.equal(gate({ pr: pr({ comments: [quoted] }), ...contained }).reason, 'review-evidence-stale');
+});
+
+test('#210 AC-4 a full review whose only findings are residual P2/P3 is merge evidence, and its verdict decides', () => {
+  const findings = [
+    '| ID | Priority | Finding / concrete impact / smallest remedy | Evidence at reviewed head | Ledger state / adjudication |',
+    '|---|---|---|---|---|',
+    '| F011 | P2 | No test covers an empty list; add one. | `list.test.mjs` has no empty-list case. | residual |',
+    '| F012 | P3 | The usage text names the wrong flag. | `run.mjs` prints `--dry`. | residual |',
+    '',
+    'Ledger: F011 reopens=0 residual · F012 reopens=0 residual',
+  ].join('\n');
+  const summary = 'Unresolved P0/P1: none. Residual P2/P3: F011, F012.';
+  const review = (verdict) => {
+    const comment = terminal(H, B, { skill: 'dev-review-pr', phase: 'review', verdict });
+    // Step 2's full review publishes `phase=review` under a `full` heading, not the fixture's `final-full`; the summary follows the verdict, as in the reviewer template.
+    return { ...comment, body: comment.body.replace('— final-full', '— full').replace('No new findings', findings).replace(`Verdict: ${verdict}\n`, `Verdict: ${verdict}\n${summary}\n`) };
+  };
+  const eligible = review('approval-eligible');
+  assert.match(eligible.body, /^## PR review — round 2 \/ 10 — full$/m);
+  assert.match(eligible.body, /\| F012 \| P3 .* \| residual \|\n/);
+  assert.match(eligible.body, /^Verdict: approval-eligible\nUnresolved P0\/P1: none\. Residual P2\/P3: F011, F012\.\n\n---$/m);
+  assert.deepEqual(reviewEvidence(pr({ comments: [eligible] })), { ok: true, kind: 'terminal-comment', url: eligible.url, base: B });
+  assert.equal(reviewEvidence(pr({ comments: [review('continue')] })).reason, 'review-evidence-stale', 'the same rows under continue are no evidence');
 });
 
 test('AC-3d a usage field in the review signature gives the same review evidence', () => {
