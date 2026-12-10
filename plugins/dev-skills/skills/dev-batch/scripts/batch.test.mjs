@@ -264,7 +264,7 @@ for (const abbr of ['sk', 'rk']) {
       receipt.identity = { agent: 'claude', label: 'unknown', accountDir: w.accts[1].dir };
       writeFileSync(path, JSON.stringify(receipt));
       assert.equal(w.cli('tick', '--batch', w.dir).code, 0);
-      assert.equal(w.ledger().summary[0], handed.summary[0]);
+      assert.equal(w.ledger().summary[0], `Active coordinator: Claude · session ${name} · Claude account A2 · model unknown · effort unknown`);
     }
     w.env.CLAUDE_CONFIG_DIR = w.accts[1].dir;
     w.own(name);
@@ -280,12 +280,12 @@ for (const abbr of ['sk', 'rk']) {
     await stopLoopOf(w, w.dir, rebuild);
     assert.deepEqual([initial.header.coordinator, handed.header.coordinator, successor.header.coordinator, w.ledger().header.coordinator],
       [first, name, name, name]);
-    assert.equal(initial.summary[0], `Active coordinator: Claude · session ${first} · Claude account A1`);
-    assert.equal(handed.summary[0], `Active coordinator: Claude · session ${name} · Claude account A2`);
-    assert.equal(successor.summary[0], handed.summary[0]);
+    assert.equal(initial.summary[0], `Active coordinator: Claude · session ${first} · Claude account A1 · model unknown · effort unknown`);
+    assert.equal(handed.summary[0], `Active coordinator: Claude · session ${name} · Claude account A2 · model opus · effort xhigh`);
+    assert.equal(successor.summary[0], `Active coordinator: Claude · session ${name} · Claude account A2 · model unknown · effort unknown`);
     assert.equal(parseLedger(renderLedger(handed)).ledger.header.coordinator, name);
     assert.equal(w.cli('status', `session=${name}`).out.coordinator, name);
-    assert.equal(w.ledger().summary[0], handed.summary[0]);
+    assert.equal(w.ledger().summary[0], successor.summary[0]);
     assert.equal(rebuild.out.authorization, 'needs-owner');
   });
 }
@@ -298,7 +298,7 @@ test('key-shaped labels, profiles, aliases and malformed imported locators stay 
     JSON.stringify({ impl: 'codex', impl_profile: 'rk-d9c10', fixer_model: 'sk-x' }),
     '--coordinator', 'claude', '--session-label', lookalike, '--claude-account', lookalike);
   assert.equal(init.code, 0, init.text);
-  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account unknown');
+  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account unknown · model unknown · effort unknown');
   assert.doesNotMatch(w.body(), /sk-i40c2|rk-d9c10|sk-x/);
   for (const secret of ['sk-x', 'rk-test-synthetic-key', 'sk-i40c1', 'rk-i40c02', 'sk-i0c', 'sk-i40c2extra',
     'sk_i40c2', 'sk-i40a2', 'sk-I40C2', 'rk-i40c9007199254740992', 'sk-i94c2', 'rk-d40c2', 'ghp_fixture', 'thread-id-test']) {
@@ -324,13 +324,13 @@ test('an imported route cannot fill the missing name in an old handover receipt'
   writeFileSync(w.file('ledger.last.md'), region(edited));
   assert.equal(w.cli('tick').code, 0);
   assert.equal(w.ledger().header.coordinator, 'rk-i40c7');
-  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account A2');
+  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account A2 · model unknown · effort unknown');
   w.env.CLAUDE_CONFIG_DIR = w.accts[1].dir;
   const take = w.cli('takeover', '--coordinator', 'claude', '--session-label', 'rk-i40c7');
   assert.equal(take.code, 0, take.text);
   await stopLoopOf(w, w.dir, take);
   // #202: the account comes from CLAUDE_CONFIG_DIR; no record confirms the label.
-  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account A2');
+  assert.equal(w.ledger().summary[0], 'Active coordinator: Claude · session unknown · Claude account A2 · model unknown · effort unknown');
   assert.match(take.out.warnings.join('\n'), /--session-label could not be confirmed/);
 });
 
@@ -340,7 +340,7 @@ test('public summary follows an explicit coordinator across direct takeover, res
   const init = w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings', '{}', '--authorization', AUTH,
     '--coordinator', 'claude', '--session-label', 'er-i40c', '--claude-account', 'A1');
   assert.equal(init.code, 0, init.text);
-  assert.match(activeSummary(w.body()), /^Active coordinator: Claude · session er-i40c · Claude account A1$/m);
+  assert.match(activeSummary(w.body()), /^Active coordinator: Claude · session er-i40c · Claude account A1 · model unknown · effort unknown$/m);
   // The coordinator has already supplied the current ready verdict. Only implementation needs a worker.
   w.set((v) => { v.node = refinedNode(REPO, 41); v.node.closedByPullRequestsReferences.nodes = []; });
   const take = w.cli('takeover', '--coordinator', 'codex', '--session-label', 'batch-lead', '--refine-owner', 'coordinator');
@@ -352,12 +352,12 @@ test('public summary follows an explicit coordinator across direct takeover, res
   const summary = activeSummary(w.body());
   assert.match(summary, /^Active coordinator: Codex · session batch-lead · profile unknown$/m);
   assert.match(summary, /Refine: coordinator \(Codex\)/);
-  assert.doesNotMatch(summary, /er-i40c|Claude account A1$/m);
+  assert.doesNotMatch(summary, /er-i40c|Claude account A1/);
   const hand = w.cli('handover', '--acct', 'A2');
   assert.equal(hand.code, 0, hand.text);
   // #202 D5: the route names the Codex session, so successor numbering starts again from the batch locator.
   assert.equal(hand.out.session, 'er-i40c');
-  assert.match(activeSummary(w.body()), /^Active coordinator: Claude · session er-i40c · Claude account A2$/m);
+  assert.match(activeSummary(w.body()), /^Active coordinator: Claude · session er-i40c · Claude account A2 · model opus · effort xhigh$/m);
   assert.match(activeSummary(w.body()), /Refine: owner unknown/);
   // A different account can have a session with the same public name; the records show its own account.
   w.own(hand.out.session);
@@ -2059,7 +2059,8 @@ test('status and ledger identify a metered coordinator and preserve its scheduli
     assert.equal(w.init('40', '--coordinator', 'claude', '--claude-account', 'A1').code, 0);
     assert.equal(w.cli('status').out.account, label);
     const line = w.body().split('\n').find((l) => l.startsWith('Active coordinator:'));
-    assert.match(line, provider === 'firstParty' ? /Claude account A1$/ : /A1.*metered/);
+    const account = provider === 'firstParty' ? 'A1' : 'A1 (metered)';
+    assert.equal(line, `Active coordinator: Claude · session unknown · Claude account ${account} · model unknown · effort unknown`);
     assert.ok(!line.includes('%'));
     w.cli('pause');
     assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.account, 'A1');
@@ -2496,7 +2497,8 @@ test('launch --task of an el row refuses not-authorized while the owner\'s line 
 const GOLDEN = fileURLToPath(new URL('./fixtures/golden-v1.json', import.meta.url));
 test('a batch whose rows are all in the source writes the v1 region at init, add, rm, config and tick', () => {
   const w = world({ body: 'Intro text.\n\n- [ ] #41 Export\n- [x] #42 Import\n\nOutro.\n' });
-  const init = w.init();
+  w.own('er-i40c');
+  const init = w.init('40', '--coordinator', 'claude');
   assert.equal(init.code, 0);
   const active = `<!-- dev-batch:decisions {"active":"${digest(init.out.selection)}"} -->\n`;
   const mask = () => {
@@ -4645,11 +4647,11 @@ async function takeoverRecords(w, ...args) {
   return { take, ...identityRecords(w, lease) };
 }
 
-function assertClaude(r, { name, account, preferred = null, dir }) {
+function assertClaude(r, { name, account, preferred = null, dir, model = 'unknown', effort = 'unknown' }) {
   assert.deepEqual([r.route.coordinator, r.route.alias], [name, preferred]);
   if (r.lease) assert.deepEqual([r.lease.coordinator, r.lease.alias], [name, preferred]);
   assert.deepEqual([r.display.agent, r.display.locator, r.display.accountDir], ['claude', name, dir]);
-  assert.equal(r.line, `Active coordinator: Claude · session ${name ?? 'unknown'} · Claude account ${account ?? 'unknown'}`);
+  assert.equal(r.line, `Active coordinator: Claude · session ${name ?? 'unknown'} · Claude account ${account ?? 'unknown'} · model ${model} · effort ${effort}`);
   assert.equal(r.marker, `<!-- dev-batch:routing locator=${name ?? '-'} preferred-account=${preferred ?? '-'} -->`);
   assert.doesNotMatch(JSON.stringify([r.route, r.lease, r.display, r.line, r.marker]), /\ber-i40c\b/); // the previous route
 }
@@ -4695,7 +4697,7 @@ test('#202 AC-1, AC-2, AC-7: a takeover that joins the running loop records the 
   assert.deepEqual(json(w.file('lease.json')), { ...lease, alias: null, coordinator: 'er-i40b' });
   for (const name of ['ledger.last.md', 'ledger.next.md']) {
     const lines = readFileSync(w.file(name), 'utf8').split('\n');
-    assert.ok(lines.includes('Active coordinator: Claude · session er-i40b · Claude account A1'), name);
+    assert.ok(lines.includes('Active coordinator: Claude · session er-i40b · Claude account A1 · model unknown · effort unknown'), name);
     assert.ok(lines.includes('<!-- dev-batch:routing locator=er-i40b preferred-account=- -->'), name);
   }
   assert.equal(w.cli('stop').out.exited, true);
@@ -4809,6 +4811,7 @@ for (const automatic of [false, true]) {
   test(`#202 AC-6: after ${automatic ? 'an automatic failover' : 'a handover'} the successor's takeover records its launched name and target alias`, async () => {
     const w = identityWorld({ pool: ['A1', 'A2'], failover: automatic });
     const [a1, a2] = w.accts.map((a) => a.dir);
+    assert.equal(w.cli('config', 'model=opus[1m]').code, 0);
     if (automatic) {
       const reset = (Date.now() + 3_600_000) / 1000;
       const usage = (dir, used) => writeFileSync(join(dir, 'dev-batch-usage.json'),
@@ -4825,16 +4828,74 @@ for (const automatic of [false, true]) {
     assert.deepEqual([launch.env.CLAUDE_CONFIG_DIR, launch.argv[launch.argv.indexOf('--name') + 1]], [a2, 'er-i40c2']);
     assert.match(launch.argv[launch.argv.indexOf('--append-system-prompt') + 1], /--session-label er-i40c2 /);
     // Between the launch and its takeover, the records name the launched session and the target account.
-    const expected = { name: 'er-i40c2', account: 'A2', preferred: 'A2', dir: a2 };
+    const expected = { name: 'er-i40c2', account: 'A2', preferred: 'A2', dir: a2, model: 'opus[1m]', effort: 'xhigh' };
     assertClaude(identityRecords(w), expected);
+    assert.equal(w.cli('config', 'model=sonnet', 'effort=low').code, 0);
     w.env.CLAUDE_CONFIG_DIR = a2;
     w.env.CLAUDE_CODE_SESSION_ID = SID2;
     w.listed(a2, SID2, 'er-i40c2');
+    w.set(v => { v.agents[a2][0].id = 'c0ffee01'; }); // the background launch receipt
     const r = await takeoverRecords(w, '--coordinator', 'claude', '--session-label', 'er-i40c2');
     assert.deepEqual(identityWarnings(r.take), []);
     assertClaude(r, expected);
+    assert.equal(w.cli('tick').code, 0);
+    assertClaude(identityRecords(w), expected);
+    // A different session under the same public name in the target account has no launch record.
+    w.env.CLAUDE_CODE_SESSION_ID = SID;
+    w.listed(a2, SID, 'er-i40c2');
+    const other = await takeoverRecords(w, '--coordinator', 'claude');
+    assertClaude(other, { ...expected, model: 'unknown', effort: 'unknown' });
   });
 }
+
+test('#207: an ambiguous launch receipt cannot supply another session’s settings', async () => {
+  const w = identityWorld({ pool: ['A1', 'A2'] });
+  const hand = w.cli('handover', '--acct', 'A2');
+  assert.equal(hand.code, 0, hand.text);
+  const dir = w.accts[1].dir;
+  const name = hand.out.session;
+  w.env.CLAUDE_CONFIG_DIR = dir;
+  w.env.CLAUDE_CODE_SESSION_ID = SID2;
+  w.set(v => { v.agents[dir] = [SID, SID2].map(sessionId => ({ id: hand.out.id, sessionId, name, state: 'working', cwd: w.checkout })); });
+  assertClaude(await takeoverRecords(w, '--coordinator', 'claude'), { name, account: 'A2', preferred: 'A2', dir });
+});
+
+test('#207: init and takeover show each session’s own settings and the effective batch settings', async () => {
+  const w = world();
+  w.own('batch-lead');
+  w.env.DEV_BATCH_MODEL_AUTO_COMPACT_TOKEN_LIMIT = '200000';
+  w.env.DEV_BATCH_COORDINATOR_FAILOVER = 'on';
+  w.env.DEV_BATCH_REVIEW_USAGE_CAP = '70';
+  const init = w.init('40', '--coordinator', 'claude');
+  assert.equal(init.code, 0, init.text);
+  const claude = 'Active coordinator: Claude · session batch-lead · Claude account A1';
+  const cap = '- Claude usage cap 80% · review usage cap 70%';
+  assert.equal(w.ledger().summary[0], claude + ' · model unknown · effort unknown');
+  assert.equal(w.ledger().summary.at(-1), cap + ' · autocompact 200k · coordinator failover on');
+
+  // An older published summary, and only the takeover’s receipt edit can write.
+  w.set(v => { v.factsDown = true; v.sources[ISSUE].body = v.sources[ISSUE].body.replace(/^- Claude usage cap .*$/m, cap); });
+  const id = w.env.CLAUDE_CODE_SESSION_ID;
+  const transcript = join(w.accts[0].dir, 'projects', '-checkout', id + '.jsonl');
+  const assistant = { type: 'assistant', sessionId: id, message: { model: 'claude-opus', content: [{ type: 'text', text: 'effort high' }] } };
+  fs.appendFileSync(transcript, [assistant, { ...assistant, sessionId: SID2, message: { model: 'another-session' } },
+    { ...assistant, isSidechain: true, message: { model: 'subagent' } }].map(e => JSON.stringify(e)).join('\n'));
+  const withModel = await takeoverRecords(w, '--coordinator', 'claude');
+  assert.equal(withModel.line, claude + ' · model claude-opus · effort unknown');
+  assert.equal(w.ledger().summary.at(-1), cap + ' · autocompact 200k · coordinator failover on');
+  fs.appendFileSync(transcript, '\n' + JSON.stringify({ ...assistant, message: { model: 'abcdef012345[1m]' } }));
+  const privateModel = await takeoverRecords(w, '--coordinator', 'claude');
+  assert.equal(privateModel.line, claude + ' · model unknown · effort unknown');
+
+  assert.equal(w.cli('config', 'autocompact=auto', 'coordinator_failover=off').code, 0);
+  const codex = await takeoverRecords(w, '--coordinator', 'codex', '--session-label', 'batch-lead', '--codex-profile', 'build');
+  assert.equal(codex.line, 'Active coordinator: Codex · session batch-lead · profile build');
+  assert.equal(w.ledger().summary.at(-1), cap + ' · autocompact auto · coordinator failover off');
+  assert.equal(w.cli('config', 'autocompact=0').code, 0);
+  const missing = await takeoverRecords(w, '--coordinator', 'codex', '--session-label', 'batch-lead');
+  assert.equal(missing.line, 'Active coordinator: Codex · session batch-lead · profile unknown');
+  assert.equal(w.ledger().summary.at(-1), cap + ' · autocompact off · coordinator failover off');
+});
 
 test('#202 AC-7: takeover reports hand-written coordinator lines outside the region and keeps every byte around it', async () => {
   const w = identityWorld();
@@ -4862,7 +4923,7 @@ test('#202 D7: init displays the session\'s own name and account and keeps the b
   const w = identityWorld({ atInit: true });
   assert.deepEqual(w.initResult.out.warnings, []);
   const r = identityRecords(w);
-  assert.equal(r.line, 'Active coordinator: Claude · session er-i40b · Claude account A1');
+  assert.equal(r.line, 'Active coordinator: Claude · session er-i40b · Claude account A1 · model unknown · effort unknown');
   assert.equal(r.marker, '<!-- dev-batch:routing locator=er-i40c preferred-account=- -->');
   assert.deepEqual(r.display, { agent: 'claude', accountDir: w.accts[0].dir, account: 'A1', label: 'er-i40b' });
   assert.deepEqual(w.cli('coordinators').out.batches[0].conflicts, []);
@@ -5068,7 +5129,7 @@ test('#202 F015: a join with only --coordinator claude records the session\'s ow
   assert.deepEqual(json(w.file('lease.json')), { ...lease, alias: null, coordinator: 'er-i40b' });
   for (const name of ['ledger.last.md', 'ledger.next.md']) {
     const lines = readFileSync(w.file(name), 'utf8').split('\n');
-    assert.ok(lines.includes('Active coordinator: Claude · session er-i40b · Claude account A1'), name);
+    assert.ok(lines.includes('Active coordinator: Claude · session er-i40b · Claude account A1 · model unknown · effort unknown'), name);
     assert.ok(lines.includes('<!-- dev-batch:routing locator=er-i40b preferred-account=- -->'), name);
   }
   // #202 F015 (round 2): a cap change wakes the joined PID, and its own next write keeps the identity.
@@ -5140,7 +5201,7 @@ test('#202 F008 (round 2): a legacy header\'s raw locator lets no rejected name 
   assert.match(legacy, /^Coordinator: A1 · `abcdef012345` · .* cap 2 workers/m);
   w.listed(w.accts[0].dir, SID, 'abcdef012345');
   for (const [args, line, warnings] of [
-    [['--coordinator', 'claude', '--session-label', 'other-lead'], 'Active coordinator: Claude · session unknown · Claude account A1', 1],
+    [['--coordinator', 'claude', '--session-label', 'other-lead'], 'Active coordinator: Claude · session unknown · Claude account A1 · model unknown · effort unknown', 1],
     [['--coordinator', 'codex', '--session-label', 'abcdef012345'], 'Active coordinator: Codex · session unknown · profile unknown', 0],
   ]) {
     rmSync(join(w.root, 'state'), { recursive: true });
@@ -5395,7 +5456,7 @@ test('#202 F020 (round 5): converting a readable legacy header keeps its parsed 
   await stopLoopOf(w, w.dir, take);
   assert.equal(w.get().writes.length, 1);
   assert.deepEqual(header(w.body()), kept);
-  assert.match(region(w.body()), /^Active coordinator: Claude · session er-i40b · Claude account A1\n[\s\S]*^Batch: 🟡 paused · cap 2 workers · merge auto$/m);
+  assert.match(region(w.body()), /^Active coordinator: Claude · session er-i40b · Claude account A1 · model unknown · effort unknown\n[\s\S]*^Batch: 🟡 paused · cap 2 workers · merge auto$/m);
   // A locator holding a middle dot: the conversion would drop the loop state, cap and merge, so nothing is written.
   rmSync(join(w.root, 'state'), { recursive: true });
   const dotted = legacy('Coordinator: A1 · `er·i40c` · 🟡 paused · cap 2 workers · merge auto');
@@ -5508,7 +5569,7 @@ test('#202 F035: an Active-only header stays Active-only when the refinement own
     assert.equal(r.code, 0, `${label}: ${r.text}`);
     const after = region(w.body());
     assert.doesNotMatch(after, /^- Refine:/m, label);
-    assert.deepEqual(parseLedger(after).ledger.summary, ['Active coordinator: Claude · session er-i40b · Claude account A1', ...before.slice(1)], label);
+    assert.deepEqual(parseLedger(after).ledger.summary, ['Active coordinator: Claude · session er-i40b · Claude account A1 · model unknown · effort unknown', ...before.slice(1)], label);
   };
   w.set((v) => { v.sources[ISSUE].body = activeOnly; v.writes = []; v.factsDown = true; }); // the receipt edit is what is published
   const started = w.cli('takeover', '--coordinator', 'claude');
@@ -6216,7 +6277,7 @@ test('#202 F043: init run from a subdirectory of the checkout makes every listin
   assert.deepEqual([...new Set(calls.map((c) => c.cwd))], [w.checkout]);
   assert.equal(json(w.file('settings.json')).cwd, w.checkout);
   assert.deepEqual(json(w.file('coordinator-display.json')).identity, { agent: 'claude', accountDir: w.accts[0].dir, account: 'A1', label: 'er-i40b' });
-  assert.equal(identityRecords(w).line, 'Active coordinator: Claude · session er-i40b · Claude account A1');
+  assert.equal(identityRecords(w).line, 'Active coordinator: Claude · session er-i40b · Claude account A1 · model unknown · effort unknown');
 });
 
 test('#202 F030 (round 8): the route that vouches for a key-shaped own name is coordinator.json, also while ledger.last.md still names the previous coordinator', async () => {
@@ -6239,7 +6300,7 @@ test('#202 F030 (round 8): the route that vouches for a key-shaped own name is c
   assert.equal(take.code, 0, take.text);
   await stopLoopOf(w, w.dir, take);
   assert.deepEqual([json(w.file('coordinator.json')).coordinator, json(w.file('coordinator-display.json')).identity.locator], ['sk-i40c2', 'sk-i40c2']);
-  assert.match(region(w.body()), /^Active coordinator: Claude · session sk-i40c2 · Claude account A2$/m);
+  assert.match(region(w.body()), /^Active coordinator: Claude · session sk-i40c2 · Claude account A2 · model unknown · effort unknown$/m);
 });
 
 test('#202 F045: a takeover of a discussion body refuses decision-deferred when its publish\'s node-ID lookup reads an owner edit, and keeps the edit, on an existing batch, a forced rebuild and a join', async (t) => {
@@ -6270,7 +6331,7 @@ test('#202 F045: a takeover of a discussion body refuses decision-deferred when 
   assert.equal(first.code, 0, first.text);
   t.after(() => { try { process.kill(first.out.loop.pid); } catch { /* already stopped */ } });
   assert.equal(w.get().writes.length, 1);
-  assert.match(region(w.body()), /^Active coordinator: Claude · session er-i40b · Claude account A1$/m);
+  assert.match(region(w.body()), /^Active coordinator: Claude · session er-i40b · Claude account A1 · model unknown · effort unknown$/m);
   const held = () => existsSync(w.file('lease.json')) && json(w.file('lease.json')).pid === first.out.loop.pid && existsSync(w.file('loop-generation.json'));
   for (let i = 0; i < 100 && !held(); i++) await sleep(100);
   tagged('a join', '--batch', w.dir); // the running loop's own reads are not counted
@@ -6431,7 +6492,7 @@ test('#202 F047: B coordinators shows a Claude init\'s unknown session as unknow
   assert.equal(init.code, 0, init.text);
   const display = json(w.file('coordinator-display.json'));
   assert.deepEqual([display.identity.label, 'locator' in display.identity, json(w.file('coordinator.json')).coordinator], [null, false, 'er-i40c']);
-  assert.match(region(w.body()), /^Active coordinator: Claude · session unknown · Claude account A1$/m);
+  assert.match(region(w.body()), /^Active coordinator: Claude · session unknown · Claude account A1 · model unknown · effort unknown$/m);
   const listed = () => w.cli('coordinators').out.batches[0];
   assert.deepEqual([listed().session, listed().conflicts], [null, []]);
   // A takeover's unknown session (`locator: null`) stays unknown too, whatever the route names.
