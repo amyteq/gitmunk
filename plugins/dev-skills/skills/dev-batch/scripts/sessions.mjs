@@ -59,7 +59,7 @@ export function transcriptName(configDir, sessionId) {
       if (!line.includes('"agent-name"')) continue;
       try {
         const entry = JSON.parse(line);
-        if (entry?.type === 'agent-name') name = typeof entry.agentName === 'string' ? entry.agentName : null;
+        if (entry?.type === 'agent-name' && (entry.sessionId ?? sessionId) === sessionId) name = typeof entry.agentName === 'string' ? entry.agentName : null;
       } catch { /* a partial line */ }
     }
   } catch { return null; }

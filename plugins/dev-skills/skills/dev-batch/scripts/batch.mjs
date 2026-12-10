@@ -223,14 +223,14 @@ async function stopLoop(lease, ms) {
 }
 
 // Runs work under an exclusive CLI lease. Normally a local loop stops first and restarts afterwards.
-// Takeover supplies joinHeld to leave a running loop in place, and insideLock to validate before it writes a lease. Another host's lease needs force.
-async function underLease(dir, work, { restart = true, force = false, joinHeld, insideLock } = {}) {
+// Takeover supplies joinHeld to leave a running loop in place, insideLock to commit before it writes a lease, and a rebuild's route. Another host's lease needs force.
+async function underLease(dir, work, { restart = true, force = false, joinHeld, insideLock, route } = {}) {
   const was = busyCommand(leaseOf(dir));
   const running = !joinHeld && loopHere(was, dir);
   if (running && !(await stopLoop(was, 60_000))) {
     refuse('loop-busy', { detail: `the loop (pid ${was.pid}) stops after its current tick and keeps the lease until then: run this command again${restart ? ', then start' : ''}` });
   }
-  const { alias, coordinator } = ledgerOf(dir).header;
+  const { alias, coordinator } = route ?? ledgerOf(dir).header;
   const lease = await waitForCommandLock(dir, () => events.takeLease(dir, { pid: process.pid, host: HOST, alias, coordinator, holder: 'cli', force, joinHeld, insideLock }));
   if (lease.joined) return lease.joined;
   if (!lease.ok) {
@@ -854,8 +854,8 @@ function rebuild(text, settingWords) {
   const dir = stateDir({ owner, repo: name, src }, env);
   const settings = settingsForDisk({ ...values, abbr: values.abbr ?? repos?.find((r) => r.source)?.abbr ?? deriveAbbr(name), repo, src, login, authorization: null, extra: null, paused: false, sources, cwd,
     ...(others.length && { repos: Object.fromEntries(others.map((r) => [r.repo, { abbr: r.abbr }])) }) });
-  // #202 F033 (D14): takeover writes these only once its receipt edit is valid; the other machine's sessions show as unknown through reconcile, and settings.json, which makes the directory a batch, comes last.
-  const install = () => { mkdirSync(dir, { recursive: true }); writeAtomic(join(dir, 'ledger.last.md'), region); writeJson(join(dir, 'sessions.json'), []); writeJson(join(dir, 'settings.json'), settings); };
+  // #202 F033 (D14): takeover's locked step writes these; the other machine's sessions show as unknown through reconcile, and settings.json, which makes the directory a batch, comes last.
+  const install = () => { writeAtomic(join(dir, 'ledger.last.md'), region); writeJson(join(dir, 'sessions.json'), []); writeJson(join(dir, 'settings.json'), settings); };
   return { staged: { s: savedSettings(JSON.parse(JSON.stringify(settings))), region, install }, rebuilt: dir, authorization: 'needs-owner', extra: 'unrecovered',
     ...(needsMerge && { merge: 'Choose merge=auto or merge=off with config. Merging is off until then.' }),
     detail: 'rebuilt from the region: the owner restores the authorization with config --authorization; extra could not be recovered',
@@ -874,12 +874,13 @@ async function takeover(flags, words) {
     dir = rebuilt.rebuilt;
   }
   if (!rebuilt.rebuilt && Object.keys(settingWords).length) bad('key=value settings apply only when takeover rebuilds a batch: change them with config');
+  if (staged) process.chdir(staged.s.cwd); else enter(dir, 'takeover'); // #202 F037: every claude call runs in the checkout; currentDir keeps invokedIn
   const selection = randomUUID();
   let warnings = [], plan;
-  // #202 D14: the identity and the validated receipt edit, with no write; a rebuild's files, the lease and the wake registration change after it.
+  // #202 D14: the identity and the validated receipt edit, with no write; only commit changes local state.
   const prepare = () => {
     const s = staged?.s ?? settingsOf(dir);
-    const route = staged ? loop.coordinatorOf(dir, parseLedger(staged.region, s).ledger.header) : ledgerOf(dir).header;
+    const local = staged ? parseLedger(staged.region, s).ledger : ledgerOf(dir), route = staged ? loop.coordinatorOf(dir, local.header) : local.header;
     const old = loop.coordinatorDisplay(dir, s);
     // #202: never a previous locator or alias, for any --coordinator value; the route only vouches for a key-shaped own name. D4: pool aliases only.
     const resolved = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s), s.src);
@@ -889,19 +890,28 @@ async function takeover(flags, words) {
     const next = { alias: account?.alias ?? null, coordinator: identity.locator,
       metered: !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider) };
     const summary = stageSummary(s, identity, refineOwner, !!identity.accountDir && next.metered);
-    const header = region => coordinatorHeader(region, next, summary);
-    const { ledger, receipts, edit, body, found } = decisionLedger(s);
+    const { ledger, receipts, edit, body, found, unchanged } = decisionLedger(s);
+    if (local.decisions && !ledger.decisions) refuse('ledger-region', { detail: 'the source lacks the decision receipt that the last written ledger has: nothing changed. The owner restores it from ledger.last.md' }); // F030: never an empty history
     warnings = [...resolved.warnings, ...handWrittenLines(body, found).map((n) =>
       `hand-written-coordinator-line: line ${n} of the source, outside the ledger region, names a coordinator or a Batch ledger heading; the owner can remove it if it is stale`)];
-    // F035: the Active and Refine lines keep their shape. A header without a Refine line keeps none, unless one is misplaced or the refinement owner changes.
+    // F035: the Active and Refine lines are replaced in place; only --refine-owner adds a Refine line where the header has none.
     const shape = ledger.summary?.map((l) => (l.startsWith('Active coordinator:') ? summary[0] : l.startsWith('- Refine:') ? summary[1] : l)) ?? summary;
-    const short = !shape.includes(summary[1]) && (/^- Refine:/m.test(body.slice(found.start, found.end)) || refineOwner !== (old.refineOwner ?? 'native'));
+    const add = !!flags['refine-owner'] && !shape.includes(summary[1]), header = region => coordinatorHeader(region, next, summary, add);
+    if (add) shape.splice(1, 0, summary[1]);
     const routed = { ...ledger.header, coordinator: publicLocator(next.coordinator), alias: publicName(next.alias), metered: undefined }; // F020: as the marker reads back
-    plan = { next, identity, refineOwner, header, publish: edit({ ...receipts, active: digest(selection) }, header, { header: routed, summary: short ? [...shape, summary[1]] : shape }) };
+    plan = { route, next, identity, refineOwner, header, unchanged, publish: edit({ ...receipts, active: digest(selection) }, header, { header: routed, summary: shape }) };
+  };
+  // #202 D14: the one locked step, after takeLease's held/force check and before its lease write: nothing changes unless a rebuild's batch is still absent and the source reads as validated.
+  const commit = () => {
+    if (staged && existsSync(join(dir, 'settings.json'))) refuse('lease-held', { detail: 'another takeover installed this batch first: nothing changed. Run takeover again without key=value settings, which config changes' });
+    if (!staged) prepare();
+    plan.unchanged();
+    staged?.install();
+    invalidateWake(dir); // the old thread's drain authority, before the new identity is published
   };
   const recordTakeover = () => {
     const { next, identity, refineOwner, header, publish } = plan;
-    publish(() => invalidateWake(dir)); // published with the receipt, as a tick may not write; the old thread's drain authority is retired just before (F030)
+    publish(); // with the receipt, as a tick may not write
     recordRoute(dir, next);
     saveDisplay(dir, { identity, refineOwner, selection });
     const s = settingsOf(dir); // as config may have left it since prepare
@@ -912,12 +922,11 @@ async function takeover(flags, words) {
       if (text) writeAtomic(path, header(text));
     }
   };
-  if (staged) { prepare(); await waitForCommandLock(dir, () => events.tryLeaseLock(dir, staged.install)); } // a refused rebuild leaves no batch, so a retry rebuilds again
-  enter(dir, 'takeover');
+  if (staged) prepare(); // before the state directory exists
   const joinHeld = (lease) => {
     if (lease.holder != null || !loopHere(lease, dir)
       || !lease.nonce || readJson(join(dir, 'loop-generation.json')) !== lease.nonce) return;
-    prepare();
+    commit();
     recordTakeover();
     return { selection, loop: { started: false, pid: lease.pid } };
   };
@@ -925,7 +934,7 @@ async function takeover(flags, words) {
     recordTakeover();
     const r = loop.reconcile(loopCtx(dir));
     return { adopted: r.adopted, unknown: r.unknown, tick: brief(r) };
-  }, { restart: false, force: !!flags.force, joinHeld, insideLock: staged ? undefined : prepare }); // a rebuild validated before its install
+  }, { restart: false, force: !!flags.force, joinHeld, insideLock: commit, route: staged && plan.route }); // a rebuild's files are installed by commit
   if (out.loop) return { ...out, warnings };
   // §12: every account is checked here; the loop's hourly check keeps one that is not logged in from launching.
   warnings.push(...settingsOf(dir).accounts.filter((a) => !sessions.authStatus(cli(a)).loggedIn)
@@ -1122,19 +1131,22 @@ function decisionLedger(s) {
   const region = body.slice(found.start, found.end);
   const line = ledger.decisions;
   const receipts = readReceipts(line) ?? refuse('decision-deferred', { detail: 'Unreadable decision receipts' });
+  const unchanged = () => read() === body || refuse('decision-deferred');
   // #202 D14: edit builds and checks the edited region against this read with no write; the function it returns publishes it.
   const edit = (next, updateHeader = region => region, want = {}) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header, summary, decisions, ...rest }) => JSON.stringify([rest, header, summary, decisions]); // #202 F019, F020, F030: the whole parse, the header to `want`'s, and one receipt, this one
-    if (at?.start !== 0 || at.end !== edited.length || edited.match(/^<!-- dev-batch:decisions /gm).length !== 1 || kept(regionOf(edited, s.repo).ledger) !== kept({ ...ledger, decisions: marker(next), ...want })) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header, or a header line is missing, duplicated or misplaced: nothing changed' });
-    return (beforeWrite) => {
-      if (read() !== body) refuse('decision-deferred');
-      beforeWrite?.(); // #202 F030: after every check, so a refused edit retires nothing
+    const n = (l, t = edited) => t.split(`\n${l}`).length - 1, R = '<!-- dev-batch:routing ', head = edited.split(/^[ \t]*\|?[ \t]*#[ \t]*\|/m)[0].split('\nActive coordinator:')[1] ?? '';
+    // #202 F020: a takeover's header has one Active line, then at most one Refine line and, after the Batch line, one routing marker, above the task table and nowhere else
+    const shaped = !want.summary || (n('Active coordinator:') === 1 && n('- Refine:') < 2 && n('- Refine:', head) === n('- Refine:') && n(R) === 1 && n(R, head.split('\nBatch:')[1] ?? '') === 1);
+    if (at?.start !== 0 || at.end !== edited.length || n('<!-- dev-batch:decisions ') !== 1 || !shaped || kept(regionOf(edited, s.repo).ledger) !== kept({ ...ledger, decisions: marker(next), ...want })) refuse('ledger-region', { detail: 'the receipt edit would change more than the ledger header, or a header line is missing, duplicated or misplaced: nothing changed' });
+    return () => {
+      unchanged();
       writeSource({ ...target, body: spliceLedger(body, edited) });
       if (regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred');
     };
   };
-  return { ledger, receipts, save: (next) => edit(next)(), edit, body, found };
+  return { ledger, receipts, save: (next) => edit(next)(), edit, body, found, unchanged };
 }
 
 function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'body-file': file }, pickup) {

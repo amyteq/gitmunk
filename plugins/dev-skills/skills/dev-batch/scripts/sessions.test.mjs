@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { launch, launchArgs, listAgents, authStatus, transcriptPath } from './sessions.mjs';
+import { launch, launchArgs, listAgents, authStatus, transcriptName, transcriptPath } from './sessions.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const base = { name: 'repo-i1a', model: 'opus', effort: 'xhigh', autocompact: '300k', mcp: 'none', scope: 'scope text', prompt: '/dev-refine-issue 1' };
@@ -77,4 +77,16 @@ test('transcriptPath searches projects/*/<sessionId>.jsonl', () => {
   assert.equal(transcriptPath(cfg, 's1'), join(cfg, 'projects', 'b', 's1.jsonl'));
   assert.equal(transcriptPath(cfg, 'zz'), null);
   assert.equal(transcriptPath(join(cfg, 'none'), 's1'), null);
+});
+
+test('#202 F038: transcriptName skips an agent-name entry tagged with another session', () => {
+  const cfg = tempDir();
+  mkdirSync(join(cfg, 'projects', 'p'), { recursive: true });
+  const write = (...entries) => writeFileSync(join(cfg, 'projects', 'p', 's1.jsonl'), entries.map((e) => JSON.stringify({ type: 'agent-name', ...e })).join('\n'));
+  write({ agentName: 'other-lead', sessionId: 's2' });
+  assert.equal(transcriptName(cfg, 's1'), null);
+  write({ agentName: 'er-i40d', sessionId: 's1' }, { agentName: 'other-lead', sessionId: 's2' });
+  assert.equal(transcriptName(cfg, 's1'), 'er-i40d');
+  write({ agentName: 'other-lead', sessionId: 's2' }, { agentName: 'er-i40d' }); // an entry without a session ID is this transcript's own
+  assert.equal(transcriptName(cfg, 's1'), 'er-i40d');
 });

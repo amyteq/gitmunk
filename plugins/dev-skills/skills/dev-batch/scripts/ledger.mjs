@@ -353,7 +353,7 @@ const routingLine = h => `<!-- dev-batch:routing locator=${publicLocator(h.coord
 
 // A join already edits the decision receipt on GitHub. Include the new identity in that
 // edit and in local ledger copies, preserving rows and any owner edits awaiting the loop.
-export function coordinatorHeader(region, route, summary) {
+export function coordinatorHeader(region, route, summary, addRefine = false) {
   const eol = region.includes('\r\n') ? '\r\n' : '\n';
   const lines = region.split(/\r?\n/); // #202 F019: whatever each line's ending, written back with the region's one ending, as a tick does
   const active = lines.findIndex(l => l.startsWith('Active coordinator:'));
@@ -362,6 +362,7 @@ export function coordinatorHeader(region, route, summary) {
     lines[active] = summary[0];
     const refine = lines.findIndex(l => l.startsWith('- Refine:'));
     if (refine >= 0) lines[refine] = summary[1];
+    else if (addRefine) lines.splice(active + 1, 0, summary[1]); // #202 F035: only an explicit --refine-owner
   } else if (legacy >= 0) {
     const batch = lines[legacy].replace(/^Coordinator: .*? · (?:\s*metered\s*· )?[^·]+ · /, 'Batch: '); // #202 F020: metered as parseLedger trims it
     lines.splice(legacy, 1, summary[0], '', ...summary.slice(1), '', batch);
