@@ -51,7 +51,7 @@ Use `requirement-gap` in the finding column when the approved AC leaves the requ
 
 ### Residual after a clean delta
 
-In round 4 of 10, a delta review verifies the fix for F009, the last open finding. It leaves no open or pending work and no valid P0/P1, so it would end the loop, and the round's step 2 runs the closing full review of that same base/head. That review raises one new P2, F011, a missing test for an empty list, and no P0/P1 or `requirement-gap`. The coordinator records F011 `residual` under the [routing rules](../SKILL.md#findings-and-dispositions) and goes to the terminal approval check. No writer phase starts after that review. Its report:
+In round 4 of 10, a delta review verifies the fix for F009, the last open finding. It leaves no open or pending work and no valid P0/P1, so it would end the loop, and the round's step 2 runs the closing full review of that same base/head. That review raises one new P2, F011, a missing test for an empty list, and no P0/P1 or `requirement-gap`. The coordinator records F011 `residual` under the [routing rules](../SKILL.md#findings-and-dispositions) and goes to the terminal approval check. No writer phase starts after that review. Step 3 then publishes one round 4 report, which also records the delta's settlement of F009:
 
 ```markdown
 <!-- dev-review-pr: sample round=4 phase=review -->
@@ -61,9 +61,9 @@ Base: [bbbbbbb](https://github.com/example-org/example-repo/commit/bbbbbbbbbbbbb
 
 | ID | Priority | Finding / concrete impact / smallest remedy | Evidence at reviewed head | Ledger state / adjudication |
 |---|---|---|---|---|
-| F011 | P2 | No test covers an empty list; add one. | `list.test.mjs` has no empty-list case. | residual |
+| F011 | P2 | No test covers an empty list; add one. | [`list.test.mjs`](https://github.com/example-org/example-repo/blob/cccccccccccccccccccccccccccccccccccccccc/list.test.mjs#L1-L20) has no empty-list case. | residual |
 
-Ledger: F009 reopens=0 [resolved by the round 4 delta](https://github.com/example-org/example-repo/pull/2#issuecomment-7) · F011 reopens=0 residual
+Ledger: F009 reopens=0 resolved by this round's delta · F011 reopens=0 residual
 Verdict: approval-eligible
 Unresolved P0/P1: none. Residual P2/P3: F011.
 ```
