@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.31 shows the active Claude coordinator’s recorded model and effort in the `dev-batch` ledger. The usage-cap bullet also shows the batch’s effective autocompact window and coordinator failover setting (#207).
+- `dev-skills` 0.10.32 shows the active Claude coordinator’s recorded model and effort in the `dev-batch` ledger. The usage-cap bullet also shows the batch’s effective autocompact window and coordinator failover setting (#207).
 
 - `dev-skills` 0.10.31 stops helpers when `DEV_SKILLS_CONFIG` names a missing file and reports the selected path. The host checker flags the same problem for Claude and Codex. A missing default file still gives empty settings, and an empty selector disables discovery (#209).
 
