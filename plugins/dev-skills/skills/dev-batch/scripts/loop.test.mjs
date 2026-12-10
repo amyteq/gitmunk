@@ -5731,3 +5731,86 @@ test('#203 for a selected coordinator with no recorded directory, a saved retire
     assert.equal(w.launches().length, 1, alias);
   }
 });
+
+test('#203 a retry written by develop’s code in a one-account pool keeps its earlier time when this version adopts the end, and its check uses an account added before it (F026, restated D2 limit for a pool edit, D10)', () => {
+  const w = resetWorld();
+  const old = w.agents[w.accts[0].dir][0].id;
+  const legacy = { source: w.accts[0].dir, at: T(13), failures: 0 }; // develop's deferral at noon in [A1]: one hour later, with no window end
+  w.put('loop.json', { failover: { windows: {}, retired: [], retry: legacy } });
+  w.tick(T(12, 5)); // this version adopts the end while A1 is still alone
+  assert.deepEqual(w.loop().failover.retry, { ...legacy, until: RESET, selection: 'old' });
+  const added = join(w.root, 'A2'); // the owner adds a free A2
+  mkdirSync(added);
+  writeFileSync(join(added, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: 10 } }));
+  w.agents[added] = [];
+  const settings = w.get('settings.json');
+  w.put('settings.json', { ...settings, accounts: [...settings.accounts, { alias: 'A2', dir: added }] });
+  w.tick(T(12, 55)); // adding an account schedules no check
+  assert.deepEqual(sessionOps(w), []);
+  w.tick(T(13)); // the first due check after the addition
+  assert.deepEqual(sessionOps(w), [['--bg', added, 'er-i40c2'], ['stop', w.accts[0].dir, old]]);
+  assert.equal(w.loop().failover.retry, undefined);
+});
+
+test('#203 a predecessor saved for retirement and handed over again after the owner selects it is stopped once, saved while working or kept after a failed stop (F035)', () => {
+  for (const kept of ['working', 'failed stop']) {
+    const w = resetWorld({ state: kept === 'working' ? 'working' : 'done' });
+    deferUntilReset(w);
+    const old = w.agents[w.accts[0].dir][0].id;
+    w.stopFails = kept === 'failed stop';
+    w.tick(RESET); // AC-3 launch in A1; the retirement of er-i40c is saved
+    w.stopFails = false;
+    assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old], kept);
+    const settings = w.get('settings.json');
+    // While paused, the owner selects er-i40c again and adds a free A2, then resumes.
+    w.put('coordinator.json', { coordinator: 'er-i40c', alias: 'A1', metered: false });
+    w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[0].dir }, selection: 'owner' });
+    const added = join(w.root, 'A2');
+    mkdirSync(added);
+    writeFileSync(join(added, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: 10 } }));
+    w.agents[added] = [];
+    const pool = [...settings.accounts, { alias: 'A2', dir: added }];
+    w.put('settings.json', { ...settings, paused: true, accounts: pool });
+    w.set('er-i40c', 'blocked');
+    w.usage(0, 100, 10, T(19)); // a new limit of A1
+    const ops = sessionOps(w).length;
+    w.tick(RESET + 5 * MINUTE);
+    assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old], kept);
+    w.put('settings.json', { ...settings, accounts: pool });
+    w.tick(T(14, 30));
+    assert.deepEqual(sessionOps(w).slice(ops), [['--bg', added, 'er-i40c3'], ['stop', w.accts[0].dir, old]], kept);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 1, kept);
+    assert.deepEqual(w.loop().failover.retired, [], kept);
+  }
+});
+
+test('#203 a pending retirement is reused only when it names the same session in the same account, so after a rename, for a new same-named session or with a saved entry that differs in one field, a handover still stops the selected one once (F035)', () => {
+  for (const change of ['renamed', 'new session', 'dir', 'name', 'id', 'sessionId']) {
+    const w = resetWorld({ state: 'working' });
+    deferUntilReset(w);
+    const old = w.agents[w.accts[0].dir][0].id;
+    w.tick(RESET); // AC-3 launch in A1 while er-i40c is still working, so its retirement is saved
+    const { failover } = w.loop();
+    assert.deepEqual(failover.retired.map(r => r.id), [old], change);
+    // The owner renames A1 to A9, or er-i40c ends and the owner starts a new er-i40c in A1, or the saved entry differs from the session in one field (a constructed state); the owner selects that er-i40c and adds a free A2.
+    const alias = change === 'renamed' ? 'A9' : 'A1';
+    let id = old;
+    if (change === 'new session') {
+      w.agents[w.accts[0].dir] = w.agents[w.accts[0].dir].filter(a => a.id !== old);
+      id = w.agent('er-i40c', { record: false });
+    } else if (change !== 'renamed') w.put('loop.json', { ...w.loop(), failover: { ...failover, retired: [{ ...failover.retired[0], [change]: change === 'dir' ? join(w.root, 'elsewhere') : 'other' }] } });
+    w.put('coordinator.json', { coordinator: 'er-i40c', alias, metered: false });
+    w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[0].dir }, selection: 'owner' });
+    const added = join(w.root, 'A2');
+    mkdirSync(added);
+    writeFileSync(join(added, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: 10 } }));
+    w.agents[added] = [];
+    w.put('settings.json', { ...w.get('settings.json'), accounts: [{ alias, dir: w.accts[0].dir }, { alias: 'A2', dir: added }] });
+    w.set('er-i40c', 'blocked');
+    w.usage(0, 100, 10, T(19)); // a new limit of the coordinator's account
+    w.tick(T(14, 30));
+    assert.deepEqual(sessionOps(w).slice(1), [['--bg', added, 'er-i40c3'], ['stop', w.accts[0].dir, id]], change);
+    assert.equal(w.events().filter(e => e.type === 'coordinator-stopped').length, 1, change);
+    assert.deepEqual(w.loop().failover.retired, [], change);
+  }
+});

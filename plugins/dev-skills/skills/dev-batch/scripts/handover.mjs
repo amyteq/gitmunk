@@ -130,7 +130,7 @@ export function automaticHandover(ctx) {
     current = launch.route;
     if (windowEnd) state.windows = { ...state.windows, [source]: windowEnd };
     delete state.retry;
-    if (listed?.id) state.retired.push({ alias, dir: account.dir, name, id: listed.id, sessionId: listed.sessionId });
+    if (listed?.id && !state.retired.some(old => old.alias === alias && old.dir === account.dir && old.name === name && old.id === listed.id && old.sessionId === listed.sessionId)) state.retired.push({ alias, dir: account.dir, name, id: listed.id, sessionId: listed.sessionId }); // #203: a session already pending retirement is stopped once (F035)
     ev({ type: 'coordinator-handover', account: target.alias, session: launch.name, detail: launch.line }, launch.line);
     return true;
   }
@@ -138,8 +138,7 @@ export function automaticHandover(ctx) {
   function resume({ until }) { // #203: once a deferred retry's window has ended, restart the coordinator in its own account unless its transcript has an entry since then; unreadable activity or an ineligible account is left to the owner
     let text = null;
     try { const path = listed?.sessionId && sessions.transcriptPath(account.dir, listed.sessionId); if (path) text = read(path); } catch { /* an unreadable `projects` directory */ }
-    const since = line => { try { return Date.parse(JSON.parse(line).timestamp) >= until; } catch { return false; } };
-    const idle = text !== null && !text.split('\n').some(since);
+    const idle = text !== null && !text.split('\n').some(line => { try { return Date.parse(JSON.parse(line).timestamp) >= until; } catch { return false; } });
     const { loggedIn, metered, authMethod } = accountStatus(alias, true);
     if (idle && loggedIn && !metered && authMethod !== 'api_key') return transfer(account.dir, null, until, { alias });
     delete st.failover.retry;
