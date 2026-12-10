@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
@@ -94,6 +94,22 @@ test('lease: a second taker arriving inside the first one\'s critical section is
   assert.equal(a.ok, true);
   assert.deepEqual(b, { busy: true });
   assert.equal(takeLease(dir, { ...base, pid: dead() }).held.nonce, a.nonce);
+});
+
+test('#202 F042: what insideLock returns runs once the new lease is written, still under the lock; a failed lease write never runs it', () => {
+  const dir = tempDir();
+  const seen = [];
+  const take = (fail) => takeLease(dir, { pid: process.pid, host: 'h1', alias: 'A1', coordinator: 'c', force: true, insideLock: () => {
+    seen.push(existsSync(join(dir, 'lease.json')));
+    if (fail) mkdirSync(join(dir, 'lease.json'), { recursive: true }); // the rename over it fails
+    return () => seen.push(JSON.parse(readFileSync(join(dir, 'lease.json'), 'utf8')).nonce, existsSync(join(dir, 'lease.lock')));
+  } });
+  const r = take(false);
+  assert.deepEqual([r.ok, seen], [true, [false, r.nonce, true]]);
+  rmSync(join(dir, 'lease.json'));
+  seen.length = 0;
+  assert.throws(() => take(true));
+  assert.deepEqual(seen, [false]);
 });
 
 test('lease: a stale lock directory left by a crashed taker is removed', () => {

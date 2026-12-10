@@ -236,6 +236,7 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
       if (route) {
         ledger.header.coordinator = publicLocator(route[1], src);
         ledger.header.alias = publicName(route[2]);
+        ledger.routing = true; // #202 F020: takeover checks that its one marker is the one read
       }
     }
     else if (line.startsWith('Roll call:')) ledger.header.waiting = Number(/❗ (\d+)/.exec(line)?.[1] ?? 0);

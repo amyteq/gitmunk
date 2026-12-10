@@ -86,7 +86,7 @@ export function pidAlive(pid) {
 
 // The loop holds lease.lock for its entire tick. Returns { busy: true } while the lock is held.
 // Under the lock, returns { ok, nonce }, { held: lease }, or { joined } after joinHeld records
-// a verified join. insideLock runs just before a new lease is written: takeover commits there (#202 D14).
+// a verified join. insideLock runs just before a new lease is written, and what it returns just after: takeover commits, then retires the old wake (#202 D14, F042).
 // `holder: 'cli'` marks a short-lived batch.mjs command, which is never signalled to stop like the loop.
 export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Date.now(), force = false, insideLock, joinHeld }) {
   return tryLeaseLock(dir, () => {
@@ -95,11 +95,12 @@ export function takeLease(dir, { pid, host, alias, coordinator, holder, now = Da
       const joined = joinHeld?.(held);
       return joined ? { joined } : { held };
     }
-    insideLock?.();
+    const after = insideLock?.();
     const nonce = randomUUID();
     const tmp = `${leasePath(dir)}.${nonce}.tmp`;
     writeFileSync(tmp, JSON.stringify({ pid, host, alias, coordinator, holder, nonce, startedAt: new Date(now).toISOString() }));
     renameSync(tmp, leasePath(dir));
+    after?.();
     return { ok: true, nonce };
   });
 }
