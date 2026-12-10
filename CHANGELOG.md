@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.33 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
+- `dev-skills` 0.10.35 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
 
 - `dev-skills` 0.10.34 updates `dev-refine-issue` to cite existing behaviour at the task's base commit and account for files that required tests keep in sync. A pre-publication checklist and a worked shared-setting example show how to review both rules (#214).
 
