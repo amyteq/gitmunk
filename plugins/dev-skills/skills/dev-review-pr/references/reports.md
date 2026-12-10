@@ -39,8 +39,8 @@ Use this rubric for the review loop: a coverage, consistency or decision gap is 
 |---|---|---|
 | **P0** | Irreversible harm or an action outside authority on a realistic path: permanent data loss, an exposed secret, a write to the wrong repository or branch, a merge, force-push or destructive operation, an auth/RLS bypass | Yes |
 | **P1** | On a realistic path: a wrong authorized write, human data loss that needs manual recovery, or a listed acceptance case that fails. Also: a required test or check fails at the exact head; a fixed P0/P1 has no regression test; a listed AC case whose only test is missing or cannot fail | Yes |
-| **P2** | Recoverable wrong output, such as a duplicate comment, over-reporting or a misleading message; a missing edge-case test | No. It is recorded `residual` when a closing full review leaves no valid P0/P1, or when a verification-only review first raises it ([routing](../SKILL.md#findings-and-dispositions)); otherwise, open after a numbered round's review, it starts that round's writer phase, which dispositions it |
-| **P3** | Crafted or improbable input, precision, naming, wording | No. It is recorded `residual` when only P3s are open and nothing is pending after a numbered round's adjudication, when a closing full review leaves no valid P0/P1, or when a verification-only review first raises it; otherwise a numbered round's writer phase that starts for a P0, P1 or P2 dispositions it |
+| **P2** | Recoverable wrong output, such as a duplicate comment, over-reporting or a misleading message; a missing edge-case test | No. It is recorded `residual` when a closing full review leaves no valid P0/P1 or `requirement-gap` open, or when a verification-only review first raises it ([routing](../SKILL.md#findings-and-dispositions)); otherwise, while still `open` after a numbered round's review, it starts that round's writer phase, which dispositions it; once `residual`, it reaches a writer only after new evidence reopens it |
+| **P3** | Crafted or improbable input, precision, naming, wording | No. It is recorded `residual` when only P3s are open and nothing is pending after a numbered round's adjudication, when a closing full review leaves no valid P0/P1 or `requirement-gap` open, or when a verification-only review first raises it; otherwise, while still `open`, it goes to the writer phase that a P0, P1 or P2 starts in a numbered round; once `residual`, it reaches a writer only after new evidence reopens it |
 
 - A P0/P1 defect states actor → steps → harm on a realistic path; without one it is capped at P3. The evidence P1s — a failing required check, a missing regression test, an unevidenced AC case — cite the check output or the AC case instead; for a change with no executable surface, a recorded walkthrough of the case is its test.
 - Test code is evidence, not product: raise no finding on its quality, structure, naming or duplication beyond the test rows above.
@@ -57,11 +57,13 @@ In round 4 of 10, a delta review verifies the fix for F009, the last open findin
 <!-- dev-review-pr: sample round=4 phase=review -->
 ## PR review — round 4 / 10 — full
 
+Base: [bbbbbbb](https://github.com/example-org/example-repo/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb) · Reviewed head: [ccccccc](https://github.com/example-org/example-repo/commit/cccccccccccccccccccccccccccccccccccccccc) · [Scope / AC](https://github.com/example-org/example-repo/issues/1)
+
 | ID | Priority | Finding / concrete impact / smallest remedy | Evidence at reviewed head | Ledger state / adjudication |
 |---|---|---|---|---|
 | F011 | P2 | No test covers an empty list; add one. | `list.test.mjs` has no empty-list case. | residual |
 
-Ledger: F009 reopens=0 resolved by this review · F011 reopens=0 residual
+Ledger: F009 reopens=0 [resolved by the round 4 delta](https://github.com/example-org/example-repo/pull/2#issuecomment-7) · F011 reopens=0 residual
 Verdict: approval-eligible
 Unresolved P0/P1: none. Residual P2/P3: F011.
 ```

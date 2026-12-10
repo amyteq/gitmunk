@@ -303,9 +303,11 @@ test('#210 AC-4 a full review whose only findings are residual P2/P3 is merge ev
   ].join('\n');
   const review = (verdict) => {
     const comment = terminal(H, B, { skill: 'dev-review-pr', phase: 'review', verdict });
-    return { ...comment, body: comment.body.replace('No new findings', findings) };
+    // Step 2's full review publishes `phase=review` under a `full` heading, not the fixture's `final-full`.
+    return { ...comment, body: comment.body.replace('— final-full', '— full').replace('No new findings', findings) };
   };
   const eligible = review('approval-eligible');
+  assert.match(eligible.body, /^## PR review — round 2 \/ 10 — full$/m);
   assert.match(eligible.body, /\| F012 \| P3 .* \| residual \|\n/);
   assert.deepEqual(reviewEvidence(pr({ comments: [eligible] })), { ok: true, kind: 'terminal-comment', url: eligible.url, base: B });
   assert.equal(reviewEvidence(pr({ comments: [review('continue')] })).reason, 'review-evidence-stale', 'the same rows under continue are no evidence');
