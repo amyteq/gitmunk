@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import { statedReset } from './accounts.mjs';
 
 import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
 export { listAgents } from '../../../scripts/session.mjs';
@@ -29,7 +30,8 @@ export function launch(ctx, options) {
 }
 
 export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;
-export const logs = (ctx, id) => callClaude(ctx, ['logs', id]).stdout ?? '';
+export const readLogs = (ctx, id) => callClaude(ctx, ['logs', id]);
+export const logs = (ctx, id) => readLogs(ctx, id).stdout ?? '';
 
 export function resume(ctx, { id, sessionId }) {
   // Any extra option asks Claude to start a copy instead of waking the stopped session.
@@ -63,6 +65,60 @@ export function transcriptPath(configDir, sessionId) {
     if (existsSync(p)) return p;
   }
   return null;
+}
+
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+function textLines(value) {
+  if (typeof value === 'string') return value.split(/\r\n|\r|\n/);
+  return value && typeof value === 'object' ? Object.values(value).flatMap(textLines) : [];
+}
+
+// Walk backward through the last turn with user/assistant activity. Only bookkeeping may
+// follow its end. An undecodable record bounds the evidence, even if it looks like metadata.
+export function workerGraceStop(dir, sessionId, now) {
+  if (typeof sessionId !== 'string' || !sessionId || /[/\\]/.test(sessionId)) return null;
+  let bytes;
+  try {
+    const path = transcriptPath(dir, sessionId);
+    if (!path) return null;
+    bytes = readFileSync(path);
+  } catch { return null; }
+  const turn = [];
+  let ended = false, activity = false, note, noteOffset;
+  // A final newline terminates the last record. Every interior line must decode to an entry.
+  for (let pos = bytes.at(-1) === 10 ? bytes.length - 1 : bytes.length; pos > 0;) {
+    const start = bytes.lastIndexOf(10, pos - 1) + 1;
+    const line = bytes.subarray(start, pos);
+    pos = start - 1;
+    let entry;
+    try { entry = JSON.parse(utf8.decode(line)); } catch { break; }
+    if (typeof entry?.type !== 'string') break;
+    if (entry.type === 'system' && entry.subtype === 'turn_duration') {
+      if (activity) break;
+      ended = true;
+      turn.length = 0;
+    } else {
+      if (entry.type === 'user' || entry.type === 'assistant') {
+        if (!ended) return null;
+        activity = true;
+        if (!note && entry.type === 'user' && entry.isMeta === true && entry.usageLimitNote) {
+          note = entry;
+          noteOffset = start;
+        }
+      }
+      if (ended) turn.push(entry);
+    }
+  }
+  if (!note) return null;
+  let identity = note.uuid;
+  if (typeof identity !== 'string' || !identity) {
+    identity = 1;
+    for (let i = bytes.indexOf(10); i >= 0 && i < noteOffset; i = bytes.indexOf(10, i + 1)) identity++;
+  }
+  const stamp = typeof note.timestamp === 'string' ? Date.parse(note.timestamp) : NaN;
+  const at = Number.isFinite(stamp) ? stamp : null;
+  const limits = turn.reverse().flatMap(textLines).filter(line => /hit your [^\n]*limit/i.test(line));
+  return { key: JSON.stringify([sessionId, identity]), at, reset: statedReset(limits.join('\n'), at ?? now) };
 }
 
 // Each transcript copy contributes its latest name for this session.

@@ -14,8 +14,8 @@ import { hostname } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
-import { dependenciesMet, layers, refinements, selectOwner } from './advance.mjs';
+import { chooseAccount, hasListedWorker, isMetered, readSnapshot, workerCooling } from './accounts.mjs';
+import { dependenciesMet, layers, recoverInputRow, refinements, selectOwner } from './advance.mjs';
 import { BATCH_ALIASES, InputError, ROLE_ACCOUNT_KEYS, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, roleAccountSettings, roleAccountSources, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import { decision, digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -678,7 +678,8 @@ function launchStage(dir, flags) {
       const holds = current.labelHolds ?? (assigned && request ? launchHolds({ gh, repo, issue, prs: [row.pr, pr] }) : []);
       if (holds.length) refuse('hold-label', { detail: holds.join(', '), tick });
       if (request?.state === 'working') return { assignment: request.event.type, task: issue, receipt: request.event, tick };
-      if (current.status === row.status && current.next === row.next) refuse('launch-refused', { detail: `${ref} has no current refinement request`, tick });
+      const reconciled = recoverInputRow(row, codex.records(dir).filter(same));
+      if ([row, reconciled].some(r => current.status === r.status && current.next === r.next)) refuse('launch-refused', { detail: `${ref} has no current refinement request`, tick });
       return { reconciled: rowKey(current), status: current.status, next: current.next, tick };
     }
     if (!pr && (stage === 'review' || stage === 'merge')) refuse('no-pr', { detail: `${ref} has no pull request to ${stage}` });
@@ -709,7 +710,7 @@ function launchStage(dir, flags) {
     const choice = onCodex ? { alias: null } : chooseAccount({
       accounts: stageAccounts(s, stage, accounts),
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
-      cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap,
+      cooling: new Map(Object.entries(workerCooling(readJson(join(dir, 'loop.json'), {}).cooling, records, now))), usageCap: s.usage_cap,
       reviewUsageCap: stage === 'review' ? s.review_usage_cap : null, coordinatorAlias: base.header.alias, now,
       occupied: new Set(running.map((r) => r.account)),
     });
@@ -735,14 +736,15 @@ function launchStage(dir, flags) {
     const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const releaseLock = () => { if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo); };
     const startedAt = new Date(now).toISOString();
-    // §12, R9: a limited session resumes by itself after its reset, so it is stopped first, as the loop does.
+    // §12, R9: stop each limited worker before its replacement can take the slot.
     for (const r of limited) {
       const home = s.accounts.find((a) => a.alias === r.account);
       if (!(home && r.id && sessions.stop(cli(home), r.id))) { // by id only (C29); a lock it claimed stays, as in the loop
         writeJson(join(dir, 'sessions.json'), records); // the ones already stopped
         refuse('stop-failed', { detail: `${r.name} is limited and could not be stopped; launch again once it is` });
       }
-      Object.assign(r, { state: 'stopped', limited: true }); // no endedAt yet: the next tick records its end and metrics
+      r.state = 'stopped'; // no endedAt yet: the next tick records its end and metrics
+      r.limited ||= true;
     }
     if (limited.length) writeJson(join(dir, 'sessions.json'), records);
     let nonStart;

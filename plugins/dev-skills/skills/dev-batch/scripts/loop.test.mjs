@@ -1059,6 +1059,240 @@ test('a usage-limited session moves to the other account', () => {
   assert.equal(w.ledger().rows[0].session, 'er-i41a2');
 });
 
+const graceNote = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up' };
+const turnEnd = { type: 'system', subtype: 'turn_duration' };
+const resetText = "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)";
+const graceTurn = [graceNote, { type: 'assistant', message: { content: 'Checking progress.' } },
+  { type: 'user', message: { content: [{ type: 'tool_result', content: resetText }] } }, turnEnd];
+const inputWait = { status: 'blocked', session: 'er-i41a', next: 'er-i41a needs input' };
+
+function graceWorld({ accounts, rows, cap, entries = graceTurn } = {}) {
+  const w = world({ accounts, rows: rows ?? [row(1, 41, { status: 'implementing', session: 'er-i41a' })], cap });
+  w.issues[41] = { refined: true };
+  w.id = w.agent('er-i41a', { state: 'working', stage: 'implement', issue: 41 });
+  w.records[0].startedAt = new Date(T(13)).toISOString();
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  w.listed = w.agents[w.accts[0].dir][0];
+  const project = join(w.accts[0].dir, 'projects', 'example-checkout');
+  mkdirSync(project, { recursive: true });
+  w.transcript = (...entries) => writeFileSync(join(project, w.listed.sessionId + '.jsonl'),
+    entries.map(entry => typeof entry === 'string' ? entry : JSON.stringify(entry)).join('\n') + '\n');
+  if (entries) w.transcript(...entries);
+  w.limits = () => w.events().filter(e => e.type === 'limit').map(e => e.session);
+  return w;
+}
+
+test('AC-1a,b and AC-2a: a completed grace turn cools once, keeps its slot, and relaunches at reset', () => {
+  const w = graceWorld({ rows: [row(1, 42), row(2, 41, { status: 'implementing', session: 'er-i41a' })], cap: 1 });
+  for (const now of [T(13, 45), T(13, 50), T(15, 5)]) {
+    const result = w.tick(now);
+    assert.deepEqual([result.launched, result.stopped, w.sessions()[0].state, w.loop().cooling, w.limits()],
+      [[], [], 'limited', { A1: T(15, 10) }, ['er-i41a']]);
+    assert.equal(w.status()[42], 'queued');
+  }
+  const result = w.tick(T(15, 10));
+  assert.deepEqual([result.stopped, result.launched], [['er-i41a'], ['er-i41a2']]);
+  assert.deepEqual(w.sessions().map(s => [s.account, s.attempt]), [['A1', 1], ['A1', 1]]);
+  assert.deepEqual(w.events().filter(e => ['stop', 'launch'].includes(e.type)).map(e => [e.type, e.task]), [['stop', 41], ['launch', 41]]);
+});
+
+for (const [name, entries, snapshot, until] of [
+  ['AC-1c bookkeeping after the turn end', [...graceTurn, { type: 'pr-link' }, { type: 'system', subtype: 'bridge_status' }], {}, T(15, 10)],
+  ['AC-1d latest saturated window', [graceNote, turnEnd], {
+    five_hour: { used_percentage: 100, resets_at: T(16) / 1000 }, seven_day: { used_percentage: 100, resets_at: T(17) / 1000 },
+  }, T(17)],
+  ['AC-1e one hour from observation', [graceNote, turnEnd], { five_hour: { used_percentage: 99, resets_at: T(16) / 1000 } }, T(14, 45)],
+]) {
+  test(name, () => {
+    const w = graceWorld({ entries });
+    writeFileSync(join(w.accts[0].dir, 'dev-batch-usage.json'), JSON.stringify(snapshot));
+    w.tick(T(13, 45));
+    assert.deepEqual([w.sessions()[0].state, w.limits(), w.loop().cooling.A1], ['limited', ['er-i41a'], until]);
+  });
+}
+
+test('AC-2b: an eligible second account takes the grace-stopped worker at the same attempt immediately', () => {
+  const w = graceWorld({ accounts: ['A1', 'A2'] });
+  const result = w.tick(T(13, 45));
+  assert.deepEqual([result.stopped, result.launched, w.limits()], [['er-i41a'], ['er-i41a2'], ['er-i41a']]);
+  assert.deepEqual(w.sessions().map(s => [s.account, s.attempt, s.state]), [['A1', 1, 'stopped'], ['A2', 1, 'working']]);
+});
+
+test('a grace-limited worker holds the cap even when another stage could use an available account', () => {
+  const w = graceWorld({ accounts: ['A1', 'A2'], cap: 1,
+    rows: [row(1, 42), row(2, 41, { status: 'implementing', session: 'er-i41a' })] });
+  const ctx = w.ctx(T(13, 45));
+  ctx.settings.roleAccounts = { impl: ['A1'] };
+  assert.deepEqual(tick(ctx).launched, []);
+  ctx.settings.cap = 2;
+  assert.deepEqual(tick({ ...ctx, now: T(13, 50) }).launched, ['er-i42r']);
+  assert.deepEqual(w.sessions().map(s => [s.state, s.account]), [['limited', 'A1'], ['working', 'A2']]);
+});
+
+for (const [name, entries, condition] of [
+  ['AC-3a later user entry', [...graceTurn, { type: 'user' }]],
+  ['AC-3b later assistant entry', [...graceTurn, { type: 'assistant' }]],
+  ['AC-3c open grace turn', graceTurn.slice(0, -1)],
+  ['AC-3d metered worker', graceTurn, 'metered'],
+  ['AC-3e missing transcript', null],
+  ['AC-3e unreadable transcript', null, 'unreadable'],
+  ['no native session in the listing', graceTurn, 'missing ID'],
+  ['non-entry inside grace turn', [graceNote, 'null', turnEnd]],
+  ['blank line inside grace turn', [graceNote, ' ', turnEnd]],
+  ['blank line after turn end', [...graceTurn, '']],
+  ['partial entry after turn end', [...graceTurn, '{"type":']],
+]) {
+  test(name, () => {
+    const w = graceWorld({ entries });
+    if (condition === 'metered') w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'bedrock' });
+    if (condition === 'missing ID') delete w.listed.sessionId;
+    if (condition === 'unreadable') mkdirSync(join(w.accts[0].dir, 'projects', 'example-checkout', w.listed.sessionId + '.jsonl'));
+    const result = w.tick(T(13, 45));
+    assert.deepEqual([result.launched, result.stopped, w.sessions()[0].state, w.loop().cooling, w.limits()], [[], [], 'working', {}, []]);
+  });
+}
+
+test('AC-3f: work after a recorded grace stop clears the worker limit and preserves the account reset', () => {
+  for (const type of ['user', 'assistant']) {
+    const w = graceWorld();
+    w.tick(T(13, 45));
+    w.transcript(...graceTurn, { type });
+    for (const [now, cooling] of [[T(13, 50), { A1: T(15, 10) }], [T(15, 10), {}]]) {
+      const result = w.tick(now);
+      assert.deepEqual([result.stopped, result.launched, w.sessions()[0].state, w.sessions()[0].limited, w.loop().cooling, w.limits()],
+        [[], [], 'working', undefined, cooling, ['er-i41a']]);
+    }
+  }
+});
+
+test('a note is handled once per native session across restarts, including an anonymous note', () => {
+  const w = graceWorld();
+  const a = w.listed.sessionId;
+  w.tick(T(13, 45));
+  rmSync(join(w.dir, 'loop.json'));
+  w.listed.sessionId = 'native-B';
+  w.transcript({ ...graceNote, uuid: 'note-2' }, turnEnd);
+  w.tick(T(13, 50));
+  w.listed.sessionId = a;
+  w.tick(T(13, 55));
+  assert.deepEqual([w.limits(), w.loop().cooling, w.sessions()[0].graceNotes.length],
+    [['er-i41a', 'er-i41a'], { A1: T(15, 10) }, 2]);
+  w.set('er-i41a', 'blocked');
+  w.logs[w.id] = "You've hit your session limit · resets 4pm (UTC)";
+  w.tick(T(14));
+  rmSync(join(w.dir, 'loop.json'));
+  w.set('er-i41a', 'working');
+  w.tick(T(14, 5));
+  assert.deepEqual([w.sessions()[0].coolUntil, w.loop().cooling, w.limits().length], [T(16), { A1: T(16) }, 2]);
+});
+
+test('the note timestamp anchors a past reset and an invalid entry bounds the start of its turn', () => {
+  for (const [boundary, expected] of [[[], T(15, 10)], [['42'], T(17)], [[''], T(17)], [[turnEnd], T(17)]]) {
+    const w = graceWorld({ entries: [
+      { type: 'assistant', message: { content: resetText } }, ...boundary,
+      { ...graceNote, timestamp: new Date(T(13)).toISOString() }, turnEnd,
+    ] });
+    w.tick(T(16));
+    assert.equal(w.sessions()[0].coolUntil, expected);
+    assert.deepEqual(w.loop().cooling, expected === T(15, 10) ? {} : { A1: expected });
+    assert.equal(w.sessions().length, expected === T(15, 10) ? 2 : 1);
+  }
+});
+
+test('a stop for a completed stage checkpoints the grace note before stopping the worker', () => {
+  const w = graceWorld();
+  w.issues[41].pr = { number: 50 };
+  const run = w.claude;
+  w.claude = (cmd, args, opts) => {
+    if (args[0] === 'stop') {
+      w.transcript(...graceTurn, { type: 'assistant' }); // new work after reconciliation
+      throw new Error('interrupted at stop');
+    }
+    return run(cmd, args, opts);
+  };
+  assert.throws(() => w.tick(T(13, 45)), /interrupted at stop/);
+  const [saved] = w.sessions();
+  assert.deepEqual([saved.state, saved.coolUntil, saved.graceNotes.length, w.limits()], ['limited', T(15, 10), 1, []]);
+  w.claude = run;
+  w.tick(T(13, 50));
+  assert.deepEqual([w.sessions()[0].state, w.loop().cooling], ['working', { A1: T(15, 10) }]);
+});
+
+test('a grace stop keeps the owner-answer window open until the observed end', () => {
+  const w = graceWorld();
+  const comments = w.issues[41].comments = [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', new Date(T(13, 30)).toISOString())];
+  w.stopFails = true;
+  w.tick(T(13, 45));
+  const [worker] = w.sessions();
+  assert.deepEqual([worker.idleAt, worker.endedAt, w.status()[41]], [null, null, 'owner']);
+  comments.push(ask('I can produce either format.', new Date(T(13, 46)).toISOString()));
+  w.stopFails = false;
+  w.tick(T(13, 50));
+  w.tick(T(13, 51));
+  assert.equal(w.pending().some(e => e.type === 'owner-reply'), false);
+  comments.push(ask('Use CSV.', new Date(T(13, 52)).toISOString()));
+  w.tick(T(13, 55));
+  assert.equal(w.pending().filter(e => e.type === 'owner-reply').length, 1);
+});
+
+test('a failed read of a grace-marked blocked worker preserves its identity and input wait, like a failed listing', () => {
+  for (const failure of ['listing', 'log', 'auth', 'logged out', 'metered']) {
+    const w = graceWorld({ accounts: ['A1', 'A2'], rows: [row(1, 41, { ...inputWait, session: 'previous' }), row(2, 42)] });
+    const original = w.listed.sessionId;
+    // Simulate a restart at the pre-stop checkpoint, before the old input row was rewritten.
+    writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify([{ ...w.records[0], limited: 'grace', state: 'limited', idleAt: null }]));
+    const account = w.accts[0].dir;
+    Object.assign(w.listed, { state: 'blocked', sessionId: 'restarted' });
+    const run = w.claude;
+    if (failure === 'listing') w.unreadable.add(account);
+    if (failure === 'log') w.claude = (cmd, args, opts) => args[0] === 'logs'
+      ? { code: 1, stdout: resetText, stderr: 'read failed' } : run(cmd, args, opts);
+    if (failure === 'auth') w.auth[account] = { code: 1 };
+    if (failure === 'logged out') w.auth[account] = ok({ loggedIn: false });
+    if (failure === 'metered') w.auth[account] = ok({ loggedIn: true, apiProvider: 'bedrock' });
+    w.tick(T(13, 45));
+    const [unknown, next] = w.sessions();
+    assert.deepEqual([unknown.state, unknown.sessionId, unknown.idleAt, next.account], ['unknown', original, null, 'A2'], failure);
+    assert.equal(w.ledger().rows[0].next, inputWait.next, failure);
+    w.unreadable.clear();
+    w.claude = run;
+    delete w.auth[account];
+    w.logs[w.id] = resetText;
+    w.tick(T(13, 50));
+    assert.deepEqual(w.sessions().at(-1).name, 'er-i41a2', failure);
+    assert.equal(w.ledger().rows[0].status, 'implementing', failure);
+  }
+});
+
+for (const failure of ['ledger reread', 'ledger PATCH', 'late label read']) {
+  test(`a ${failure} failure keeps the completed prompt even after the session checkpoint`, () => {
+    const w = graceWorld({ entries: null, accounts: ['A1', 'A2'],
+      rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42)] });
+    const native = w.listed.sessionId;
+    w.listed.state = 'blocked';
+    w.issues[42] = { labels: ['hold'] };
+    w.tick(T(13, 47));
+    assert.deepEqual([w.sessions()[0].promptIn, w.ledger().rows[0].next], [native, inputWait.next]);
+    w.issues[42].labels = [];
+    w.listed.sessionId = 'native-B';
+    const gh = w.gh;
+    let reads = 0;
+    w.gh = args => {
+      const fail = failure === 'late label read' ? args[1] === '--paginate' : failure === 'ledger PATCH'
+        ? args[2] === 'PATCH' : args[1] === `repos/${REPO}/issues/40` && ++reads === 2;
+      return fail ? { code: 1, stderr: failure } : gh(args);
+    };
+    assert.equal(w.tick(T(13, 50)).githubDown, true);
+    const [worker] = w.sessions();
+    assert.deepEqual([worker.sessionId, worker.promptIn, worker.promptAt], ['native-B', native, new Date(T(13, 47)).toISOString()]);
+    w.gh = gh;
+    Object.assign(w.listed, { state: 'working', sessionId: native });
+    w.transcript({ ...graceNote, timestamp: new Date(T(13, 49)).toISOString() }, turnEnd);
+    w.tick(T(13, 55));
+    assert.deepEqual(w.sessions().filter(s => s.issue === 41).map(s => [s.attempt, s.account]), [[1, 'A1'], [1, 'A2']]);
+  });
+}
+
 // A merge session of #41 on A1 that hit its usage limit (A2 is free).
 function limitedMerge(over = {}) {
   const w = world({ rows: [row(1, 41, { status: 'merging', pr: 50, session: 'er-pr50m' })], accounts: ['A1', 'A2'], ...over });
@@ -4307,6 +4541,34 @@ function failoverWorld({ setting = 'on', rows = [], paused = false, accounts = [
   w.handoffs = () => w.launches().filter(c => c.args.at(-1).startsWith('/dev-batch takeover '));
   return w;
 }
+
+test('a failed worker read excludes its account from every automatic handover target selection', () => {
+  for (const source of ['Claude', 'extended window', 'Codex wake']) {
+    const w = failoverWorld({ accounts: ['A1', 'A2'] });
+    const route = w.get('coordinator.json');
+    const state = { cooling: { A1: T(16) } };
+    if (source === 'extended window') state.failover = { windows: {}, retired: [], retry: {
+      source: w.accts[0].dir, selection: 'old', name: route.coordinator, windowEnd: T(12), at: T(12), failures: 0,
+    } };
+    if (source === 'Codex wake') {
+      w.put('coordinator-display.json', { identity: { agent: 'codex', label: 'lead' }, selection: 'codex' });
+      w.put('wake-binding.json', { host: hostname(), threadId: '00000000-0000-4000-8000-000000000001', limitedTurn: 'last' });
+    }
+    w.put('loop.json', state);
+    const id = w.agent('er-i41a', { alias: 'A2', stage: 'implement', issue: 41, state: 'blocked' });
+    const sibling = w.agent('er-i42a', { alias: 'A2', stage: 'implement', issue: 42, state: 'working' });
+    w.records[0].limited = 'grace';
+    w.put('sessions.json', w.records);
+    w.agents[w.accts[1].dir].find(a => a.id === sibling).state = 'done';
+    const run = w.claude;
+    w.claude = (cmd, args, opts) => args[0] === 'logs' && args[1] === id ? { code: 1 } : run(cmd, args, opts);
+    w.tick(T(12));
+    assert.deepEqual(w.handoffs(), [], source);
+    assert.ok(w.loop().failover.retry.at > T(12), source);
+    assert.equal(w.get('coordinator.json').coordinator, route.coordinator);
+    assert.deepEqual(w.sessions().map(r => r.state), ['unknown', 'done'], source);
+  }
+});
 
 for (const setting of ['legacy', 'off']) {
   test('a limited coordinator leaves no failover traces with ' + setting + ' settings', () => {

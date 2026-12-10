@@ -8,8 +8,8 @@ import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-pr
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
-import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
+import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, recoverInputRow, refineBaseline, refinements, stageReached } from './advance.mjs';
+import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
 import { editKey, hasInterview, questionKey } from './interviews.mjs';
@@ -32,7 +32,7 @@ const STAGE_OF = Object.fromEntries(Object.entries(STATUS_OF).map(([stage, statu
 export const askingStage = (row, receipt, records) => receipt?.stage ?? records.findLast(r => r.name === row.session)?.stage
   ?? STAGE_OF[row.status] ?? (!row.session && !row.pr ? 'refine' : null);
 const PIPELINE = ['refining', 'implementing', 'reviewing', 'merging', 'merged'];
-// Holds a cap slot. A limited session resumes by itself after the reset, so it holds its slot until it is stopped (§12).
+// A limited worker holds its cap slot until the loop stops it (§12).
 export const RUNNING = new Set(['working', 'blocked', 'unknown', 'limited']);
 const LIVE = RUNNING; // may still merge
 // #58: the named slots a row's stage needs: configured, labelled `slot:<name>` on its issue, and its stage in the list.
@@ -337,21 +337,25 @@ export function tick(ctx) {
     if (!st.unreadable.includes(alias)) ev({ type: 'account-unreadable', account: alias, detail: `claude agents failed for ${alias}; its sessions are unknown until it answers` });
   }
   st.unreadable = unreadable;
-  for (const [alias, until] of Object.entries(st.cooling)) if (until <= now) delete st.cooling[alias];
-  const probed = new Set();
-  const accountStatus = (alias, fresh) => {
+  // Ordinary reads update the existing display cache. A grace-only probe stays local
+  // until the tick completes, including when display can still use its earlier reading.
+  const probes = new Map();
+  const accountStatus = (alias, fresh, graceOnly = false) => {
     if (!account.has(alias) || !agents[alias]) return { loggedIn: false, metered: false };
     const { dir } = account.get(alias);
-    const cached = st.login[alias];
+    let auth = st.login[alias];
     // A routing change can make a second worker billable. Only display can reuse an earlier tick's probe.
-    if (!probed.has(alias) && (fresh || cached?.dir !== dir || !(now - cached.at < HOUR))) {
-      st.login[alias] = { ...sessions.authStatus(cli(alias)), dir, at: now };
-      probed.add(alias);
+    if (fresh || auth?.dir !== dir || !(now - auth.at < HOUR)) {
+      if (!probes.has(alias)) probes.set(alias, { ...sessions.authStatus(cli(alias)), dir, at: now });
+      auth = probes.get(alias);
+      if (!graceOnly) st.login[alias] = auth;
     }
-    const auth = st.login[alias];
     return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
   };
   const ended = []; // ended by themselves this tick: metrics in step 6
+  const prompts = new Map(); // record → asking native session, committed after the final GitHub check
+  const failedWorkers = new Set();
+  const graceLimits = [];
   for (const rec of records) {
     if (rec.transport === 'codex') {
       const was = rec.state;
@@ -381,12 +385,18 @@ export function tick(ctx) {
       if (alias) Object.assign(rec, { account: alias, id: agents[alias].find((x) => x.name === rec.name && inRepo(repoOf(rec), x)).id });
     }
     const list = agents[rec.account];
-    if (!list) { // unreadable: its sessions are unknown, but one already stopped (`rm --stop`, `launch`) ends without a listing (§16)
+    const agent = rec.id ? list?.find(x => x.id === rec.id) : list?.find(x => x.name === rec.name && inRepo(repoOf(rec), x));
+    const blocked = agent?.state === 'blocked' && accountStatus(rec.account, true);
+    const log = blocked?.loggedIn && !blocked.metered ? sessions.readLogs(cli(rec.account), agent.id ?? rec.name) : null;
+    const readPromptLog = log?.code === 0 && !log.error;
+    const failedRead = blocked && rec.limited === 'grace' && !readPromptLog;
+    if (failedRead) failedWorkers.add(rec.account);
+    if (!list || failedRead) {
+      // Apply a failed read before adopting the listing's IDs or idle time, just as for a failed listing.
       if (!ENDED.has(rec.state)) rec.state = 'unknown';
       else if (!rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
       continue;
     }
-    const agent = rec.id ? list.find((x) => x.id === rec.id) : list.find((x) => x.name === rec.name && inRepo(repoOf(rec), x));
     const was = rec.state;
     // A stopped agent can still be listed as done. Keep its receipt until we observe new work.
     if (was === 'stopped' && rec.endedAt && rec.metrics && agent?.state === 'done'
@@ -401,24 +411,34 @@ export function tick(ctx) {
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
     rec.sessionId = agent?.sessionId ?? rec.sessionId;
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
-    if (agent?.state === 'working') { // listed as resumed (not merely registering): a later end is its own
+    let until = log && limitCooling(log.stdout ?? '', now);
+    const grace = agent?.state === 'working' && sessions.workerGraceStop(account.get(rec.account).dir, agent.sessionId, now);
+    const auth = grace && accountStatus(rec.account, true, true);
+    const graceLimited = auth?.loggedIn && !auth.metered;
+    if (agent?.state === 'working') {
       rec.endedAt = null;
-      delete rec.limited;
+      if (!graceLimited) delete rec.limited;
     }
-    // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
-    const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
-    const until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
-    if (until) {
+    const newNote = graceLimited && !rec.graceNotes?.includes(grace.key);
+    if (newNote) {
+      (rec.graceNotes ??= []).push(grace.key);
+      until = grace.reset ?? (saturatedUntil(account.get(rec.account).dir, now) || now + HOUR);
+      const afterPrompt = !rec.promptAt || (grace.at == null ? agent.sessionId === rec.promptIn : grace.at > Date.parse(rec.promptAt));
+      rec.limited = afterPrompt ? 'grace' : true;
+    }
+    if (graceLimited || until != null) {
       rec.state = 'limited';
-      rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
-      st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, until);
-      if (was !== 'limited') {
+      rec.limited ||= true; // keep the retry at this attempt even after the worker stops
+      if (until != null) rec.coolUntil = Math.max(rec.coolUntil ?? until, until);
+      if (newNote) graceLimits.push(rec);
+      else if (!graceLimited && was !== 'limited') {
         ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
           `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
       }
-    }
+    } else if (readPromptLog) prompts.set(rec, agent.sessionId ?? null);
     if (ENDED.has(rec.state) && !rec.endedAt) { rec.endedAt = iso(now); ended.push(rec); }
   }
+  st.cooling = workerCooling(st.cooling, records, now);
 
   // 5. advance every active row. The merge lock is followed in memory while deciding, so two rows never both take
   //    it (R9); a lock left by a merged row of this batch, by a removed row whose merge session ended, or by a batch
@@ -441,7 +461,12 @@ export function tick(ctx) {
   if (checked.down) return checked.down;
   const facts = checked.value;
   if (s.coordinator_failover === 'on' && !s.paused) {
-    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev, lineOk });
+    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, failedWorkers, cli, now, st, ev, lineOk });
+  }
+  for (const rec of graceLimits) {
+    const until = st.cooling[rec.account] ?? rec.coolUntil;
+    ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage-limit grace stop; ${rec.account} cools until ${iso(until)}` },
+      `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
   }
   const display = coordinatorDisplay(dir, s);
   const judgments = readJudgments(dir);
@@ -457,6 +482,8 @@ export function tick(ctx) {
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
   const decideRow = (row) => {
     const k = keyOf(row);
+    const workers = records.filter(r => keyOf(r) === k);
+    row = recoverInputRow(row, workers, base.rows.find(r => keyOf(r) === k), prompts);
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
@@ -468,7 +495,7 @@ export function tick(ctx) {
     const requestRefine = ctx.refine === k;
     const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(recheckName(f.ownerQuestion.url));
     if (retry && existsSync(retry)) row.recheck = retry;
-    let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
+    let r = advance({ row, facts: f, sessions: workers, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
     if ((assignment || prior || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
@@ -495,6 +522,7 @@ export function tick(ctx) {
 
   // 6. Stop sessions whose stage is finished; write the metrics of every session that stopped or ended.
   const stopSession = (rec, outcome, row) => {
+    if (rec.state === 'limited') writeJson(at('sessions.json'), records);
     if (!agents[rec.account] || !sessions.stop(cli(rec.account), rec.id ?? rec.name)) {
       ev({ type: 'stop-failed', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
       return;
@@ -643,7 +671,7 @@ export function tick(ctx) {
     const needsAccount = !onCodex && !coordinatorRefines;
     if (needsAccount && !choosable) {
       snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
-      choosable = s.accounts.map(({ alias }) => {
+      choosable = s.accounts.filter(a => !failedWorkers.has(a.alias)).map(({ alias }) => {
         const { loggedIn, metered } = accountStatus(alias, true);
         // Records were just reconciled, including successful stops. Only unrecorded listings add occupancy.
         const known = new Set(records.filter((r) => r.account === alias).map((r) => r.id));
@@ -712,10 +740,9 @@ export function tick(ctx) {
     if (!onCodex && stage === 'review') st.reviewAtCap = false;
     const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
-    // §12, R9: a limited session resumes by itself after its reset, so it is stopped before its replacement launches.
+    // §12, R9: stop the limited worker before launching its replacement.
     // A failed stop is retried on the next tick; until then nothing launches for the row, and a lock it claimed stays
     // with it, since a limited merge session may still merge.
-    if (limited.length) writeJson(at('sessions.json'), records); // their `limited` mark is on disk before they stop
     for (const old of limited) stopSession(old, 'retried', d.next);
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
@@ -937,6 +964,18 @@ export function tick(ctx) {
     ev({ type: 'batch-complete', detail: headline, judgment: true });
   }
   if (launchReadError) return githubDown(launchReadError);
+  // A coordinator interview can defer its error until finish(). Ordinary refusals complete
+  // the observation. Failed GitHub calls leave the last completed prompt and login intact.
+  if (!(pickupError instanceof GithubUnavailable || pickupError?.out?.error === 'github-unavailable')) {
+    for (const [alias, auth] of probes) st.login[alias] = auth;
+    if (prompts.size) {
+      for (const [rec, sessionId] of prompts) {
+        Object.assign(rec, { promptAt: iso(now), promptIn: sessionId });
+        if (rec.limited === 'grace') rec.limited = true;
+      }
+      writeJson(at('sessions.json'), records);
+    }
+  }
   st.githubFailures = 0; // Review Focus 5: a tick counts as GitHub answering only once every call of it succeeded
   return finish();
 }
