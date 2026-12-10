@@ -52,24 +52,32 @@ def expand(path):
     return Path(os.path.expanduser(path)).resolve() if path else None
 
 
+def selector_path(raw):
+    if not raw:
+        return None
+    if raw == "~" or raw.startswith("~/"):
+        raw = os.path.expanduser(raw)
+    return Path(os.path.abspath(raw))  # File-relative settings use the selector's directory, including symlinks.
+
+
 def settings_path():
     raw = os.environ.get("DEV_SKILLS_CONFIG")
     if raw is not None:
-        return expand(raw), "DEV_SKILLS_CONFIG"
+        return selector_path(raw), "DEV_SKILLS_CONFIG"
     base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
-    return expand(f"{base}/gitmunk/dev-skills.json"), "default"
+    return selector_path(os.path.join(base, "gitmunk", "dev-skills.json")), "default"
 
 
-def read_settings(plugin_dir, path):
+def read_settings(plugin_dir):
     """The plugin's own reader: (settings, error). Older plugins that cannot read the file report it."""
-    if path is None:
+    if os.environ.get("DEV_SKILLS_CONFIG") == "":
         return {}, None
     reader = Path(plugin_dir) / "scripts" / "settings.mjs"
     if not reader.is_file():
         return None, f"no settings reader in {plugin_dir}"
     code = f"import({json.dumps(reader.as_uri())}).then(m => console.log(JSON.stringify(m.readSettings())))" \
            ".catch(e => { console.error(e.message); process.exit(2); })"
-    rc, out, err = run(["node", "--input-type=module", "-e", code], env={"DEV_SKILLS_CONFIG": str(path)})
+    rc, out, err = run(["node", "--input-type=module", "-e", code])
     return (json.loads(out), None) if rc == 0 else (None, err or out or f"exit {rc}")
 
 
@@ -239,20 +247,28 @@ def main():
 
     path, source = settings_path()
     print(f"dev-skills settings: {path or 'discovery disabled'} ({source})")
-    if path is not None and not path.exists():
-        warn("the file does not exist: every skill uses its defaults")
+    if path is not None:
+        try:
+            path.stat()
+        except FileNotFoundError:
+            if source == "default":
+                warn("the file does not exist: every skill uses its defaults")
+            else:
+                problem(f"{path}: settings file does not exist")
+        except OSError:
+            pass  # The installed readers report other read errors.
 
     # Claude
     active_dir = expand(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
     print(f"\nClaude Code ({run(['claude', '--version'])[1] or 'not found'}), active account CLAUDE_CONFIG_DIR={active_dir}")
     _, claude_dir, where = claude_plugin(active_dir)
-    settings, error = read_settings(claude_dir, path) if claude_dir else (None, where)
+    settings, error = read_settings(claude_dir) if claude_dir else (None, where)
     if error:
         problem(f"settings via Claude's dev-skills: {error}")
     claude_settings = active_dir / "settings.json"
     if claude_settings.is_file():
         pinned = json.loads(claude_settings.read_text()).get("env", {}).get("DEV_SKILLS_CONFIG")
-        if pinned is not None and expand(pinned) != path:
+        if pinned is not None and (source == "default" or selector_path(pinned) != path):
             warn(f"{claude_settings} env.DEV_SKILLS_CONFIG={pinned!r} overrides this shell's value inside Claude sessions")
     named = lambda pool: [(a.get("alias", f"A{i + 1}"), expand(a["dir"])) if isinstance(a, dict) else (f"A{i + 1}", expand(a))
                           for i, a in enumerate(pool or [])]
@@ -295,7 +311,7 @@ def main():
         launcher = plugin / "skills" / "dev-review-pr" / "scripts" / "launch-phase.mjs"
         launcher_reads_files = (plugin / "scripts/codex-profiles.mjs").is_file() or (
             launcher.is_file() and ".config.toml" in launcher.read_text())
-        codex_settings, error = read_settings(plugin, path)
+        codex_settings, error = read_settings(plugin)
         if error:
             problem(f"settings via Codex's dev-skills: {error}")
     settings = settings or codex_settings or {}
@@ -334,6 +350,83 @@ def main():
 
     print(f"\n{BAD if PROBLEMS else OK} {len(PROBLEMS)} problem(s), {len(WARNINGS)} warning(s)")
     return 1 if PROBLEMS else 0
+
+
+def self_test_settings():
+    from unittest.mock import patch
+
+    real_run = run
+
+    def offline(cmd, **kwargs):
+        if cmd[0] == "node":
+            return real_run(cmd, **kwargs)
+        if cmd[:3] == ["claude", "plugin", "list"]:
+            entry = {"id": "dev-skills@test", "enabled": True, "version": "1.0.0", "scope": "user", "installPath": str(plugin)}
+            return 0, json.dumps([entry]), ""
+        if cmd[:3] == ["claude", "auth", "status"]:
+            return 0, '{"loggedIn":true}', ""
+        return 0, "", ""
+
+    def check():
+        with patch(f"{__name__}.PROBLEMS", []) as problems, patch(f"{__name__}.WARNINGS", []) as warnings:
+            return main(), problems, warnings
+
+    with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {
+            "DEV_SKILLS_CONFIG": "", "XDG_CONFIG_HOME": scratch, "CODEX_HOME": scratch, "CLAUDE_CONFIG_DIR": scratch,
+            "PATH": os.environ["PATH"]}, clear=True), patch(f"{__name__}.run", side_effect=offline), \
+            patch("builtins.print") as output, patch.object(sys, "argv", ["check", "-n"]):
+        home = Path(scratch)
+        plugin = home / "plugins/cache/test/dev-skills/1.0.0"
+        plugin.mkdir(parents=True)
+        (plugin / "scripts").symlink_to(Path(__file__).resolve().parents[1] / "plugins/dev-skills/scripts")
+        (plugin / "package.json").write_text("{}")
+        (home / "config.toml").write_text('[plugins."dev-skills@test"]\nenabled = true')
+        path, source = settings_path()
+        assert (path, source) == (None, "DEV_SKILLS_CONFIG") and read_settings(scratch) == ({}, None)
+        local = home / "settings.json"
+        local.write_text('{"env": {"DEV_SKILLS_CONFIG": ""}}')
+        assert check() == (0, [], [])
+        output.assert_any_call("dev-skills settings: discovery disabled (DEV_SKILLS_CONFIG)")
+
+        del os.environ["DEV_SKILLS_CONFIG"]
+        default = home / "gitmunk/dev-skills.json"
+        assert settings_path() == (default, "default")
+        defaults_warning = "the file does not exist: every skill uses its defaults"
+        local.write_text("{}")
+        assert check() == (0, [], [defaults_warning])
+        default.parent.touch()
+        status, problems, warnings = check()
+        error = f"{default}: cannot read settings (ENOTDIR)"
+        expected = [f"settings via {agent}'s dev-skills: {error}" for agent in ("Claude", "Codex")]
+        assert sorted(problems) == expected, problems
+        assert (status, warnings) == (1, []), (status, warnings)
+        default.parent.unlink()
+
+        def pin(path):
+            local.write_text(json.dumps({"env": {"DEV_SKILLS_CONFIG": str(path)}}))
+            return f"{local} env.DEV_SKILLS_CONFIG={str(path)!r} overrides this shell's value inside Claude sessions"
+
+        override_warning = pin(default)
+        assert check() == (0, [], [defaults_warning, override_warning])
+        selected = home / "missing.json"
+        selected.symlink_to(default)
+        os.environ["DEV_SKILLS_CONFIG"] = str(selected)
+        assert settings_path() == (selected, "DEV_SKILLS_CONFIG")
+        assert read_settings(scratch) == (None, f"no settings reader in {scratch}")
+        code, problems, warnings = check()
+        assert code == 1 and warnings == [override_warning]
+        assert len(problems) == 3 and all(str(selected) in p for p in problems), problems
+        for agent in ("Claude", "Codex"):
+            assert any(p.startswith(f"settings via {agent}'s dev-skills:") for p in problems)
+        override_warning = pin("")
+        assert check()[2] == [override_warning]
+        link = home / "link"
+        link.symlink_to(plugin)
+        selector = link / ".." / selected.name
+        os.environ["DEV_SKILLS_CONFIG"] = str(selector)
+        pin(selector)
+        assert settings_path()[0] == selected
+        assert check()[2] == []
 
 
 def self_test():
@@ -375,27 +468,11 @@ def self_test():
         azure_test(profile)
         assert 'model_providers.azure={env_key = "TEST_KEY"}' in launch.call_args.args[0]
 
+    self_test_settings()
     with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {
             "DEV_SKILLS_CONFIG": "", "CODEX_HOME": scratch, "CLAUDE_CONFIG_DIR": scratch}, clear=True), \
             patch(f"{__name__}.run", return_value=(0, "", "")), patch(f"{__name__}.problem"), \
-            patch(f"{__name__}.warn") as warning, patch("builtins.print") as output, patch.object(sys, "argv", ["check", "-n"]):
-        path, source = settings_path()
-        assert (path, source) == (None, "DEV_SKILLS_CONFIG") and read_settings(scratch, path) == ({}, None)
-        local = Path(scratch) / "settings.json"
-        local.write_text('{"env": {"DEV_SKILLS_CONFIG": ""}}')
-        main()
-        output.assert_any_call("dev-skills settings: discovery disabled (DEV_SKILLS_CONFIG)")
-        warning.assert_not_called()
-        del os.environ["DEV_SKILLS_CONFIG"]
-        os.environ["XDG_CONFIG_HOME"] = scratch
-        assert settings_path() == (Path(scratch) / "gitmunk" / "dev-skills.json", "default")
-        selected = Path(scratch) / "missing.json"
-        os.environ["DEV_SKILLS_CONFIG"] = str(selected)
-        assert settings_path() == (selected, "DEV_SKILLS_CONFIG")
-        assert read_settings(scratch, selected) == (None, f"no settings reader in {scratch}")
-        main()
-        warning.assert_any_call("the file does not exist: every skill uses its defaults")
-        warning.assert_any_call(f"{local} env.DEV_SKILLS_CONFIG='' overrides this shell's value inside Claude sessions")
+            patch(f"{__name__}.warn"), patch("builtins.print") as output, patch.object(sys, "argv", ["check", "-n"]):
         home = Path(scratch)
         table = {"profiles": {"test": {"model": "table"}}}
         with patch(f"{__name__}.problem") as location:

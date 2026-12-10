@@ -208,6 +208,40 @@ function world({ association = 'OWNER', body = 'Intro text.\n', accounts = ['A1'
 
 const activeSummary = (body) => region(body).split(/^Owner authorization|^Roll call:/m)[0];
 
+test('a missing explicit settings file stops init, config, takeover and their previews before any writes or gh calls', (t) => {
+  const w = world();
+  t.after(() => rmSync(w.root, { recursive: true, force: true }));
+  const state = w.env.XDG_STATE_HOME;
+  const missing = join(w.root, 'missing.json');
+  function files() {
+    if (!existsSync(state)) return [];
+    return readdirSync(state, { recursive: true }).sort()
+      .filter((name) => statSync(join(state, name)).isFile())
+      .map((name) => [name, readFileSync(join(state, name))]);
+  }
+  function refused(run) {
+    const before = files(), calls = w.calls('gh').length;
+    const result = run();
+    assert.equal(result.code, 2, result.text);
+    assert.ok(result.text.includes(missing), result.text);
+    assert.deepEqual(files(), before);
+    assert.equal(w.calls('gh').length, calls);
+  }
+  w.env.DEV_SKILLS_CONFIG = missing;
+  refused(() => w.init());
+  assert.equal(existsSync(state), false);
+
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'valid.json');
+  writeFileSync(w.env.DEV_SKILLS_CONFIG, '{}');
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  w.env.DEV_SKILLS_CONFIG = missing;
+  for (const args of [['config', 'cap=5'], ['takeover', 'src=40'], ['ask', 'init'],
+    ['ask', 'config', 'cap=5'], ['ask', 'takeover', 'src=40']]) {
+    refused(() => w.cli(...args));
+  }
+});
+
 for (const abbr of ['sk', 'rk']) {
   test(`generated ${abbr} coordinator survives named handover, successor and routing-marker rebuild`, async () => {
     const w = world({ accounts: ['A1', 'A2'] });

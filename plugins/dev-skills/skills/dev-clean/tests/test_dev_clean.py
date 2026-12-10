@@ -111,6 +111,13 @@ class Fixture(unittest.TestCase):
 class SettingsTest(Fixture):
     """AC-1: built-in names, DEV_CLEAN_TMP_NAMES and the parsed defaults."""
 
+    def test_missing_explicit_settings_stops_before_examining_candidates(self):
+        selected = os.path.join(self.root, "missing.json")
+        with mock.patch.object(dev_clean, "candidates", wraps=dev_clean.candidates) as candidates:
+            self.assertEqual(self.main("--dry-run", env={"DEV_SKILLS_CONFIG": selected}), 2)
+            self.assertIn(selected, self.err)
+            candidates.assert_not_called()
+
     def test_shared_paths_use_the_selected_file_and_supplied_home(self):
         cfg = os.path.join(self.root, "cfg")
         os.mkdir(cfg)
