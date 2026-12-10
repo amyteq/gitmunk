@@ -3069,8 +3069,15 @@ test('a delivered default still reaches the ledger after an interrupted local sn
   assert.throws(() => w.tick(T(11)), { code: 'EISDIR' });
   assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events.map(e => e.type), ['review-default']);
   rmSync(temp, { recursive: true });
+  const lastTemp = join(w.dir, `ledger.last.md.${process.pid}.tmp`);
+  mkdirSync(lastTemp);
+  assert.throws(() => w.tick(T(11, 2)), { code: 'EISDIR' });
+  const publishedCount = () => w.ledger().log.filter(e => e.event.includes(marked.url)).length;
+  assert.equal(publishedCount(), 1, 'the default reached the source ledger before the local snapshot failed');
+  rmSync(lastTemp, { recursive: true });
   w.tick(T(11, 5));
-  assert.equal(w.ledger().log.filter(e => e.event.includes(marked.url)).length, 1);
+  assert.equal(publishedCount(), 1, 'recovery keeps one published default');
+  assert.equal(Object.hasOwn(w.loop(), 'pendingDefaultLog'), false);
   assert.equal(w.events().filter(e => e.type === 'review-default').length, 1);
 });
 

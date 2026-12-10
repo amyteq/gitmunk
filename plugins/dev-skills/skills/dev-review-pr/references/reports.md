@@ -98,7 +98,7 @@ Use one queue for both read paths as the default in use until the owner changes 
 
 Confirm the publication before routing F004 to the writer. For a growth stop, suppose a writer would otherwise run with 123 additions against a ceiling of 120. A recommendation to remove duplicated logic and meet the same criterion within 120 can proceed after the coordinator publishes its marker and choice. A refused or unconfirmed publication ends the batch review with `state=owner` and no writer.
 
-Keep the finding ID, choice and comment link in the run ledger. Summaries refer back to that declaration. Emit the marker only when adopting a default. An owner question uses the batch's question procedure.
+The coordinator lists each newly adopted choice and its finding ID on the same comment's `Defaults in use:` line and keeps the finding ID, choice and comment link in the run ledger. Summaries refer back to that declaration. Emit the marker only when adopting a default. An owner question uses the batch's question procedure.
 
 ## Reviewer
 
