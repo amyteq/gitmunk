@@ -38,6 +38,16 @@ test('a header-only task table round-trips as an empty ledger', () => {
   assert.match(parseLedger(text.replace('| Task |', '| Other |')).refused, /lacks the fixed column "Task"/);
 });
 
+test('#202 F030: the published prefix ends at the first task table the parser reads', () => {
+  const text = renderLedger(example());
+  const at = text.indexOf('| # |');
+  const prefix = text.slice(0, at).replace('\n', '\r\n');
+  const table = text.slice(at).replace('| # |', '#\u00a0|');
+  assert.equal(parseLedger(prefix + table, { headerOnly: true }).prefix, prefix);
+  assert.equal(parseLedger(prefix + table).ledger.rows.length, 3);
+  assert.equal(parseLedger(prefix + '<details><summary>Notes</summary>\n' + table, { headerOnly: true }).prefix, undefined);
+});
+
 test('canonical merge settings round-trip and hand-written merge text stays verbatim', () => {
   for (const merge of ['merge auto', 'merge off', 'merge on: /dev-merge once approval-eligible (manual note)', 'merge on: hold ·  manual note']) {
     const text = renderLedger(example()).replace(' · merge auto · ', ` · ${merge} · `);

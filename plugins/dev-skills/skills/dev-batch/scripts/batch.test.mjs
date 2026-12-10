@@ -98,7 +98,11 @@ else if (argv.includes('POST')) {
 }
 else if (argv.includes('PATCH')) {
   w.sources[argv[3]].body = body();
-  if (w.duringPatch) { fs.writeFileSync(w.duringPatch.path, w.duringPatch.text); delete w.duringPatch; } // #202 D14: once
+  if (w.duringPatch) {
+    const { path, text } = w.duringPatch;
+    if (text === undefined) fs.rmSync(path, { force: true }); else fs.writeFileSync(path, text);
+    delete w.duringPatch;
+  }
   if (w.disableLauncher) fs.chmodSync(w.disableLauncher, 0o644);
   w.writes?.push(w.sources[argv[3]].body);
   if (w.afterPatch) { // #202 F041: an owner edit between the PATCH and the read after it, once
@@ -995,7 +999,7 @@ test('rebuild replaces a published identity and stage summary using only local e
 
 test('takeover src= on a machine without the state directory rebuilds it from the region and starts the loop', async (t) => {
   const w = elsewhere({ body: 'Intro text.\r\n' });
-  const region = w.body().slice(findRegion(w.body()).start, findRegion(w.body()).end);
+  const before = region(w.body());
   const r = w.cli('takeover', `src=https://github.com/${REPO}/issues/40`, 'merge=off', '--force');
   assert.equal(r.code, 0, r.text);
   t.after(() => { try { process.kill(r.out.loop.pid); } catch { /* already gone */ } });
@@ -1005,11 +1009,11 @@ test('takeover src= on a machine without the state directory rebuilds it from th
   assert.deepEqual([s.repo, s.login, s.abbr, s.authorization, s.extra, s.paused, s.cwd], [REPO, LOGIN, 'er', null, null, false, w.checkout]);
   assert.deepEqual(s.src, { kind: 'issue', number: 40 });
   assert.deepEqual(json(w.file('sessions.json')), []);
-  assert.ok(region.includes('\r\n'));
+  assert.ok(before.includes('\r\n'));
   const last = readFileSync(w.file('ledger.last.md'), 'utf8');
-  const unlike = (text) => text.split('\n').filter((l) => !/^(?:Active coordinator:|- Refine:|<!-- dev-batch:routing )/.test(l)).join('\n');
-  assert.equal(unlike(last), unlike(region.replace(/\r\n/g, '\n')));
-  assert.ok(last.includes('\n<!-- dev-batch:routing locator=- preferred-account=- -->\n')); // #202: as the receipt edit published it
+  const published = region(w.body());
+  assert.equal(last, published.slice(0, published.indexOf('| # |')) + taskTable(before).replace(/\r\n/g, '\n'));
+  assert.ok(last.includes('\r\n<!-- dev-batch:routing locator=- preferred-account=- -->\r\n'));
   assert.equal(w.body().includes('<!-- dev-batch:routing locator=- preferred-account=- -->\r\n'), true);
   await stopLoopOf(w, w.dir, r);
   assert.equal(w.cli('takeover', 'session=nobody').out.error, 'no-batch'); // without src= there is nothing to rebuild from
@@ -4694,6 +4698,11 @@ test('#202 AC-3: without a listing entry the transcript names the session; witho
   w.listed(a1, SID, null);
   w.transcript(a1, SID, ['first-name', 'er-i40d']);
   await expect('er-i40d', 0);
+  const copy = join(a1, 'projects', 'second-checkout');
+  mkdirSync(copy);
+  writeFileSync(join(copy, SID + '.jsonl'), JSON.stringify({ type: 'agent-name', sessionId: SID, agentName: 'other-lead' }));
+  await expect(null, 0); // F048: neither conflicting name becomes the session or locator
+  rmSync(copy, { recursive: true });
   w.set((v) => { v.agentsFail = [a1]; });
   await expect('er-i40d', 0);
   w.set((v) => { v.agentsFail = []; });
@@ -4913,9 +4922,10 @@ for (const declared of [true, false]) {
     const r = await takeoverRecords(w, '--coordinator', 'claude');
     assertClaude(r, { name: 'er-i40b', account: 'PoolOnly', preferred: 'PoolOnly', dir: a1 });
     assert.equal(w.cli('config', `accounts=${JSON.stringify([{ alias: 'A2', dir: a2 }])}`).code, 0);
+    const shown = declared ? 'FileName' : null;
+    assert.equal(w.cli('coordinators').out.batches[0].account, shown, 'before the tick clears PoolOnly');
     assert.equal(w.cli('pause').code, 0);
     assert.equal(w.cli('tick').code, 0);
-    const shown = declared ? 'FileName' : null;
     assertClaude(identityRecords(w), { name: 'er-i40b', account: shown, dir: a1 });
     assert.equal(w.cli('coordinators').out.batches[0].account, shown);
   });
@@ -5822,6 +5832,129 @@ test('#202 F026 (D1): listing entries that give this session different names lea
 // ---- #202 round 8 review findings: one source revision, one header grammar, the last written receipt, wake after lease ----
 
 const withoutReceipt = (text) => text.replace(/^<!-- dev-batch:decisions .*\n/m, '');
+
+const taskTable = (text) => text.slice(text.indexOf('| # |'));
+const localBaseline = (text) => withoutReceipt(region(text)).replace('#41 Export', '#41 Local baseline').replace(/(\| 1 \|[^\n]*)\n/, '$1\r\n');
+
+for (const path of ['join', 'loop-starting takeover', 'rebuild']) {
+  for (const missing of [false, true]) {
+    test(`#202 F030 (round 10): ${path} records the published header and shown receipt with a ${missing ? 'missing' : 'receipt-less'} last ledger`, { skip: process.platform !== 'linux' }, async (t) => {
+      const w = decisionBatch();
+      w.show();
+      w.tick();
+      const body = w.body(), last = w.file('ledger.last.md');
+      const baseline = localBaseline(body);
+      const sourceReceipt = receiptOf(body);
+      assert.ok(sourceReceipt[digest(question(10).url.toLowerCase())]);
+      w.set(v => { v.factsDown = true; });
+      let pid;
+      t.after(() => { if (pid) try { process.kill(pid); } catch { /* already stopped */ } });
+      const held = async () => {
+        for (let i = 0; i < 100; i++) {
+          const lease = existsSync(w.file('lease.json')) && json(w.file('lease.json'));
+          if (lease.pid === pid && existsSync(w.file('loop-generation.json')) && json(w.file('loop-generation.json')) === lease.nonce) return;
+          await sleep(100);
+        }
+        assert.fail('loop did not acquire the lease');
+      };
+      if (path === 'join') {
+        const r = w.cli('start');
+        assert.equal(r.code, 0, r.text);
+        pid = r.out.pid;
+        await held();
+      }
+      if (path === 'rebuild') {
+        rmSync(w.dir, { recursive: true });
+        mkdirSync(w.dir);
+      }
+      if (missing) rmSync(last, { force: true });
+      else writeFileSync(last, withoutReceipt(region(body)));
+      // The publisher must read the installed baseline again, inside its lock, even on a rebuild.
+      w.set(v => { v.writes = []; v.duringPatch = { path: last, ...(missing ? {} : { text: baseline }) }; });
+      const args = path === 'rebuild' ? ['--force', 'src=40'] : ['--batch', w.dir];
+      const first = w.cli('takeover', ...args, '--coordinator', 'codex', '--session-label', 'next-lead');
+      assert.equal(first.code, 0, first.text);
+      assert.equal(first.out.loop.started, path !== 'join');
+      if (path === 'join') assert.equal(first.out.loop.pid, pid);
+      pid = first.out.loop.pid;
+      await held();
+      const [published] = w.get().writes;
+      assert.equal(w.get().writes.length, 1);
+      assert.deepEqual(receiptOf(published), { ...sourceReceipt, active: digest(first.out.selection) });
+      const saved = readFileSync(last, 'utf8');
+      const expected = region(published);
+      assert.equal(saved, missing ? expected : expected.slice(0, expected.indexOf('| # |')) + taskTable(baseline));
+      if (path === 'join') {
+        w.selection = first.out.selection;
+        w.set(v => { v.factsDown = false; });
+        const check = w.decision('check');
+        w.set(v => { v.factsDown = true; });
+        assert.equal(check.status, 'shown', JSON.stringify(check));
+        pid = check.loop.pid;
+        await held();
+        assert.deepEqual(w.get().writes, [published]);
+      }
+      await registerCoordinator(w, '00000000-0000-4000-8000-000000000001');
+      const wake = readFileSync(w.file('wake-binding.json'), 'utf8');
+      const deleted = withoutReceipt(w.body());
+      w.set(v => { v.sources[ISSUE].body = deleted; v.writes = []; });
+      const second = w.cli('takeover', '--batch', w.dir, '--coordinator', 'codex');
+      assert.deepEqual([second.code, second.out?.error], [1, 'ledger-region'], second.text);
+      assert.deepEqual([w.body(), w.get().writes, readFileSync(w.file('wake-binding.json'), 'utf8')], [deleted, [], wake]);
+      assert.equal(w.cli('stop').out.exited, true);
+      pid = null;
+    });
+  }
+}
+
+for (const missing of [false, true]) {
+  test(`#202 F030 (round 10): an owner decision records its verified receipt with a ${missing ? 'missing' : 'different'} last ledger`, () => {
+    const w = decisionBatch();
+    const last = w.file('ledger.last.md'), body = w.body();
+    writeFileSync(w.file('ledger.next.md'), region(body));
+    const baseline = localBaseline(body).replace(/^Active coordinator: .*/m, 'Active coordinator: unknown');
+    if (missing) rmSync(last);
+    else writeFileSync(last, baseline);
+    const check = w.decision('check');
+    assert.equal(check.status, 'prompt', JSON.stringify(check));
+    const expected = region(w.body());
+    assert.equal(readFileSync(last, 'utf8'), missing ? expected : expected.slice(0, expected.indexOf('| # |')) + taskTable(baseline));
+    assert.equal(w.decision('shown', '--fingerprint', check.fingerprint).status, 'shown');
+    assert.equal(parseLedger(readFileSync(last, 'utf8')).ledger.decisions, w.ledger().decisions);
+  });
+}
+
+for (const step of ['reserve', 'release']) {
+  test(`#202 F030 (round 10): pickup ${step} records its receipt before another tick`, () => {
+    const { w, pick, q } = reviewInterview();
+    if (step === 'release') assert.equal(preventSpawn(w, pick).retryable, true);
+    else {
+      w.set(v => { v.noReceipt = true; });
+      assert.equal(pick().error, 'launch-failed');
+    }
+    const published = receiptOf(w.body());
+    assert.equal(!!published[digest(q.url.toLowerCase())].picked, step === 'reserve');
+    assert.deepEqual(receiptOf(readFileSync(w.file('ledger.last.md'), 'utf8')), published);
+  });
+}
+
+test('#202 F030 (round 10): recording an owner decision preserves a last ledger behind an inaccessible directory', { skip: process.platform !== 'linux' || process.getuid() === 0 }, () => {
+  const w = decisionBatch();
+  const last = w.file('ledger.last.md'), folder = join(w.root, 'archived');
+  mkdirSync(folder);
+  const original = readFileSync(last, 'utf8');
+  writeFileSync(w.file('ledger.next.md'), original);
+  fs.renameSync(last, join(folder, 'last'));
+  symlinkSync(join(folder, 'last'), last);
+  fs.chmodSync(folder, 0);
+  try {
+    w.set(v => { v.writes = []; });
+    assert.match(w.decision('check').detail, /EACCES/);
+    assert.equal(w.get().writes.length, 1);
+    assert.ok(fs.lstatSync(last).isSymbolicLink());
+  } finally { fs.chmodSync(folder, 0o700); }
+  assert.equal(readFileSync(last, 'utf8'), original);
+});
 
 test('#202 F020 (round 8): the header check counts a line wherever the parser would read it, with a nonbreaking space in the task-table header or an indented duplicate', async (t) => {
   const w = identityWorld();

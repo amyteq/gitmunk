@@ -878,7 +878,6 @@ async function takeover(flags, words) {
   if (staged) process.chdir(staged.s.cwd); else enter(dir, 'takeover'); // #202 F037: every claude call runs in the checkout; currentDir keeps invokedIn
   const selection = randomUUID();
   let warnings = [], plan;
-  // #202 D14: the identity and the validated receipt edit, with no write; only commit changes local state.
   const prepare = () => {
     const s = staged?.s ?? settingsOf(dir);
     let last = staged?.region; // #202 F030: the last written ledger, never the pending copy; absent only when the file does not exist
@@ -886,16 +885,15 @@ async function takeover(flags, words) {
     const local = parseLedger(last ?? '', s).ledger, route = loop.coordinatorOf(dir, local.header);
     const old = loop.coordinatorDisplay(dir, s);
     // #202: never a previous locator or alias, for any --coordinator value; the route only vouches for a key-shaped own name. D4: pool aliases only.
-    const resolved = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s), s.src);
-    const { identity } = resolved;
+    const { identity, warnings: identityWarnings } = identityOf(flags, s.accounts, route.coordinator ?? coordinatorName(s), s.src);
     const refineOwner = flags['refine-owner'] ?? (old.refineOwner === 'coordinator' || rebuilt.rebuilt ? 'unknown' : old.refineOwner ?? 'native');
     const account = accountInDir(s.accounts, identity.accountDir);
     const next = { alias: account?.alias ?? null, coordinator: identity.locator,
       metered: !!account && isMetered(sessions.authStatus(cli(account)), s.first_party_provider) };
     const summary = stageSummary(s, identity, refineOwner, !!identity.accountDir && next.metered);
-    const { ledger, receipts, edit, body, found, unchanged } = decisionLedger(s, staged?.body); // #202 F040: a rebuild validates the revision it installs
+    const { ledger, receipts, edit, body, found, unchanged } = decisionLedger(dir, s, staged?.body); // #202 F040: a rebuild validates the revision it installs
     if (local.decisions && !ledger.decisions) refuse('ledger-region', { detail: 'the source lacks the decision receipt that the last written ledger has: nothing changed. The owner restores it from ledger.last.md' }); // F030: never an empty history
-    warnings = [...resolved.warnings, ...handWrittenLines(body, found).map((n) =>
+    warnings = [...identityWarnings, ...handWrittenLines(body, found).map((n) =>
       `hand-written-coordinator-line: line ${n} of the source, outside the ledger region, names a coordinator or a Batch ledger heading; the owner can remove it if it is stale`)];
     // F035: the Active and Refine lines are replaced in place; only --refine-owner adds a Refine line to an Active header that has none (F044: converting a legacy Coordinator: line writes the full stage summary, Refine line included).
     const shape = ledger.summary?.map((l) => (l.startsWith('Active coordinator:') ? summary[0] : l.startsWith('- Refine:') ? summary[1] : l)) ?? summary;
@@ -919,11 +917,8 @@ async function takeover(flags, words) {
     saveDisplay(dir, { identity, refineOwner, selection });
     const s = settingsOf(dir); // as config may have left it since prepare
     if (s.paused === 'handover') saveSettings(dir, { ...s, paused: false });
-    for (const name of ['ledger.last.md', 'ledger.next.md']) {
-      const path = join(dir, name);
-      const text = read(path);
-      if (text) writeAtomic(path, header(text));
-    }
+    const pending = join(dir, 'ledger.next.md'), text = read(pending);
+    if (text) writeAtomic(pending, header(text));
   };
   if (staged) prepare(); // before the state directory exists
   const joinHeld = (lease) => {
@@ -1126,7 +1121,7 @@ async function runLoop(dir) {
   return r;
 }
 
-function decisionLedger(s, given) {
+function decisionLedger(dir, s, given) {
   const target = { repo: s.repo, src: s.src, gh };
   const read = () => readSource(target).body;
   const body = given ?? read();
@@ -1135,7 +1130,6 @@ function decisionLedger(s, given) {
   const line = ledger.decisions;
   const receipts = readReceipts(line) ?? refuse('decision-deferred', { detail: 'Unreadable decision receipts' });
   const unchanged = () => read() === body || refuse('decision-deferred');
-  // #202 D14: edit builds and checks the edited region against this read with no write; the function it returns publishes it.
   const edit = (next, updateHeader = region => region, want = {}) => {
     const updated = line ? region.replace(line, () => marker(next)) : region.replace(/\r?\n/, eol => eol + marker(next) + eol);
     const edited = updateHeader(updated), at = findRegion(edited), kept = ({ header, summary, decisions, routing, ...rest }) => JSON.stringify([rest, header, summary, decisions, routing]); // #202 F019, F020, F030: the whole parse, the header to `want`'s, and one receipt, this one
@@ -1147,6 +1141,11 @@ function decisionLedger(s, given) {
       unchanged();
       if (!writeSource({ ...target, body: spliceLedger(body, edited), was: body })) refuse('decision-deferred'); // #202 F045: its own node-ID lookup read another body
       if (want.summary ? read() !== spliceLedger(body, edited) : regionOf(read(), s.repo).ledger.decisions !== marker(next)) refuse('decision-deferred'); // #202 F041: a takeover's whole body, as submitted
+      let last = '';
+      try { last = readFileSync(join(dir, 'ledger.last.md'), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      const header = text => parseLedger(text, { headerOnly: true }).prefix;
+      const prior = header(last); // The loop compares these local rows with the owner's next edits.
+      writeAtomic(join(dir, 'ledger.last.md'), prior == null ? edited : header(edited) + last.slice(prior.length));
     };
   };
   return { ledger, receipts, save: (next) => edit(next)(), edit, body, found, unchanged };
@@ -1169,7 +1168,7 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
     refuse(error, { recheckScheduled: true });
   };
   const fresh = () => {
-    const { ledger, receipts, save } = decisionLedger(s);
+    const { ledger, receipts, save } = decisionLedger(dir, s);
     if (receipts.active !== digest(selection)) refuse('inactive-coordinator');
     if (receipts[key]?.picked) return null;
     const live = ledger.rows.find(same);
@@ -1211,7 +1210,7 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
     q.reserve({ ...q.attempt, picked });
     // Only a proven non-start can release this claim, once across hosts and restarts.
     return name => {
-      const { receipts, save } = decisionLedger(s);
+      const { receipts, save } = decisionLedger(dir, s);
       const attempt = receipts[key];
       if (attempt?.picked !== picked || attempt.retry || receipts.active !== digest(selection)) return false;
       save({ ...receipts, [key]: { ...attempt, picked: false, retry: name } });

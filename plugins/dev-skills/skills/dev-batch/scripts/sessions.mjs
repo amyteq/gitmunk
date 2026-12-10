@@ -65,21 +65,27 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
-<<<<<<< HEAD
-// The name of the session's latest `agent-name` entry, or null; a missing or unreadable transcript names nothing.
+// Each transcript copy contributes its latest name for this session.
 export function transcriptName(configDir, sessionId) {
-  let name = null;
   try {
-    for (const line of readFileSync(transcriptPath(configDir, sessionId), 'utf8').split('\n')) {
-      if (!line.includes('"agent-name"')) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry?.type === 'agent-name' && (entry.sessionId ?? sessionId) === sessionId) name = typeof entry.agentName === 'string' ? entry.agentName : null;
-      } catch { /* a partial line */ }
+    const root = join(configDir, 'projects'), names = new Set();
+    for (const slug of readdirSync(root)) {
+      const path = join(root, slug, `${sessionId}.jsonl`);
+      if (!existsSync(path)) continue;
+      let name = null;
+      for (const line of readFileSync(path, 'utf8').split('\n')) {
+        if (!line.includes('"agent-name"')) continue;
+        try {
+          const entry = JSON.parse(line);
+          if (entry?.type === 'agent-name' && (entry.sessionId ?? sessionId) === sessionId) name = typeof entry.agentName === 'string' ? entry.agentName : null;
+        } catch { /* a partial line */ }
+      }
+      if (name !== null) names.add(name);
     }
+    return names.size === 1 ? [...names][0] : null;
   } catch { return null; }
-  return name;
-=======
+}
+
 // A missing or unreadable entry cannot establish that it is safe to interrupt the coordinator.
 export function activeSince(configDir, agent, since) {
   if (typeof agent?.id !== 'string' || !/^[a-f0-9]{8}$/.test(agent.id)) return null;
@@ -93,5 +99,4 @@ export function activeSince(configDir, agent, since) {
   } catch {
     return null;
   }
->>>>>>> 2d9128385fc2dca5d19d8683eede891c3fadf9d6
 }

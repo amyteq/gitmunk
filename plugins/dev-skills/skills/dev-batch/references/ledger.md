@@ -200,7 +200,7 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `wake-binding.json` | Optional local Codex coordinator thread ID, checkout, host and owning Unix socket. Handover, takeover and opt-out invalidate it |
 | `wake.lock`, `wake-attempt.json` | Kernel lock across timer calls and registration changes, and the last attempt's start time, submission state and receipt. An uncertain attempt survives a restart or change of coordinator |
 | `loop-generation.json` | Most recent loop's lease nonce. The timer uses it to identify a missing-loop judgment already pending or delivered for that outage |
-| `ledger.last.md` | The region as last written to GitHub |
+| `ledger.last.md` | The last region written to GitHub, with each verified takeover or owner-decision save recording its published header and receipt alongside the existing task rows, or the full published region if the file is missing. |
 | `ledger.next.md` | Decided changes whose GitHub write was skipped or failed. While it is pending, the next tick writes it |
 | `ledger.seen.md` | The region that `ledger.next.md` was decided from. Owner edits are compared with it, so each applies once |
 | `sessions.json` | One record per session the batch launched: name, stage, issue, PR, attempt, account alias, ids, start, end, when it last left `working` (`idleAt`), and state. In a `v=2` batch each record also names its row's `repo`; one without it is the source's |

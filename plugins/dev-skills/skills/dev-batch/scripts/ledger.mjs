@@ -191,7 +191,7 @@ function readNote(text) {
 const holdNote = (r) => r.labelHolds?.length ? `Hold label on ${r.labelHolds.join(', ')}` : '';
 
 /** Read one region. A refused header or ambiguous legacy Log prevents a rewrite. */
-export function parseLedger(regionText, { repo, previous, src } = {}) {
+export function parseLedger(regionText, { repo, previous, src, headerOnly = false } = {}) {
   const lines = regionText.split(/\r?\n/);
   const v2 = lines[0]?.trim() === OPEN2;
   // A v=2 conversion carries legacy inspection rows. A newly listed repository must not activate one by coincidence.
@@ -203,7 +203,7 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
   let logOrder = null; // fixed at the first active Log entry
   let h = null; // D12: the task table's first row is its header, whose first cell is `#`
   let batchLine = false;
-  for (const line of lines) {
+  for (const [i, line] of lines.entries()) {
     if (line.startsWith('<details')) {
       if (line.includes(EARLIER_LOG)) fold = 'earlier';
       else if (line.includes(LOG_MARK)) fold = 'marked';
@@ -245,6 +245,7 @@ export function parseLedger(regionText, { repo, previous, src } = {}) {
       const raw = rawCells(line);
       const c = raw.map(cellText);
       if (c[0] === '#' && !fold) { // the task table's header row (D12)
+        if (headerOnly) return { ledger, problems, prefix: regionText.split(/(?<=\n)/, i).join('') };
         h = readHeader(c);
         if (h.refused) return { ledger, problems, refused: h.refused };
         if (h.extras.length) ledger.columns = h.names;

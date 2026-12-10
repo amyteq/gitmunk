@@ -90,3 +90,25 @@ test('#202 F038: transcriptName skips an agent-name entry tagged with another se
   write({ agentName: 'other-lead', sessionId: 's2' }, { agentName: 'er-i40d' }); // an entry without a session ID is this transcript's own
   assert.equal(transcriptName(cfg, 's1'), 'er-i40d');
 });
+
+test('#202 F048: only one distinct latest name across transcript copies identifies the session', () => {
+  const cfg = tempDir();
+  const copy = (slug, entries) => {
+    const dir = join(cfg, 'projects', slug);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 's1.jsonl'), entries.map(agentName => JSON.stringify({ type: 'agent-name', agentName, sessionId: 's1' })).join('\n'));
+  };
+  mkdirSync(join(cfg, 'projects', 'unrelated'), { recursive: true });
+  copy('a', ['old-lead', 'er-i40d']);
+  assert.equal(transcriptName(cfg, 's1'), 'er-i40d');
+  copy('b', ['other-lead', 'er-i40d']);
+  assert.equal(transcriptName(cfg, 's1'), 'er-i40d');
+  copy('c', []);
+  assert.equal(transcriptName(cfg, 's1'), 'er-i40d');
+  copy('c', ['other-lead', 7]);
+  assert.equal(transcriptName(cfg, 's1'), 'er-i40d');
+  writeFileSync(join(cfg, 'projects', 'c', 's1.jsonl'), JSON.stringify({ type: 'note', message: 'agent-name', agentName: 'other-lead' }));
+  assert.equal(transcriptName(cfg, 's1'), 'er-i40d');
+  copy('c', ['er-i40d', 'other-lead']);
+  assert.equal(transcriptName(cfg, 's1'), null);
+});
