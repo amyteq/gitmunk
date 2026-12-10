@@ -225,7 +225,7 @@ export function tick(ctx) {
   const logLines = [];
   const graceOnly = new Map(); // #204, F066: alias → its login cache before an auth probe that only a grace check made; an aborted tick restores it, as develop probes no worker listed `working`
   // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
-  const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
+  const ev = (event, line) => { if (event) queued.push(event); if (line) logLines.push(line); };
   const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
   let pickupError;
   const finish = () => {
@@ -464,7 +464,7 @@ export function tick(ctx) {
   if (checked.down) return checked.down;
   const facts = checked.value;
   if (s.coordinator_failover === 'on' && !s.paused) {
-    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev });
+    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev, lineOk });
   }
   for (const [e, until] of graced) e.detail = `usage-limit grace stop; ${e.account} cools until ${iso(Math.max(st.cooling[e.account] ?? until, until))}`;
   const display = coordinatorDisplay(dir, s);

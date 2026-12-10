@@ -1,7 +1,8 @@
 // The adapter for background Claude Code sessions: launch, list, stop, logs, login check, transcript lookup.
 // One account (config directory) per call; spawns argument arrays, never a shell.
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 
 import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
 export { listAgents } from '../../../scripts/session.mjs';
@@ -30,6 +31,19 @@ export function launch(ctx, options) {
 export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;
 export const logs = (ctx, id) => { const r = callClaude(ctx, ['logs', id]); return { text: r.stdout ?? '', read: r.code === 0 }; }; // #204: `read` is false when the call failed, whatever it printed
 
+export function resume(ctx, { id, sessionId }) {
+  // Any extra option asks Claude to start a copy instead of waking the stopped session.
+  const result = callClaude(ctx, ['--bg', '--resume', sessionId, '--', 'continue']);
+  if (result.error || result.code !== 0) return false;
+  const out = stripVTControlCharacters(result.stdout ?? '');
+  const receipts = [...out.matchAll(/^backgrounded · ([a-f0-9]{8})(?: · [^\r\n]*)?\r?$/gm)];
+  if (receipts.length !== 1) return false;
+  const resumed = receipts[0][1];
+  if (resumed === id) return true;
+  stop(ctx, resumed);
+  return false;
+}
+
 export function authStatus(ctx) {
   const r = callClaude(ctx, ['auth', 'status', '--json']);
   if (r.code === 0) {
@@ -49,4 +63,19 @@ export function transcriptPath(configDir, sessionId) {
     if (existsSync(p)) return p;
   }
   return null;
+}
+
+// A missing or unreadable entry cannot establish that it is safe to interrupt the coordinator.
+export function activeSince(configDir, agent, since) {
+  if (typeof agent?.id !== 'string' || !/^[a-f0-9]{8}$/.test(agent.id)) return null;
+  if (typeof agent.sessionId !== 'string' || !/^\w[\w-]*$/.test(agent.sessionId)) return null;
+  if (!['working', 'done', 'idle', 'blocked', 'failed', 'stopped'].includes(agent.state)) return null;
+  try {
+    const path = transcriptPath(configDir, agent.sessionId);
+    if (!path) return null;
+    const lines = readFileSync(path, 'utf8').split('\n');
+    return lines.some(line => line.trim() && Date.parse(JSON.parse(line).timestamp) >= since) || agent.state === 'working';
+  } catch {
+    return null;
+  }
 }
