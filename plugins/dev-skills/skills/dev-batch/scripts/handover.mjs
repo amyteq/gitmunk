@@ -72,7 +72,7 @@ function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
 function stopRetired({ settings, cli, ev }, state, current) {
   state.retired = state.retired.filter(old => {
     if (!settings.accounts.some(a => a.alias === old.alias && a.dir === old.dir)) return false;
-    if (current.coordinator === old.name) return false; // #203: never the session the route names, whatever its alias
+    if (current.coordinator === old.name && (settings.accounts.find(a => a.alias === current.alias)?.dir ?? old.dir) === old.dir) return false; // #203: never the session the route names: that name in its alias's directory, or in old's when the alias names no pool account
     // The old session can resume while the successor is starting.
     const account = cli(old.alias);
     const listing = sessions.listAgents(account);
@@ -101,7 +101,7 @@ export function automaticHandover(ctx) {
   const own = claude && sameAccount && !!display.identity.accountDir; // #203: only a recorded directory gets the same-account rule (D13); an identity without one takes develop's path alone
   const pending = st.failover?.retry?.until ? st.failover.retry : null; // a retry belongs to the selection that deferred it (D14) while the pool gives the display's directory under the route alias (D13); otherwise it is canceled, and its window stays suppressed until its end
   const retry = own && (pending?.selection ?? display.selection) === display.selection ? pending : null;
-  if (pending && !retry) { st.failover.windows[pending.source] = pending.until; delete st.failover.retry; if (claude && !sameAccount) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(pending.until).toISOString()}, its account is no longer the pool's ${publicName(alias) ?? 'unknown'}`); }
+  if (pending && (!sameAccount || (pending.selection ?? display.selection) !== display.selection)) { st.failover.windows[pending.source] = pending.until; delete st.failover.retry; if (claude && !sameAccount) ev(null, `coordinator handover: no restart of coordinator ${name ?? 'unknown'} after ${new Date(pending.until).toISOString()}, its account is no longer the pool's ${publicName(alias) ?? 'unknown'}`); }
 
   function transfer(source, windowEnd, until, fixed) {
     const state = st.failover ??= { windows: {}, retired: [] };

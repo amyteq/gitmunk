@@ -5528,3 +5528,136 @@ test('#203 a coordinator whose route alias names no pool account gets no failove
     assert.deepEqual(deferrals(w), [], `recorded ${recorded}`);
   }
 });
+
+test('#203 a retry written by develop’s code goes to the coordinator selected at the check that records its end, after a metered first check or one that sees no window, a one-time upgrade limit (F017, corrected D14)', () => {
+  for (const first of ['metered', 'no window']) {
+    const w = resetWorld();
+    const legacy = { source: w.accts[0].dir, at: T(14, 30), failures: 0 }; // develop's deferral at 13:30
+    w.put('loop.json', { failover: { windows: {}, retired: [], retry: legacy } });
+    if (first === 'metered') w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'bedrock' });
+    else w.usage(0, 10, 10); // the snapshot shows no full window at 13:40
+    w.tick(T(13, 40));
+    assert.deepEqual(w.loop().failover.retry, legacy, first);
+    ownerTakeover(w); // the owner's takeover comes after the first check by this version
+    delete w.auth[w.accts[0].dir];
+    w.usage(0, 100, 10, RESET);
+    w.tick(T(13, 55)); // the check that records the end, under the owner's selection
+    assert.deepEqual(w.loop().failover.retry, { ...legacy, at: RESET, until: RESET, selection: 'owner' }, first);
+    const owner = w.agents[w.accts[0].dir].find(a => a.name === 'owner-session').id;
+    w.tick(RESET);
+    assert.deepEqual(sessionOps(w), [['--bg', w.accts[0].dir, 'er-i40c2'], ['stop', w.accts[0].dir, owner]], first);
+  }
+});
+
+test('#203 a retry written by develop’s code takes the end at a logged-out check that sees the window, from the snapshot or cooling, due or not, and restarts at it once the subscription is back (F025, corrected D10)', () => {
+  for (const seen of ['the snapshot', 'cooling']) {
+    for (const legacyAt of [T(14, 30), T(13, 30)]) {
+      const label = `${seen}, retry at ${new Date(legacyAt).toISOString()}`;
+      const w = resetWorld();
+      const old = w.agents[w.accts[0].dir][0].id;
+      const legacy = { source: w.accts[0].dir, at: legacyAt, failures: 0 }; // develop's deferral
+      if (seen === 'cooling') w.usage(0, 10, 10);
+      w.put('loop.json', { ...(seen === 'cooling' && { cooling: { A1: RESET } }), failover: { windows: {}, retired: [], retry: legacy } });
+      w.auth[w.accts[0].dir] = ok({ loggedIn: false });
+      w.tick(T(13, 40));
+      assert.deepEqual(w.loop().failover.retry, { ...legacy, at: RESET, until: RESET, selection: 'old' }, label);
+      assert.deepEqual(deferrals(w).map(e => e.detail), legacyAt > T(13, 40) ? [] : [`coordinator handover: no eligible Claude account, retry at ${new Date(RESET).toISOString()}`], label);
+      assert.deepEqual(w.launches(), [], label);
+      delete w.auth[w.accts[0].dir]; // the subscription is back by the reset
+      w.tick(RESET);
+      assert.deepEqual(sessionOps(w), [['--bg', w.accts[0].dir, 'er-i40c2'], ['stop', w.accts[0].dir, old]], label);
+    }
+  }
+});
+
+test('#203 a logged-out check that moves the end checks the pool as develop does, so a free account takes the coordinator at once (F029, corrected D9)', () => {
+  const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+  const old = w.agents[w.accts[0].dir][0].id;
+  for (const i of [1, 2]) w.usage(i, 100, 100, T(21)); // every alternative is capped at the deferral
+  w.tick(T(12));
+  assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [RESET, RESET]);
+  w.auth[w.accts[0].dir] = ok({ loggedIn: false });
+  fullWindows(w, RESET, T(16));
+  w.usage(1, 40, 40); // A2 is free
+  w.tick(T(13, 50));
+  assert.deepEqual(sessionOps(w), [['--bg', w.accts[1].dir, 'er-i40c2'], ['stop', w.accts[0].dir, old]]);
+  assert.deepEqual(deferrals(w).map(e => e.detail).slice(1), [`coordinator handover: limit now ends ${new Date(T(16)).toISOString()}, trying A2`]);
+  assert.equal(w.loop().failover.retry, undefined);
+  assert.equal(w.loop().failover.windows[w.accts[0].dir], T(16));
+});
+
+test('#203 a logged-out check that moves the end reports the pool check’s outcome, with only the coordinator’s account or with the others capped (F028, corrected D9)', () => {
+  const iso = h => new Date(h).toISOString();
+  for (const accounts of [['A1'], ['A1', 'A2', 'A3']]) {
+    const w = resetWorld({ accounts });
+    if (accounts.length > 1) { w.usage(1, 100, 100, T(15)); w.usage(2, 100, 100, T(21)); } // A2 is capped until 15:00
+    w.tick(T(12));
+    w.auth[w.accts[0].dir] = ok({ loggedIn: false });
+    fullWindows(w, RESET, T(16));
+    w.tick(T(13, 50));
+    const detail = accounts.length > 1 ? `coordinator handover: no eligible Claude account, retry at ${iso(T(15))}, limit ends ${iso(T(16))}`
+      : `coordinator handover: no eligible Claude account, retry at ${iso(T(16))}`;
+    assert.deepEqual(deferrals(w).map(e => e.detail).slice(1), [detail], accounts.join());
+    assert.deepEqual(w.ledger().log.filter(l => l.event.includes(iso(T(16)))).map(l => l.event), [detail], accounts.join());
+    assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [accounts.length > 1 ? T(15) : T(16), T(16)], accounts.join());
+    assert.deepEqual(w.launches(), [], accounts.join());
+  }
+});
+
+test('#203 an account added to a one-account pool before the end is not used before it, and the same-account rule applies at the end (F026, D2 limit for a pool edit)', () => {
+  const w = resetWorld();
+  const old = w.agents[w.accts[0].dir][0].id;
+  w.tick(T(12));
+  w.auth[w.accts[0].dir] = ok({ loggedIn: true, apiProvider: 'bedrock' });
+  fullWindows(w, RESET, T(16));
+  w.tick(T(13, 50)); // the metered extension to 16:00
+  assert.deepEqual([w.loop().failover.retry.at, w.loop().failover.retry.until], [T(16), T(16)]);
+  delete w.auth[w.accts[0].dir]; // by 13:55 the subscription is back and the owner adds an eligible A2; A1's full snapshot is still visible
+  const added = join(w.root, 'A2');
+  mkdirSync(added);
+  writeFileSync(join(added, 'dev-batch-usage.json'), JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: 10 } }));
+  w.agents[added] = [];
+  const settings = w.get('settings.json');
+  w.put('settings.json', { ...settings, accounts: [...settings.accounts, { alias: 'A2', dir: added }] });
+  for (const now of [T(13, 55), T(15)]) w.tick(now);
+  assert.deepEqual(sessionOps(w), []);
+  w.tick(T(16));
+  assert.deepEqual(sessionOps(w), [['--bg', w.accts[0].dir, 'er-i40c2'], ['stop', w.accts[0].dir, old]]);
+});
+
+test('#203 a saved retirement still stops the predecessor by ID when the owner selects a different, same-named session in another account (F030, retirement identity)', () => {
+  const w = resetWorld({ state: 'working', accounts: ['A1', 'A2', 'A3'] });
+  for (const i of [1, 2]) w.usage(i, 100, 100, T(21));
+  const old = w.agents[w.accts[0].dir][0].id;
+  w.tick(T(12));
+  w.tick(RESET); // AC-3 launch in A1 while er-i40c is still working, so its retirement is saved
+  assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts[0].dir]);
+  assert.deepEqual(w.loop().failover.retired.map(r => r.id), [old]);
+  w.usage(1, 40, 40);
+  const owner = w.agent('er-i40c', { alias: 'A2', record: false, state: 'working' }); // the owner takes over as another er-i40c in A2
+  w.put('coordinator.json', { coordinator: 'er-i40c', alias: 'A2', metered: false });
+  w.put('coordinator-display.json', { identity: { agent: 'claude', locator: 'er-i40c', accountDir: w.accts[1].dir }, selection: 'owner' });
+  w.agents[w.accts[0].dir].find(a => a.id === old).state = 'blocked';
+  for (const now of [RESET + 5 * MINUTE, RESET + 10 * MINUTE]) w.tick(now);
+  assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop').map(c => [c.cfg, c.args[1]]), [[w.accts[0].dir, old]]);
+  assert.ok(!w.claudeCalls.some(c => c.args[0] === 'stop' && c.args[1] === owner));
+  assert.deepEqual(w.loop().failover.retired, []);
+  assert.equal(w.launches().length, 1);
+});
+
+test('#203 a retry with an end that an unreleased head wrote for a coordinator with no recorded directory is left to develop’s timer, and a selection change still cancels it (F031, clarified D13)', () => {
+  for (const selection of ['old', 'previous']) {
+    const w = resetWorld({ accounts: ['A1', 'A2', 'A3'] });
+    dirFree(w);
+    const old = w.agents[w.accts[0].dir][0].id;
+    w.usage(2, 100, 100, T(21)); // A2 is free at 13:00, A3 capped
+    w.put('loop.json', { failover: { windows: {}, retired: [], retry: { source: w.accts[0].dir, at: T(13), failures: 0, until: RESET, selection } } });
+    w.tick(T(13));
+    if (selection === 'old') assert.deepEqual(sessionOps(w), [['--bg', w.accts[1].dir, 'er-i40c2'], ['stop', w.accts[0].dir, old]]);
+    else {
+      assert.deepEqual(sessionOps(w), []);
+      assert.equal(w.loop().failover.windows[w.accts[0].dir], RESET);
+      assert.equal(w.loop().failover.retry, undefined);
+    }
+  }
+});
