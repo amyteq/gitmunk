@@ -394,6 +394,13 @@ def self_test_settings():
         defaults_warning = "the file does not exist: every skill uses its defaults"
         local.write_text("{}")
         assert check() == (0, [], [defaults_warning])
+        default.parent.touch()
+        status, problems, warnings = check()
+        error = f"{default}: cannot read settings (ENOTDIR)"
+        expected = [f"settings via {agent}'s dev-skills: {error}" for agent in ("Claude", "Codex")]
+        assert sorted(problems) == expected, problems
+        assert (status, warnings) == (1, []), (status, warnings)
+        default.parent.unlink()
 
         def pin(path):
             local.write_text(json.dumps({"env": {"DEV_SKILLS_CONFIG": str(path)}}))
