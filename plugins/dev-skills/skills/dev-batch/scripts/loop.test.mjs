@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -2380,6 +2381,262 @@ test('a hand-edited CRLF table with an unknown emoji keeps the row and is rewrit
   assert.equal(w.status()[41], 'refining');
   assert.ok(!/(?<!\r)\n/.test(w.body)); // still CRLF throughout
   assert.equal(w.tick(T(10, 5)).wrote, false);
+});
+
+// ---- #206: each unreadable-row problem is logged once, until it changes or clears ----
+
+const unreadableOf = (events) => events.filter((e) => e.type === 'ledger-unreadable-row').map((e) => e.detail);
+const UNREADABLE = ['row 1: unreadable task cell (pull request)', 'row 2: unreadable task cell'];
+const OTHER_PR = '[#65](https://github.com/example-org/other-repo/pull/65) Inspect'; // outside the source: no inspection read
+// Rows 1 and 2 have Task cells the parser cannot read, so every tick keeps their lines as they are and reads them again.
+function unreadableWorld(rows = []) {
+  const w = world({ rows: [row(1, 41, { status: 'hold' }), row(2, 43, { status: 'hold' }), ...rows],
+    render: (l) => renderLedger(l).replace('#41 Task 41', 'PR #50 Inspect').replace('#43 Task 43', 'Inspect 43') });
+  w.prs[`${REPO}#50`] = issueNode(41, { pr: { number: 50 } }).closedByPullRequestsReferences.nodes[0];
+  return w;
+}
+
+test('#206 AC-1 and AC-2 an unreadable row is logged once, and again only when its reason changes or it returns after a fix', () => {
+  const w = unreadableWorld();
+  assert.deepEqual(unreadableOf(w.tick(T(10)).events), UNREADABLE);
+  for (let i = 1; i < 10; i++) w.tick(T(10, i * 5));
+  assert.deepEqual(unreadableOf(w.events()), UNREADABLE); // AC-1: ten ticks, both events from the first
+  w.body = w.body.replace('| Inspect 43 |', `| ${OTHER_PR} |`); // AC-2 (a): row 2's reason changes
+  assert.deepEqual(unreadableOf(w.tick(T(11)).events), ['row 2: unreadable task cell (pull request)']);
+  assert.deepEqual(unreadableOf(w.tick(T(11, 5)).events), []);
+  w.body = w.body.replace(`| ${OTHER_PR} |`, '| #43 Task 43 |'); // AC-2 (b): fixed, then broken the same way again
+  assert.deepEqual(unreadableOf(w.tick(T(11, 10)).events), []);
+  w.body = w.body.replace('| #43 Task 43 |', `| ${OTHER_PR} |`);
+  assert.deepEqual(unreadableOf(w.tick(T(11, 15)).events), ['row 2: unreadable task cell (pull request)']);
+  assert.equal(unreadableOf(w.events()).length, 4);
+});
+
+test('#206 AC-4 a row with an unknown status and an unreadable PR cell logs two problems, both once', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold' })] });
+  w.body = w.body.replace('| ⏸️ | — |', '| 🟣 | PR? |');
+  assert.deepEqual(unreadableOf(w.tick(T(10)).events), ['row 1: unknown status 🟣', 'row 1: unreadable PR cell: PR?']);
+  w.tick(T(10, 5));
+  w.tick(T(10, 10));
+  assert.equal(unreadableOf(w.events()).length, 2);
+});
+
+test('#206 AC-5 a tick GitHub aborts before its events are written leaves the reported set as it was', () => {
+  const w = unreadableWorld([row(3, 42, { status: 'hold' })]); // an active row, so the facts query runs
+  w.onRead = () => { w.ghDown = true; }; // the facts query fails after the source was read
+  assert.ok(w.tick(T(10)).githubDown);
+  assert.deepEqual(unreadableOf(w.events()), []);
+  Object.assign(w, { ghDown: false, onRead: null });
+  assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), UNREADABLE);
+  assert.deepEqual(unreadableOf(w.tick(T(10, 10)).events), []);
+  // A failed ledger write aborts the tick after its events were written, so those stay reported.
+  w.body = w.body.replace('| Inspect 43 |', `| ${OTHER_PR} |`);
+  w.writeFails = true;
+  const failed = w.tick(T(10, 15));
+  assert.deepEqual([failed.githubDown, unreadableOf(failed.events)], [true, ['row 2: unreadable task cell (pull request)']]);
+  w.writeFails = false;
+  assert.deepEqual(unreadableOf(w.tick(T(10, 20)).events), []);
+});
+
+test('#206 a tick stopped after writing its events has saved their problems, so they are not logged again', () => {
+  const w = unreadableWorld();
+  w.onRead = (n) => { if (n === 2) throw new Error('killed'); }; // the ledger write's fresh read, after step 8 wrote the events
+  assert.throws(() => w.tick(T(10)), /killed/);
+  assert.deepEqual([unreadableOf(w.events()), w.loop().unreadableRows], [UNREADABLE, UNREADABLE]);
+  w.onRead = null;
+  for (let i = 1; i < 10; i++) w.tick(T(10, i * 5));
+  assert.deepEqual(unreadableOf(w.events()), UNREADABLE);
+});
+
+test('#206 a tick whose event drain fails saves none of its problems, so the next tick logs them again rather than losing them', () => {
+  const w = unreadableWorld();
+  const log = join(w.dir, 'events.jsonl');
+  mkdirSync(log); // appending the tick's first event fails
+  assert.throws(() => w.tick(T(10)), /EISDIR/);
+  rmSync(log, { recursive: true });
+  assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), UNREADABLE);
+});
+
+test('#206 a problem the loop repaired is logged again when the owner puts it back before the next tick', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold' })] });
+  const purple = () => { w.body = w.body.replace('| ⏸️ |', '| 🟣 |'); };
+  purple();
+  w.writeFails = true;
+  assert.deepEqual(unreadableOf(w.tick(T(10)).events), ['row 1: unknown status 🟣']);
+  w.writeFails = false;
+  const repaired = w.tick(T(10, 5)); // still reported, so no event; the write restores the row's previous status
+  assert.deepEqual([unreadableOf(repaired.events), repaired.wrote, w.status()[41], w.loop().unreadableRows], [[], true, 'hold', []]);
+  purple();
+  assert.deepEqual(unreadableOf(w.tick(T(10, 10)).events), ['row 1: unknown status 🟣']);
+  assert.equal(unreadableOf(w.events()).length, 2);
+});
+
+test('#206 a fix the ledger write\'s fresh read shows is forgotten even when the write is skipped, so its return is logged', () => {
+  // `stops`: a launch's GitHub read failed and the tick's final event append fails, so its final save never runs, after the fresh read saved the set.
+  for (const stops of [false, true]) {
+    const w = world({ rows: [row(1, 41, { status: 'hold' }), ...(stops ? [row(2, 42)] : [])] });
+    if (stops) w.onLabels = () => ({ code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' });
+    const purple = () => { w.body = w.body.replace('| ⏸️ |', '| 🟣 |'); };
+    purple();
+    w.writeFails = true;
+    assert.deepEqual(unreadableOf(w.tick(T(10)).events), ['row 1: unknown status 🟣']);
+    w.writeFails = false;
+    const fresh = w.reads + 2;
+    w.onRead = (n) => { if (n === fresh) w.body = w.body.replace('| 🟣 |', '| ⏸️ |'); }; // the owner fixes the row after the tick's first read
+    const log = join(w.dir, 'events.jsonl');
+    const kept = readFileSync(log);
+    if (stops) { rmSync(log); mkdirSync(log); }
+    if (stops) assert.throws(() => w.tick(T(10, 5)), /EISDIR/);
+    else assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), []);
+    assert.deepEqual([w.reads, w.edits.length, w.loop().unreadableRows], [fresh, 0, []]); // the write was skipped
+    if (stops) { rmSync(log, { recursive: true }); writeFileSync(log, kept); }
+    w.onRead = null;
+    purple();
+    assert.deepEqual(unreadableOf(w.tick(T(10, 10)).events), ['row 1: unknown status 🟣']);
+    assert.equal(unreadableOf(w.events()).length, 2);
+  }
+});
+
+test('#206 a fresh read whose task table header is refused leaves the reported set as it was', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold' })] });
+  w.body = w.body.replace('| ⏸️ |', '| 🟣 |');
+  w.writeFails = true;
+  w.tick(T(10));
+  w.writeFails = false;
+  const fresh = w.reads + 2;
+  w.onRead = (n) => { if (n === fresh) w.body = w.body.replace('| # | Task |', '| No | Task |'); }; // the owner renames "#" after the first read
+  w.tick(T(10, 5));
+  assert.deepEqual([w.reads, w.edits.length, w.loop().unreadableRows], [fresh, 0, ['row 1: unknown status 🟣']]);
+  w.onRead = null;
+  w.body = w.body.replace('| No | Task |', '| # | Task |');
+  assert.deepEqual(unreadableOf(w.tick(T(10, 10)).events), []);
+});
+
+test('#206 a fresh read whose ambiguous legacy Log hides the task table leaves the reported set as it was', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold' })] });
+  w.body = w.body.replace('| ⏸️ |', '| 🟣 |');
+  w.writeFails = true;
+  w.tick(T(10));
+  w.writeFails = false;
+  const fresh = w.reads + 2;
+  const opener = '<details><summary>Log</summary>\n\n';
+  w.onRead = (n) => { if (n === fresh) w.body = w.body.replace('| # | Task |', `${opener}| # | Task |`); }; // the owner moves a Log opener above the table
+  w.tick(T(10, 5));
+  assert.deepEqual([w.reads, w.edits.length, w.loop().unreadableRows], [fresh, 0, ['row 1: unknown status 🟣']]);
+  w.onRead = null;
+  w.body = w.body.replace(opener, '');
+  assert.deepEqual(unreadableOf(w.tick(T(10, 10)).events), []);
+});
+
+test('#206 the fresh read reads the rows as the next tick will, so a v=2 region without its legend keeps the reported set', () => {
+  const w = v2world([row2(1, REPO, 41, { status: 'hold' })]);
+  w.body = w.body.replace('| ⏸️ |', '| 🟣 |').replace(/^Repositories:.*\n/m, ''); // rows are read with the last written legend
+  w.writeFails = true;
+  assert.deepEqual(unreadableOf(w.tick(T(10)).events), ['row 1: unknown status 🟣']);
+  assert.deepEqual([unreadableOf(w.tick(T(10, 5)).events), w.loop().unreadableRows], [[], ['row 1: unknown status 🟣']]);
+});
+
+test('#206 a fix the loop wrote to GitHub is saved before any other write to the batch\'s state, so its return is logged after a later failure', () => {
+  // ledger.last.md: the first batch-state write after the GitHub write fails. events.jsonl: the `ledger-write` event fails, so
+  // the tick's final loop.json save never runs.
+  for (const fails of ['ledger.last.md', 'events.jsonl']) {
+    const w = world({ rows: [row(1, 41, { status: 'hold' })] });
+    const purple = () => { w.body = w.body.replace('| ⏸️ |', '| 🟣 |'); };
+    purple();
+    w.writeFails = true;
+    assert.deepEqual(unreadableOf(w.tick(T(10)).events), ['row 1: unknown status 🟣']);
+    w.writeFails = false;
+    const path = join(w.dir, fails);
+    const kept = readFileSync(path);
+    const gh = w.gh;
+    w.gh = (args) => { const r = gh(args); if (args[2] === 'PATCH') { rmSync(path); mkdirSync(path); } return r; };
+    assert.throws(() => w.tick(T(10, 5)), /EISDIR/);
+    assert.deepEqual([w.edits.length, w.status()[41], w.loop().unreadableRows], [1, 'hold', []]); // the repair reached GitHub
+    w.gh = gh;
+    rmSync(path, { recursive: true });
+    writeFileSync(path, kept);
+    purple();
+    assert.deepEqual(unreadableOf(w.tick(T(10, 10)).events), ['row 1: unknown status 🟣'], fails);
+  }
+});
+
+test('#206 saving the reported set saves no other field of the tick early, so a retried tick still publishes its capacity line', () => {
+  const w = unreadableWorld([row(3, 42)]);
+  w.auth[w.accts[0].dir] = ok({ loggedIn: false }); // no account is free, so the tick sets atCap
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ githubFailures: 1 })); // the last saved state, from a failed tick
+  const seen = join(w.dir, 'ledger.seen.md');
+  mkdirSync(seen); // the ledger write's first local step fails after step 8 saved the set
+  assert.throws(() => w.tick(T(10)), /EISDIR/);
+  assert.deepEqual(w.loop(), { githubFailures: 1, unreadableRows: UNREADABLE });
+  rmSync(seen, { recursive: true });
+  assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), []);
+  assert.ok(w.ledger().log.some((e) => e.event === 'no account is free: launches wait'));
+});
+
+test('#206 a loop.json that exists but cannot be read or holds no object is not replaced by the reported set, so its other fields survive a stopped tick', () => {
+  const NO_OBJECT = ['true', '2', '"two"', '[2]', 'null']; // valid JSON, but no state object to merge the set into
+  for (const variant of ['invalid', ...NO_OBJECT, ...(process.getuid?.() === 0 ? [] : ['unreadable'])]) { // root reads a mode-000 file
+    const w = unreadableWorld();
+    const path = join(w.dir, 'loop.json');
+    const saved = JSON.stringify({ githubFailures: 2, atCap: true });
+    writeFileSync(path, saved);
+    const broken = { invalid: saved.slice(0, -1), unreadable: saved }[variant] ?? variant;
+    w.onRead = (n) => {
+      if (n === 1) { writeFileSync(path, broken); if (variant === 'unreadable') chmodSync(path, 0o000); } // after the tick loaded it
+      if (n === 2) throw new Error('killed'); // the ledger write's fresh read, after step 8 wrote the events
+    };
+    assert.throws(() => w.tick(T(10)), /killed/);
+    if (variant === 'unreadable') chmodSync(path, 0o644);
+    assert.deepEqual([unreadableOf(w.events()), readFileSync(path, 'utf8')], [UNREADABLE, broken], variant);
+    if (variant !== 'unreadable') { // still no state: the next tick starts from no set, and its final save writes the set
+      w.onRead = null;
+      assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), UNREADABLE);
+      assert.deepEqual([unreadableOf(w.tick(T(10, 10)).events), w.loop().unreadableRows], [[], UNREADABLE]);
+      continue;
+    }
+    Object.assign(w, { onRead: null, ghDown: true }); // readable again: the next GitHub failure is the third in a row
+    assert.match(w.tick(T(10, 5)).events.at(-1).detail, /\(3 in a row\)$/);
+    assert.deepEqual(w.pending().map((e) => e.type), ['github-unavailable']);
+  }
+});
+
+// `fs.readFileSync` is patched to change loop.json after the tick loaded it, just before the row save reads it: the save
+// takes its fallback from that read, so a file that cannot be read stays as it is and a missing one gets the set.
+test('#206 the reported set\'s save picks its fallback from its own read of loop.json, so a file that changed just before is neither replaced nor left without the set', (t) => {
+  const real = fs.readFileSync;
+  let before = null; // [path, change]: `change` runs once, just before the next read of `path`
+  const reads = t.mock.method(fs, 'readFileSync', (path, ...rest) => {
+    if (before?.[0] === path) { const [, change] = before; before = null; change(); }
+    return real(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
+  const saved = JSON.stringify({ githubFailures: 2, atCap: true });
+  for (const variant of ['removed', 'invalid', ...(process.getuid?.() === 0 ? [] : ['unreadable'])]) { // root reads a mode-000 file
+    const w = unreadableWorld();
+    const path = join(w.dir, 'loop.json');
+    if (variant === 'removed') writeFileSync(path, saved); // the tick loads it; it is gone when the save reads it
+    const appeared = variant === 'invalid' ? saved.slice(0, -1) : saved; // missing when the tick loaded it, there when the save reads it
+    const change = variant === 'removed' ? () => rmSync(path) : () => { writeFileSync(path, appeared); if (variant === 'unreadable') chmodSync(path, 0o000); };
+    w.onRead = (n) => {
+      if (n === 1) before = [path, change]; // the tick has loaded loop.json: its next read is the save after step 8 wrote the events
+      if (n === 2) throw new Error('killed'); // the ledger write's fresh read
+    };
+    assert.throws(() => w.tick(T(10)), /killed/);
+    assert.equal(before, null, `${variant}: the save read loop.json`);
+    if (variant === 'unreadable') chmodSync(path, 0o644);
+    assert.deepEqual(unreadableOf(w.events()), UNREADABLE, variant);
+    if (variant !== 'removed') { assert.equal(readFileSync(path, 'utf8'), appeared, variant); continue; }
+    assert.deepEqual(existsSync(path) && w.loop(), { unreadableRows: UNREADABLE }); // a missing file starts empty and gets the set
+    w.onRead = null;
+    assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), []);
+  }
+});
+
+test('#206 a tick with no unreadable row that stops after its events were written has not touched loop.json', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold' })] });
+  w.onRead = (n) => { if (n === 2) throw new Error('killed'); }; // the ledger write's fresh read
+  assert.throws(() => w.tick(T(10)), /killed/);
+  assert.equal(existsSync(join(w.dir, 'loop.json')), false);
 });
 
 test('a failed ledger write does not raise the same judgment twice', () => {
