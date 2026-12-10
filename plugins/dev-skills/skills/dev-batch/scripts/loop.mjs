@@ -272,8 +272,8 @@ export function tick(ctx) {
   const details = (problems) => [...new Set(problems.map((p) => `row ${p.row}: ${p.reason}`))];
   const rowProblems = details(parsed.problems);
   for (const detail of rowProblems) if (!st.unreadableRows.includes(detail)) ev({ type: 'ledger-unreadable-row', detail });
-  // #206 D2: right after each read or write of the region that changes the set, only the set goes into the saved loop.json; one that exists but cannot be read is kept.
-  const report = (rows) => { if (JSON.stringify(rows) === JSON.stringify(st.unreadableRows)) return; const saved = readJson(at('loop.json'), existsSync(at('loop.json')) ? null : {}); if (saved) writeJson(at('loop.json'), { ...saved, unreadableRows: rows }); st.unreadableRows = rows; };
+  // #206 D2: right after each read or write of the region that changes the set, only the set goes into the saved loop.json; a missing one starts empty, one that cannot be read or holds no object is kept.
+  const report = (rows) => { if (JSON.stringify(rows) === JSON.stringify(st.unreadableRows)) return; let saved = null; try { saved = JSON.parse(readFileSync(at('loop.json'), 'utf8')); } catch (e) { if (e.code === 'ENOENT') saved = {}; } if (saved && typeof saved === 'object' && !Array.isArray(saved)) writeJson(at('loop.json'), { ...saved, unreadableRows: rows }); st.unreadableRows = rows; };
   const keepShown = (region) => { const p = parseLedger(region, { repo: s.repo, previous: lastRaw }); const shown = details(p.problems); if (!p.refused && !p.logProblem) report(st.unreadableRows.filter((d) => shown.includes(d))); }; // a refused header or ambiguous Log hides the rows
 
   // #56: a `v=2` batch keys rows, records, events and locks by repository and issue; a record or event that names no

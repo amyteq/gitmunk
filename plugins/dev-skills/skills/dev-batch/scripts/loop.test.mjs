@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -1556,13 +1557,14 @@ test('#206 saving the reported set saves no other field of the tick early, so a 
   assert.ok(w.ledger().log.some((e) => e.event === 'no account is free: launches wait'));
 });
 
-test('#206 a loop.json that exists but cannot be read is not replaced by the reported set, so its other fields survive a stopped tick', () => {
-  for (const variant of ['invalid', ...(process.getuid?.() === 0 ? [] : ['unreadable'])]) { // root reads a mode-000 file
+test('#206 a loop.json that exists but cannot be read or holds no object is not replaced by the reported set, so its other fields survive a stopped tick', () => {
+  const NO_OBJECT = ['true', '2', '"two"', '[2]', 'null']; // valid JSON, but no state object to merge the set into
+  for (const variant of ['invalid', ...NO_OBJECT, ...(process.getuid?.() === 0 ? [] : ['unreadable'])]) { // root reads a mode-000 file
     const w = unreadableWorld();
     const path = join(w.dir, 'loop.json');
     const saved = JSON.stringify({ githubFailures: 2, atCap: true });
     writeFileSync(path, saved);
-    const broken = variant === 'invalid' ? saved.slice(0, -1) : saved;
+    const broken = { invalid: saved.slice(0, -1), unreadable: saved }[variant] ?? variant;
     w.onRead = (n) => {
       if (n === 1) { writeFileSync(path, broken); if (variant === 'unreadable') chmodSync(path, 0o000); } // after the tick loaded it
       if (n === 2) throw new Error('killed'); // the ledger write's fresh read, after step 8 wrote the events
@@ -1570,7 +1572,7 @@ test('#206 a loop.json that exists but cannot be read is not replaced by the rep
     assert.throws(() => w.tick(T(10)), /killed/);
     if (variant === 'unreadable') chmodSync(path, 0o644);
     assert.deepEqual([unreadableOf(w.events()), readFileSync(path, 'utf8')], [UNREADABLE, broken], variant);
-    if (variant === 'invalid') { // still unreadable: the next tick starts from no set, and its final save writes the set
+    if (variant !== 'unreadable') { // still no state: the next tick starts from no set, and its final save writes the set
       w.onRead = null;
       assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), UNREADABLE);
       assert.deepEqual([unreadableOf(w.tick(T(10, 10)).events), w.loop().unreadableRows], [[], UNREADABLE]);
@@ -1579,6 +1581,39 @@ test('#206 a loop.json that exists but cannot be read is not replaced by the rep
     Object.assign(w, { onRead: null, ghDown: true }); // readable again: the next GitHub failure is the third in a row
     assert.match(w.tick(T(10, 5)).events.at(-1).detail, /\(3 in a row\)$/);
     assert.deepEqual(w.pending().map((e) => e.type), ['github-unavailable']);
+  }
+});
+
+// `fs.readFileSync` is patched to change loop.json after the tick loaded it, just before the row save reads it: the save
+// takes its fallback from that read, so a file that cannot be read stays as it is and a missing one gets the set.
+test('#206 the reported set\'s save picks its fallback from its own read of loop.json, so a file that changed just before is neither replaced nor left without the set', (t) => {
+  const real = fs.readFileSync;
+  let before = null; // [path, change]: `change` runs once, just before the next read of `path`
+  const reads = t.mock.method(fs, 'readFileSync', (path, ...rest) => {
+    if (before?.[0] === path) { const [, change] = before; before = null; change(); }
+    return real(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
+  const saved = JSON.stringify({ githubFailures: 2, atCap: true });
+  for (const variant of ['removed', 'invalid', ...(process.getuid?.() === 0 ? [] : ['unreadable'])]) { // root reads a mode-000 file
+    const w = unreadableWorld();
+    const path = join(w.dir, 'loop.json');
+    if (variant === 'removed') writeFileSync(path, saved); // the tick loads it; it is gone when the save reads it
+    const appeared = variant === 'invalid' ? saved.slice(0, -1) : saved; // missing when the tick loaded it, there when the save reads it
+    const change = variant === 'removed' ? () => rmSync(path) : () => { writeFileSync(path, appeared); if (variant === 'unreadable') chmodSync(path, 0o000); };
+    w.onRead = (n) => {
+      if (n === 1) before = [path, change]; // the tick has loaded loop.json: its next read is the save after step 8 wrote the events
+      if (n === 2) throw new Error('killed'); // the ledger write's fresh read
+    };
+    assert.throws(() => w.tick(T(10)), /killed/);
+    assert.equal(before, null, `${variant}: the save read loop.json`);
+    if (variant === 'unreadable') chmodSync(path, 0o644);
+    assert.deepEqual(unreadableOf(w.events()), UNREADABLE, variant);
+    if (variant !== 'removed') { assert.equal(readFileSync(path, 'utf8'), appeared, variant); continue; }
+    assert.deepEqual(existsSync(path) && w.loop(), { unreadableRows: UNREADABLE }); // a missing file starts empty and gets the set
+    w.onRead = null;
+    assert.deepEqual(unreadableOf(w.tick(T(10, 5)).events), []);
   }
 });
 
