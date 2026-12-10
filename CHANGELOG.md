@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.26 treats a `dev-batch` worker that Claude Code stopped with its usage-limit grace note as `limited`, although `claude agents` still lists it `working`. The loop reads the stop from the worker's transcript, cools its account until the reset stated in that turn, else the latest reset of a usage window at 100%, else one hour, and relaunches the stage at the same attempt: at once on another eligible account, or after the cooling ends in a one-account pool (#204).
+- `dev-skills` 0.10.28 treats a `dev-batch` worker that Claude Code stopped with its usage-limit grace note as `limited`, although `claude agents` still lists it `working`. The loop reads the stop from the worker's transcript, cools its account until the reset stated in that turn, else the latest reset of a usage window at 100%, else one hour, and relaunches the stage at the same attempt: at once on another eligible account, or after the cooling ends in a one-account pool (#204).
 
 - `dev-skills` 0.10.27 redelivers #196, #198 and #181, which merged under 0.10.23 after some hosts had already cached that version, so a beta update now installs `dev-batch`'s coordinator failover (`handover.mjs`) too. `/dev-merge`'s gate stops a PR that changes a plugin's files without raising its `version` above the base branch's current version, and names the plugin, both versions and the next free patch. Every snapshot, including the one right before the merge, collects these facts with `check-merge.mjs plugins` (#200).
 
