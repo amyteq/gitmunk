@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { coordinatorName, nextFreeName } from '../../../scripts/session.mjs';
 import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
 import { stageCompaction } from './config.mjs';
@@ -6,10 +6,11 @@ import { sourceUrl } from './facts.mjs';
 import { appendedScope } from './prompts.mjs';
 import * as sessions from './sessions.mjs';
 import { recordRoute, saveDisplay } from './state.mjs';
-import { publicAccount, publicName } from './summary.mjs';
+import { publicAccount, publicLocator, publicName } from './summary.mjs';
 import { invalidateWake, withLimitedWake } from './wake.mjs';
 
 const HOUR = 3_600_000;
+const nextAttempt = (now, failures) => now + Math.min(5 * 2 ** failures, 60) * 60_000;
 
 export function launchSuccessor({ dir, settings: s, route, display, agents, target, metered, cli, automatic = false }) {
   const first = coordinatorName(s);
@@ -47,10 +48,46 @@ function sourceWindow({ alias, account, now, st, cli, listed, accountStatus }) {
       return until;
     }
   }
-  const s = readSnapshot(account.dir, now);
+  return saturatedUntil(account.dir, now);
+}
+
+function saturatedUntil(dir, now) {
+  const s = readSnapshot(dir, now);
   if (!s) return null;
   return Math.max(0, ...[['five', 'fiveResetsAt'], ['seven', 'sevenResetsAt']]
     .filter(([w, reset]) => s[w] === 100 && s[reset] > now).map(([, reset]) => s[reset]));
+}
+
+function retryAfterReset(ctx, retry, alias, listed) {
+  const { agents, cli, accountStatus, now, settings, st, ev } = ctx;
+  const reset = new Date(retry.windowEnd).toISOString();
+  const session = publicLocator(retry.name, settings.src) ?? 'unknown';
+  const detail = `coordinator ${session} after the limit reset at ${reset}`;
+  delete st.failover.retry;
+  if (agents[alias]) {
+    const auth = accountStatus(alias, true);
+    if (!auth.loggedIn || auth.metered) {
+      ev(null, `${detail}: the account cannot resume the coordinator`);
+      return;
+    }
+  }
+  const unknownCheckout = agents[alias]?.some(a => a.name === retry.name && (typeof a.cwd !== 'string' || !isAbsolute(a.cwd)));
+  const active = unknownCheckout ? null : sessions.activeSince(retry.source, listed, retry.windowEnd);
+  if (active === null) {
+    ev(null, `${detail}: coordinator activity could not be read`);
+    return;
+  }
+  if (active) return;
+  const accountCli = { ...cli(alias), cwd: settings.cwd };
+  if (sessions.stop(accountCli, listed.id) && sessions.resume(accountCli, listed)) {
+    const line = `resumed ${detail}`;
+    ev({ type: 'coordinator-resumed', account: alias, session, detail: line }, line);
+    return;
+  }
+  const at = nextAttempt(now, retry.failures);
+  st.failover.retry = { ...retry, at, failures: retry.failures + 1 };
+  const line = `resume failed for ${detail}, retry at ${new Date(at).toISOString()}`;
+  ev({ type: 'coordinator-resume-failed', account: alias, session, detail: line }, line);
 }
 
 function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
@@ -97,24 +134,38 @@ export function automaticHandover(ctx) {
   const sameAccount = !display.identity?.accountDir || display.identity.accountDir === account?.dir;
   const named = name && sameAccount && agents[alias]?.filter(a => a.name === name && sessions.inCheckout(settings.cwd, a));
   const listed = named?.length === 1 ? named[0] : null;
+  const resumable = claude && !!account && display.identity.accountDir === account.dir && typeof name === 'string' && !!name && name !== 'unknown';
+  const pending = st.failover?.retry;
+  if (pending?.windowEnd && (!resumable || pending.source !== account.dir || pending.name !== name || pending.selection !== display.selection)) {
+    // A takeover during the same window must not bind the canceled retry to its new selection.
+    if (pending.windowEnd > now) st.failover.windows[pending.source] = pending.windowEnd;
+    delete st.failover.retry;
+  }
+  const retry = st.failover?.retry;
   let current = route;
 
   function transfer(source, windowEnd) {
     const state = st.failover ??= { windows: {}, retired: [] };
     if (state.windows[source] > now || (state.retry?.source === source && state.retry.at > now)) return false;
-    const failures = state.retry?.source === source ? state.retry.failures : 0;
+    const previous = state.retry?.source === source ? state.retry : null;
+    if (resumable && previous && !ctx.lineOk) return false;
+    const failures = previous?.failures ?? 0;
     const choice = targetChoice(ctx, alias);
     if (!choice.alias) {
-      const at = choice.waitUntil ?? now + HOUR;
-      const detail = `coordinator handover: no eligible Claude account, retry at ${new Date(at).toISOString()}`;
-      state.retry = { source, at, failures };
+      let retry = { source, at: choice.waitUntil ?? now + HOUR, failures };
+      if (resumable) {
+        const at = settings.accounts.length === 1 ? windowEnd : Math.min(retry.at, windowEnd);
+        retry = { ...retry, at, windowEnd, name, selection: display.selection };
+      }
+      state.retry = retry;
+      const detail = `coordinator handover: no eligible Claude account, retry at ${new Date(retry.at).toISOString()}`;
       ev({ type: 'coordinator-failover-deferred', detail }, detail);
       return false;
     }
     const target = settings.accounts.find(a => a.alias === choice.alias);
     const launch = launchSuccessor({ dir, settings, route, display, agents, target, metered: false, cli: cli(target.alias), automatic: true });
     if (launch.error) {
-      state.retry = { source, failures: failures + 1, at: now + Math.min(5 * 2 ** failures, 60) * 60_000 };
+      state.retry = { ...previous, source, failures: failures + 1, at: Math.min(nextAttempt(now, failures), previous?.windowEnd ?? Infinity) };
       const line = `coordinator handover to ${publicName(target.alias) ?? 'unknown'} failed, retry at ${new Date(state.retry.at).toISOString()}`;
       ev({ type: 'coordinator-launch-failed', account: target.alias, detail: launch.error }, line);
       return false;
@@ -127,7 +178,15 @@ export function automaticHandover(ctx) {
     return true;
   }
 
-  if (claude) {
+  if (retry?.windowEnd != null && now >= retry.windowEnd) {
+    if (now >= retry.at && ctx.lineOk) {
+      const later = Math.max(st.cooling[alias] ?? 0, saturatedUntil(retry.source, now));
+      if (later > now) {
+        retry.windowEnd = later; // A failed target launch caps its backoff at the stored end.
+        transfer(account.dir, later);
+      } else retryAfterReset(ctx, retry, alias, listed);
+    }
+  } else if (claude) {
     const until = sourceWindow({ alias, account, now, st, cli, listed, accountStatus });
     if (until) transfer(account.dir, until);
   } else if (display.identity?.agent === 'codex') {

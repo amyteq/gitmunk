@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.29 makes `/dev-batch` retry a deferred Claude coordinator handover by the source account’s usage reset. If the coordinator is still idle and its transcript has no entry since the reset, the loop stops it and resumes the same session with `continue`. Its name, history and event-wait selection survive the reset (#203).
+
 - `dev-skills` 0.10.28 makes `/dev-review-pr` record P2/P3 findings `residual` instead of starting a writer phase in two cases. When the full review that follows a clean delta finds no P0/P1 or `requirement-gap`, its P2/P3 are recorded `residual` and the run goes to the terminal approval check. A numbered round where only P3s are open and no disposition is pending records them `residual` too. A numbered round's writer that starts for a P0/P1, or for an open P2, still takes the open P2/P3. The terminal report and the approval-eligible comment list the residual IDs, and a `/dev-merge` test confirms that such a review counts as merge evidence (#210).
 
 - `dev-skills` 0.10.27 redelivers #196, #198 and #181, which merged under 0.10.23 after some hosts had already cached that version, so a beta update now installs `dev-batch`'s coordinator failover (`handover.mjs`) too. `/dev-merge`'s gate stops a PR that changes a plugin's files without raising its `version` above the base branch's current version, and names the plugin, both versions and the next free patch. Every snapshot, including the one right before the merge, collects these facts with `check-merge.mjs plugins` (#200).
