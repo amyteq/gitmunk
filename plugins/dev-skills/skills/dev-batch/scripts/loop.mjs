@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
-import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
+import { chooseAccount, hasListedWorker, isMetered, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
 import { editKey, hasInterview, questionKey } from './interviews.mjs';
@@ -368,6 +368,7 @@ export function tick(ctx) {
     return { loggedIn: auth.loggedIn, metered: isMetered(auth, s.first_party_provider) };
   };
   const ended = []; // ended by themselves this tick: metrics in step 6
+  const atPrompt = new Set(); // A fresh Claude listing, used only when the worker's stage fact is known.
   for (const rec of records) {
     if (rec.transport === 'codex') {
       const was = rec.state;
@@ -404,9 +405,11 @@ export function tick(ctx) {
     }
     const agent = rec.id ? list.find((x) => x.id === rec.id) : list.find((x) => x.name === rec.name && inRepo(repoOf(rec), x));
     const was = rec.state;
-    // A stopped agent can still be listed as done. Keep its receipt until we observe new work.
-    if (was === 'stopped' && rec.endedAt && rec.metrics && agent?.state === 'done'
+    const idle = agent?.status === 'idle' && ['implement', 'review', 'merge'].includes(rec.stage);
+    // A stopped agent can still be listed as done or waiting at its prompt.
+    if (was === 'stopped' && rec.endedAt && rec.metrics && (agent?.state === 'done' || idle)
         && rec.id === agent.id && rec.sessionId && rec.sessionId === agent.sessionId) continue;
+    if (idle) atPrompt.add(rec);
     // An agent ID can outlive a native session. Each session needs its own end time and metrics row.
     if (agent?.sessionId && agent.sessionId !== rec.sessionId) rec.endedAt = null;
     // A readable account that does not list it: gone, unless it was launched so recently that it is still registering.
@@ -422,13 +425,15 @@ export function tick(ctx) {
     if (rec.sessionId && !rec.endedAt) delete rec.metrics;
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
-    const until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
-    if (until) {
+    const until = blocked?.loggedIn && !blocked.metered && sessions.blockedUntil(cli(rec.account), agent, now);
+    if (Number.isFinite(until)) {
       rec.state = 'limited';
       rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
-      st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, until);
+      const cooling = until > now;
+      if (cooling) st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, until);
       if (was !== 'limited') {
-        ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
+        const detail = cooling ? `usage limit; ${rec.account} cools until ${iso(until)}` : `usage limit reset at ${iso(until)}`;
+        ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail },
           `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
       }
     }
@@ -483,7 +488,10 @@ export function tick(ctx) {
     const requestRefine = ctx.refine === k;
     const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(recheckName(f.ownerQuestion.url));
     if (retry && existsSync(retry)) row.recheck = retry;
-    let r = advance({ row, facts: f, sessions: records.filter((x) => keyOf(x) === k), settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
+    // Only the stage decision sees a finished prompt as done. Its native record still holds capacity until stop succeeds.
+    const rowSessions = records.filter(x => keyOf(x) === k).map(x =>
+      atPrompt.has(x) && stageReached(x.stage, f) ? { ...x, state: 'done' } : x);
+    let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
     if ((assignment || prior || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
@@ -520,15 +528,17 @@ export function tick(ctx) {
     writeMetrics(dir, rec, account.get(rec.account), outcome, row);
   };
   for (const d of decided) {
+    if (FINISHED.has(d.next.status)) {
+      // A merge worker can reach its prompt in a later tick, when the merged row no longer needs a facts query.
+      for (const rec of records.filter(x => keyOf(x) === keyOf(d.row))) {
+        if (IDLE.has(rec.state) || (d.next.status === 'merged' && atPrompt.has(rec))) stopSession(rec, outcomeOf(rec, d.next.status), d.next);
+      }
+      continue;
+    }
     for (const a of d.actions) {
       const rec = a.type === 'stop' && records.findLast((x) => x.name === a.session);
       if (rec) stopSession(rec, 'fact reached', d.next);
     }
-  }
-  // §14, I8: a finished row's sessions stop once idle, such as a merge session still in its closeout when the merge
-  // was seen, or the session of a removed row. `advance` decides only for active rows.
-  for (const d of decided) {
-    if (FINISHED.has(d.next.status)) for (const rec of records) if (keyOf(rec) === keyOf(d.row) && IDLE.has(rec.state)) stopSession(rec, outcomeOf(rec, d.next.status), d.next);
   }
   for (const rec of ended) {
     const row = decided.find((d) => keyOf(d.row) === keyOf(rec))?.next ?? { issue: rec.issue, ...(v2 && { repo: repoOf(rec) }) };
