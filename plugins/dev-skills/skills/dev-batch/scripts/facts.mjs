@@ -7,12 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { goalLine, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { reviewEvidence } from '../../dev-merge/scripts/check-merge.mjs';
-<<<<<<< HEAD
-import { unfenced } from '../../../scripts/edit-body.mjs';
 import { reviewItems } from '../../../scripts/review-items.mjs';
-=======
 import { allPublications, publishedReports, trustedPublication } from '../../dev-review-pr/scripts/review-history.mjs';
->>>>>>> 843fcb6d6b5aa54d6e469353be1ea533faca6fd5
 import { fromMarkdown } from 'mdast-util-from-markdown';
 
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
@@ -246,26 +242,6 @@ function ledgerReopens(body) {
   return counts.length ? Math.max(...counts) : null;
 }
 
-<<<<<<< HEAD
-// A batch can first see a long PR after an item's origin has fallen off the GraphQL page.
-// Backfill only its review-item history. Progress and eligibility use their usual snapshot.
-function itemsAcrossRounds(pr, publications, login, gh) {
-  const earlier = [];
-  for (const [connection, path, timestamp] of [
-    [pr.comments, `issues/${pr.number}/comments`, 'created_at'],
-    [pr.reviews, `pulls/${pr.number}/reviews`, 'submitted_at'],
-  ]) {
-    if (!gh || connection.nodes.length >= (connection.totalCount ?? 0)) continue;
-    const recent = new Set(connection.nodes.map(p => p.url));
-    const pages = run(gh, ['api', '--paginate', '--slurp', `repos/${pr.baseRepository.nameWithOwner}/${path}?per_page=100`]);
-    for (const record of pages.flat()) {
-      if (!record[timestamp] || recent.has(record.html_url)) continue;
-      const publication = normalizeRest(record);
-      if (isTrusted(publication, login)) earlier.push({ ...publication, createdAt: record[timestamp] });
-    }
-  }
-  return reviewItems(earlier.length ? [...earlier, ...publications].sort(byTime) : publications);
-=======
 // Read all pages when the PR query window cannot account for every published round.
 function historyNodes(pr, kind, gh) {
   const { nodes, totalCount } = pr[kind];
@@ -275,7 +251,6 @@ function historyNodes(pr, kind, gh) {
   const all = allPublications(repo, pr.number, kind, args => run(gh, args));
   if (totalCount != null && all.length !== totalCount) throw new GithubUnavailable(`${kind} count changed for ${repo}#${pr.number}`);
   return all;
->>>>>>> 843fcb6d6b5aa54d6e469353be1ea533faca6fd5
 }
 
 // A declaration is a top-level Markdown comment. Examples in code blocks and quotes are just text.
@@ -294,31 +269,17 @@ function markedDefaults({ url, body }) {
   return choices.size ? [{ url, choices: Array.from(choices, ([id, choice]) => ({ id, choice })) }] : [];
 }
 
-<<<<<<< HEAD
-// Read the current run in publication order. Each observation keeps its permalink, including the
-// reviewer report that first qualified when a later writer disposition is already on the PR.
-function reviewProgress(pr, login, sessions, gh) {
-  const trusted = c => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login);
-  const comments = pr.comments.nodes.filter(trusted);
-  const publications = [...comments, ...pr.reviews.nodes.filter((r) => r.submittedAt && trusted(r))
-    .map((r) => ({ ...r, createdAt: r.submittedAt }))].sort(byTime);
-  const reports = publications.flatMap((c) => {
-    const marker = REPORT.exec(firstLine(c.body));
-    if (!marker || !Number.isSafeInteger(+marker[2]) || +marker[2] < 1) return [];
-    return [{ run: marker[1], round: Number(marker[2]), phase: marker[3], publication: c }];
-  });
-  const latest = reports.at(-1);
-  const launches = sessions.filter((s) => s.stage === 'review' && s.pr === pr.number && s.runId);
-=======
 function reviewProgress(pr, login, sessions, gh) {
   const comments = historyNodes(pr, 'comments', gh);
-  const reports = publishedReports(comments, historyNodes(pr, 'reviews', gh), login);
+  const reviews = historyNodes(pr, 'reviews', gh);
+  const reports = publishedReports(comments, reviews, login);
+  const items = [...comments, ...reviews.filter(r => r.submittedAt).map(r => ({ ...r, createdAt: r.submittedAt }))]
+    .filter(c => trustedPublication(c, login)).sort(byTime);
   // A late disposition from an older run cannot supersede a newer launch or its first report.
   const starts = new Map();
   for (const report of reports) if (!starts.has(report.run)) starts.set(report.run, report);
   const latest = [...starts.values()].at(-1);
   const launches = sessions.filter(s => s.stage === 'review' && s.pr === pr.number);
->>>>>>> 843fcb6d6b5aa54d6e469353be1ea533faca6fd5
   const launch = launches.at(-1);
   const newerLaunch = launch?.runId && launch.runId !== latest?.run && Date.parse(latest?.at) < Date.parse(launch.startedAt);
   const run = (newerLaunch ? starts.get(launch.runId) : latest)?.run ?? null;
@@ -341,17 +302,12 @@ function reviewProgress(pr, login, sessions, gh) {
     observations.push({ round, phase, budget, reopens, url, publishedRounds: published.size });
   }
   const last = observations.at(-1);
-<<<<<<< HEAD
-  return { run, round: last?.round ?? null, phase: last?.phase ?? null,
-    budget, reopens, reviewEnded, observations, defaults: comments.flatMap(markedDefaults),
-    reviewItems: itemsAcrossRounds(pr, publications, login, gh) };
-=======
   const reviewEnded = ['blocked', 'budget-exhausted'].includes(verdict) ? verdict : null;
   return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, observations,
     defaults: comments.filter(c => trustedPublication(c, login)).flatMap(markedDefaults),
+    reviewItems: reviewItems(items),
     previousReview: launch || run ? { runId: run ?? record?.runId, rounds: record?.rounds ?? budget,
       config: record?.reviewConfig, session: record?.name, verdict, reports: reports.filter(r => r.run === run) } : null };
->>>>>>> 843fcb6d6b5aa54d6e469353be1ea533faca6fd5
 }
 
 function prFacts(pr, login, sessions, gh) {

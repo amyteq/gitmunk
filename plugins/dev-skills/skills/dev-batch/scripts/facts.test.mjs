@@ -72,7 +72,6 @@ Verdict: approval-eligible
   assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
 });
 
-<<<<<<< HEAD
 test('review items retain separate identities per publication across rounds, resolutions and submitted reviews', () => {
   const raw = build();
   const p = pr(raw.repository.issue_41);
@@ -133,7 +132,8 @@ test('a batch first observing a long PR recovers items outside both publication 
   assert.equal(result.reviewItems.some(item => item.id === 'S3'), false, 'ignore the untrusted REST proposal');
   assert.deepEqual(result.reviewItems.map(item => [item.id, item.url]), [['S1', origin], ['B1', change]]);
   assert.equal(result.evidence.ok, false);
-=======
+});
+
 test('overflowing PR comment and review windows retrieve the earlier published rounds before dispatch', () => {
   const raw = build();
   const p = pr(raw.repository.issue_41);
@@ -158,7 +158,6 @@ test('overflowing PR comment and review windows retrieve the earlier published r
   assert.equal(progress.previousReview.verdict, 'approval-eligible');
   assert.deepEqual(progress.defaults, [{ url: first.html_url, choices: [{ id: 'F001', choice: 'Keep the input order.' }] }]);
   assert.throws(() => facts(raw, { gh: () => ({ code: 0, stdout: '[[]]' }) }), /count changed/);
->>>>>>> 843fcb6d6b5aa54d6e469353be1ea533faca6fd5
 });
 
 test('marked defaults come from trusted task PR comments, including a run overtaken between ticks', () => {

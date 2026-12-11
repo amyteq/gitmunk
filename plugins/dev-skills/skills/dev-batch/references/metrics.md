@@ -6,7 +6,7 @@ The batch records enough for a later evaluation skill to measure it. Everything 
 
 ## events.jsonl
 
-For review-item notices, a PR with more comments or submitted reviews than fit in the facts query also uses the paginated REST collection for the overflowing connection. This recovers earlier sources when a batch first observes a long PR.
+If the facts query omits comments or reviews, review progress, defaults and review items all require the same paginated history from `gh`.
 
 One JSON line per event, appended:
 
