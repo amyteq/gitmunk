@@ -1309,6 +1309,33 @@ test('a failed read of a grace-marked blocked worker preserves its identity and 
   }
 });
 
+for (const [failure, command, response] of [
+  ['failed log read', 'logs', { code: 1, stdout: '' }],
+  ['logged-out account', 'auth', ok({ loggedIn: false })],
+]) {
+  test(`a ${failure} preserves the prompt cutoff before the first grace stop`, () => {
+    const w = graceWorld({ accounts: ['A1', 'A2'], entries: null });
+    const cutoff = new Date(T(13, 47)).toISOString();
+    w.listed.state = 'blocked';
+    w.tick(T(13, 47));
+    assert.deepEqual([w.sessions()[0].promptAt, w.ledger().rows[0].next], [cutoff, inputWait.next]);
+
+    const ctx = w.ctx(T(13, 50));
+    ctx.claude = (cmd, args, opts) => args[0] === command && opts.env.CLAUDE_CONFIG_DIR === w.accts[0].dir
+      ? response : w.claude(cmd, args, opts);
+    tick(ctx);
+
+    w.listed.state = 'working';
+    w.transcript({ ...graceNote, timestamp: new Date(T(13, 49)).toISOString() }, turnEnd);
+    const { stopped, launched } = w.tick(T(13, 55));
+    const [worker, replacement] = w.sessions();
+    assert.deepEqual([worker.promptAt, worker.limited], [cutoff, 'grace']);
+    assert.deepEqual([stopped, launched], [['er-i41a'], ['er-i41a2']]);
+    assert.equal(w.ledger().rows[0].status, 'implementing');
+    assert.deepEqual([replacement.account, replacement.attempt], ['A2', 1]);
+  });
+}
+
 for (const failure of ['ledger reread', 'ledger PATCH', 'late label read']) {
   test(`a ${failure} failure keeps the completed prompt even after the session checkpoint`, () => {
     const w = graceWorld({ entries: null, accounts: ['A1', 'A2'],
