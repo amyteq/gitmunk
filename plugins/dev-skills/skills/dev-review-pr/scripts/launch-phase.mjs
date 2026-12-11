@@ -33,8 +33,13 @@ const NAMESPACE_ERROR = 'No permissions to create a new namespace';
 const STREAM_LIMIT = 4 << 20;
 // A detached group survives its launcher, so a signal to the helper stops every group still live.
 const groups = new Set();
+let backgroundRecovery;
 const killGroup = (pid, signal) => { try { process.kill(-pid, signal); } catch { /* the group has already gone */ } };
-const stopGroups = (signal) => { for (const pid of groups) killGroup(pid, 'SIGKILL'); process.exit(signal === 'SIGINT' ? 130 : 143); };
+const stopGroups = (signal) => {
+  for (const pid of groups) killGroup(pid, 'SIGKILL');
+  if (backgroundRecovery) writeFileSync(2, backgroundRecovery() + '\n');
+  process.exit(signal === 'SIGINT' ? 130 : 143);
+};
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, stopGroups);
 
 const ROUTES = {
@@ -447,8 +452,10 @@ const errorLines = (stderr) => stderr.split(/\r\n|\n|\r/)
 function preparePacket(request, record) {
   const paths = [request.prompt];
   if (request.evidence) {
-    const names = readdirSync(request.evidence, { withFileTypes: true }).filter(e => e.isFile()).map(e => e.name).sort();
-    paths.push(...names.map(name => join(request.evidence, name)));
+    const entries = readdirSync(request.evidence, { withFileTypes: true });
+    const invalid = entries.find(entry => !entry.isFile());
+    if (invalid) fail(join(request.evidence, invalid.name) + ' must be a regular file');
+    paths.push(...entries.map(entry => join(request.evidence, entry.name)).sort());
   }
   const parts = [];
   for (const path of paths) {
@@ -523,7 +530,7 @@ function readTranscript(env, session) {
   return { stdout, tokens, text, model };
 }
 
-async function backgroundReview(request, record, scratch, packet, env, deadline, probeSeconds) {
+async function backgroundReview(request, record, scratch, packet, env, deadline, probeSeconds, redact) {
   const name = [request.runId, 'r' + request.round, request.phase, request.attempt].join('-');
   const bg = record.background = { name };
   const args = backgroundArgs({ name, model: request.model, effort: request.effort, autocompact: request.compaction.window,
@@ -532,6 +539,8 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
     '--append-system-prompt-file', packet);
   const probe = (args, options = {}) => runBounded('claude', args, { cwd: scratch, env, deadline, timeoutSeconds: probeSeconds,
     label: 'claude ' + args[0], ...options });
+  const recovery = () => 'background: session ' + name + ' (' + (bg.id || 'no receipt') + ') may still be running. Stop it, then remove ' + scratch;
+  backgroundRecovery = () => redact(recovery());
   const launch = await probe(args, { keepSession: true });
   const receipt = launchReceipt(launch, { allowFailedExit: true });
   if (receipt.id) bg.id = receipt.id;
@@ -570,7 +579,8 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
     if (stop.timedOut) (record.timeouts ??= []).push(stop.timeout);
   }
   const retain = !terminal && !stopped;
-  if (retain) record.blockers.push('background: session ' + name + ' (' + (bg.id || 'no receipt') + ') may still be running. Stop it, then remove ' + scratch);
+  if (retain) record.blockers.push(recovery());
+  else backgroundRecovery = undefined;
   transcript ??= { stdout: '', text: '', model: null, tokens: usageOf([], {}) };
   if (!timedOut && !failure && !retain) {
     const report = unwrapReport(transcript.text);
@@ -616,7 +626,10 @@ async function runPhase(request, secrets) {
     return { status, record }; };
 
   let input;
-  try { input = preparePacket(request, record); } catch (error) { record.blockers.push('packet: ' + error.message); }
+  try { input = preparePacket(request, record); } catch (error) {
+    if (error instanceof InputError) throw error;
+    record.blockers.push('packet: ' + error.message);
+  }
   if (!input) return finish('refused');
   // The bounded worker is built on Linux namespaces, bubblewrap for Claude and Codex's Linux sandbox; elsewhere no role runs.
   if (!request.background && process.platform !== 'linux') record.blockers.push(`bounded-tools: role tools run only in the Linux bounded worker, not on ${process.platform}`);
@@ -690,9 +703,8 @@ async function runPhase(request, secrets) {
     try { writeFileSync(packet, input, { mode: 0o600, flag: 'wx' }); }
     catch (error) { record.blockers.push('packet: ' + error.message); return finish('refused'); }
     const phaseEnv = claudeEnvironment({ ...env, CLAUDE_CONFIG_DIR: currentAccountDir(env) }, request.compaction);
-    phase = await backgroundReview(request, record, scratch, packet, phaseEnv, deadline, probeSeconds);
+    phase = await backgroundReview(request, record, scratch, packet, phaseEnv, deadline, probeSeconds, redactor(secrets));
     if (phase.retain) scratch = undefined;
-    if (phase.timedOut) callDeadline = deadline + probeSeconds * 1000;
   } else {
     const gitDirs = await gitIn(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
     if (timeouts.length) return finish('timeout');
@@ -743,6 +755,7 @@ async function runPhase(request, secrets) {
     phase = await call(cli, args, { cwd: request.worktree, env: phaseEnv, input,
       timeoutSeconds: request.timeout, label: `the ${request.role} phase`, onLine: events.line });
   }
+  if (phase.timedOut) callDeadline = deadline + probeSeconds * 1000;
   record.compaction = request.compaction;
   record.ended_at = new Date().toISOString();
   record.elapsed_seconds = Math.round((Date.now() - started) / 1000);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
@@ -639,11 +640,13 @@ function assertGone(pids) {
 test('a phase that outlives its timeout is stopped with its whole process group', () => {
   const f = fixture();
   const pids = join(f.root, 'pids');
-  const run = launch(f, { env: { STUB_SLEEP: '1', STUB_CHILD: pids }, flags: { timeout: '1' } });
+  const run = launch(f, { role: 'writer', env: { STUB_SLEEP: '1', STUB_CHILD: pids }, flags: { timeout: '1' } });
   assert.equal(run.code, 1);
   assert.equal(run.record.status, 'timeout');
   assert.match(run.record.transport_failure, /^timeout after \d+s$/);
   assertGone(readFileSync(pids, 'utf8').split(' ').map(Number));
+  assert.deepEqual([run.record.head_after, run.record.dirty_after, run.record.timeouts.length], [f.head, false, 1]);
+  assert.match(run.record.timeouts[0], /^the writer phase timed out after \d+s$/);
 });
 
 test('a child left behind by a finished phase does not keep running', () => {
@@ -1821,6 +1824,42 @@ function background(f, { flags = {}, bg = {}, env = {}, ...options } = {}) {
 }
 const bgCalls = (run, arg) => run.log.filter(({ argv }) => argv[0] === arg).map(({ argv }) => argv);
 
+test('a signal during background launch or polling names the session and retained scratch', async () => {
+  for (const [hangLaunch, signal, code, receipt] of [[false, 'SIGTERM', 143, bgId], [true, 'SIGINT', 130, 'no receipt']]) {
+    const f = fixture();
+    const env = { TMPDIR: f.root, STUB_BG: JSON.stringify({ states: ['working'], transcript: null, hangLaunch }), SYNTHETIC_SECRET: KEY };
+    const runId = hangLaunch ? 'run-' + KEY : 'run-1';
+    const helper = spawn('node', ...launchSpec(f, { provider: 'claude', flags: { route: 'background', 'run-id': runId }, env }));
+    const closed = once(helper, 'close');
+    let stderr = '';
+    helper.stderr.on('data', data => { stderr += data; });
+    const capture = join(f.root, 'stub.log.cwd');
+    const log = hangLaunch ? capture : join(f.root, 'stub.log');
+    const marker = hangLaunch ? 'packet.md"}' : '"argv":["agents",';
+    const ready = () => existsSync(log) && readFileSync(log, 'utf8').includes(marker);
+    const deadline = Date.now() + 10000;
+    while (!ready() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    helper.kill(signal);
+    assert.deepEqual(await closed, [code, null]);
+    assert.ok(ready(), 'the fake reached the requested signal point');
+    const { cwd, path } = JSON.parse(readFileSync(capture));
+    assert.ok(existsSync(path));
+    const name = runId.replace(KEY, '<redacted>') + '-r1-review-1';
+    assert.equal(stderr.trimEnd(), `background: session ${name} (${receipt}) may still be running. Stop it, then remove ${cwd}`);
+  }
+});
+
+test('a signal during post-phase Git reports only a background session still needing recovery', () => {
+  for (const receipt of [undefined, 'ambiguous']) {
+    const f = fixture();
+    writeFileSync(join(f.bin, 'git'), '#!/bin/sh\nif [ "$3" = status ] && [ -f "$STUB_LOG.packet" ]; then kill -TERM "$PPID"; fi\nexec ' + GIT + ' "$@"\n', { mode: 0o755 });
+    const run = background(f, { bg: { receipt } });
+    const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+    assert.equal(run.code, 143);
+    assert.equal(run.stderr.trimEnd(), receipt ? 'background: session run-1-r1-review-1 (no receipt) may still be running. Stop it, then remove ' + cwd : '');
+  }
+});
+
 test('a working listing before expiry decides the outcome, including when the next poll would be done', () => {
   for (const [timeout, expected] of [['2', 'timeout'], ['8', 'completed']]) {
     const f = fixture();
@@ -1947,6 +1986,22 @@ test('a refused UTF-8 packet reports byte counts, and unreadable evidence preven
   assert.deepEqual(missing.log, []);
   assert.match(missing.record.blockers.join(' '), /missing/);
 });
+
+for (const entry of ['linked-diff.md', 'ci-logs']) {
+  test('background preparation refuses the non-regular evidence entry ' + entry, () => {
+    const f = fixture();
+    const evidence = join(f.root, 'evidence');
+    mkdirSync(evidence);
+    writeFileSync(join(evidence, 'review.md'), 'Review context.');
+    const path = join(evidence, entry);
+    if (entry === 'linked-diff.md') symlinkSync(join(evidence, 'review.md'), path);
+    else mkdirSync(path);
+    const run = background(f, { flags: { evidence } });
+    assert.equal(run.code, 2, run.stderr);
+    assert.ok(run.stderr.includes(path + ' must be a regular file'), run.stderr);
+    assert.deepEqual(run.log, []);
+  });
+}
 
 test('a completed background session must pass model and effort verification before its report is written', () => {
   const run = background(fixture(), { flags: { model: 'other-model', effort: 'high' }, bg: { stderr: 'Unknown --effort value' } });
