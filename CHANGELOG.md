@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.37 adds an optional named Remote Control background session for Claude reviewers in `/dev-review-pr`. The launcher measures a local packet against a per-run token budget, collects the final report and transcript usage, and records the size and SHA-256 of each input file on every route (#208).
+- `dev-skills` 0.10.38 adds an optional named Remote Control background session for Claude reviewers in `/dev-review-pr`. The launcher measures a local packet against a per-run token budget, collects the final report and transcript usage, and records the size and SHA-256 of each input file on every route (#208).
+
+- `dev-skills` 0.10.37 counts the full transcript when a resumed Claude batch worker ends, keeping one metrics record per native session. `/dev-batch status` reports usage unknown for a subscription whose snapshot is over seven days old (#228).
 
 - `dev-skills` 0.10.36 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
 
