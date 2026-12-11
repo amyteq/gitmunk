@@ -6,9 +6,11 @@
 //   node scripts/coordinators.mjs add <batch> <alias> [--apply]
 //   node scripts/coordinators.mjs stop <batch>... [--apply]
 //   node scripts/coordinators.mjs remove <batch>... [--apply]
+//   node scripts/coordinators.mjs b <batch> status|pause|resume|clear|start
+//   node scripts/coordinators.mjs attach <batch>
 //
-// <batch> is a state directory, owner/repo/src as `list` prints it, or a unique coordinator name. Every command but `list`
-// only prints its plan unless --apply is given. --helper <batch.mjs> overrides the dev-batch helper that is run.
+// <batch> is a state directory, owner/repo/src as `list` prints it, or a unique coordinator name. switch, add, stop and
+// remove only print their plan unless --apply is given. --helper <batch.mjs> overrides the dev-batch helper that is run.
 //
 // list    Rebuilds <state root>/dev-batch/coordinators.json if dev-batch state exists. The root is XDG_STATE_HOME or ~/.local/state.
 //         coordinator-display.json supplies the agent, session name and Claude account folder. A live Claude session
@@ -26,6 +28,10 @@
 //         Resume the batch from the new coordinator.
 // remove  Stops the batch as `stop` does, then moves its state to <state root>/dev-batch-removed/, where dev-batch no
 //         longer sees it. Moving it back restores the batch.
+// b       Runs one owner-safe dev-batch subcommand at once, with the helper the batch's loop runs (else the newest
+//         installed), so no versioned path is typed. The other subcommands need the coordinator's judgment.
+//         A loop stopped from outside without a pause does not stay stopped: the coordinator restarts it.
+// attach  Opens the coordinator's Claude background session in this terminal, from the account it runs in.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
@@ -182,8 +188,8 @@ function showCandidates(c) {
   for (const x of c.candidates ?? []) console.log(`  ? maybe the old coordinator: ${x.name} (${x.account ?? x.dir} ${x.state}, id ${x.id})`);
 }
 
-function newestHelper(accountDir) { // the newest dev-skills installed in that account, which its takeover will run
-  const found = dirs(join(accountDir, 'plugins', 'cache')).flatMap((m) => dirs(join(m, 'dev-skills')))
+function newestHelper(...accountDirs) {
+  const found = accountDirs.flatMap((dir) => dirs(join(dir, 'plugins', 'cache'))).flatMap((m) => dirs(join(m, 'dev-skills')))
     .map((v) => join(v, 'skills', 'dev-batch', 'scripts', 'batch.mjs')).filter((p) => existsSync(p));
   const ver = (p) => p.split(/[\\/]/).at(-5).split('.').map(Number);
   return found.sort((a, b) => { const x = ver(a); const y = ver(b); return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]); })[0] ?? null;
@@ -240,10 +246,40 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   return true;
 }
 
+const callerOf = (b) => b.coordinator.accountDir ?? b.accounts[0]?.dir ?? join(HOME, '.claude');
+const openThread = (c) => c.agent === 'codex' && !!c.thread?.id && !c.thread.archived;
+
+const FORWARD = ['status', 'pause', 'resume', 'clear', 'start'];
+function forward(b, sub, { helper: B0 }) {
+  if (!FORWARD.includes(sub)) { console.log(`b runs only ${FORWARD.join(', ')}; ask the coordinator to run ${sub}`); return false; }
+  const B = B0 ?? b.loop?.helper ?? newestHelper(...b.accounts.map((a) => a.dir));
+  if (!B) { console.log('no dev-skills helper is installed in this batch\'s accounts: pass --helper <batch.mjs>'); return false; }
+  const c = b.coordinator;
+  if (sub === 'start' && !c.sessionUnknown && !live(c.session) && !openThread(c)) {
+    console.log(`${b.batch}: no running coordinator was found. Judgment events wait without one.`);
+  }
+  return spawnSync(process.execPath, [B, sub, '--batch', b.dir], { env: { ...env, CLAUDE_CONFIG_DIR: callerOf(b) }, stdio: 'inherit' }).status === 0;
+}
+
+function attach(b, listingError) {
+  const c = b.coordinator;
+  const s = c.session;
+  if (c.sessionUnknown) return report(b.batch, { error: listingError ?? 'session listing unavailable' });
+  if (live(s)) return spawnSync('claude', ['attach', s.id], { env: { ...env, CLAUDE_CONFIG_DIR: s.dir }, stdio: 'inherit' }).status === 0;
+  if (openThread(c)) { console.log(`${b.batch}: Codex coordinator ${c.name ?? '(unnamed)'}: codex resume ${c.thread.id}`); return true; }
+  if (c.agent === 'codex') {
+    const state = c.thread.ambiguous ? 'ambiguous' : c.thread.archived ? 'archived' : 'unidentified';
+    return report(b.batch, { error: `Codex coordinator thread is ${state}` });
+  }
+  const maybe = c.candidates?.length ? `; maybe ${c.candidates.map((x) => `${x.name} (${x.account ?? x.dir})`).join(', ')}` : '';
+  console.log(`${b.batch}: no running background session found for ${c.name ?? 'its coordinator'}${maybe}`);
+  return false;
+}
+
 function stopBatch(b, { helper: B0, apply }) {
   const c = b.coordinator;
   const B = B0 ?? b.loop?.helper ?? b.accounts.map((a) => newestHelper(a.dir)).find(Boolean) ?? null;
-  const caller = c.accountDir ?? b.accounts[0]?.dir ?? join(HOME, '.claude');
+  const caller = callerOf(b);
   const steps = [];
   if (b.paused !== true) steps.push(['pause the batch', () => helper(B, b, ['pause'], caller)]);
   if (b.loop?.alive) steps.push([`stop loop ${b.loop.pid}`, () => helper(B, b, ['stop'], caller)]);
@@ -335,9 +371,13 @@ function manageBatch(b, cmd, opts, listingError) {
 
 function manage(cmd, opts, initial) {
   const { batches, listingError } = initial;
-  const names = cmd === 'switch' ? opts.only : cmd === 'add' ? opts.words.slice(0, 1) : opts.words;
+  const names = cmd === 'switch' ? opts.only : ['add', 'b', 'attach'].includes(cmd) ? opts.words.slice(0, 1) : opts.words;
   const picked = names.length ? select(batches, names) : batches;
   if (!picked) return 1;
+  if (cmd === 'b' || cmd === 'attach') { // no registry line: `b <batch> status` prints JSON that may be piped
+    const [b] = picked;
+    return (cmd === 'b' ? forward(b, opts.words[1], opts) : attach(b, listingError)) ? 0 : 1;
+  }
   let failed = false;
   for (const b of picked) {
     const ok = opts.apply && listingError ? report(b.batch, { error: listingError }) : manageBatch(b, cmd, opts, listingError);
@@ -351,6 +391,8 @@ const USAGE = `usage: coordinators.mjs [list] [--json]
        coordinators.mjs switch <alias> [--from <alias|codex>]... [--batch <batch>]... [--stop-old] [--apply]
        coordinators.mjs add <batch> <alias> [--apply]
        coordinators.mjs stop|remove <batch>... [--apply]
+       coordinators.mjs b <batch> status|pause|resume|clear|start
+       coordinators.mjs attach <batch>
   <batch>: state directory, owner/repo/src or unique coordinator name; --helper <batch.mjs> overrides the dev-batch helper`;
 const args = process.argv.slice(2);
 const cmd = args[0] && !args[0].startsWith('--') ? args.shift() : 'list';
@@ -368,7 +410,7 @@ while (args.length) {
   else if (!a.startsWith('--')) opts.words.push(a);
   else fail();
 }
-const arity = { __proto__: null, list: [0, 0], switch: [1, 1], add: [2, 2], stop: [1, Infinity], remove: [1, Infinity] }[cmd];
+const arity = { __proto__: null, list: [0, 0], switch: [1, 1], add: [2, 2], stop: [1, Infinity], remove: [1, Infinity], b: [2, 2], attach: [1, 1] }[cmd];
 if (!arity || opts.words.length < arity[0] || opts.words.length > arity[1]) fail();
 const registry = collect();
 if (!existsSync(root) && (cmd === 'list' || (cmd === 'switch' && !opts.only.length))) {
