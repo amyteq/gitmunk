@@ -531,6 +531,23 @@ for (const [stage, name, status, next, successor] of [
   });
 }
 
+test('an idle relaunched implementer releases its slot when a new task PR replaces its closed PR', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', pr: 49, session: 'er-i41a' })], cap: 1 });
+  const closed = { number: 49, closed: true };
+  w.issues[41] = { refined: true, pr: closed };
+  w.agent('er-i41a', { stage: 'implement', issue: 41, pr: 49, state: 'stopped' });
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['er-i41a2']);
+  const worker = w.sessions().at(-1);
+  assert.equal(worker.pr, closed.number);
+
+  w.issues[41] = { refined: true, pr: { number: 50 }, mention: closed };
+  w.agents[w.accts[0].dir].find(a => a.id === worker.id).status = 'idle';
+  const result = w.tick(T(10, 10));
+  assert.deepEqual([result.stopped, result.launched], [['er-i41a2'], ['er-pr50']]);
+  assert.deepEqual(result.events.filter(e => e.type === 'stop').map(e => e.session), ['er-i41a2']);
+  assert.equal(w.status()[41], 'reviewing');
+});
+
 for (const graceNote of [false, true]) {
   test(`an idle/working implementation without its PR keeps its slot until stall (grace note=${graceNote})`, () => {
     const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42)], cap: 1 });
@@ -1134,23 +1151,36 @@ test('rereading a blocked workerâ€™s time-only reset expires only that messageâ€
   const previous = limitEntry('2026-12-08T19:36:00Z', melbourneLimit);
   const original = limitEntry('2026-12-09T19:36:00Z', melbourneLimit);
   writeTranscript(w.accts[0], sessionId, [previous, original]);
-  w.tick(Date.parse('2026-12-09T19:40:00Z'));
+  const first = w.tick(Date.parse('2026-12-09T19:40:00Z'));
   assert.deepEqual(w.loop().cooling, { A1: Date.parse('2026-12-09T21:00:00Z') });
   assert.equal(w.sessions()[0].state, 'limited');
+  assert.equal(first.events.find(e => e.type === 'limit')?.detail, 'usage limit; A1 cools until 2026-12-09T21:00:00.000Z');
 
   const later = '2026-12-09T21:12:00Z';
   writeTranscript(w.accts[0], sessionId, [previous, original, limitEntry(later, otherLimit),
     { ...limitEntry(later, melbourneLimit), sessionId: 'another-session' }, { type: 'system', timestamp: later }]);
-  w.tick(Date.parse('2026-12-09T21:17:00Z'));
+  const retry = w.tick(Date.parse('2026-12-09T21:17:00Z'));
   assert.deepEqual(w.loop().cooling, {});
-  assert.equal(w.sessions()[0].state, 'blocked');
+  assert.ok(!w.pending().some(e => e.type === 'session-blocked'));
+  assert.deepEqual([retry.stopped, retry.launched], [['er-i41a'], ['er-i41a2']]);
+  assert.deepEqual([w.status()[41], w.sessions().at(-1).attempt], ['implementing', 1]);
   assert.equal(w.events().filter(e => e.type === 'limit').length, 1);
-
-  const independent = { A1: Date.parse('2026-12-09T22:00:00Z') };
-  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ ...w.loop(), cooling: independent }));
-  w.tick(Date.parse('2026-12-09T21:18:00Z'));
-  assert.deepEqual(w.loop().cooling, independent);
 });
+
+for (const observed of ['21:00', '21:17']) {
+  test(`a limit first observed at ${observed} reports its 21:00 reset and preserves independent cooling`, () => {
+    const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })] });
+    w.issues[41] = { refined: true };
+    const id = w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'blocked' });
+    w.logs[id] = melbourneLimit;
+    writeTranscript(w.accts[0], `session-${id}`, [limitEntry('2026-12-09T19:36:00Z', melbourneLimit)]);
+    const independent = { A1: Date.parse('2026-12-09T22:00:00Z') };
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ cooling: independent }));
+    const result = w.tick(Date.parse(`2026-12-09T${observed}:00Z`));
+    assert.deepEqual(w.loop().cooling, independent);
+    assert.equal(result.events.find(e => e.type === 'limit')?.detail, 'usage limit reset at 2026-12-09T21:00:00.000Z');
+  });
+}
 
 test('a usage-limited session moves to the other account', () => {
   const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })], accounts: ['A1', 'A2'] });
@@ -4576,9 +4606,11 @@ test('a blocked coordinator rereading an expired time-only reset leaves its acco
   const id = w.agent('er-i40c', { record: false, state: 'blocked' });
   w.logs[id] = melbourneLimit;
   writeTranscript(w.accts[0], `session-${id}`, [limitEntry('2026-12-09T19:36:00Z', melbourneLimit)]);
-  w.tick(Date.parse('2026-12-09T21:17:00Z'));
-  assert.deepEqual(w.loop().cooling, {});
-  assert.deepEqual(w.handoffs(), []);
+  for (const time of ['21:00', '21:17']) {
+    w.tick(Date.parse(`2026-12-09T${time}:00Z`));
+    assert.deepEqual(w.loop().cooling, {});
+    assert.deepEqual(w.handoffs(), []);
+  }
 });
 
 for (const trigger of ['worker limit', 'coordinator limit', '5h', '7d']) {

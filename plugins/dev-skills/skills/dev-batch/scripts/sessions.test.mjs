@@ -96,7 +96,7 @@ test('a limit returned by a tool keeps its timestamp when a later user message q
   ];
   writeFileSync(join(project, 's1.jsonl'), entries.map(e => JSON.stringify(e)).join('\n'));
   const ctx = { configDir: dir, run: () => ({ code: 0, stdout: notice }) };
-  assert.equal(blockedUntil(ctx, { id: '00000001', sessionId: 's1' }, Date.parse('2026-12-09T21:17:00Z')), null);
+  assert.equal(blockedUntil(ctx, { id: '00000001', sessionId: 's1' }, Date.parse('2026-12-09T21:17:00Z')), Date.parse('2026-12-09T21:00:00Z'));
 });
 
 test('#202 F038: transcriptIdentity skips an agent-name entry tagged with another session', () => {

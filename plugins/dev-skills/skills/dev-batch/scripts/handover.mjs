@@ -44,7 +44,7 @@ function sourceWindow({ alias, account, now, st, cli, listed, accountStatus }) {
   if (st.cooling[alias] > now) return st.cooling[alias];
   if (listed?.id && listed.state === 'blocked' && auth.loggedIn) {
     const until = sessions.blockedUntil(cli(alias), listed, now);
-    if (until) {
+    if (until > now) {
       st.cooling[alias] = until;
       return until;
     }

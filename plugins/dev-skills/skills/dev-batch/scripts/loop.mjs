@@ -411,12 +411,14 @@ export function tick(ctx) {
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
     const until = blocked?.loggedIn && !blocked.metered && sessions.blockedUntil(cli(rec.account), agent, now);
-    if (until) {
+    if (Number.isFinite(until)) {
       rec.state = 'limited';
       rec.limited = true; // kept once it is stopped or ends, so its stage relaunches at the same attempt (§12)
-      st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, until);
+      const cooling = until > now;
+      if (cooling) st.cooling[rec.account] = Math.max(st.cooling[rec.account] ?? 0, until);
       if (was !== 'limited') {
-        ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail: `usage limit; ${rec.account} cools until ${iso(until)}` },
+        const detail = cooling ? `usage limit; ${rec.account} cools until ${iso(until)}` : `usage limit reset at ${iso(until)}`;
+        ev({ type: 'limit', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account, detail },
           `${ref(rec)} ${rec.name}: usage limit on ${rec.account}`);
       }
     }
@@ -473,7 +475,7 @@ export function tick(ctx) {
     if (retry && existsSync(retry)) row.recheck = retry;
     // Only the stage decision sees a finished prompt as done. Its native record still holds capacity until stop succeeds.
     const rowSessions = records.filter(x => keyOf(x) === k).map(x =>
-      atPrompt.has(x) && stageReached(x.stage, f) && (x.pr == null || x.pr === f.pr?.number) ? { ...x, state: 'done' } : x);
+      atPrompt.has(x) && stageReached(x.stage, f) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.

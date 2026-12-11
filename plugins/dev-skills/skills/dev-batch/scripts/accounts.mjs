@@ -22,7 +22,7 @@ function zonedMs(y, mo, d, h, mi, tz) {
   return wall - off(first);
 }
 
-// Usage-limit message → ms until which the account is cooling (stated reset, else one hour); null for any other text.
+// A usage-limit message gives a reset deadline (possibly past), or one hour from now. Other text gives null.
 // Only the log's last 20 lines count, and the last stated reset in them: a limited session resumes by itself, so an
 // older limit line is history (I5).
 export function limitCooling(logText, now, timestampOf) {
@@ -47,7 +47,7 @@ export function limitCooling(logText, now, timestampOf) {
         at = zonedMs(t.year, t.month - 1, t.day, h, Number(mm), tz);
         if (at <= written) at = zonedMs(t.year, t.month - 1, t.day + 1, h, Number(mm), tz);
       }
-      if (Number.isFinite(at)) return at > now ? at : null;
+      if (Number.isFinite(at)) return at;
     } catch { /* unknown time zone: fall back */ }
   }
   return now + HOUR;
