@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { goalLine, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { reviewEvidence } from '../../dev-merge/scripts/check-merge.mjs';
+import { reviewItems } from '../../../scripts/review-items.mjs';
 import { allPublications, publishedReports, trustedPublication } from '../../dev-review-pr/scripts/review-history.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 
@@ -270,7 +271,10 @@ function markedDefaults({ url, body }) {
 
 function reviewProgress(pr, login, sessions, gh) {
   const comments = historyNodes(pr, 'comments', gh);
-  const reports = publishedReports(comments, historyNodes(pr, 'reviews', gh), login);
+  const reviews = historyNodes(pr, 'reviews', gh);
+  const reports = publishedReports(comments, reviews, login);
+  const items = [...comments, ...reviews.filter(r => r.submittedAt).map(r => ({ ...r, createdAt: r.submittedAt }))]
+    .filter(c => trustedPublication(c, login)).sort(byTime);
   // A late disposition from an older run cannot supersede a newer launch or its first report.
   const starts = new Map();
   for (const report of reports) if (!starts.has(report.run)) starts.set(report.run, report);
@@ -301,6 +305,7 @@ function reviewProgress(pr, login, sessions, gh) {
   const reviewEnded = ['blocked', 'budget-exhausted'].includes(verdict) ? verdict : null;
   return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, observations,
     defaults: comments.filter(c => trustedPublication(c, login)).flatMap(markedDefaults),
+    reviewItems: reviewItems(items),
     previousReview: launch || run ? { runId: run ?? record?.runId, rounds: record?.rounds ?? budget,
       config: record?.reviewConfig, session: record?.name, verdict, reports: reports.filter(r => r.run === run) } : null };
 }
