@@ -432,7 +432,8 @@ export function tick(ctx) {
       rec.endedAt = null;
       if (!graceLimited) delete rec.limited;
     }
-<<<<<<< HEAD
+    // A new or resumed native session with no end time needs its metrics written at its next stop or end, even if an older loop kept the flag.
+    if (rec.sessionId && !rec.endedAt) delete rec.metrics;
     const newNote = graceLimited && !rec.graceNotes?.includes(grace.key);
     if (newNote) {
       (rec.graceNotes ??= []).push(grace.key);
@@ -441,14 +442,6 @@ export function tick(ctx) {
       rec.limited = afterPrompt ? 'grace' : true;
     }
     if (graceLimited || until != null) {
-=======
-    // A new or resumed native session with no end time needs its metrics written at its next stop or end, even if an older loop kept the flag.
-    if (rec.sessionId && !rec.endedAt) delete rec.metrics;
-    // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
-    const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
-    const until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
-    if (until) {
->>>>>>> 5e20ec52b22e78d6d3f7b1a0d180822bfee0ed72
       rec.state = 'limited';
       rec.limited ||= true; // keep the retry at this attempt even after the worker stops
       if (until != null) rec.coolUntil = Math.max(rec.coolUntil ?? until, until);

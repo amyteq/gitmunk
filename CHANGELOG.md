@@ -2,11 +2,9 @@
 
 ## Unreleased
 
-<<<<<<< HEAD
-- `dev-skills` 0.10.37 recovers a Claude worker that finishes its usage-limit grace turn and stays listed as working. The batch cools the subscription and relaunches the stage at the same attempt when an eligible account is available (#204).
-=======
+- `dev-skills` 0.10.38 recovers a Claude worker that finishes its usage-limit grace turn and stays listed as working. The batch cools the subscription and relaunches the stage at the same attempt when an eligible account is available (#204).
+
 - `dev-skills` 0.10.37 counts the full transcript when a resumed Claude batch worker ends, keeping one metrics record per native session. `/dev-batch status` reports usage unknown for a subscription whose snapshot is over seven days old (#228).
->>>>>>> 5e20ec52b22e78d6d3f7b1a0d180822bfee0ed72
 
 - `dev-skills` 0.10.36 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
 
