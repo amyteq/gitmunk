@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.35 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
+- `dev-skills` 0.10.36 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
 
 - `dev-skills` 0.10.35 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
 
