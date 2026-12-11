@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.37 lets `dev-batch` release a Claude worker waiting at its prompt once GitHub confirms implementation, review or merge. A time-only usage reset expires at the deadline calculated from the matching transcript entry, even when a blocked session reports the same message later (#227).
+- `dev-skills` 0.10.39 lets `dev-batch` release a Claude worker waiting at its prompt once GitHub confirms implementation, review or merge. A time-only usage reset expires at the deadline calculated from the matching transcript entry, even when a blocked session reports the same message later (#227).
 
 - `dev-skills` 0.10.38 adds an optional named Remote Control background session for Claude reviewers in `/dev-review-pr`. The launcher measures a local packet against a per-run token budget, collects the final report and transcript usage, and records the size and SHA-256 of each input file on every route (#208).
 
