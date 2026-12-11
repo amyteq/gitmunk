@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+<<<<<<< HEAD
 - `dev-skills` 0.10.35 recovers a Claude worker that finishes its usage-limit grace turn and stays listed as working. The batch cools the subscription and relaunches the stage at the same attempt when an eligible account is available (#204).
+=======
+- `dev-skills` 0.10.35 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
+>>>>>>> 843fcb6d6b5aa54d6e469353be1ea533faca6fd5
 
 - `dev-skills` 0.10.34 updates `dev-refine-issue` to cite existing behaviour at the task's base commit and account for files that required tests keep in sync. A pre-publication checklist and a worked shared-setting example show how to review both rules (#214).
 
