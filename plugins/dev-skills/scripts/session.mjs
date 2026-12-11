@@ -113,7 +113,8 @@ export function listAgents(ctx) {
     if (!Array.isArray(entries) || !entries.every((e) => e && (typeof e.name === 'string' || typeof e.id === 'string'))) {
       return { error: 'claude agents returned an invalid listing' };
     }
-    return entries.map(({ id, sessionId, name, state, cwd, startedAt }) => ({ id, sessionId, name, state, cwd, startedAt }));
+    return entries.map(({ id, sessionId, name, state, status, cwd, startedAt }) =>
+      ({ id, sessionId, name, state, ...(status !== undefined && { status }), cwd, startedAt }));
   } catch { return { error: 'claude agents printed unreadable JSON' }; }
 }
 

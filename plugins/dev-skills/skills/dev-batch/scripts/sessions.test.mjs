@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { launch, launchArgs, listAgents, authStatus, transcriptIdentity, transcriptPath } from './sessions.mjs';
+import { launch, launchArgs, listAgents, authStatus, blockedUntil, transcriptIdentity, transcriptPath } from './sessions.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const base = { name: 'repo-i1a', model: 'opus', effort: 'xhigh', autocompact: '300k', mcp: 'none', scope: 'scope text', prompt: '/dev-refine-issue 1' };
@@ -64,6 +64,12 @@ test('listAgents maps states; non-zero exit gives { error }', () => {
   assert.ok(listAgents({ configDir: '/c' }).error);
 });
 
+test('listAgents preserves the idle status alongside the native working state', () => {
+  const entry = { id: '00000001', sessionId: 's1', name: 'er-i41a', state: 'working', cwd: '/w', startedAt: 't' };
+  const run = () => ({ code: 0, stdout: JSON.stringify([entry, { ...entry, id: '00000002', status: 'idle' }]) });
+  assert.deepEqual(listAgents({ configDir: '/c', run }), [entry, { ...entry, id: '00000002', status: 'idle' }]);
+});
+
 test('authStatus keeps only login and provider from the account probe', () => {
   const { dir } = setup('console.log(JSON.stringify({ loggedIn: true, apiProvider: "foundry", email: "x" }))');
   assert.deepEqual(authStatus({ configDir: dir }), { loggedIn: true, apiProvider: 'foundry' });
@@ -77,6 +83,20 @@ test('transcriptPath searches projects/*/<sessionId>.jsonl', () => {
   assert.equal(transcriptPath(cfg, 's1'), join(cfg, 'projects', 'b', 's1.jsonl'));
   assert.equal(transcriptPath(cfg, 'zz'), null);
   assert.equal(transcriptPath(join(cfg, 'none'), 's1'), null);
+});
+
+test('a limit returned by a tool keeps its timestamp when a later user message quotes it', () => {
+  const dir = tempDir();
+  const project = join(dir, 'projects', 'fixture');
+  mkdirSync(project, { recursive: true });
+  const notice = "You've hit your 5-hour limit · resets 8am (Australia/Melbourne)";
+  const entries = [
+    { type: 'user', timestamp: '2026-12-09T19:36:00Z', message: { content: [{ type: 'tool_result', content: notice }] } },
+    { type: 'user', timestamp: '2026-12-09T21:12:00Z', message: { content: notice } },
+  ];
+  writeFileSync(join(project, 's1.jsonl'), entries.map(e => JSON.stringify(e)).join('\n'));
+  const ctx = { configDir: dir, run: () => ({ code: 0, stdout: notice }) };
+  assert.equal(blockedUntil(ctx, { id: '00000001', sessionId: 's1' }, Date.parse('2026-12-09T21:17:00Z')), null);
 });
 
 test('#202 F038: transcriptIdentity skips an agent-name entry tagged with another session', () => {

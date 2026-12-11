@@ -99,6 +99,14 @@ test('limitCooling falls back to one hour, and ignores other text', () => {
   assert.equal(limitCooling("You've hit your session limit · resets 4pm (Not/AZone)", now), now + 3600_000);
   assert.equal(limitCooling('tests failed', now), null);
 });
+test('a time-only reset expires relative to its matching limit entry', () => {
+  const log = "You've hit your 5-hour limit · resets 8am (Australia/Melbourne)";
+  const written = () => Date.parse('2026-12-09T19:36:00Z');
+  const reset = Date.parse('2026-12-09T21:00:00Z');
+  assert.equal(limitCooling(log, Date.parse('2026-12-09T19:40:00Z'), written), reset);
+  assert.equal(limitCooling(log, reset, written), null);
+  assert.equal(limitCooling(log, Date.parse('2026-12-09T21:17:00Z'), written), null);
+});
 test('limitCooling takes the last stated reset, and only a limit message in the last 20 lines of the log (I5)', () => {
   const evening = Date.parse('2026-11-19T20:00:00Z');
   const limit = (at) => `You've hit your session limit · resets ${at} (UTC)`;
