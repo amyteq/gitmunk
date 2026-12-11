@@ -42,7 +42,18 @@ const q = argv.find((a) => a.startsWith('query=')) ?? '';
 const field = (k) => argv.find((a) => a.startsWith(k + '='))?.slice(k.length + 1);
 const body = () => fs.readFileSync(field('body').slice(1), 'utf8');
 const named = field('owner') && \`\${field('owner')}/\${field('name')}\`; // #56: another repository's issues are keyed "owner/repo#N"
-const nodeOf = (repo, n) => (repo === w.repo ? w.node : w.nodes?.[repo + '#' + n] ?? w.node);
+// Arm the selected failure only inside the interview claim. Preflight reads facts too.
+if (w.pickup && argv[1] === 'user') {
+  w.claiming = true; save();
+  if (w.pickup === 'refusal') { out({ login: 'other-user' }); return; }
+}
+if (w.claiming && ((w.pickup === 'user' && argv[1] === 'user')
+  || (w.pickup === 'facts' && q.includes(': issueOrPullRequest(number'))
+  || (w.pickup === 'receipt' && argv.includes('PATCH')))) {
+  w.failed = w.pickup; w.claiming = false; save();
+  process.stderr.write('HTTP 502: pickup ' + w.failed); process.exit(1);
+}
+const nodeOf = (repo, n) => w.nodes?.[repo + '#' + n] ?? w.node;
 const prOf = (repo, n) => w.prs?.[repo + '#' + n] ?? nodeOf(repo, n).closedByPullRequestsReferences.nodes.find((p) => p.number === Number(n));
 const nodes = (repo, text) => Object.fromEntries([
   ...[...text.matchAll(/issue_(\\d+): issueOrPullRequest/g)].map((m) => ['issue_' + m[1], nodeOf(repo, m[1])]),
@@ -1505,8 +1516,8 @@ const decisionComment = (databaseId, body, repo = REPO) => ({
 });
 const question = (id, repo) => decisionComment(id, '<!-- dev-batch:owner issue=41 -->\nWhich format? CSV or JSON?', repo);
 
-function decisionBatch(refineOwner = 'coordinator', node = PLAIN) {
-  const w = world();
+function decisionBatch(refineOwner = 'coordinator', node = PLAIN, options) {
+  const w = world(options);
   if (node !== PLAIN) reviewSnapshot(w.accts[0].dir, 10, 10);
   w.set(v => { v.node = node; });
   const init = w.init('40', '--coordinator', 'codex', '--refine-owner', refineOwner);
@@ -1825,6 +1836,112 @@ for (const interview of [false, true]) {
     assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine', ...pickup).out.assignment, 'coordinator-refine');
     assert.deepEqual(w.wait().out.events.map(e => e.detail.command), ['$dev-refine-issue 41']);
     assert.deepEqual(w.decision('check'), { status: 'stale' });
+  });
+}
+
+test('explicit Claude launch combines saved alias and worker deadlines inside the role pool', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  w.set(v => { v.node = refinedNode(REPO, 41); v.node.closedByPullRequestsReferences.nodes = []; });
+  assert.equal(w.init().code, 0);
+  const settings = json(w.file('settings.json'));
+  const future = Date.now() + 3600_000;
+  const history = [{ issue: 43, stage: 'review', account: 'A1', name: 'er-pr51', state: 'stopped', coolUntil: future }];
+  saveJson(w.file('sessions.json'), history);
+  saveJson(w.file('loop.json'), { cooling: { A2: future } });
+  const launch = () => w.cli('launch', '--task', '41', '--stage', 'implement').out;
+  assert.equal(launch().error, 'no-account');
+  saveJson(w.file('loop.json'), { cooling: {} }); // interrupted before the alias checkpoint
+  saveJson(w.file('settings.json'), { ...settings, roleAccounts: { impl: ['A1'] } });
+  assert.equal(launch().error, 'no-account');
+  saveJson(w.file('settings.json'), settings);
+  assert.equal(launch().launched, 'er-i41a');
+  assert.equal(w.calls('claude', '--bg')[0].env.CLAUDE_CONFIG_DIR, w.accts[1].dir);
+});
+
+for (const pickup of ['user', 'facts', 'receipt', 'success', 'refusal']) {
+  test(`interview pickup (${pickup}) commits the asking session and grace-only login only on a completed tick`, () => {
+    const w = decisionBatch('coordinator', PLAIN, { accounts: ['A1', 'A2'] });
+    const [a1, a2] = w.accts.map(a => a.dir);
+    reviewSnapshot(a2, 10, 10);
+    const q = question(10);
+    q.body += '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-01-02 10:10 UTC | Q1 | CSV | — | — |';
+    w.comments(q);
+    w.tick();
+    const check = w.decision('check');
+    assert.equal(w.decision('confirm', '--fingerprint', check.fingerprint).status, 'verified');
+    const at = hm => '2026-11-19T' + hm + ':00.000Z';
+    const clock = join(w.root, 'clock.cjs');
+    writeFileSync(clock, 'Date.now = () => Date.parse(process.env.STUB_NOW);');
+    w.env.NODE_OPTIONS = [w.env.NODE_OPTIONS, '--import=' + pathToFileURL(clock).href].filter(Boolean).join(' ');
+    const worker = { issue: 42, stage: 'implement', name: 'er-i42a', state: 'blocked', account: 'A1', attempt: 2,
+      id: 'abcdef01', sessionId: 'native-A', startedAt: at('13:00'), endedAt: null };
+    const sibling = { ...worker, issue: 43, name: 'er-i43a', state: 'working', account: 'A2', id: 'abcdef02', sessionId: 'other' };
+    saveJson(w.file('sessions.json'), [worker, sibling]);
+    const settings = json(w.file('settings.json'));
+    saveJson(w.file('settings.json'), { ...settings, cap: 4 });
+    const ledger = w.ledger();
+    Object.assign(ledger.rows[1], { deps: [], status: 'implementing', session: worker.name, next: '' });
+    const region = renderLedger(ledger);
+    writeFileSync(w.file('ledger.last.md'), region);
+    const facts = refinedNode(REPO, 42);
+    facts.closedByPullRequestsReferences.nodes = [];
+    facts.timelineItems.nodes = [];
+    w.set(v => Object.assign(v, { nodes: { [REPO + '#42']: facts }, sources: { [ISSUE]: { ...v.sources[ISSUE], body: region } },
+      agents: { [a1]: [{ ...worker, cwd: w.checkout }], [a2]: [{ ...sibling, cwd: w.checkout }] }, afterStop: 'gone' }));
+    w.env.STUB_NOW = at('13:47');
+    w.tick(); // A completed tick observes the first prompt in A.
+    const [asked, other] = json(w.file('sessions.json'));
+    assert.deepEqual([asked.promptAt, asked.promptIn], [at('13:47'), 'native-A']);
+    assert.equal(w.ledger().rows[1].next, 'er-i42a needs input');
+    saveJson(w.file('sessions.json'), [{ ...asked, limited: 'grace' }, other]); // a prior pre-stop checkpoint
+    const loop = json(w.file('loop.json'));
+    const metered = { dir: a2, at: Date.parse(at('13:47')), loggedIn: true, apiProvider: 'vertex' };
+    loop.login.A2 = metered;
+    saveJson(w.file('loop.json'), loop);
+    const note = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up' };
+    const end = { type: 'system', subtype: 'turn_duration' };
+    const transcript = (dir, id, ...entries) => {
+      const p = join(dir, 'projects', 'example');
+      mkdirSync(p, { recursive: true });
+      writeFileSync(join(p, id + '.jsonl'), entries.map(e => JSON.stringify(e)).join('\n'));
+    };
+    transcript(a2, 'other', note, end);
+    w.set(v => { v.pickup = pickup; v.agents[a1][0].sessionId = 'native-B'; v.loggedOut = [a2]; });
+    w.env.STUB_NOW = at('13:50');
+    const run = w.cli('launch', '--task', '41', '--stage', 'refine', '--comment', '10', '--selection', w.selection);
+    const completed = ['success', 'refusal'].includes(pickup);
+    assert.equal(run.out?.assignment ?? run.out?.error,
+      pickup === 'success' ? 'coordinator-refine' : pickup === 'refusal' ? 'account-changed' : 'github-unavailable', run.text);
+    if (!completed) assert.equal(w.get().failed, pickup);
+    const saved = json(w.file('sessions.json'))[0];
+    assert.deepEqual([saved.promptAt, saved.promptIn, saved.limited], completed
+      ? [at('13:50'), 'native-B', true] : [at('13:47'), 'native-A', 'grace']);
+    const status = w.cli('status', '--batch', w.dir).out;
+    assert.equal(status.sessions.find(s => s.name === sibling.name).account, completed ? 'A2' : 'A2 metered');
+    assert.equal(w.ledger().rows[1].next, 'er-i42a needs input'); // B's prompt applied inside this tick.
+
+    // Retry from precisely this checkpoint with each ordering. Only a demonstrably
+    // newer stop may interrupt the input wait.
+    const checkpoint = join(w.root, 'pickup-checkpoint');
+    fs.cpSync(w.dir, checkpoint, { recursive: true });
+    const after = w.get();
+    for (const native of ['native-A', 'native-B']) {
+      if (native === 'native-B') {
+        rmSync(w.dir, { recursive: true });
+        fs.cpSync(checkpoint, w.dir, { recursive: true });
+        saveJson(w.env.STUB_FIXTURE, after);
+      }
+      transcript(a1, native, native === 'native-A' ? { ...note, timestamp: at('13:49') } : note, end);
+      transcript(a2, 'other', { type: 'assistant' });
+      w.set(v => { v.loggedOut = []; Object.assign(v.agents[a1][0], { state: 'working', sessionId: native }); });
+      w.env.STUB_NOW = at('13:55');
+      w.tick();
+      const replaced = (native === 'native-B') === completed;
+      const row = w.ledger().rows[1];
+      assert.deepEqual([row.status, row.next], replaced ? ['implementing', ''] : ['blocked', 'er-i42a needs input'], native);
+      const replacements = json(w.file('sessions.json')).filter(s => s.issue === 42 && s.name !== worker.name);
+      assert.deepEqual(replacements.map(s => [s.account, s.attempt]), replaced ? [['A2', 2]] : [], native);
+    }
   });
 }
 

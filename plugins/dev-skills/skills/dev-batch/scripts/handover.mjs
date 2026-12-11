@@ -1,6 +1,6 @@
 import { isAbsolute, resolve } from 'node:path';
 import { coordinatorName, nextFreeName } from '../../../scripts/session.mjs';
-import { chooseAccount, readSnapshot } from './accounts.mjs';
+import { chooseAccount, readSnapshot, saturatedUntil } from './accounts.mjs';
 import { stageCompaction } from './config.mjs';
 import { sourceUrl } from './facts.mjs';
 import { appendedScope } from './prompts.mjs';
@@ -52,13 +52,6 @@ function sourceWindow({ alias, account, now, st, cli, listed, accountStatus }) {
   return saturatedUntil(account.dir, now);
 }
 
-function saturatedUntil(dir, now) {
-  const s = readSnapshot(dir, now);
-  if (!s) return null;
-  return Math.max(0, ...[['five', 'fiveResetsAt'], ['seven', 'sevenResetsAt']]
-    .filter(([w, reset]) => s[w] === 100 && s[reset] > now).map(([, reset]) => s[reset]));
-}
-
 function retryAfterReset(ctx, retry, alias, listed) {
   const { agents, cli, accountStatus, now, settings, st, ev } = ctx;
   const reset = new Date(retry.windowEnd).toISOString();
@@ -91,11 +84,11 @@ function retryAfterReset(ctx, retry, alias, listed) {
   ev({ type: 'coordinator-resume-failed', account: alias, session, detail: line }, line);
 }
 
-function targetChoice({ settings: s, now, st, accountStatus }, sourceAlias) {
+function targetChoice({ settings: s, now, st, accountStatus, failedWorkers }, sourceAlias) {
   const snapshots = Object.create(null);
   const accounts = [];
   for (const a of s.accounts) {
-    if (a.alias === sourceAlias) continue;
+    if (a.alias === sourceAlias || failedWorkers.has(a.alias)) continue;
     const auth = accountStatus(a.alias, true);
     if (!auth.loggedIn || auth.metered) continue;
     const reading = readSnapshot(a.dir, now);

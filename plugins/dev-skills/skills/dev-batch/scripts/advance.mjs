@@ -97,6 +97,15 @@ export function deferLaunch(row, facts) {
   return { status: row.status, next: row.status === 'owner' || row.next.startsWith('coordinator PR handoff for ') ? row.next : checkpoint };
 }
 
+// A grace stop can interrupt an input wait. Keep owner edits to the status and the
+// original Session cell, even when Next names a different worker of the same row.
+export function recoverInputRow(row, workers, prior = row, prompts) {
+  if (prior.status !== 'blocked') return row;
+  const worker = workers.findLast(r => row.next === `${r.name} needs input`);
+  if (worker?.limited !== 'grace' || worker.state === 'unknown' || prompts?.has(worker)) return row;
+  return { ...row, status: row.status === 'blocked' ? STATUS_OF[worker.stage] : row.status, next: '' };
+}
+
 const keep = (row) => ({ status: row.status, ...(row.held && { held: true }), pr: row.pr, head: row.head, next: row.next, actions: [] });
 
 /**

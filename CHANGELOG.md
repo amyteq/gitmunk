@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.40 recovers a Claude worker that finishes its usage-limit grace turn and stays listed as working. The batch cools the subscription and relaunches the stage at the same attempt when an eligible account is available (#204).
+
 - `scripts/coordinators.mjs` gains `b <batch> status|pause|resume|clear|start`, which runs that `dev-batch` subcommand with the helper version the batch uses and refuses the subcommands that need the coordinator's judgment, and `attach <batch>`, which opens the coordinator's Claude background session from its account. The script is now executable, so it can be linked onto the `PATH`.
 
 - `dev-skills` 0.10.39 lets `dev-batch` release a Claude worker waiting at its prompt once GitHub confirms implementation, review or merge. A time-only usage reset expires at the deadline calculated from the matching transcript entry, even when a blocked session reports the same message later (#227).

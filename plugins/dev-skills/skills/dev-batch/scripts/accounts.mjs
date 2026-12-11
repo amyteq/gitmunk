@@ -1,4 +1,5 @@
-export { chooseAccount, isMetered, readSnapshot } from '../../../scripts/account-usage.mjs';
+import { chooseAccount, isMetered, readSnapshot } from '../../../scripts/account-usage.mjs';
+export { chooseAccount, isMetered, readSnapshot };
 
 const HOUR = 3600_000;
 
@@ -22,13 +23,9 @@ function zonedMs(y, mo, d, h, mi, tz) {
   return wall - off(first);
 }
 
-// A usage-limit message gives a reset deadline (possibly past), or one hour from now. Other text gives null.
-// Only the log's last 20 lines count, and the last stated reset in them: a limited session resumes by itself, so an
-// older limit line is history (I5).
-export function limitCooling(logText, now, timestampOf) {
-  const tail = logText.trimEnd().split(/\r\n|\n|\r/).slice(-20).join('\n');
-  if (!/hit your [^\n]*limit/i.test(tail)) return null;
-  const m = [...tail.matchAll(/resets (?:([A-Za-z]{3})[a-z]* (\d{1,2}), )?(\d{1,2})(?::(\d{2}))?\s*([ap])m \(([^)]+)\)/gi)].at(-1);
+// A time-only reset is relative to its matching entry when a timestamp is available.
+export function statedReset(text, now, timestampOf) {
+  const m = [...text.matchAll(/resets (?:([A-Za-z]{3})[a-z]* (\d{1,2}), )?(\d{1,2})(?::(\d{2}))?\s*([ap])m \(([^)]+)\)/gi)].at(-1);
   if (m) {
     try {
       const [, mon, day, hh, mm = '0', ap, tz] = m;
@@ -40,8 +37,8 @@ export function limitCooling(logText, now, timestampOf) {
         at = zonedMs(t.year, mo, Number(day), h, Number(mm), tz);
         if (at <= now) at = zonedMs(t.year + 1, mo, Number(day), h, Number(mm), tz);
       } else {
-        const start = tail.toLowerCase().lastIndexOf('hit your ', m.index);
-        const stamp = start < 0 ? null : timestampOf?.(tail.slice(start, m.index + m[0].length));
+        const start = text.toLowerCase().lastIndexOf('hit your ', m.index);
+        const stamp = start < 0 ? null : timestampOf?.(text.slice(start, m.index + m[0].length));
         const written = stamp ?? now;
         const t = zoneParts(written, tz);
         at = zonedMs(t.year, t.month - 1, t.day, h, Number(mm), tz);
@@ -50,5 +47,30 @@ export function limitCooling(logText, now, timestampOf) {
       if (Number.isFinite(at)) return at;
     } catch { /* unknown time zone: fall back */ }
   }
-  return now + HOUR;
+  return null;
+}
+
+// A usage-limit message gives a reset deadline (possibly past), or one hour from now. Other text gives null.
+// A blocked worker may have resumed since an older limit, so use the last reset stated in the last 20 log lines (I5).
+export function limitCooling(logText, now, timestampOf) {
+  const tail = logText.trimEnd().split(/\r\n|\n|\r/).slice(-20).join('\n');
+  if (!/hit your [^\n]*limit/i.test(tail)) return null;
+  return statedReset(tail, now, timestampOf) ?? now + HOUR;
+}
+
+export function saturatedUntil(dir, now) {
+  const s = readSnapshot(dir, now);
+  if (!s) return null;
+  return Math.max(0, ...[['five', 'fiveResetsAt'], ['seven', 'sevenResetsAt']]
+    .filter(([w, reset]) => s[w] === 100 && s[reset] > now).map(([, reset]) => s[reset]));
+}
+
+// A stop/launch checkpoint can reach disk before loop.json. Keep the later deadline for each alias.
+export function workerCooling(saved, records, now) {
+  const cooling = Object.assign(Object.create(null), saved);
+  for (const r of records) {
+    if (r.transport !== 'codex' && r.coolUntil > now) cooling[r.account] = Math.max(cooling[r.account] ?? 0, r.coolUntil);
+  }
+  for (const [alias, until] of Object.entries(cooling)) if (until <= now) delete cooling[alias];
+  return cooling;
 }
