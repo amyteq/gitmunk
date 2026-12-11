@@ -67,10 +67,12 @@ Verdict: approval-eligible
   assert.deepEqual(observe(), ['current', 8, 8, 3]);
   assert.equal(facts(raw).pr.observations.at(-1).url, url);
   assert.equal(facts(raw).pr.evidence.kind, 'approved-review');
+  assert.equal(facts(raw).pr.previousReview.verdict, 'approval-eligible');
   assert.match(factsQuery(REPO, [41]).query, /reviews\([^)]*\) \{ nodes \{ body /);
   assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
 });
 
+<<<<<<< HEAD
 test('review items retain separate identities per publication across rounds, resolutions and submitted reviews', () => {
   const raw = build();
   const p = pr(raw.repository.issue_41);
@@ -131,6 +133,32 @@ test('a batch first observing a long PR recovers items outside both publication 
   assert.equal(result.reviewItems.some(item => item.id === 'S3'), false, 'ignore the untrusted REST proposal');
   assert.deepEqual(result.reviewItems.map(item => [item.id, item.url]), [['S1', origin], ['B1', change]]);
   assert.equal(result.evidence.ok, false);
+=======
+test('overflowing PR comment and review windows retrieve the earlier published rounds before dispatch', () => {
+  const raw = build();
+  const p = pr(raw.repository.issue_41);
+  const toRest = c => ({ body: c.body, user: c.author, author_association: c.authorAssociation,
+    created_at: c.createdAt, html_url: c.url });
+  const first = toRest({ ...report(1, 'review', 'continue'), author: { login: 'maintainer' }, authorAssociation: 'MEMBER' });
+  first.body += '\n<!-- dev-review-pr:default F001 -->\nKeep the input order.';
+  const last = report(2, 'writer', 'blocked', SHA1, '2026-01-05T00:00:00Z');
+  p.comments = { totalCount: 2, nodes: [last] };
+  p.reviews = { totalCount: 1, nodes: [] };
+  const reads = [];
+  const gh = args => {
+    reads.push(args);
+    const pages = args.at(-1).includes('/pulls/') ? [[{ ...first, state: 'APPROVED', submitted_at: '2026-01-04T00:00:00Z' }]]
+      : [[first], [toRest(last)]];
+    return { code: 0, stdout: JSON.stringify(pages) };
+  };
+  const progress = facts(raw, { gh }).pr;
+  assert.deepEqual(reads, ['issues/50/comments', 'pulls/50/reviews'].map(path =>
+    ['api', '--paginate', '--slurp', `repos/${REPO}/${path}?per_page=100`]));
+  assert.deepEqual(progress.observations.map(o => o.publishedRounds), [1, 1, 2]);
+  assert.equal(progress.previousReview.verdict, 'approval-eligible');
+  assert.deepEqual(progress.defaults, [{ url: first.html_url, choices: [{ id: 'F001', choice: 'Keep the input order.' }] }]);
+  assert.throws(() => facts(raw, { gh: () => ({ code: 0, stdout: '[[]]' }) }), /count changed/);
+>>>>>>> 843fcb6d6b5aa54d6e469353be1ea533faca6fd5
 });
 
 test('marked defaults come from trusted task PR comments, including a run overtaken between ticks', () => {
@@ -332,6 +360,19 @@ test('review round from the latest dev-review-pr marker', () => {
 test('a blocked reviewer report ends the review', () => {
   const f = facts(build((n) => { pr(n).comments.nodes.push(report(3, 'review', 'blocked')); }));
   assert.equal(f.pr.reviewEnded, 'blocked');
+});
+
+test('a late writer report cannot supersede a newer run, even before the new run publishes', () => {
+  const raw = build();
+  const comments = pr(raw.repository.issue_41).comments.nodes;
+  comments.push(report(1, 'review', 'continue'), report(1, 'writer', 'blocked', SHA1, '2026-01-05T00:00:00Z'));
+  const sessions = [{ stage: 'review', pr: 50, runId: 'new', rounds: 8, startedAt: '2026-01-04T00:00:00Z' }];
+  assert.equal(facts(raw, { sessions }).pr.previousReview.runId, 'new');
+  assert.equal(facts(raw, { sessions }).pr.run, null);
+  const next = report(1, 'review', 'continue', SHA1, '2026-01-04T01:00:00Z');
+  comments.push({ ...next, body: next.body.replace('RUN1', 'new') });
+  assert.equal(facts(raw, { sessions }).pr.run, 'new');
+  assert.equal(facts(raw).pr.run, 'new');
 });
 
 test('a usage field in the reviewer signature gives the same round, phase and review end', () => {

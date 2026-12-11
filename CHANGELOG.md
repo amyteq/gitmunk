@@ -4,6 +4,8 @@
 
 - `dev-skills` 0.10.35 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
 
+- `dev-skills` 0.10.35 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
+
 - `dev-skills` 0.10.34 updates `dev-refine-issue` to cite existing behaviour at the task's base commit and account for files that required tests keep in sync. A pre-publication checklist and a worked shared-setting example show how to review both rules (#214).
 
 - `dev-skills` 0.10.33 makes batch reviews publish each adopted default in a marked PR comment before continuing. The batch ledger links each finding and choice to that comment, and the coordinator announces them to the owner. The terminal report and approval-eligible note list the defaults still in use (#212).
