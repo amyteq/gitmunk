@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.36 lets `dev-batch` release a Claude worker waiting at its prompt once GitHub confirms implementation, review or merge. A time-only usage reset expires at the deadline calculated from the matching transcript entry, even when a blocked session reports the same message later (#227).
+- `dev-skills` 0.10.37 lets `dev-batch` release a Claude worker waiting at its prompt once GitHub confirms implementation, review or merge. A time-only usage reset expires at the deadline calculated from the matching transcript entry, even when a blocked session reports the same message later (#227).
 
 - `dev-skills` 0.10.36 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
 
