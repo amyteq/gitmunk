@@ -66,6 +66,7 @@ Base: [bbbbbbb](https://github.com/example-org/example-repo/commit/bbbbbbbbbbbbb
 Ledger: F009 reopens=0 resolved by this round's delta · F011 reopens=0 residual
 Verdict: approval-eligible
 Unresolved P0/P1: none. Residual P2/P3: F011.
+Defaults in use: none
 ```
 
 In the control case the same closing full review also raises F012, a valid P1. F011 then stays `open`, the verdict is `continue`, and round 4's writer phase starts for F012 and takes F011 with it. The run reaches the terminal approval check only after a later full review of the latest writer's result head leaves no valid P0/P1 open: round 5's closing full review when its delta would end the loop, or step 6's verification-only review after the last writer phase.
@@ -73,6 +74,12 @@ In the control case the same closing full review also raises F012, a valid P1. F
 ## Growth
 
 Review-driven growth compares the PR's non-test added lines at the current head with the same count at the first reviewed head, as a percentage of the first. Count the added column of `git diff --numstat <base> <head>`, skipping `*.test.*`, `*_test.*` and `*.spec.*` files and anything under a `test/`, `tests/`, `__tests__/` or `fixtures/` directory. Round 1 reports `0%`; a zero first count makes any later non-test line exceed the ordinary limit. The ordinary ceiling is +20%. An explicit owner exception changes the ceiling only for the named structural change in that run. Keep measuring against the first reviewed head. Each later run starts with the ordinary rule.
+
+### Reports after an interruption
+
+A replacement session given an existing run ID continues at the next numbered round after the last published round of that run. Read all pages of trusted marked comments and submitted reviews, including the writer’s dispositions. Use the round 1 review’s base and first reviewed head to recover the growth baseline, and keep the original `R / LIMIT` denominator. Follow the [resumption preflight](../SKILL.md#resuming-an-interrupted-run) before starting a numbered round. At the limit the remaining closing reports keep `round=LIMIT` and their distinct phase tokens.
+
+For example, session A publishes rounds 1–4 and records F001. Its first reviewed head has 100 non-test additions. Session B opens with a full review at round 5 of the same run, carries F001 and its disposition, and assigns F002 to the next new finding. A head with 121 non-test additions measures +21%. If a writer would run, apply [step 4’s growth rule](../SKILL.md#round-step-4).
 
 ### Repeated-invariant decision
 
@@ -85,6 +92,19 @@ With 100 non-test additions at the first reviewed head and 119 now, the coordina
 Use measured counts and explain the estimate for the actual change. With no answer the ceiling stays at 120 and the writer stays stopped. Explicit approval of the queue and 130 allows that change up to 130 in this run. A recommendation that only narrows the criterion needs an explicit answer on the wording and no ceiling increase.
 
 Two controls under [step 4](../SKILL.md#round-step-4) isolate the invariant trigger. If the second P1 instead shows that retry is disabled after a timeout, the two failed guarantees are independent even when both handlers live in the same file. Ordinary defect review continues within the ceiling. If the only remaining item is an accepted P2 residual for a duplicate status message, proceed to the terminal eligibility check.
+
+## Batch review defaults
+
+When the batch policy authorizes a default, keep the run/round/phase marker on the first line of the PR comment. Give each newly adopted choice its own marker with the actual finding ID. Immediately below it, write one short line of visible prose naming the choice and identifying it as the default in use until the owner changes it. For example, a repeated-invariant remedy that fits the existing ceiling could appear in the review as follows.
+
+```markdown
+<!-- dev-review-pr:default F004 -->
+Use one queue for both read paths as the default in use until the owner changes it.
+```
+
+Confirm the publication before routing F004 to the writer. For a growth stop, suppose a writer would otherwise run with 123 additions against a ceiling of 120. A recommendation to remove duplicated logic and meet the same criterion within 120 can proceed after the coordinator publishes its marker and choice. A refused or unconfirmed publication ends the batch review with `state=owner` and no writer.
+
+The coordinator lists each newly adopted choice and its finding ID on the same comment's `Defaults in use:` line and keeps the finding ID, choice and comment link in the run ledger. Summaries refer back to that declaration. Emit the marker only when adopting a default. An owner question uses the batch's question procedure.
 
 ## Reviewer
 
@@ -105,6 +125,7 @@ Growth: PERCENT non-test added lines over the first reviewed head (FIRST_COUNT �
 Validation: the coordinator-run exact-head checks with exit codes, labelled coordinator-run, plus any probe this review ran; a check that could not run is `not run` with its reason, never a pass. Name only tools and commands that actually ran — an invented tool, harness or wrapper name is a defect in the report itself.
 Verdict: continue / approval-eligible / blocked / budget-exhausted.
 Unresolved P0/P1: IDs or none. Residual P2/P3: IDs or none.
+Defaults in use: DEFAULTS
 
 ---
 🔎 ACTUAL_AGENT·ACTUAL_MODEL·ACTUAL_EFFORT · read-only head: [HEAD_SHA_SHORT](HEAD_COMMIT_URL) · context: OBSERVED_CONTEXT_OR_NA · STARTED_TIMESTAMP TZ · MEASURED_ELAPSED · USAGE · VERDICT
@@ -156,6 +177,32 @@ Ledger: F001 reopens=1 [resolved in round 4](https://github.com/example-org/exam
 Verdict: blocked
 
 Unresolved P0/P1: none. Residual P2/P3: none.
+
+Defaults in use: none
+
+## Terminal report
+
+Fill `DEFAULTS` with the finding ID and choice for each default still in use. Link each ID to its declaration and omit choices the owner has superseded. With no active defaults, write `Defaults in use: none`. Use the same list in the signed terminal review.
+
+```markdown
+Delivery gaps: GAPS_OR_NONE
+PR: PR_URL · Base: BASE_SHA · Reviewed head: HEAD_SHA
+Rounds and writer phases used: COUNTS · Reports: REPORT_LINKS
+Unresolved P0/P1: IDS_OR_NONE. Residual P2/P3: IDS_OR_NONE.
+Defaults in use: DEFAULTS
+Verdict: VERDICT
+Validation/CI: CHECKS · Formal approval: APPROVAL · Merge: MERGE_STATE
+Worktree cleanup: RESULTS · Next action: ACTION
+```
+
+### Approval-eligible note
+
+When formal approval is unavailable, include the defaults in the approval-eligible note. Keep the signed report's marker, base, reviewed head, ledger, verdict and residual findings in their existing formats.
+
+```markdown
+approval-eligible; formal approval blocked: REASON; residual: RESIDUAL
+Defaults in use: DEFAULTS
+```
 
 ## Writer
 

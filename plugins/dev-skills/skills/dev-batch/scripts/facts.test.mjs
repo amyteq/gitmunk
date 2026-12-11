@@ -67,8 +67,53 @@ Verdict: approval-eligible
   assert.deepEqual(observe(), ['current', 8, 8, 3]);
   assert.equal(facts(raw).pr.observations.at(-1).url, url);
   assert.equal(facts(raw).pr.evidence.kind, 'approved-review');
+  assert.equal(facts(raw).pr.previousReview.verdict, 'approval-eligible');
   assert.match(factsQuery(REPO, [41]).query, /reviews\([^)]*\) \{ nodes \{ body /);
   assert.deepEqual(observe([{ ...launch, runId: 'new', startedAt: '2026-01-05T00:00:00Z' }]), [null, null, null, null]);
+});
+
+test('overflowing PR comment and review windows retrieve the earlier published rounds before dispatch', () => {
+  const raw = build();
+  const p = pr(raw.repository.issue_41);
+  const toRest = c => ({ body: c.body, user: c.author, author_association: c.authorAssociation,
+    created_at: c.createdAt, html_url: c.url });
+  const first = toRest({ ...report(1, 'review', 'continue'), author: { login: 'maintainer' }, authorAssociation: 'MEMBER' });
+  first.body += '\n<!-- dev-review-pr:default F001 -->\nKeep the input order.';
+  const last = report(2, 'writer', 'blocked', SHA1, '2026-01-05T00:00:00Z');
+  p.comments = { totalCount: 2, nodes: [last] };
+  p.reviews = { totalCount: 1, nodes: [] };
+  const reads = [];
+  const gh = args => {
+    reads.push(args);
+    const pages = args.at(-1).includes('/pulls/') ? [[{ ...first, state: 'APPROVED', submitted_at: '2026-01-04T00:00:00Z' }]]
+      : [[first], [toRest(last)]];
+    return { code: 0, stdout: JSON.stringify(pages) };
+  };
+  const progress = facts(raw, { gh }).pr;
+  assert.deepEqual(reads, ['issues/50/comments', 'pulls/50/reviews'].map(path =>
+    ['api', '--paginate', '--slurp', `repos/${REPO}/${path}?per_page=100`]));
+  assert.deepEqual(progress.observations.map(o => o.publishedRounds), [1, 1, 2]);
+  assert.equal(progress.previousReview.verdict, 'approval-eligible');
+  assert.deepEqual(progress.defaults, [{ url: first.html_url, choices: [{ id: 'F001', choice: 'Keep the input order.' }] }]);
+  assert.throws(() => facts(raw, { gh: () => ({ code: 0, stdout: '[[]]' }) }), /count changed/);
+});
+
+test('marked defaults come from trusted task PR comments, including a run overtaken between ticks', () => {
+  const raw = build();
+  const comments = pr(raw.repository.issue_41).comments.nodes;
+  const marked = report(1, 'review', 'continue');
+  marked.body += '\r\n<!-- dev-review-pr:default F003 -->\r\nUse one queue.\r\n\r\n'
+    + '~~~md\n<!-- dev-review-pr:default F004 -->\nExample only.\n~~~\n'
+    + '> <!-- dev-review-pr:default F005 -->\n> Quoted choice.\n'
+    + '<!-- dev-review-pr:default F003 -->\nUse one queue.\n\n'
+    + '<!-- dev-review-pr:default F006 -->\n- Keep the input order.';
+  comments.push({ ...marked, authorAssociation: 'NONE' }); // the signed-in login
+  comments.push({ ...marked, author: { login: 'visitor' }, authorAssociation: 'NONE', url: marked.url + '9' });
+  const later = report(2, 'writer', 'continue');
+  comments.push({ ...later, body: later.body.replace('RUN1', 'RUN2') + '\nDefaults in use: F003 — use one queue.' });
+  assert.deepEqual(facts(raw).pr.defaults, [{ url: marked.url, choices: [
+    { id: 'F003', choice: 'Use one queue.' }, { id: 'F006', choice: '- Keep the input order.' },
+  ] }]);
 });
 
 test('priorityOf: common label conventions, the highest wins, none is null', () => {
@@ -252,6 +297,19 @@ test('review round from the latest dev-review-pr marker', () => {
 test('a blocked reviewer report ends the review', () => {
   const f = facts(build((n) => { pr(n).comments.nodes.push(report(3, 'review', 'blocked')); }));
   assert.equal(f.pr.reviewEnded, 'blocked');
+});
+
+test('a late writer report cannot supersede a newer run, even before the new run publishes', () => {
+  const raw = build();
+  const comments = pr(raw.repository.issue_41).comments.nodes;
+  comments.push(report(1, 'review', 'continue'), report(1, 'writer', 'blocked', SHA1, '2026-01-05T00:00:00Z'));
+  const sessions = [{ stage: 'review', pr: 50, runId: 'new', rounds: 8, startedAt: '2026-01-04T00:00:00Z' }];
+  assert.equal(facts(raw, { sessions }).pr.previousReview.runId, 'new');
+  assert.equal(facts(raw, { sessions }).pr.run, null);
+  const next = report(1, 'review', 'continue', SHA1, '2026-01-04T01:00:00Z');
+  comments.push({ ...next, body: next.body.replace('RUN1', 'new') });
+  assert.equal(facts(raw, { sessions }).pr.run, 'new');
+  assert.equal(facts(raw).pr.run, 'new');
 });
 
 test('a usage field in the reviewer signature gives the same round, phase and review end', () => {

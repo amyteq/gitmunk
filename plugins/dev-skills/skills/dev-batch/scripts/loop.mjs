@@ -632,14 +632,14 @@ export function tick(ctx) {
       continue;
     }
     if (fullSlot(s, [...records, ...assigned], slots, limited)) { keep(); continue; }
-    let prompt;
-    try {
-      prompt = stagePrompt({ stage, issue, pr, goal: d.facts.goal, codex: onCodex, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
-    } catch (e) { // never a launch and never a crash: the row waits for the coordinator
+    const refusePrompt = e => {
       d.next = { ...d.next, status: 'blocked', next: `${stage} not launched: ${e.message}` };
       ev({ type: 'launch-refused', ...tag(d.row), stage, detail: `${ref(d.row)}: ${e.message}`, judgment: true }, `${ref(d.row)}: ${stage} not launched: ${e.message}`);
-      continue;
-    }
+    };
+    let prompt;
+    try {
+      if (stage !== 'review') prompt = stagePrompt({ stage, issue, pr, goal: d.facts.goal, codex: onCodex, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
+    } catch (e) { refusePrompt(e); continue; }
     const needsAccount = !onCodex && !coordinatorRefines;
     if (needsAccount && !choosable) {
       snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
@@ -690,6 +690,13 @@ export function tick(ctx) {
       continue;
     }
     if (stage === 'refine' && display.selection !== coordinatorDisplay(dir, s).selection) { keep(); continue; }
+    let run = {};
+    if (stage === 'review') {
+      try {
+        run = reviewRun(stage, s, d.facts.pr.previousReview, { dir });
+        prompt = stagePrompt({ stage, pr, settings: s, rounds: run.rounds });
+      } catch (e) { refusePrompt(e); continue; }
+    }
     let selection;
     if (onCodex) {
       try { selection = codex.chooseImplementation(s, () => usage(home(repo)), st.codexCooling, now); }
@@ -732,7 +739,6 @@ export function tick(ctx) {
     }
     if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
     const name = nextFreeName(baseName, taken, attempt);
-    const run = reviewRun(stage, s);
     const compaction = stageCompaction(s, onCodex);
     const opts = { name, ...stageModels(s, stage), compaction, mcp: s.mcp ?? 'none', // missing fails closed
       scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId }), prompt };
@@ -764,7 +770,7 @@ export function tick(ctx) {
     rec.id = launched.id;
     rec.compaction = onCodex ? launched.compaction : compaction;
     d.next.session = name;
-    if (stage === 'review') d.startedReview = true; // The new run has yet to report.
+    if (stage === 'review') d.startedReview = run.runId !== d.facts.pr?.run;
     out.launched.push(name);
     ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: onCodex ? { transport: 'codex', profile: rec.profile, compaction: rec.compaction } : sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${route}`);
   }
@@ -794,8 +800,21 @@ export function tick(ctx) {
   };
 
   // 8. Events: a stage-done for each stage the facts finished, then advance's own events.
+  const announced = new Set(judgments.filter(e => e?.type === 'review-default')
+    .flatMap(({ detail }) => detail.choices.map(({ id }) => `${detail.url}#${id}`)));
+  const defaultLog = new Set(st.pendingDefaultLog);
   for (const d of decided) {
     const pr = d.facts?.pr;
+    for (const publication of pr?.defaults ?? []) {
+      const { url } = publication;
+      const choices = publication.choices.filter(({ id }) => !announced.has(`${url}#${id}`));
+      if (!choices.length) continue;
+      for (const { id, choice } of choices) {
+        announced.add(`${url}#${id}`);
+        defaultLog.add(`${ref(d.row)} review default [${id}](${url})${choice ? ` — ${choice}` : ''}`);
+      }
+      ev({ type: 'review-default', ...tag(d.row), stage: 'review', detail: { url, choices }, judgment: true });
+    }
     if (d.facts) {
       // A final label read can change which PR the ledger shows. Use that PR's own report.
       const held = isHeld(d.row) || d.next.labelHolds?.length;
@@ -807,7 +826,7 @@ export function tick(ctx) {
       const repo = repoOf(d.row);
       const seenRun = judgments.some((e) => e?.type === 'review-long' && e.repo === repo && e.task === d.row.issue
         && e.detail.pr === pr.number && e.detail.run === pr.run);
-      const trigger = pr.observations.find((m) => m.round >= s.review_long_round || m.reopens >= s.review_long_reopens);
+      const trigger = pr.observations.find((m) => m.publishedRounds >= s.review_long_round || m.reopens >= s.review_long_reopens);
       if (trigger && !seenRun) ev({ type: 'review-long', repo, task: d.row.issue, stage: 'review', judgment: true,
         detail: { pr: pr.number, run: pr.run, ...trigger } });
     }
@@ -847,6 +866,12 @@ export function tick(ctx) {
   if (JSON.stringify(waits) !== JSON.stringify(st.refineWaits ?? {})) {
     st.refineWaits = waits;
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
+  }
+  if (defaultLog.size) {
+    // A judgment can be delivered before ledger.next.md reaches disk. Keep its lines until that snapshot exists.
+    st.pendingDefaultLog = [...defaultLog];
+    writeJson(at('loop.json'), st);
+    logLines.push(...st.pendingDefaultLog.filter(line => !base.log.some(entry => entry.event === line)));
   }
   flush();
   report(rowProblems); // #206: the problems whose events were just written reach disk before anything later in the tick can fail or stop.
@@ -902,6 +927,7 @@ export function tick(ctx) {
   const changed = !!nextText || renderLedger(ledger) !== lastText
     || ledger.summary.join('\n') !== current.summary?.join('\n')
     || (parsed.problems.length > 0 && body.slice(found.start, found.end).replaceAll('\r\n', '\n') !== lastText);
+  delete st.pendingDefaultLog; // finish() saves this after any changed ledger has been staged.
   if (changed) {
     ledger.header.changed = `${iso(now).slice(0, 16).replace('T', ' ')} UTC`;
     const text = renderLedger(ledger);
