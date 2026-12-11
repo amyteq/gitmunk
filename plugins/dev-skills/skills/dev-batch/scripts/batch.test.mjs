@@ -2185,6 +2185,38 @@ test('status and ledger identify a metered coordinator and preserve its scheduli
   }
 });
 
+test('#228 status reports stale subscription usage for an idle account until its snapshot is refreshed', () => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  const now = Date.UTC(2026, 10, 19, 10);
+  const day = 86_400_000;
+  const clock = join(w.root, 'clock.mjs');
+  writeFileSync(clock, `Date.now = () => ${now};\n`);
+  w.env.NODE_OPTIONS = `--import=${pathToFileURL(clock).href}`;
+  delete w.env.CLAUDE_CONFIG_DIR; // Neither account hosts the coordinator.
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  saveJson(w.file('loop.json'), { login: { A1: { apiProvider: 'firstParty' }, A2: { apiProvider: 'bedrock' } } });
+  const snapshot = (account, at) => saveJson(join(account.dir, 'dev-batch-usage.json'), {
+    at, five_hour: { used_percentage: 48, resets_at: now / 1000 - 2 }, seven_day: { used_percentage: 24, resets_at: now / 1000 - 1 },
+  });
+  const status = () => {
+    const result = w.cli('status', '--batch', w.dir);
+    assert.equal(result.code, 0, result.text);
+    return result.out;
+  };
+
+  snapshot(w.accts[1], now - 8 * day);
+  snapshot(w.accts[0], now - 7 * day - 1);
+  const stale = status();
+  assert.deepEqual(stale.sessions, []);
+  assert.deepEqual(stale.warnings, ['A1 usage unknown (stale snapshot, over seven days old)']);
+  assert.doesNotMatch(JSON.stringify(stale), /0%/);
+  for (const at of [now, now - 7 * day, String(now - 8 * day), null]) {
+    snapshot(w.accts[0], at);
+    assert.deepEqual(status().warnings, [], `snapshot at ${at}`);
+  }
+});
+
 test('launch keeps the cap and adds no second session to an account of unknown usage', () => {
   const w = world(); // A1 has no usage snapshot
   w.init(); // cap 2

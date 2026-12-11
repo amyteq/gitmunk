@@ -184,10 +184,23 @@ function recordHolds(next, row, holds, repo) {
   if (next.pr !== row.pr && holds.includes(`PR ${repo}#${row.pr}`)) Object.assign(next, { pr: row.pr, head: row.head });
 }
 
+// A resume or a retried tick can reach the same native session again. Keep unrelated journal lines verbatim.
+function writeClaudeRecord(file, record, hasTranscript) {
+  const rows = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
+  const index = rows.findIndex(line => {
+    try { return JSON.parse(line)?.sessionId === record.sessionId; } catch { return false; }
+  });
+  const entry = JSON.stringify(record);
+  if (index === -1) {
+    appendFileSync(file, `${rows.at(-1) ? '\n' : ''}${entry}\n`);
+  } else if (hasTranscript) {
+    rows[index] = entry;
+    writeAtomic(file, rows.join('\n'));
+  }
+}
+
 // §16: one metrics.jsonl line per session, read from its transcript and its subagents' when it stops or ends.
 function writeMetrics(dir, rec, account, outcome, row) {
-  // The metrics snapshot at the first stop or end excludes usage after resumption.
-  // A second row from the cumulative transcript would count earlier requests twice.
   if (rec.metrics) return;
   const path = account && rec.sessionId ? sessions.transcriptPath(account.dir, rec.sessionId) : null;
   const lines = (file) => readFileSync(file, 'utf8').split('\n');
@@ -195,7 +208,9 @@ function writeMetrics(dir, rec, account, outcome, row) {
   const subagents = subs && existsSync(subs) ? readdirSync(subs).filter((n) => n.endsWith('.jsonl')).map((n) => lines(join(subs, n))) : [];
   const record = sessionRecord({ session: { ...rec, id: rec.sessionId }, row, outcome, summary: summarizeTranscript(path ? lines(path) : [], subagents),
     settings: { effort: rec.effort ?? null, autocompact: rec.autocompact ?? null } }); // as launched; null when the loop did not launch it
-  appendFileSync(join(dir, 'metrics.jsonl'), `${JSON.stringify(record)}\n`);
+  const journal = join(dir, 'metrics.jsonl');
+  if (rec.transport !== 'codex' && rec.sessionId) writeClaudeRecord(journal, record, !!path);
+  else appendFileSync(journal, `${JSON.stringify(record)}\n`);
   rec.metrics = true;
 }
 // A session that ended by itself: its stage finished, its row was removed, it ended in a judgment, or it is retried.
@@ -403,10 +418,7 @@ export function tick(ctx) {
     if (was === 'stopped' && rec.endedAt && rec.metrics && agent?.state === 'done'
         && rec.id === agent.id && rec.sessionId && rec.sessionId === agent.sessionId) continue;
     // An agent ID can outlive a native session. Each session needs its own end time and metrics row.
-    if (agent?.sessionId && agent.sessionId !== rec.sessionId) {
-      delete rec.metrics;
-      rec.endedAt = null;
-    }
+    if (agent?.sessionId && agent.sessionId !== rec.sessionId) rec.endedAt = null;
     // A readable account that does not list it: gone, unless it was launched so recently that it is still registering.
     rec.state = agent?.state ?? (ENDED.has(was) ? was : registering(rec, now) ? 'working' : 'stopped');
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
@@ -420,6 +432,7 @@ export function tick(ctx) {
       rec.endedAt = null;
       if (!graceLimited) delete rec.limited;
     }
+<<<<<<< HEAD
     const newNote = graceLimited && !rec.graceNotes?.includes(grace.key);
     if (newNote) {
       (rec.graceNotes ??= []).push(grace.key);
@@ -428,6 +441,14 @@ export function tick(ctx) {
       rec.limited = afterPrompt ? 'grace' : true;
     }
     if (graceLimited || until != null) {
+=======
+    // A new or resumed native session with no end time needs its metrics written at its next stop or end, even if an older loop kept the flag.
+    if (rec.sessionId && !rec.endedAt) delete rec.metrics;
+    // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
+    const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
+    const until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
+    if (until) {
+>>>>>>> 5e20ec52b22e78d6d3f7b1a0d180822bfee0ed72
       rec.state = 'limited';
       rec.limited ||= true; // keep the retry at this attempt even after the worker stops
       if (until != null) rec.coolUntil = Math.max(rec.coolUntil ?? until, until);

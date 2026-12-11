@@ -985,18 +985,24 @@ function status(dir) {
   const usage = state.codexUsage;
   const reading = !usage ? 'none taken' : usage.error ? `no reading (${usage.error})`
     : usage.windows.map(w => `${w.name} ${w.usedPercent}%`).concat(usage.rateLimitReachedType || []).join(', ');
-  const accountLabel = (alias) => {
-    if (alias == null) return alias;
-    const metered = alias === l.header.alias ? l.header.metered : isMetered(login[alias], s.first_party_provider);
-    return metered ? `${alias} metered` : alias;
-  };
+  const metered = alias => alias === l.header.alias ? l.header.metered : isMetered(login[alias], s.first_party_provider);
+  const accountLabel = alias => alias != null && metered(alias) ? `${alias} metered` : alias;
+  const now = Date.now();
+  const warnings = [];
+  for (const account of s.accounts ?? []) {
+    if (metered(account.alias)) continue;
+    const at = readSnapshot(account.dir, now)?.at;
+    if (Number.isFinite(at) && now - at > 7 * 86_400_000) {
+      warnings.push(`${account.alias} usage unknown (stale snapshot, over seven days old)`);
+    }
+  }
   const table = tableRows(l);
   const rollCall = { tasks: table.length };
   for (const r of l.rows) rollCall[r.status] = (rollCall[r.status] ?? 0) + 1;
   let lastTick = null;
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
-    dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall,
+    dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall, warnings,
     codexUsage: `Codex usage: ${reading}${usage ? ' at ' + usage.at : ''}`, codexCooling: state.codexCooling ?? {},
     rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason, labelHolds }) =>
       line ? { n, line, reason, ...(labelHolds && { labelHolds }) } : { n, ...(labelHolds && { labelHolds }), ...(repo && { repo }), issue, title, status: st, pr, session, next }),
