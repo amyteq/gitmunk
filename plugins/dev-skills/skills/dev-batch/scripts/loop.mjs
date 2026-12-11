@@ -417,7 +417,7 @@ export function tick(ctx) {
       rec.endedAt = null;
       delete rec.limited;
     }
-    // Older loops also cleared endedAt on resume, but kept the previous metrics flag.
+    // A new or resumed native session with no end time needs its metrics written at its next stop or end, even if an older loop kept the flag.
     if (rec.sessionId && !rec.endedAt) delete rec.metrics;
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;

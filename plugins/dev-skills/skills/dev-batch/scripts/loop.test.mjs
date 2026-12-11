@@ -554,6 +554,27 @@ for (const end of ['done', 'stopped']) test(`#171 #228 resumed Claude work has o
   assert.deepEqual(lines(journal), [final[0], other]);
 });
 
+test('#228 a resumed Claude session keeps its first metrics row when its transcript is missing', () => {
+  const { w, sessionId, metrics, poll } = finishedImplementation();
+  const project = join(w.accts[0].dir, 'projects', 'fixture');
+  mkdirSync(project, { recursive: true });
+  const transcript = join(project, `${sessionId}.jsonl`);
+  const usage = { input_tokens: 2, output_tokens: 3, cache_creation_input_tokens: 5, cache_read_input_tokens: 7 };
+  writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { id: 'first', usage } }) + '\n');
+  poll(5, 'done', 'stop');
+  const firstStop = metrics();
+  assert.deepEqual(firstStop.map(m => m.requests), [1]);
+  assert.deepEqual(firstStop[0].tokens, { input: 2, output: 3, cacheWrite: 5, cacheRead: 7 });
+
+  assert.equal(poll(10, 'working').state, 'working');
+  rmSync(transcript);
+  const ended = poll(15, 'stopped');
+  assert.deepEqual([ended.endedAt, ended.metrics], [new Date(T(10, 15)).toISOString(), true]);
+  assert.deepEqual(metrics(), firstStop, 'the missing transcript preserves the first-stop row');
+  assert.deepEqual(poll(20, 'done'), ended);
+  assert.deepEqual(metrics(), firstStop);
+});
+
 test('#171 AC-3 a failed Claude stop retries until the first success', () => {
   const { w, metrics, attempts, poll } = finishedImplementation();
   w.stopFails = true;
