@@ -36,7 +36,7 @@ function issueNode(n, { refined = false, verdict = 'ready', pr = null, mention =
   const prNode = ({ author = LOGIN, head = HEAD, closed = false, base = repo, reports = [], ...p }) => {
     const merged = !closed && !!p.merged;
     const approval = p.approved ? [{
-      body: `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](https://github.com/${repo}/commit/${head})\nBase: [y](https://github.com/${repo}/commit/${BASE})\nVerdict: approval-eligible`,
+      body: `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](https://github.com/${repo}/commit/${p.reviewedHead ?? head})\nBase: [y](https://github.com/${repo}/commit/${BASE})\nVerdict: approval-eligible`,
       authorAssociation: 'OWNER', createdAt: '2026-11-19T10:00:00Z', url: `https://github.com/${repo}/pull/${p.number}#issuecomment-1`, author: { login: LOGIN },
     }] : [];
     return {
@@ -153,9 +153,9 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
   };
   const acct = (alias) => accts.find((a) => a.alias === alias);
   // An agent listed by `claude agents`; `record` also puts it in the batch's sessions.json.
-  w.agent = (name, { alias = 'A1', state = 'done', record = true, stage, issue, repo, pr = null, cwd = repo && repo !== REPO ? checkouts[repo] : '/w' } = {}) => {
+  w.agent = (name, { alias = 'A1', state = 'done', status, record = true, stage, issue, repo, pr = null, cwd = repo && repo !== REPO ? checkouts[repo] : '/w' } = {}) => {
     const id = (0xb0000000 + ++ids).toString(16);
-    w.agents[acct(alias).dir].push({ id, sessionId: `session-${id}`, name, state, cwd, startedAt: '' });
+    w.agents[acct(alias).dir].push({ id, sessionId: `session-${id}`, name, state, status, cwd, startedAt: '' });
     if (record) {
       w.records.push({ name, stage, issue, ...(repo && { repo }), pr, ...reviewRun(stage, settings), attempt: 1, account: alias, id, sessionId: `session-${id}`, startedAt: new Date(T(10)).toISOString(), endedAt: null, state });
       writeFileSync(join(dir, 'sessions.json'), JSON.stringify(w.records));
@@ -498,6 +498,96 @@ function finishedImplementation() {
   }
   return { w, sessionId, metrics, attempts, poll };
 }
+
+function writeTranscript(account, sessionId, entries) {
+  const project = join(account.dir, 'projects', 'example-repo');
+  mkdirSync(project, { recursive: true });
+  writeFileSync(join(project, `${sessionId}.jsonl`), entries.map(entry => JSON.stringify({ sessionId, ...entry })).join('\n'));
+}
+
+for (const [stage, name, status, next, successor] of [
+  ['implement', 'er-i41a', 'implementing', 'reviewing', 'er-pr50'],
+  ['review', 'er-pr50', 'reviewing', 'merging', 'er-pr50m'],
+  ['merge', 'er-pr50m', 'merging', 'merged', null],
+]) {
+  test(`an idle/working ${stage} worker stops once on its stage fact and the row reaches ${next} in one tick`, () => {
+    const pr = stage === 'implement' ? null : 50;
+    const w = world({ rows: [row(1, 41, { status, pr, session: name })], cap: 1 });
+    w.issues[41] = { refined: true, pr: { number: 50, approved: stage !== 'implement', merged: stage === 'merge' } };
+    const id = w.agent(name, { stage, pr, issue: 41, state: 'working', status: 'idle' });
+
+    const result = w.tick(T(14, 5));
+    assert.deepEqual(w.claudeCalls.filter(c => c.args[0] === 'stop').map(c => c.args), [['stop', id]]);
+    assert.deepEqual(result.stopped, [name]);
+    assert.deepEqual(result.events.filter(e => e.type === 'stop').map(e => e.session), [name]);
+    assert.deepEqual(result.launched, successor ? [successor] : []);
+    assert.equal(w.status()[41], next);
+    assert.equal(w.ledger().rows[0].pr, 50);
+    if (successor) assert.match(w.launches()[0].args.at(-1), stage === 'implement' ? /^\/dev-review-pr pr=50 / : /^\/dev-merge pr=50 /);
+
+    w.set(name, 'working'); // The CLI can still show the same idle prompt after a successful stop.
+    w.tick(T(14, 6));
+    assert.equal(w.events().filter(e => e.type === 'stop' && e.session === name).length, 1);
+  });
+}
+
+test('an idle relaunched implementer releases its slot when a new task PR replaces its closed PR', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', pr: 49, session: 'er-i41a' })], cap: 1 });
+  const closed = { number: 49, closed: true };
+  w.issues[41] = { refined: true, pr: closed };
+  w.agent('er-i41a', { stage: 'implement', issue: 41, pr: 49, state: 'stopped' });
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['er-i41a2']);
+  const worker = w.sessions().at(-1);
+  assert.equal(worker.pr, closed.number);
+
+  w.issues[41] = { refined: true, pr: { number: 50 }, mention: closed };
+  w.agents[w.accts[0].dir].find(a => a.id === worker.id).status = 'idle';
+  const result = w.tick(T(10, 10));
+  assert.deepEqual([result.stopped, result.launched], [['er-i41a2'], ['er-pr50']]);
+  assert.deepEqual(result.events.filter(e => e.type === 'stop').map(e => e.session), ['er-i41a2']);
+  assert.equal(w.status()[41], 'reviewing');
+});
+
+for (const graceNote of [false, true]) {
+  test(`an idle/working implementation without its PR keeps its slot until stall (grace note=${graceNote})`, () => {
+    const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42)], cap: 1 });
+    w.issues[41] = { refined: true };
+    const id = w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'working', status: 'idle' });
+    if (graceNote) writeTranscript(w.accts[0], `session-${id}`, [
+      { type: 'user', isMeta: true, usageLimitNote: 'wrap_up' }, { type: 'system', subtype: 'turn_duration' },
+    ]);
+    for (const [now, status, judgments] of [[T(13, 59), 'implementing', []], [T(14), 'blocked', ['stall']]]) {
+      const result = w.tick(now);
+      assert.deepEqual([result.stopped, result.launched], [[], []]);
+      assert.deepEqual(w.sessions().map(s => [s.id, s.state, s.attempt]), [[id, 'working', 1]]);
+      assert.deepEqual(w.status(), { 41: status, 42: 'queued' });
+      assert.deepEqual(w.pending().map(e => e.type), judgments);
+      assert.deepEqual(w.loop().cooling, {});
+    }
+  });
+}
+
+test('an idle/working reviewer keeps its slot when its approval names an older head', () => {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' })], cap: 1 });
+  w.issues[41] = { refined: true, pr: { number: 50, approved: true, reviewedHead: 'c'.repeat(40) } };
+  w.agent('er-pr50', { stage: 'review', pr: 50, issue: 41, state: 'working', status: 'idle' });
+  const result = w.tick(T(13, 59));
+  assert.deepEqual([result.stopped, result.launched], [[], []]);
+  assert.equal(w.status()[41], 'reviewing');
+  assert.deepEqual(w.sessions().map(s => [s.state, s.attempt]), [['working', 1]]);
+});
+
+test('a failed stop of an idle/working implementer holds the last slot until the stop succeeds', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })], cap: 1 });
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'working', status: 'idle' });
+  w.stopFails = true;
+  const failed = w.tick(T(11));
+  assert.deepEqual([failed.stopped, failed.launched, w.sessions()[0].state], [[], [], 'working']);
+  w.stopFails = false;
+  const retried = w.tick(T(11, 5));
+  assert.deepEqual([retried.stopped, retried.launched], [['er-i41a'], ['er-pr50']]);
+});
 
 test('#171 AC-1 repeated done listings preserve the original Claude stop and metrics', () => {
   const { sessionId, metrics, attempts, poll } = finishedImplementation();
@@ -1086,6 +1176,53 @@ test('a limit message leaves a metered worker blocked and occupying its account'
   assert.deepEqual(w.loop().cooling, {});
   assert.ok(w.pending().some((e) => e.type === 'session-blocked'));
 });
+
+const melbourneLimit = "You've hit your 5-hour limit · resets 8am (Australia/Melbourne)";
+const limitEntry = (timestamp, text) => ({
+  type: 'assistant', timestamp, isApiErrorMessage: true,
+  message: { content: [{ type: 'text', text }] },
+});
+
+test('rereading a blocked worker’s time-only reset expires only that message’s cooling', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })] });
+  w.issues[41] = { refined: true };
+  const id = w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'blocked' });
+  const sessionId = `session-${id}`;
+  const otherLimit = melbourneLimit.replace('5-hour', 'weekly');
+  w.logs[id] = `${melbourneLimit}\n${otherLimit}\nResumed\n⎿  ${melbourneLimit}\n`;
+  const previous = limitEntry('2026-12-08T19:36:00Z', melbourneLimit);
+  const original = limitEntry('2026-12-09T19:36:00Z', melbourneLimit);
+  writeTranscript(w.accts[0], sessionId, [previous, original]);
+  const first = w.tick(Date.parse('2026-12-09T19:40:00Z'));
+  assert.deepEqual(w.loop().cooling, { A1: Date.parse('2026-12-09T21:00:00Z') });
+  assert.equal(w.sessions()[0].state, 'limited');
+  assert.equal(first.events.find(e => e.type === 'limit')?.detail, 'usage limit; A1 cools until 2026-12-09T21:00:00.000Z');
+
+  const later = '2026-12-09T21:12:00Z';
+  writeTranscript(w.accts[0], sessionId, [previous, original, limitEntry(later, otherLimit),
+    { ...limitEntry(later, melbourneLimit), sessionId: 'another-session' }, { type: 'system', timestamp: later }]);
+  const retry = w.tick(Date.parse('2026-12-09T21:17:00Z'));
+  assert.deepEqual(w.loop().cooling, {});
+  assert.ok(!w.pending().some(e => e.type === 'session-blocked'));
+  assert.deepEqual([retry.stopped, retry.launched], [['er-i41a'], ['er-i41a2']]);
+  assert.deepEqual([w.status()[41], w.sessions().at(-1).attempt], ['implementing', 1]);
+  assert.equal(w.events().filter(e => e.type === 'limit').length, 1);
+});
+
+for (const observed of ['21:00', '21:17']) {
+  test(`a limit first observed at ${observed} reports its 21:00 reset and preserves independent cooling`, () => {
+    const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })] });
+    w.issues[41] = { refined: true };
+    const id = w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'blocked' });
+    w.logs[id] = melbourneLimit;
+    writeTranscript(w.accts[0], `session-${id}`, [limitEntry('2026-12-09T19:36:00Z', melbourneLimit)]);
+    const independent = { A1: Date.parse('2026-12-09T22:00:00Z') };
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ cooling: independent }));
+    const result = w.tick(Date.parse(`2026-12-09T${observed}:00Z`));
+    assert.deepEqual(w.loop().cooling, independent);
+    assert.equal(result.events.find(e => e.type === 'limit')?.detail, 'usage limit reset at 2026-12-09T21:00:00.000Z');
+  });
+}
 
 test('a usage-limited session moves to the other account', () => {
   const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })], accounts: ['A1', 'A2'] });
@@ -4913,6 +5050,18 @@ for (const setting of ['legacy', 'off']) {
     assert.ok(!w.ledger().log.some(e => /failover|handover/.test(e.event)));
   });
 }
+
+test('a blocked coordinator rereading an expired time-only reset leaves its account available', () => {
+  const w = failoverWorld();
+  const id = w.agent('er-i40c', { record: false, state: 'blocked' });
+  w.logs[id] = melbourneLimit;
+  writeTranscript(w.accts[0], `session-${id}`, [limitEntry('2026-12-09T19:36:00Z', melbourneLimit)]);
+  for (const time of ['21:00', '21:17']) {
+    w.tick(Date.parse(`2026-12-09T${time}:00Z`));
+    assert.deepEqual(w.loop().cooling, {});
+    assert.deepEqual(w.handoffs(), []);
+  }
+});
 
 for (const trigger of ['worker limit', 'coordinator limit', '5h', '7d']) {
   test('automatic coordinator handover within the tick of a ' + trigger, () => {

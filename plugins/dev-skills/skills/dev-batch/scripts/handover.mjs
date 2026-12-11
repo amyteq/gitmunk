@@ -1,6 +1,10 @@
 import { isAbsolute, resolve } from 'node:path';
 import { coordinatorName, nextFreeName } from '../../../scripts/session.mjs';
+<<<<<<< HEAD
 import { chooseAccount, limitCooling, readSnapshot, saturatedUntil } from './accounts.mjs';
+=======
+import { chooseAccount, readSnapshot } from './accounts.mjs';
+>>>>>>> 53ba2d80ca953eba80acb2d36f7ad78a5a092c56
 import { stageCompaction } from './config.mjs';
 import { sourceUrl } from './facts.mjs';
 import { appendedScope } from './prompts.mjs';
@@ -43,8 +47,8 @@ function sourceWindow({ alias, account, now, st, cli, listed, accountStatus }) {
   if (auth.metered) return null;
   if (st.cooling[alias] > now) return st.cooling[alias];
   if (listed?.id && listed.state === 'blocked' && auth.loggedIn) {
-    const until = limitCooling(sessions.logs(cli(alias), listed.id), now);
-    if (until) {
+    const until = sessions.blockedUntil(cli(alias), listed, now);
+    if (until > now) {
       st.cooling[alias] = until;
       return until;
     }

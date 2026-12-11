@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { statedReset } from './accounts.mjs';
 
 import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
+import { limitCooling } from './accounts.mjs';
 export { listAgents } from '../../../scripts/session.mjs';
 
 // C29, §14: a session listed under a batch's name is the batch's only when it runs in the batch's checkout (or a worktree
@@ -67,6 +68,7 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
+<<<<<<< HEAD
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function textLines(value) {
   if (typeof value === 'string') return value.split(/\r\n|\r|\n/);
@@ -119,6 +121,42 @@ export function workerGraceStop(dir, sessionId, now) {
   const at = Number.isFinite(stamp) ? stamp : null;
   const limits = turn.reverse().flatMap(textLines).filter(line => /hit your [^\n]*limit/i.test(line));
   return { key: JSON.stringify([sessionId, identity]), at, reset: statedReset(limits.join('\n'), at ?? now) };
+=======
+// Look up only the notice selected from this session's log. Later work and file modification times
+// cannot date an earlier reset. Older listings or missing transcripts fall back to the tick time.
+function limitTimestamp(configDir, sessionId, message) {
+  if (typeof sessionId !== 'string' || !/^\w[\w-]*$/.test(sessionId)) return null;
+  const normalize = text => text.toLowerCase().replace(/\s+/g, ' ').trim();
+  const target = normalize(message);
+  try {
+    const path = transcriptPath(configDir, sessionId);
+    if (!path) return null;
+    for (const line of readFileSync(path, 'utf8').split('\n').reverse()) {
+      if (!/hit your /i.test(line)) continue;
+      let entry;
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (!['assistant', 'user'].includes(entry?.type) || entry.isSidechain || entry.agentId || (entry.sessionId ?? sessionId) !== sessionId) continue;
+      const content = entry.message?.content;
+      const blocks = Array.isArray(content) ? content : [content];
+      const output = entry.type === 'user' ? blocks.filter(b => b?.type === 'tool_result').flatMap(b => b.content) : blocks;
+      const matches = output.some(block => {
+        const text = typeof block === 'string' ? block : block?.type === 'text' && block.text;
+        if (typeof text !== 'string') return false;
+        const notice = normalize(text);
+        return entry.isApiErrorMessage ? notice.includes(target) : notice.replace(/^you['’]ve /, '').startsWith(target);
+      });
+      if (matches) {
+        const time = Date.parse(entry.timestamp);
+        return Number.isFinite(time) ? time : null;
+      }
+    }
+  } catch { /* unreadable transcript */ }
+  return null;
+}
+
+export function blockedUntil(ctx, agent, now) {
+  return limitCooling(logs(ctx, agent.id ?? agent.name), now, message => limitTimestamp(ctx.configDir, agent.sessionId, message));
+>>>>>>> 53ba2d80ca953eba80acb2d36f7ad78a5a092c56
 }
 
 // Each transcript copy contributes its latest evidence for each field independently.

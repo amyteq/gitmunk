@@ -106,14 +106,18 @@ export function accountLogin(ctx) {
 }
 
 export function listAgents(ctx) {
-  const r = callClaude(ctx, ['agents', '--json', '--all']);
+  return parseAgentListing(callClaude(ctx, ['agents', '--json', '--all']));
+}
+
+export function parseAgentListing(r) {
   if (r.code !== 0) return { error: (r.error?.message || r.stderr || `exit ${r.code}`).trim() };
   try {
     const entries = JSON.parse(r.stdout);
     if (!Array.isArray(entries) || !entries.every((e) => e && (typeof e.name === 'string' || typeof e.id === 'string'))) {
       return { error: 'claude agents returned an invalid listing' };
     }
-    return entries.map(({ id, sessionId, name, state, cwd, startedAt }) => ({ id, sessionId, name, state, cwd, startedAt }));
+    return entries.map(({ id, sessionId, name, state, status, cwd, startedAt }) =>
+      ({ id, sessionId, name, state, ...(status !== undefined && { status }), cwd, startedAt }));
   } catch { return { error: 'claude agents printed unreadable JSON' }; }
 }
 
@@ -141,13 +145,16 @@ export function launchClaude(ctx, options) {
 }
 
 // Batch and manual callers take the short ID from a background receipt, including the plain forms used by batch.
-export function launchReceipt(result) {
+export function launchReceipt(result, { allowFailedExit = false } = {}) {
+  if (result.truncated) return { error: 'Claude launch output was truncated before the receipt could be verified.' };
   const out = stripVTControlCharacters(result.stdout ?? '').trim();
   const err = stripVTControlCharacters(result.stderr ?? '').trim();
-  if (!result.error && result.code === 0 && !/^note:/im.test(out) && !/^note:/im.test(err)) {
+  if ((allowFailedExit || (!result.error && result.code === 0)) && !/^note:/im.test(out) && !/^note:/im.test(err)) {
     const ids = [...out.matchAll(/^backgrounded · ([a-f0-9]{8})(?: · .*|\r?)$/gm)];
-    if (ids.length === 1) return { id: ids[0][1] };
-    const legacy = /^(?:Started background session )?([a-f0-9]{8})$/.exec(out);
+    const legacyLine = /^(?:Started background session )?([a-f0-9]{8})$/;
+    // Recovery may stop this ID even on a failed launch. A second, legacy receipt is ambiguous too.
+    if (ids.length === 1 && !(allowFailedExit && out.split(/\r?\n/).some(line => legacyLine.test(line)))) return { id: ids[0][1] };
+    const legacy = legacyLine.exec(out);
     if (legacy) return { id: legacy[1] };
   }
   return { error: result.error?.message || err || out || `Claude did not confirm a launch (exit ${result.code}).` };

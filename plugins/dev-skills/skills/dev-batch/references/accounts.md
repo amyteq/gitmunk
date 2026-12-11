@@ -66,6 +66,8 @@ A nonzero exit with a usage-limit message, HTTP 429, or a limit reported by the 
 - The worker’s note and deadline reach disk before a stop. An interruption after this checkpoint and before events are flushed can lose the event. An earlier GitHub abort can save account cooling alone. A retry can move an undated reset or fallback deadline, or miss the event if the worker resumed or changed native sessions. A later reset learned only during coordinator handover can be lost between saving the route and finishing the tick.
 - Prompt time, asking native session and the narrowed limit mark commit after the tick’s final GitHub check. A failed ledger read or PATCH, late label read, or GitHub failure during interview pickup preserves the previous completed prompt and login cache entries changed solely by grace probes. A prompt seen only on an aborted tick can be overtaken by an older note. Its replacement asks again at the same attempt.
 
+For a time-only reset, the loop uses the timestamp of the matching limit message in that account’s native session transcript. The deadline is the next occurrence of the reported clock time in the named zone after that entry. At or after the deadline, the message contributes no cooling. A worker still blocked on that limit remains `limited` and can retry at the same attempt on any eligible account, including its own. Any other active cooldown still applies. If the matching timestamp is unavailable, the loop interprets the clock time from the current tick.
+
 The shapes seen in real transcripts, normalized: `<T>` is a clock time such as `4:50pm` or `4pm`, `<TZ>` an IANA time zone, and `<D>` a month and day such as `Nov 20`.
 
 - `You've hit your session limit · resets <T> (<TZ>)` (the most common)
