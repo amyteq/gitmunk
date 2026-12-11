@@ -6,6 +6,8 @@ The batch records enough for a later evaluation skill to measure it. Everything 
 
 ## events.jsonl
 
+If the facts query omits comments or reviews, review progress, defaults and review items all require the same paginated history from `gh`.
+
 One JSON line per event, appended:
 
 ```json
@@ -35,11 +37,15 @@ Fields that do not apply are absent.
 | `limit` | A session hit a usage limit; its account cools ([accounts.md](accounts.md#usage-limits)) |
 | `owner-edit` | An owner edit of the region: `order`, `deps`, `batch`, `hold`, `answered`, `release`, `deleted` or `authorization`, with the issue and new value |
 | `owner-question` | A 👤 decision wait. A trusted, unanswered question with a source link on an unheld row is a judgment. Generic waits without a source stay in the log |
+| `review-item` | One informational notice for a marked change or open proposal in a trusted PR comment or submitted review. Its `detail` contains `pr`, `kind`, `id`, `description` and the originating publication's `url`. The source, kind and per-item ID identify the same notice in pending and delivered events, including a later linked recap. The coordinator relays the description and source link in chat. The row can continue to merge under its existing authorization |
 | `owner-interview` | An edit to a current decision needs reconciliation. `detail.url` identifies the original question and `detail.fingerprint` identifies the observed version. The coordinator checks the live record before acting |
+| `review-default` | A trusted PR comment records a new review default. `detail.url` links the comment and `detail.choices` lists the new finding IDs and choices for the owner |
 | `authorization-missing` | A launch waits for the owner's authorization line; the row is 👤. In a `v=2` batch, a recorded line that does not name the row's repository makes it a judgment |
 | `coordinator-handover` | Automatic handover launched the named successor in the target account |
-| `coordinator-failover-deferred` | No eligible target. The detail gives the next check time |
+| `coordinator-failover-deferred` | No target qualifies or the source account is still limited at the retry. The detail gives the next check time |
 | `coordinator-launch-failed` | The successor launch failed. The ledger records the retry time |
+| `coordinator-resumed` | After the source limit reset, the loop stopped the selected Claude session and confirmed its own ID on resume. The detail names the session and reset time |
+| `coordinator-resume-failed` | The stop failed or the resume did not confirm the same session ID. The detail and ledger give the next retry time |
 | `coordinator-stopped` | The loop stopped the uniquely identified old background coordinator |
 | `account-unreadable` | `claude agents` failed for an account |
 | `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value. Each problem (row and reason) is logged once, until its reason changes or it clears |
@@ -47,19 +53,21 @@ Fields that do not apply are absent.
 | `ledger-write` | The tick wrote the ledger region to the source |
 | `setting-change` | `config` (detail `config: <changed keys>`), `pause` (`paused`) or `resume` (`resumed`) changed the settings |
 | `wake` | `wait` returned events; the detail lists their types |
-| Judgment types | `owner-question` (when linked and pending), `owner-interview`, `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
+| Judgment types | `review-item`, `owner-question` (when linked and pending), `owner-interview`, `implement-handoff`, `refine-not-ready`, `owner-reply`, `review-blocked`, `review-budget-exhausted`, `review-default`, `stall`, `stage-failed`, `session-blocked`, `merge-stopped`, `issue-closed`, `launch-refused`, `session-unknown`, `checkout-missing`, `cost-alert`, `accounts-at-cap`, `batch-paused`, `ledger-region`, `loop-error`, `loop-not-running`, `batch-complete` (handling in SKILL.md) |
 
 A v1 `owner-question` carries `"task":41` and `"detail":"#41: [decision on #41](https://github.com/example-org/example-repo/issues/41#issuecomment-90)"` in the source repository. In v2 use the event’s `repo` and qualified task. Both drains return other judgments first and preserve order within each group. Each source comment can prompt once. Refinement excludes the question recorded at dispatch. Without that record, only questions newer than the native session start or published coordinator checkpoint qualify, even if they precede the verdict. With neither timestamp, verdict order is the fallback. A generic `decision needed on …` wait keeps earlier markers retired until a new question follows the verdict. After a hold or pause at the [freshness check](../SKILL.md#asking-the-owner), the loop removes the local recheck file only after queuing the pending question on release or resume. Delivery does not confirm display. A reply can arrive after the check. The [ledger](ledger.md) retains presentation and recording receipts. Answers stay on the task issue or question comment.
 
 ## Judgments
 
-A judgment is an event that the coordinator must decide. Its record goes to `events.jsonl` and, identically, to `pending/<epoch ms, 13 digits>-<sequence, 8 digits>.json`. The file is written under a `.tmp` name and renamed, so `wait` never reads half a file.
+A judgment is an event that the coordinator must handle. Its record goes to `events.jsonl` and, identically, to `pending/<epoch ms, 13 digits>-<sequence, 8 digits>.json`. The file is written under a `.tmp` name and renamed, so `wait` never reads half a file.
 
 `wait` claims each pending file by renaming it into `delivered/`, in name order, and prints `{ "events": [ … ] }` with exit `0`. Every 60 s it also checks the lease: when the batch is active and not paused and no live loop on this host holds the lease, it queues one `loop-not-running` judgment, once per `wait`. A lease of another host cannot be checked and counts as held. With `--timeout` it prints `{ "timeout": true }` and exits `3` when nothing arrived. Two waits never deliver the same event: the rename decides. A delivered file stays in `delivered/`, so a coordinator that ended before handling it can be recovered from there.
 
 ## metrics.jsonl
 
 One record per session that the loop launched, written when the loop stops the session or the session ends by itself. It is read from the session's transcript and its subagents' transcripts.
+
+If the loop sees a stopped Claude session working again, its first record stays in the journal until the next stop or end. The loop then replaces the row for that native session ID with a summary of the full transcript, including work before and after the resume. Repeated `done` listings keep the last stop receipt and its metrics.
 
 | Field | Content |
 |---|---|

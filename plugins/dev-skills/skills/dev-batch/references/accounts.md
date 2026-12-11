@@ -23,7 +23,9 @@ Each account's status line writes `<config dir>/dev-batch-usage.json` at every r
 
 `at` is in epoch milliseconds and `resets_at` in epoch seconds. A window missing from Claude Code's status-line input keeps its previous value. The status line prints the owner's previous status line first, if any, then `5h 42% · 7d 18%`.
 
-Reading a snapshot: a window whose `resets_at` has passed counts as 0%. Otherwise the last value stands; usage can only have risen since, so it is a lower bound. A subscription with no snapshot has unknown usage. Metered accounts ignore these files, including any windows left by an earlier subscription.
+When the batch chooses an account, a window whose `resets_at` has passed counts as 0%. Until then, the last value is a lower bound on current usage. A subscription with no snapshot has unknown usage. Metered accounts ignore these files, including any windows left by an earlier subscription.
+
+`/dev-batch status` lists a warning under `warnings` for each configured subscription whose snapshot `at` is more than seven days old. The warning names the account alias and reports `usage unknown` even when the account has no worker. It clears when the status line refreshes the snapshot.
 
 ## Account choice
 
@@ -70,9 +72,15 @@ The shapes seen in real transcripts, normalized: `<T>` is a clock time such as `
 
 ## Coordinator usage limits
 
-`coordinator_failover` defaults to `off`, including for saved batches. Set it to `on` with `config` to enable handover on each unpaused tick. A Claude coordinator qualifies when its account is cooling or a five-hour or seven-day window reaches 100% with a future reset. A uniquely listed, blocked coordinator can establish cooling through the same log check as a worker.
+`coordinator_failover` defaults to `off`, including for saved batches. Set it to `on` with `config` to enable handover on each unpaused tick. Only a Claude coordinator whose account is in the batch pool is watched. It qualifies when its account is cooling or a five-hour or seven-day window reaches 100% with a future reset. A uniquely listed, blocked coordinator can establish cooling through the same log check as a worker.
 
-The target is another logged-in, non-cooling Claude subscription with readings in both windows below `usage_cap`. The lowest maximum of the two percentages wins, with ties resolved in pool order. If no target qualifies, the loop logs the reason and one event and checks again at the earliest known reset or in one hour. Launch failures back off from five minutes, doubling to a maximum of one hour. A successful transfer suppresses another from the source until its cooling period or triggering window ends.
+The target is another logged-in, non-cooling Claude subscription with readings in both windows below `usage_cap`. The lowest maximum of the two percentages wins, with ties resolved in pool order. If no target qualifies, the loop logs the deferral and its retry time. For a Claude coordinator with a recorded name and account directory, the single-account retry is due at the source window’s end. With other accounts the loop retries at their earliest known reset or in one hour, whichever applies, capped at the source reset. Before that reset an eligible account can take over. A successful transfer suppresses another from the source until its cooling period or triggering window ends.
+
+The retry stays due after the source reset. If the source is still limited through a later reset, the loop checks the other accounts again and caps the next retry at that reset. An edited authorization line holds the action until the owner re-records the line with `config --authorization`. A different coordinator selection cancels the old retry. If the account is logged out or metered, or the loop cannot uniquely identify the session in the checkout and read its transcript, it clears the retry and records the reason in the ledger.
+
+A working session or any transcript entry timestamped at or after the reset clears the retry. For an idle session with a readable transcript and no such entry, the loop runs `claude stop <id>`, then `claude --bg --resume <sessionId> -- continue` in the checkout under the same account. The resume receipt must name the original ID. The session keeps its name, context and selection. If the receipt identifies a copy, the loop stops the copy. Failed stops, resumes and successor launches retry after 5, 10, 20, 40 and then 60 minutes.
+
+A Claude coordinator runs its background event `wait` with no `--timeout`. Re-arm it before ending any turn on a usage-limit note. A stop ends an armed wait, so re-arm it on the resumed turn as well.
 
 The loop keeps dispatching workers. It stops the old background coordinator by ID when exactly one matching session is listed and idle. A working session is checked on later ticks. The owner handles missing, ambiguous or unreadable listings. A wait using the retired selection exits 1 with `inactive-coordinator`. Manual handovers leave the old session to end itself.
 

@@ -34,9 +34,11 @@ To install the plugin in Claude Code or Codex, see the [install guide](../../doc
 
 The skills also need `gh` (authenticated), and `dev-review-pr` needs the `claude` and/or `codex` CLI for the sessions it launches. `dev-merge` reads `dev-review-pr`'s review reports (or a formal approval) as its merge evidence; `dev-hooks`' `guard_pr_merge` still blocks merging a PR the signed-in account did not author.
 
+For a Claude reviewer, `dev-review-pr` can launch a named Remote Control session with a private local packet. Its default budget is 100,000 estimated tokens. [Background reviewer route](skills/dev-review-pr/references/agents.md#background-reviewer-route)
+
 ## Shared JSON settings
 
-With `DEV_SKILLS_CONFIG` unset, helpers read `${XDG_CONFIG_HOME:-~/.config}/gitmunk/dev-skills.json`. Set the variable to an explicit path to select another file, or to an empty string to disable discovery. A missing selected file uses defaults. An unreadable or malformed file, an unknown key anywhere, or a value of the wrong type stops the operation.
+With `DEV_SKILLS_CONFIG` unset, helpers read `${XDG_CONFIG_HOME:-~/.config}/gitmunk/dev-skills.json`. A missing default file gives empty settings. An empty `DEV_SKILLS_CONFIG` disables discovery. A nonempty value selects a required file. If it is missing, helpers that read settings stop and name the selected path. The preflight checker (`check-settings.mjs`), settings-consuming `batch.mjs` commands and `dev_clean.py` exit 2. An unreadable or malformed file, an unknown key anywhere, or a value of the wrong type stops the operation.
 
 - A bare `~` or leading `~/` expands to `HOME` or, if unset, the operating system's home directory. This applies to `DEV_SKILLS_CONFIG`, `XDG_CONFIG_HOME`, account directories in `accounts`, `dev-batch.accounts` and `dev-eval.accounts`, and the paths in `dev-export.out` and `dev-analyse-rp.root`. Helpers leave `~name` and environment variable references such as `$HOME` literal.
 - The same expansion applies to the corresponding command arguments and to `DEV_BATCH_ACCOUNTS`, `DEV_EVAL_ACCOUNTS`, `DEV_EXPORT_OUT` and `DEV_ANALYSE_RP_ROOT`. It also applies to the current account directory from `CLAUDE_CONFIG_DIR`, which defaults to `~/.claude`.

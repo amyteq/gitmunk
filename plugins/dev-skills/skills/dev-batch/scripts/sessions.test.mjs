@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { launch, launchArgs, listAgents, authStatus, transcriptPath } from './sessions.mjs';
+import { launch, launchArgs, listAgents, authStatus, transcriptIdentity, transcriptPath } from './sessions.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const base = { name: 'repo-i1a', model: 'opus', effort: 'xhigh', autocompact: '300k', mcp: 'none', scope: 'scope text', prompt: '/dev-refine-issue 1' };
@@ -77,4 +77,38 @@ test('transcriptPath searches projects/*/<sessionId>.jsonl', () => {
   assert.equal(transcriptPath(cfg, 's1'), join(cfg, 'projects', 'b', 's1.jsonl'));
   assert.equal(transcriptPath(cfg, 'zz'), null);
   assert.equal(transcriptPath(join(cfg, 'none'), 's1'), null);
+});
+
+test('#202 F038: transcriptIdentity skips an agent-name entry tagged with another session', () => {
+  const cfg = tempDir();
+  mkdirSync(join(cfg, 'projects', 'p'), { recursive: true });
+  const write = (...entries) => writeFileSync(join(cfg, 'projects', 'p', 's1.jsonl'), entries.map((e) => JSON.stringify({ type: 'agent-name', ...e })).join('\n'));
+  write({ agentName: 'other-lead', sessionId: 's2' });
+  assert.equal(transcriptIdentity(cfg, 's1').name, null);
+  write({ agentName: 'er-i40d', sessionId: 's1' }, { agentName: 'other-lead', sessionId: 's2' });
+  assert.equal(transcriptIdentity(cfg, 's1').name, 'er-i40d', 'later entry belongs to another session');
+  write({ agentName: 'other-lead', sessionId: 's2' }, { agentName: 'er-i40d' }); // an entry without a session ID is this transcript's own
+  assert.equal(transcriptIdentity(cfg, 's1').name, 'er-i40d', 'untagged entry belongs to this transcript');
+});
+
+test('#202 F048: only one distinct latest name across transcript copies identifies the session', () => {
+  const cfg = tempDir();
+  const copy = (slug, entries) => {
+    const dir = join(cfg, 'projects', slug);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 's1.jsonl'), entries.map(agentName => JSON.stringify({ type: 'agent-name', agentName, sessionId: 's1' })).join('\n'));
+  };
+  mkdirSync(join(cfg, 'projects', 'unrelated'), { recursive: true });
+  copy('a', ['old-lead', 'er-i40d']);
+  assert.equal(transcriptIdentity(cfg, 's1').name, 'er-i40d');
+  copy('b', ['other-lead', 'er-i40d']);
+  assert.equal(transcriptIdentity(cfg, 's1').name, 'er-i40d', 'both copies agree on the latest name');
+  copy('c', []);
+  assert.equal(transcriptIdentity(cfg, 's1').name, 'er-i40d', 'empty copy supplies no name');
+  copy('c', ['other-lead', 7]);
+  assert.equal(transcriptIdentity(cfg, 's1').name, 'er-i40d', 'latest name in the third copy is invalid');
+  writeFileSync(join(cfg, 'projects', 'c', 's1.jsonl'), JSON.stringify({ type: 'note', message: 'agent-name', agentName: 'other-lead' }));
+  assert.equal(transcriptIdentity(cfg, 's1').name, 'er-i40d', 'note supplies no name');
+  copy('c', ['er-i40d', 'other-lead']);
+  assert.equal(transcriptIdentity(cfg, 's1').name, null, 'copies disagree on the latest name');
 });

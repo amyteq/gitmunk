@@ -39,8 +39,8 @@ Use this rubric for the review loop: a coverage, consistency or decision gap is 
 |---|---|---|
 | **P0** | Irreversible harm or an action outside authority on a realistic path: permanent data loss, an exposed secret, a write to the wrong repository or branch, a merge, force-push or destructive operation, an auth/RLS bypass | Yes |
 | **P1** | On a realistic path: a wrong authorized write, human data loss that needs manual recovery, or a listed acceptance case that fails. Also: a required test or check fails at the exact head; a fixed P0/P1 has no regression test; a listed AC case whose only test is missing or cannot fail | Yes |
-| **P2** | Recoverable wrong output, such as a duplicate comment, over-reporting or a misleading message; a missing edge-case test | No; the writer dispositions it |
-| **P3** | Crafted or improbable input, precision, naming, wording | No |
+| **P2** | Recoverable wrong output, such as a duplicate comment, over-reporting or a misleading message; a missing edge-case test | No. It is recorded `residual` when a closing full review leaves no valid P0/P1 or `requirement-gap` open, or when a verification-only review first raises it ([routing](../SKILL.md#findings-and-dispositions)); otherwise, while still `open` after a numbered round's review, it starts that round's writer phase, which dispositions it; once `residual`, it reaches a writer only after new evidence reopens it |
+| **P3** | Crafted or improbable input, precision, naming, wording | No. It is recorded `residual` when only P3s are open and nothing is pending after a numbered round's adjudication, when a closing full review leaves no valid P0/P1 or `requirement-gap` open, or when a verification-only review first raises it; otherwise, while still `open`, it goes to the writer phase that a P0, P1 or P2 starts in a numbered round; once `residual`, it reaches a writer only after new evidence reopens it |
 
 - A P0/P1 defect states actor → steps → harm on a realistic path; without one it is capped at P3. The evidence P1s — a failing required check, a missing regression test, an unevidenced AC case — cite the check output or the AC case instead; for a change with no executable surface, a recorded walkthrough of the case is its test.
 - Test code is evidence, not product: raise no finding on its quality, structure, naming or duplication beyond the test rows above.
@@ -49,9 +49,37 @@ Use this rubric for the review loop: a coverage, consistency or decision gap is 
 
 Use `requirement-gap` in the finding column when the approved AC leaves the required ordering unspecified. Give the gap a dash in Priority. Assign each independently evidenced defect its own ID and priority under the rubric. Show both orderings and the owner question under the gap ID, as in the [reviewer packet](agents.md#handoff-packet-both-roles).
 
+### Residual after a clean delta
+
+In round 4 of 10, a delta review verifies the fix for F009, the last open finding. It leaves no open or pending work and no valid P0/P1, so it would end the loop, and the round's step 2 runs the closing full review of that same base/head. That review raises one new P2, F011, a missing test for an empty list, and no P0/P1 or `requirement-gap`. The coordinator records F011 `residual` under the [routing rules](../SKILL.md#findings-and-dispositions) and goes to the terminal approval check. No writer phase starts after that review. Step 3 then publishes one round 4 report, which also records the delta's settlement of F009:
+
+```markdown
+<!-- dev-review-pr: sample round=4 phase=review -->
+## PR review — round 4 / 10 — full
+
+Base: [bbbbbbb](https://github.com/example-org/example-repo/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb) · Reviewed head: [ccccccc](https://github.com/example-org/example-repo/commit/cccccccccccccccccccccccccccccccccccccccc) · [Scope / AC](https://github.com/example-org/example-repo/issues/1)
+
+| ID | Priority | Finding / concrete impact / smallest remedy | Evidence at reviewed head | Ledger state / adjudication |
+|---|---|---|---|---|
+| F011 | P2 | No test covers an empty list; add one. | [`list.test.mjs`](https://github.com/example-org/example-repo/blob/cccccccccccccccccccccccccccccccccccccccc/list.test.mjs#L1-L20) has no empty-list case. | residual |
+
+Ledger: F009 reopens=0 resolved by this round's delta · F011 reopens=0 residual
+Verdict: approval-eligible
+Unresolved P0/P1: none. Residual P2/P3: F011.
+Defaults in use: none
+```
+
+In the control case the same closing full review also raises F012, a valid P1. F011 then stays `open`, the verdict is `continue`, and round 4's writer phase starts for F012 and takes F011 with it. The run reaches the terminal approval check only after a later full review of the latest writer's result head leaves no valid P0/P1 open: round 5's closing full review when its delta would end the loop, or step 6's verification-only review after the last writer phase.
+
 ## Growth
 
 Review-driven growth compares the PR's non-test added lines at the current head with the same count at the first reviewed head, as a percentage of the first. Count the added column of `git diff --numstat <base> <head>`, skipping `*.test.*`, `*_test.*` and `*.spec.*` files and anything under a `test/`, `tests/`, `__tests__/` or `fixtures/` directory. Round 1 reports `0%`; a zero first count makes any later non-test line exceed the ordinary limit. The ordinary ceiling is +20%. An explicit owner exception changes the ceiling only for the named structural change in that run. Keep measuring against the first reviewed head. Each later run starts with the ordinary rule.
+
+### Reports after an interruption
+
+A replacement session given an existing run ID continues at the next numbered round after the last published round of that run. Read all pages of trusted marked comments and submitted reviews, including the writer’s dispositions. Use the round 1 review’s base and first reviewed head to recover the growth baseline, and keep the original `R / LIMIT` denominator. Follow the [resumption preflight](../SKILL.md#resuming-an-interrupted-run) before starting a numbered round. At the limit the remaining closing reports keep `round=LIMIT` and their distinct phase tokens.
+
+For example, session A publishes rounds 1–4 and records F001. Its first reviewed head has 100 non-test additions. Session B opens with a full review at round 5 of the same run, carries F001 and its disposition, and assigns F002 to the next new finding. A head with 121 non-test additions measures +21%. If a writer would run, apply [step 4’s growth rule](../SKILL.md#round-step-4).
 
 ### Repeated-invariant decision
 
@@ -64,6 +92,19 @@ With 100 non-test additions at the first reviewed head and 119 now, the coordina
 Use measured counts and explain the estimate for the actual change. With no answer the ceiling stays at 120 and the writer stays stopped. Explicit approval of the queue and 130 allows that change up to 130 in this run. A recommendation that only narrows the criterion needs an explicit answer on the wording and no ceiling increase.
 
 Two controls under [step 4](../SKILL.md#round-step-4) isolate the invariant trigger. If the second P1 instead shows that retry is disabled after a timeout, the two failed guarantees are independent even when both handlers live in the same file. Ordinary defect review continues within the ceiling. If the only remaining item is an accepted P2 residual for a duplicate status message, proceed to the terminal eligibility check.
+
+## Batch review defaults
+
+When the batch policy authorizes a default, keep the run/round/phase marker on the first line of the PR comment. Give each newly adopted choice its own marker with the actual finding ID. Immediately below it, write one short line of visible prose naming the choice and identifying it as the default in use until the owner changes it. For example, a repeated-invariant remedy that fits the existing ceiling could appear in the review as follows.
+
+```markdown
+<!-- dev-review-pr:default F004 -->
+Use one queue for both read paths as the default in use until the owner changes it.
+```
+
+Confirm the publication before routing F004 to the writer. For a growth stop, suppose a writer would otherwise run with 123 additions against a ceiling of 120. A recommendation to remove duplicated logic and meet the same criterion within 120 can proceed after the coordinator publishes its marker and choice. A refused or unconfirmed publication ends the batch review with `state=owner` and no writer.
+
+The coordinator lists each newly adopted choice and its finding ID on the same comment's `Defaults in use:` line and keeps the finding ID, choice and comment link in the run ledger. Summaries refer back to that declaration. Emit the marker only when adopting a default. An owner question uses the batch's question procedure.
 
 ## Reviewer
 
@@ -84,6 +125,9 @@ Growth: PERCENT non-test added lines over the first reviewed head (FIRST_COUNT �
 Validation: the coordinator-run exact-head checks with exit codes, labelled coordinator-run, plus any probe this review ran; a check that could not run is `not run` with its reason, never a pass. Name only tools and commands that actually ran — an invented tool, harness or wrapper name is a defect in the report itself.
 Verdict: continue / approval-eligible / blocked / budget-exhausted.
 Unresolved P0/P1: IDs or none. Residual P2/P3: IDs or none.
+Defaults in use: DEFAULTS
+
+Open proposals in two-cell rows, or none. When declaring eligibility, include the linked beyond-AC rows from all rounds too.
 
 ---
 🔎 ACTUAL_AGENT·ACTUAL_MODEL·ACTUAL_EFFORT · read-only head: [HEAD_SHA_SHORT](HEAD_COMMIT_URL) · context: OBSERVED_CONTEXT_OR_NA · STARTED_TIMESTAMP TZ · MEASURED_ELAPSED · USAGE · VERDICT
@@ -136,6 +180,37 @@ Verdict: blocked
 
 Unresolved P0/P1: none. Residual P2/P3: none.
 
+Defaults in use: none
+
+## Terminal report
+
+Fill `DEFAULTS` with the finding ID and choice for each default still in use. Link each ID to its declaration and omit choices the owner has superseded. With no active defaults, write `Defaults in use: none`. Use the same list in the signed terminal review.
+
+```markdown
+Delivery gaps: GAPS_OR_NONE
+PR: PR_URL · Base: BASE_SHA · Reviewed head: HEAD_SHA
+Rounds and writer phases used: COUNTS · Reports: REPORT_LINKS
+Unresolved P0/P1: IDS_OR_NONE. Residual P2/P3: IDS_OR_NONE.
+Defaults in use: DEFAULTS
+
+TERMINAL_REVIEW_ITEM_ROWS_OR_NONE
+
+Verdict: VERDICT
+Validation/CI: CHECKS · Formal approval: APPROVAL · Merge: MERGE_STATE
+Worktree cleanup: RESULTS · Next action: ACTION
+```
+
+### Approval-eligible note
+
+When formal approval is unavailable, include the defaults in the approval-eligible note. Keep the signed report's marker, base, reviewed head, ledger, verdict and residual findings in their existing formats.
+
+```markdown
+approval-eligible; formal approval blocked: REASON; residual: RESIDUAL
+Defaults in use: DEFAULTS
+
+APPROVAL_REVIEW_ITEM_ROWS_OR_NONE
+```
+
 ## Writer
 
 ```markdown
@@ -145,10 +220,11 @@ Unresolved P0/P1: none. Residual P2/P3: none.
 Base: [BASE_SHA_SHORT](BASE_COMMIT_URL) · Input head: [REVIEWED_SHA_SHORT](REVIEWED_COMMIT_URL) · Result head: [RESULT_SHA_SHORT](RESULT_COMMIT_URL) · [Review](REVIEW_URL) · [Scope / AC](SCOPE_URL)
 Push: verified remote head / no code changes / blocked (reason)
 
-| ID | Disposition | Change or rebuttal/deferral reasoning | Smaller alternative considered | Evidence / commit / tests | Residual risk / next action |
-|---|---|---|---|---|---|
-| F001 | fixed-pending-review | Concrete fix; for a safety fix, the invariant it restores | delete / narrow / reuse, and why | commit link + test result | reviewer verification |
-| F002 | deferred-pending-review | Scope or effort reason | why no smaller change fits | supporting evidence | impact, follow-up proposal |
+| ID | Disposition | Review item | Change or rebuttal/deferral reasoning | Smaller alternative considered | Evidence / commit / tests | Residual risk / next action |
+|---|---|---|---|---|---|---|
+| F001 | fixed-pending-review | — | Concrete fix; for a safety fix, the invariant it restores | delete / narrow / reuse, and why | commit link + test result | reviewer verification |
+| F001 | fixed-pending-review | beyond-AC B1 | An unreadable input now exits with code 2. | smaller alternative and why | commit link + test result | reviewer verification |
+| F002 | deferred-pending-review | — | Scope or effort reason | why no smaller change fits | supporting evidence | impact, follow-up proposal |
 
 Cover every open finding handed to this phase. Prefer removal or narrowing to a new guard. A safety fix repairs its invariant wherever it is broken, not only the reported reproduction. Propose follow-ups without filing new issues unless authorized. State failed or unrun tests; do not imply a rebuttal/deferral is accepted.
 
@@ -157,6 +233,19 @@ Cover every open finding handed to this phase. Prefer removal or narrowing to a 
 ```
 
 The closing phases keep `round=LIMIT` under their own tokens: `closing-review` and `final-review` carry the `closing-full` and `final-full` labels, and `closing-writer` heads its report `## Fix dispositions — closing — R / LIMIT`. Every published report therefore has one marker identity to reconcile an uncertain write against.
+
+### Beyond-AC changes and scope proposals
+
+Describe the concrete fix and any restored invariant on the finding's own row, with a dash in the Review item cell. For each extra user-visible behaviour the fix adds outside the named acceptance cases, add a row for the same finding with its own mark, such as `beyond-AC B1`. The marked row's change cell describes only that extra behaviour. A fix that only restores the named behaviour needs just the unmarked row. The reviewer compares the actual fix diff with the named cases, confirms each mark and identifies any missing mark with the behaviour and evidence. Keep the marked change when its finding is settled.
+
+Give each open scope proposal a separate two-cell row outside the findings table, for example `| Scope proposal S1 | Should the preview also list ignored files? |`. Keep the marks and IDs in English and write the descriptions in the report language. Use an unused B-number for a change or S-number for a proposal within its originating publication. The origin's GitHub permalink and that ID identify the item across rounds. Once published, link the ID to that permalink in every repetition. To record a resolution, use `Scope proposal resolved` with the linked original ID and give the decision in the next cell. Only open proposals go in the terminal list.
+
+The full review that declares eligibility, the approval-eligible note, the signed review body when submitting `APPROVE`, and the terminal report to the owner each carry the linked rows from all rounds. After F001 settles in this example, each includes the extra exit behaviour and the open proposal with their original links.
+
+| Review item | Change or open proposal |
+|---|---|
+| beyond-AC [B1](https://github.com/example-org/example-repo/pull/7#issuecomment-12) | An unreadable input now exits with code 2. |
+| Scope proposal [S1](https://github.com/example-org/example-repo/pull/7#issuecomment-11) | Should the preview also list ignored files? |
 
 ## Signature fields
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STATUS, findRegion, foldEarlierList, ownerEdits, parseLedger, renderLedger, spliceLedger } from './ledger.mjs';
+import { STATUS, coordinatorHeader, findRegion, foldEarlierList, handWrittenLines, ownerEdits, parseLedger, renderLedger, spliceLedger } from './ledger.mjs';
 import { noTable } from './test-helpers.mjs';
 
 const row = (n, issue, over = {}) => ({ n, issue, title: `Task ${issue}`, deps: [], batch: 1, status: 'queued', pr: null, head: null, session: null, next: '', ...over });
@@ -36,6 +36,16 @@ test('a header-only task table round-trips as an empty ledger', () => {
   assert.equal(renderLedger(parsed.ledger), text);
   assert.equal(parseLedger(noTable(text)).refused, 'is missing');
   assert.match(parseLedger(text.replace('| Task |', '| Other |')).refused, /lacks the fixed column "Task"/);
+});
+
+test('#202 F030: the published prefix ends at the first task table the parser reads', () => {
+  const text = renderLedger(example());
+  const at = text.indexOf('| # |');
+  const prefix = text.slice(0, at).replace('\n', '\r\n');
+  const table = text.slice(at).replace('| # |', '#\u00a0|');
+  assert.equal(parseLedger(prefix + table, { headerOnly: true }).prefix, prefix);
+  assert.equal(parseLedger(prefix + table).ledger.rows.length, 3);
+  assert.equal(parseLedger(prefix + '<details><summary>Notes</summary>\n' + table, { headerOnly: true }).prefix, undefined);
 });
 
 test('canonical merge settings round-trip and hand-written merge text stays verbatim', () => {
@@ -767,4 +777,71 @@ test('#197 a v=1 PR link requires the source repository', () => {
   const expected = example().rows;
   Object.assign(expected[1], { pr: null, head: null });
   checkUnreadablePr(v1Text, 2, link147, {}, expected, '—');
+});
+
+test('#202 D6 finds hand-written coordinator lines and Batch ledger headings only outside the region', () => {
+  const region = renderLedger({ ...example(), summary: ['Active coordinator: Claude · session ex-i40c · Claude account A1'] })
+    .replace('### Batch ledger', '### Batch ledger\nCoordinator: inside · **Coordinator:** inside');
+  const outside = ['**Coordinator:** old-lead', '   Coordinator: three spaces', '# Batch ledger', '###### Batch ledger ##',
+    '```', 'Coordinator: in a code block', '```',
+    '    Coordinator: four spaces', '####### Batch ledger', '### Batch ledger notes', '> Coordinator: quoted', 'The Coordinator: inline'];
+  for (const eol of ['\n', '\r\n']) {
+    const body = ['Intro.', ...outside.slice(0, 4), region, ...outside.slice(4)].join('\n').replaceAll('\n', eol);
+    const after = region.split('\n').length + 5;
+    assert.deepEqual(handWrittenLines(body, findRegion(body)), [2, 3, 4, 5, after + 2], eol);
+    const alone = region.replaceAll('\n', eol);
+    assert.deepEqual(handWrittenLines(alone, findRegion(alone)), []);
+  }
+});
+
+test('#202 F019, F020: coordinatorHeader edits only the header lines, whatever each line ends with', () => {
+  const route = { coordinator: 'er-i40b', alias: null };
+  const usage = '- Claude usage cap 80% · review usage cap 70%';
+  const summary = ['Active coordinator: Claude · session er-i40b · Claude account A1 · model opus[1m] · effort xhigh',
+    '- Refine: native Claude · model CLI default', usage + ' · autocompact 200k · coordinator failover on'];
+  const region = renderLedger({ ...example(), summary: ['Active coordinator: Claude · session old-lead · Claude account A2', '- Refine: coordinator (Claude)', '- Implement: Claude', usage] });
+  const lines = region.split('\n');
+  const at = (prefix) => lines.findIndex((l) => l.startsWith(prefix));
+  const mixed = (crlf) => lines.map((l, i) => l + (i === lines.length - 1 ? '' : crlf.includes(i) ? '\r\n' : '\n')).join('');
+  const kept = (text) => { const { rows, authorization, log } = parseLedger(text).ledger; return { rows, authorization, log }; };
+  for (const text of [region, region.replaceAll('\n', '\r\n'), mixed([at('Active coordinator:') - 1, at('<details>') - 1]), mixed([at('| 2 |')])]) {
+    const out = coordinatorHeader(text, route, summary);
+    assert.deepEqual(findRegion(out), { start: 0, end: out.length });
+    assert.deepEqual(kept(out), kept(text));
+    assert.deepEqual(kept(out).rows.length, 3);
+    assert.deepEqual(parseLedger(out).ledger.summary, [summary[0], summary[1], '- Implement: Claude', summary[2]]);
+    assert.deepEqual(out.match(/<!-- dev-batch:routing .* -->/g), ['<!-- dev-batch:routing locator=er-i40b preferred-account=- -->']);
+    assert.equal(out.includes('\r\n'), text.includes('\r\n')); // one ending, the region's, as a tick writes it
+    assert.doesNotMatch(out.replaceAll('\r\n', ''), /\r/);
+  }
+  const note = `<details><summary>Owner note</summary>\n\n${usage}\n\n</details>`;
+  // A parsed summary bullet can follow Batch. A copy in the folded log is just text.
+  const annotated = region.replace(usage + '\n', '').replace('Owner authorization', usage + '\nOwner authorization')
+    .replace('</details>', note + '\n</details>');
+  const out = coordinatorHeader(annotated, route, summary);
+  assert.ok(out.includes(note));
+  assert.ok(parseLedger(out).ledger.summary.includes(summary[2]));
+  // F020: a deleted Active coordinator line is not guessed back, so the receipt edit's check refuses it (batch.test.mjs).
+  for (const eol of ['\n', '\r\n']) {
+    const deleted = region.replace(/^Active coordinator: .*\n/m, '').replaceAll('\n', eol);
+    const out = coordinatorHeader(deleted, route, summary);
+    assert.equal(parseLedger(out).ledger.summary, undefined);
+    assert.doesNotMatch(out, /^Active coordinator:/m);
+    assert.deepEqual(kept(out), kept(deleted));
+  }
+});
+
+test('#202 F020 (round 5): converting a legacy header keeps every field the parser read, however metered is padded', () => {
+  const route = { coordinator: 'er-i40b', alias: null };
+  const summary = ['Active coordinator: Claude · session er-i40b · Claude account A1', '- Refine: native Claude · model CLI default'];
+  const legacy = renderLedger(example()); // Coordinator: A1 · `ex-i40c` · 🟢 running · cap 4 workers · merge auto · changed …
+  const fields = ({ loop, cap, merge, changed, waiting, mergeClause }) => ({ loop, cap, merge, changed, waiting, mergeClause });
+  for (const metered of ['', ' · metered', ' ·  metered', ' · metered ', ' · \tmetered\t']) {
+    const text = legacy.replace(/^Coordinator: A1/m, `Coordinator: A1${metered}`);
+    const { header } = parseLedger(text).ledger;
+    assert.deepEqual([header.metered ?? false, header.coordinator, header.loop, header.cap], [!!metered, 'ex-i40c', 'running', 4], JSON.stringify(metered));
+    const out = parseLedger(coordinatorHeader(text, route, summary)).ledger;
+    assert.deepEqual([out.summary, out.header.coordinator, out.header.alias], [summary, 'er-i40b', null], JSON.stringify(metered));
+    assert.deepEqual(fields(out.header), fields(header), JSON.stringify(metered));
+  }
 });

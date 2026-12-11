@@ -1,5 +1,5 @@
 import { automaticHandover } from './handover.mjs';
-import { read, readJson, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
+import { read, readJson, recordRoute, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
 import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stageModels } from './config.mjs';
 import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-profiles.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
@@ -7,7 +7,7 @@ import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-pr
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, limitCooling, readSnapshot } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
@@ -20,6 +20,7 @@ import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './
 import { generatedLocator, publicAccount, publicLocator, publicProfileNames, stageSummary } from './summary.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
+import { reviewItemKey } from '../../../scripts/review-items.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
 
@@ -183,10 +184,23 @@ function recordHolds(next, row, holds, repo) {
   if (next.pr !== row.pr && holds.includes(`PR ${repo}#${row.pr}`)) Object.assign(next, { pr: row.pr, head: row.head });
 }
 
+// A resume or a retried tick can reach the same native session again. Keep unrelated journal lines verbatim.
+function writeClaudeRecord(file, record, hasTranscript) {
+  const rows = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
+  const index = rows.findIndex(line => {
+    try { return JSON.parse(line)?.sessionId === record.sessionId; } catch { return false; }
+  });
+  const entry = JSON.stringify(record);
+  if (index === -1) {
+    appendFileSync(file, `${rows.at(-1) ? '\n' : ''}${entry}\n`);
+  } else if (hasTranscript) {
+    rows[index] = entry;
+    writeAtomic(file, rows.join('\n'));
+  }
+}
+
 // §16: one metrics.jsonl line per session, read from its transcript and its subagents' when it stops or ends.
 function writeMetrics(dir, rec, account, outcome, row) {
-  // The metrics snapshot at the first stop or end excludes usage after resumption.
-  // A second row from the cumulative transcript would count earlier requests twice.
   if (rec.metrics) return;
   const path = account && rec.sessionId ? sessions.transcriptPath(account.dir, rec.sessionId) : null;
   const lines = (file) => readFileSync(file, 'utf8').split('\n');
@@ -194,7 +208,9 @@ function writeMetrics(dir, rec, account, outcome, row) {
   const subagents = subs && existsSync(subs) ? readdirSync(subs).filter((n) => n.endsWith('.jsonl')).map((n) => lines(join(subs, n))) : [];
   const record = sessionRecord({ session: { ...rec, id: rec.sessionId }, row, outcome, summary: summarizeTranscript(path ? lines(path) : [], subagents),
     settings: { effort: rec.effort ?? null, autocompact: rec.autocompact ?? null } }); // as launched; null when the loop did not launch it
-  appendFileSync(join(dir, 'metrics.jsonl'), `${JSON.stringify(record)}\n`);
+  const journal = join(dir, 'metrics.jsonl');
+  if (rec.transport !== 'codex' && rec.sessionId) writeClaudeRecord(journal, record, !!path);
+  else appendFileSync(journal, `${JSON.stringify(record)}\n`);
   rec.metrics = true;
 }
 // A session that ended by itself: its stage finished, its row was removed, it ended in a judgment, or it is retried.
@@ -222,7 +238,7 @@ export function tick(ctx) {
   const queued = [];
   const logLines = [];
   // Events are collected and written together in step 8; `line` also goes to the ledger's Log.
-  const ev = (event, line) => { queued.push(event); if (line) logLines.push(line); };
+  const ev = (event, line) => { if (event) queued.push(event); if (line) logLines.push(line); };
   const flush = () => { for (const { judgment, ...e } of queued.splice(0)) out.events.push(judgment ? queueJudgment(dir, e, now) : appendEvent(dir, e, now)); };
   let pickupError;
   const finish = () => {
@@ -265,6 +281,8 @@ export function tick(ctx) {
   const current = lift(parsed.ledger);
   const base = next || last || current;
   let coordinator = coordinatorOf(dir, base.header);
+  const bound = coordinatorDisplay(dir, s).identity?.accountDir; // #202 D4: the preference follows it through pool changes
+  if (bound) coordinator = { ...coordinator, alias: s.accounts.find((a) => resolve(a.dir) === bound)?.alias ?? null };
   // ledger.seen.md is the region those rows were decided from: diffing against it applies each owner edit once.
   const seenText = nextText && read(at('ledger.seen.md'));
   const seen = seenText ? lift(parseLedger(seenText, { repo: s.repo, previous: lastRaw }).ledger) : last || current;
@@ -390,10 +408,7 @@ export function tick(ctx) {
     if (was === 'stopped' && rec.endedAt && rec.metrics && agent?.state === 'done'
         && rec.id === agent.id && rec.sessionId && rec.sessionId === agent.sessionId) continue;
     // An agent ID can outlive a native session. Each session needs its own end time and metrics row.
-    if (agent?.sessionId && agent.sessionId !== rec.sessionId) {
-      delete rec.metrics;
-      rec.endedAt = null;
-    }
+    if (agent?.sessionId && agent.sessionId !== rec.sessionId) rec.endedAt = null;
     // A readable account that does not list it: gone, unless it was launched so recently that it is still registering.
     rec.state = agent?.state ?? (ENDED.has(was) ? was : registering(rec, now) ? 'working' : 'stopped');
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
@@ -403,6 +418,8 @@ export function tick(ctx) {
       rec.endedAt = null;
       delete rec.limited;
     }
+    // A new or resumed native session with no end time needs its metrics written at its next stop or end, even if an older loop kept the flag.
+    if (rec.sessionId && !rec.endedAt) delete rec.metrics;
     // §12: blocked on a usage limit → limited, and its account cools until the stated reset.
     const blocked = rec.state === 'blocked' ? accountStatus(rec.account, true) : null;
     const until = blocked?.loggedIn && !blocked.metered && limitCooling(sessions.logs(cli(rec.account), rec.id ?? rec.name) ?? '', now);
@@ -439,7 +456,7 @@ export function tick(ctx) {
   if (checked.down) return checked.down;
   const facts = checked.value;
   if (s.coordinator_failover === 'on' && !s.paused) {
-    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev });
+    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, cli, now, st, ev, lineOk });
   }
   const display = coordinatorDisplay(dir, s);
   const judgments = readJudgments(dir);
@@ -630,14 +647,14 @@ export function tick(ctx) {
       continue;
     }
     if (fullSlot(s, [...records, ...assigned], slots, limited)) { keep(); continue; }
-    let prompt;
-    try {
-      prompt = stagePrompt({ stage, issue, pr, goal: d.facts.goal, codex: onCodex, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
-    } catch (e) { // never a launch and never a crash: the row waits for the coordinator
+    const refusePrompt = e => {
       d.next = { ...d.next, status: 'blocked', next: `${stage} not launched: ${e.message}` };
       ev({ type: 'launch-refused', ...tag(d.row), stage, detail: `${ref(d.row)}: ${e.message}`, judgment: true }, `${ref(d.row)}: ${stage} not launched: ${e.message}`);
-      continue;
-    }
+    };
+    let prompt;
+    try {
+      if (stage !== 'review') prompt = stagePrompt({ stage, issue, pr, goal: d.facts.goal, codex: onCodex, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
+    } catch (e) { refusePrompt(e); continue; }
     const needsAccount = !onCodex && !coordinatorRefines;
     if (needsAccount && !choosable) {
       snapshots = Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)]));
@@ -688,6 +705,13 @@ export function tick(ctx) {
       continue;
     }
     if (stage === 'refine' && display.selection !== coordinatorDisplay(dir, s).selection) { keep(); continue; }
+    let run = {};
+    if (stage === 'review') {
+      try {
+        run = reviewRun(stage, s, d.facts.pr.previousReview, { dir });
+        prompt = stagePrompt({ stage, pr, settings: s, rounds: run.rounds });
+      } catch (e) { refusePrompt(e); continue; }
+    }
     let selection;
     if (onCodex) {
       try { selection = codex.chooseImplementation(s, () => usage(home(repo)), st.codexCooling, now); }
@@ -730,7 +754,6 @@ export function tick(ctx) {
     }
     if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
     const name = nextFreeName(baseName, taken, attempt);
-    const run = reviewRun(stage, s);
     const compaction = stageCompaction(s, onCodex);
     const opts = { name, ...stageModels(s, stage), compaction, mcp: s.mcp ?? 'none', // missing fails closed
       scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId }), prompt };
@@ -762,7 +785,7 @@ export function tick(ctx) {
     rec.id = launched.id;
     rec.compaction = onCodex ? launched.compaction : compaction;
     d.next.session = name;
-    if (stage === 'review') d.startedReview = true; // The new run has yet to report.
+    if (stage === 'review') d.startedReview = run.runId !== d.facts.pr?.run;
     out.launched.push(name);
     ev({ type: 'launch', ...tag(d.row), stage, session: name, account: choice.alias, detail: onCodex ? { transport: 'codex', profile: rec.profile, compaction: rec.compaction } : sessions.launchArgs(opts) }, `${ref(d.row)} ${stage}: ${name} on ${route}`);
   }
@@ -791,21 +814,44 @@ export function tick(ctx) {
     return marker(latest);
   };
 
+  const seenReviewItems = new Set(judgments.filter(e => e?.type === 'review-item').map(e => reviewItemKey(e.detail)));
   // 8. Events: a stage-done for each stage the facts finished, then advance's own events.
+  const announced = new Set(judgments.filter(e => e?.type === 'review-default')
+    .flatMap(({ detail }) => detail.choices.map(({ id }) => `${detail.url}#${id}`)));
+  const defaultLog = new Set(st.pendingDefaultLog);
   for (const d of decided) {
     const pr = d.facts?.pr;
+    for (const publication of pr?.defaults ?? []) {
+      const { url } = publication;
+      const choices = publication.choices.filter(({ id }) => !announced.has(`${url}#${id}`));
+      if (!choices.length) continue;
+      for (const { id, choice } of choices) {
+        announced.add(`${url}#${id}`);
+        defaultLog.add(`${ref(d.row)} review default [${id}](${url})${choice ? ` — ${choice}` : ''}`);
+      }
+      ev({ type: 'review-default', ...tag(d.row), stage: 'review', detail: { url, choices }, judgment: true });
+    }
     if (d.facts) {
       // A final label read can change which PR the ledger shows. Use that PR's own report.
       const held = isHeld(d.row) || d.next.labelHolds?.length;
       const recorded = d.facts.recorded;
       const report = held && recorded?.number === d.next.pr ? recorded : pr;
       d.next.reviewProgress = !d.startedReview && report?.round && report.number === d.next.pr ? reviewProgressText(report) : null;
+      if (report && report.number === d.next.pr) {
+        for (const item of report.reviewItems) {
+          const key = reviewItemKey(item);
+          if (seenReviewItems.has(key)) continue;
+          ev({ type: 'review-item', repo: repoOf(d.row), task: d.row.issue, stage: 'review', judgment: true,
+            detail: { pr: report.number, ...item } });
+          seenReviewItems.add(key);
+        }
+      }
     }
     if (pr?.run && pr.number === d.next.pr && !isHeld(d.row) && (d.row.status === 'reviewing' || d.next.status === 'reviewing')) {
       const repo = repoOf(d.row);
       const seenRun = judgments.some((e) => e?.type === 'review-long' && e.repo === repo && e.task === d.row.issue
         && e.detail.pr === pr.number && e.detail.run === pr.run);
-      const trigger = pr.observations.find((m) => m.round >= s.review_long_round || m.reopens >= s.review_long_reopens);
+      const trigger = pr.observations.find((m) => m.publishedRounds >= s.review_long_round || m.reopens >= s.review_long_reopens);
       if (trigger && !seenRun) ev({ type: 'review-long', repo, task: d.row.issue, stage: 'review', judgment: true,
         detail: { pr: pr.number, run: pr.run, ...trigger } });
     }
@@ -846,6 +892,12 @@ export function tick(ctx) {
     st.refineWaits = waits;
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }
+  if (defaultLog.size) {
+    // A judgment can be delivered before ledger.next.md reaches disk. Keep its lines until that snapshot exists.
+    st.pendingDefaultLog = [...defaultLog];
+    writeJson(at('loop.json'), st);
+    logLines.push(...st.pendingDefaultLog.filter(line => !base.log.some(entry => entry.event === line)));
+  }
   flush();
   report(rowProblems); // #206: the problems whose events were just written reach disk before anything later in the tick can fail or stop.
   for (const d of decided) if (d.row.recheck && d.actions.some(a => a.kind === 'owner-question' && a.judgment)) rmSync(d.row.recheck);
@@ -879,12 +931,13 @@ export function tick(ctx) {
     log = [...log, ...next.log.slice(stillActive)];
   }
   const metered = accountStatus(coordinator.alias, false).metered;
-  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered) saveCoordinator(dir, { ...coordinator, metered });
+  if (!existsSync(at('coordinator.json')) || coordinator.metered !== metered || coordinatorOf(dir, {}).alias !== coordinator.alias) recordRoute(dir, { ...coordinator, metered });
   const { identity, refineOwner } = coordinatorDisplay(dir, s);
   const ledger = {
     preserved, decisions: withObservations(current.decisions),
     ...(v2 && { version: 2 }),
-    summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered),
+    summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered) // #202 F035: an Active header keeps its Refine line present or absent
+      .filter((l) => !l.startsWith('- Refine:') || !current.summary || current.summary.some((x) => x.startsWith('- Refine:'))),
     header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
       loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it
@@ -899,6 +952,7 @@ export function tick(ctx) {
   const changed = !!nextText || renderLedger(ledger) !== lastText
     || ledger.summary.join('\n') !== current.summary?.join('\n')
     || (parsed.problems.length > 0 && body.slice(found.start, found.end).replaceAll('\r\n', '\n') !== lastText);
+  delete st.pendingDefaultLog; // finish() saves this after any changed ledger has been staged.
   if (changed) {
     ledger.header.changed = `${iso(now).slice(0, 16).replace('T', ' ')} UTC`;
     const text = renderLedger(ledger);
@@ -915,8 +969,7 @@ export function tick(ctx) {
       const line = parseLedger(latest, { repo: s.repo }).ledger.decisions;
       if (latest !== original && (!line || !current.decisions || latest.replace(line, () => current.decisions) !== original)) return false;
       ledger.decisions = withObservations(line); // A forced takeover on another host can update this marker mid-tick, so keep its latest selection and presentation receipts.
-      writeSource({ repo: s.repo, src: s.src, gh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) });
-      return true;
+      return writeSource({ repo: s.repo, src: s.src, gh, was: fresh, body: spliceLedger(fresh, renderLedger(ledger, { eol: fresh.includes('\r\n') ? '\r\n' : '\n' })) }); // #202 F045: false when a discussion's own lookup reads another body
     });
     if (written.down) return written.down;
     if (written.value) {

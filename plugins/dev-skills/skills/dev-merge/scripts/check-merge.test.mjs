@@ -4,8 +4,8 @@ import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  cleanupOutcome, collectPlugins, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
-  renderCi, renderCloseout, renderReport, resolvePr, t, verifyMerge, warningText,
+  applyEdits, cleanupOutcome, collectPlugins, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
+  renderCi, renderCloseout, renderReport, resolvePr, reviewEvidence, t, verifyMerge, warningText,
 } from './check-merge.mjs';
 import {
   PROTECTED, REBUILDABLE, SCRATCH, apply, commandFor, deniedResults, dirtyOf, execute, ignoredEntries, ignoredOf, listsFrom, matches, mergeResults, parseWorktrees,
@@ -289,6 +289,29 @@ test('AC-3d the real verdict decides: a fenced example, a missing one or two of 
   // A report quoted whole inside a fence supplies neither a verdict nor a reviewed head.
   const quoted = { ...terminal(), body: `<!-- review-pr: run1 round=2 phase=review -->\n\n\`\`\`\n${terminal().body.split('\n').slice(1).join('\n')}\n\`\`\`\n` };
   assert.equal(gate({ pr: pr({ comments: [quoted] }), ...contained }).reason, 'review-evidence-stale');
+});
+
+test('#210 AC-4 a full review whose only findings are residual P2/P3 is merge evidence, and its verdict decides', () => {
+  const findings = [
+    '| ID | Priority | Finding / concrete impact / smallest remedy | Evidence at reviewed head | Ledger state / adjudication |',
+    '|---|---|---|---|---|',
+    '| F011 | P2 | No test covers an empty list; add one. | `list.test.mjs` has no empty-list case. | residual |',
+    '| F012 | P3 | The usage text names the wrong flag. | `run.mjs` prints `--dry`. | residual |',
+    '',
+    'Ledger: F011 reopens=0 residual · F012 reopens=0 residual',
+  ].join('\n');
+  const summary = 'Unresolved P0/P1: none. Residual P2/P3: F011, F012.';
+  const review = (verdict) => {
+    const comment = terminal(H, B, { skill: 'dev-review-pr', phase: 'review', verdict });
+    // Step 2's full review publishes `phase=review` under a `full` heading, not the fixture's `final-full`; the summary follows the verdict, as in the reviewer template.
+    return { ...comment, body: comment.body.replace('— final-full', '— full').replace('No new findings', findings).replace(`Verdict: ${verdict}\n`, `Verdict: ${verdict}\n${summary}\n`) };
+  };
+  const eligible = review('approval-eligible');
+  assert.match(eligible.body, /^## PR review — round 2 \/ 10 — full$/m);
+  assert.match(eligible.body, /\| F012 \| P3 .* \| residual \|\n/);
+  assert.match(eligible.body, /^Verdict: approval-eligible\nUnresolved P0\/P1: none\. Residual P2\/P3: F011, F012\.\n\n---$/m);
+  assert.deepEqual(reviewEvidence(pr({ comments: [eligible] })), { ok: true, kind: 'terminal-comment', url: eligible.url, base: B });
+  assert.equal(reviewEvidence(pr({ comments: [review('continue')] })).reason, 'review-evidence-stale', 'the same rows under continue are no evidence');
 });
 
 test('AC-3d a usage field in the review signature gives the same review evidence', () => {
@@ -1239,6 +1262,81 @@ const discovery = (overrides = {}) => ({
   issueMeta: { 129: { labels: ['bug', 'area:core'] }, 75: { labels: ['story', 'area:core', 'area:infra'] } },
   tracking: [{ number: 71, labels: ['tracking', 'area:core'] }, { number: 126, labels: ['tracking', 'area:infra'] }],
   trackerBodies: { 71: NEXT_BODY }, args: {}, ...overrides,
+});
+
+test('terminal review items reach the closeout, guarded tracker edit and handover without a target', () => {
+  const proposal = `https://github.com/${REPO}/pull/1#issuecomment-10`;
+  const fix = `https://github.com/${REPO}/pull/1#issuecomment-11`;
+  const rows = [
+    '| Review item | Change or open proposal |',
+    '|---|---|',
+    `| Scope proposal [S1](${proposal}) | Preview \`a \\| b\`? |`,
+    `| beyond-AC [B1](${fix}) | Unreadable input now exits with code 2. |`,
+  ].join('\n');
+  const comment = terminal();
+  const input = { repo: REPO, pr: { number: 1 }, merge: { sha: M, parent: B, verified: true }, validation: ['`npm test` passed'] };
+  const snapshot = () => gate({ pr: pr({ comments: [comment] }), ...contained });
+  const control = renderCloseout({ ...input, gate: snapshot() });
+  assert.equal(control, `<!-- dev-merge:closeout pr=1 head=${H} -->
+## Merge closeout
+
+As the owner asked in the current session, PR #1 was squash merged as [ccccccc](https://github.com/${REPO}/commit/${M}).
+
+### Merge checks
+
+| Item | Result |
+| --- | --- |
+| Reviewed head | [aaaaaaa](https://github.com/${REPO}/commit/${H}), [review evidence](${comment.url}) |
+| base branch before the merge | [bbbbbbb](https://github.com/${REPO}/commit/${B}); base branch unchanged since the review |
+| Merge result | ✅ parent and tree match the verified result |
+| base branch CI | ❓ no run found (the base branch's workflows may be path-filtered; this merge may not have triggered any) |
+
+### Review and validation
+
+- \`npm test\` passed
+
+### Cleanup
+
+| Item | Target | Result |
+| --- | --- | --- |
+| 🧹 none | — | — |
+`);
+  comment.body += `\n| Scope proposal resolved [S2](${proposal}) | Owner declined. |\n| F002 | fixed-pending-review | — | Restores the accepted exit code. |\n`;
+  assert.equal(renderCloseout({ ...input, gate: snapshot() }), control);
+  comment.body = comment.body.replace('\nVerdict:', `\n\n${rows}\n\nVerdict:`);
+  const gated = snapshot();
+  assert.equal(gated.verdict, 'pass');
+  const steps = `- [Scope proposal S1](${proposal}) — Preview \`a | b\`?\n- [beyond-AC B1](${fix}) — Unreadable input now exits with code 2.`;
+  const nextSection = `### Next steps\n\n${steps}\n\n`;
+  assert.equal(renderCloseout({ ...input, gate: gated }), control.replace('### Cleanup', nextSection + '### Cleanup'));
+  assert.ok(renderReport({ ...input, gate: gated, next: ['Check the release.'] }).endsWith(`- Check the release.\n${steps}\n`));
+
+  // The alternate approval transport carries the same original links, even without a review URL in gh's JSON.
+  const signed = approval({ body: comment.body + '\n| Scope proposal S3 | Include drafts? |' });
+  delete signed.url;
+  const signedPr = pr({ comments: [], reviews: [signed] });
+  assert.deepEqual(reviewEvidence(signedPr).items, gated.evidence.items, 'ignore the row without a source permalink');
+  const formal = gate({ pr: signedPr, ...contained, mergeTree: { tree: T2 }, mainChanges: [] });
+  assert.equal(formal.verdict, 'pass');
+  assert.ok(renderCloseout({ ...input, gate: formal }).includes(nextSection));
+
+  const discover = (options = {}) => discoverTargets(discovery({ gate: gated, ...options }));
+  const [target] = discover().next;
+  assert.equal(target.issue, 71);
+  const { body } = applyEdits(NEXT_BODY, [target.reviewEdit]);
+  assert.ok(body.includes(`| 1 | a |\n\n${steps}\n\n## Open questions`));
+  assert.equal(discover({ trackerBodies: { 71: body } }).next[0].reviewEdit, undefined, 'retry preserves the list');
+  assert.equal(applyEdits(NEXT_BODY.replace('1 | a', '1 | changed'), [target.reviewEdit]).reason, 'section-changed');
+  const create = discover({ trackerBodies: { 71: '## Current work\n' } }).next[0].reviewEdit;
+  assert.equal(create.create.content, steps);
+  const explicit = discover({ args: { next: { issue: 71, comment: 3 } } }).next[0];
+  assert.equal(explicit.reviewSteps.map(step => `- ${step}`).join('\n'), steps);
+
+  const missing = discover({ tracking: [], args: { mode: 'handover' } });
+  assert.deepEqual(missing.next, []);
+  const handover = renderCloseout({ ...input, gate: gated, mode: 'handover', warnings: missing.warnings });
+  assert.ok(handover.includes(nextSection));
+  assert.ok(handover.includes('no next-steps target found'));
 });
 
 test('AC-8a issues come from PR-body keywords and closing references; args narrow but never drop what the PR closes', () => {

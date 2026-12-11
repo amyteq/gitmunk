@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { coordinatorName } from '../../../scripts/session.mjs';
 import { batchDirectories } from './config.mjs';
 import { pidAlive } from './events.mjs';
 import { sourceUrl } from './facts.mjs';
 import { parseLedger } from './ledger.mjs';
+import { poolAlias, publicName } from './summary.mjs';
 
 function inspect(dir) {
   const unreadable = [];
@@ -37,7 +38,7 @@ function inspect(dir) {
   const agent = identity?.agent ?? (binding ? 'codex' : null);
   const session = identity?.locator ?? identity?.label ?? null;
   const accounts = Array.isArray(settings?.accounts) ? settings.accounts.filter(a => typeof a?.dir === 'string') : [];
-  const alias = accounts.find(a => resolve(a.dir) === identity?.accountDir)?.alias;
+  const alias = poolAlias(identity, accounts); // #202 D3: as the Active coordinator line resolves it
   const conflicts = [];
   function compare(field, records) {
     const values = Object.fromEntries(Object.entries(records).filter(([, v]) => v != null));
@@ -66,7 +67,7 @@ function inspect(dir) {
   if (active) compare('agent', { 'coordinator-display.json': agent, 'ledger.last.md': summary(active[1].toLowerCase()) });
   const running = lease && !lease.holder && lease.host === hostname() && Number.isInteger(lease.pid) && lease.pid > 0 && pidAlive(lease.pid);
   return { dir, repo, source: settings?.src ? sourceUrl(repo, settings.src) : null, agent,
-    ...(agent === 'claude' ? { session: session ?? route?.coordinator ?? null, account: alias ?? route?.alias ?? null }
+    ...(agent === 'claude' ? { session: session ?? ('locator' in identity || 'label' in identity ? null : route?.coordinator ?? null), account: publicName(alias) ?? (identity?.accountDir ? null : route?.alias) ?? null }
       : { threadId: binding?.threadId ?? null }),
     loop: running ? { state: 'running', pid: lease.pid } : { state: 'stopped' }, paused: settings?.paused ?? false, conflicts, unreadable };
 }

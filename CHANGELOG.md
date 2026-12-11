@@ -4,6 +4,28 @@
 
 - `scripts/coordinators.mjs` gains `b <batch> status|pause|resume|clear|start`, which runs that `dev-batch` subcommand with the helper version the batch uses and refuses the subcommands that need the coordinator's judgment, and `attach <batch>`, which opens the coordinator's Claude background session from its account. The script is now executable, so it can be linked onto the `PATH`.
 
+- `dev-skills` 0.10.38 adds an optional named Remote Control background session for Claude reviewers in `/dev-review-pr`. The launcher measures a local packet against a per-run token budget, collects the final report and transcript usage, and records the size and SHA-256 of each input file on every route (#208).
+
+- `dev-skills` 0.10.37 counts the full transcript when a resumed Claude batch worker ends, keeping one metrics record per native session. `/dev-batch status` reports usage unknown for a subscription whose snapshot is over seven days old (#228).
+
+- `dev-skills` 0.10.36 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
+
+- `dev-skills` 0.10.35 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
+
+- `dev-skills` 0.10.34 updates `dev-refine-issue` to cite existing behaviour at the task's base commit and account for files that required tests keep in sync. A pre-publication checklist and a worked shared-setting example show how to review both rules (#214).
+
+- `dev-skills` 0.10.33 makes batch reviews publish each adopted default in a marked PR comment before continuing. The batch ledger links each finding and choice to that comment, and the coordinator announces them to the owner. The terminal report and approval-eligible note list the defaults still in use (#212).
+
+- `dev-skills` 0.10.32 shows the active Claude coordinator’s recorded model and effort in the `dev-batch` ledger. The usage-cap bullet also shows the batch’s effective autocompact window and coordinator failover setting (#207).
+
+- `dev-skills` 0.10.31 stops helpers when `DEV_SKILLS_CONFIG` names a missing file and reports the selected path. The host checker flags the same problem for Claude and Codex. A missing default file still gives empty settings, and an empty selector disables discovery (#209).
+
+- `dev-skills` 0.10.30 makes `dev-batch` init and takeover take a Claude coordinator's session name from its own `claude agents` listing entry or transcript, and its account from `CLAUDE_CONFIG_DIR` matched against the pool and then the settings file. `coordinator.json`, the lease, the display record, the `Active coordinator:` line, the routing marker and the loop's later writes agree after every takeover, on the joining path too. `--session-label` and `--claude-account` become cross-checks reported in `warnings`. A Codex coordinator shows `--codex-profile`. Takeover also warns about hand-written coordinator lines outside the ledger region and leaves them unchanged, and its header edit changes only the header lines: it refuses `ledger-region` and changes nothing when a header line is missing, duplicated or misplaced. A handover whose paused tick cannot publish the ledger launches no successor, and the login warnings name an account by its alias, never its directory (#202). Stop the old loop with `B stop` and run takeover with the updated helper before resuming an existing batch: a loop of an earlier version shows a settings-file account as unknown.
+
+- `dev-skills` 0.10.29 makes `/dev-batch` retry a deferred Claude coordinator handover by the source account’s usage reset. If the coordinator is still idle and its transcript has no entry since the reset, the loop stops it and resumes the same session with `continue`. Its name, history and event-wait selection survive the reset (#203).
+
+- `dev-skills` 0.10.28 makes `/dev-review-pr` record P2/P3 findings `residual` instead of starting a writer phase in two cases. When the full review that follows a clean delta finds no P0/P1 or `requirement-gap`, its P2/P3 are recorded `residual` and the run goes to the terminal approval check. A numbered round where only P3s are open and no disposition is pending records them `residual` too. A numbered round's writer that starts for a P0/P1, or for an open P2, still takes the open P2/P3. The terminal report and the approval-eligible comment list the residual IDs, and a `/dev-merge` test confirms that such a review counts as merge evidence (#210).
+
 - `dev-skills` 0.10.27 redelivers #196, #198 and #181, which merged under 0.10.23 after some hosts had already cached that version, so a beta update now installs `dev-batch`'s coordinator failover (`handover.mjs`) too. `/dev-merge`'s gate stops a PR that changes a plugin's files without raising its `version` above the base branch's current version, and names the plugin, both versions and the next free patch. Every snapshot, including the one right before the merge, collects these facts with `check-merge.mjs plugins` (#200).
 
 - `dev-skills` 0.10.26 makes the `dev-batch` loop log `ledger-unreadable-row` once per problem (its row and reason) instead of on every tick. A changed reason or a problem that returns after a fix is logged again. After updating, the first tick that writes its events logs each current problem once (#206).

@@ -153,7 +153,7 @@ export function readSettings(env = process.env) {
   if (!path) return {};
   let bytes;
   try { bytes = readFileSync(path); } catch (error) {
-    if (error.code === 'ENOENT') return {};
+    if (error.code === 'ENOENT' && !env.DEV_SKILLS_CONFIG) return {};
     throw new SettingsError(`${path}: cannot read settings (${error.code})`);
   }
   const fail = (message) => { throw new SettingsError(`${path}: ${message}`); };
