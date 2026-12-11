@@ -1102,6 +1102,28 @@ test('a usage-limited session moves to the other account', () => {
   assert.equal(w.ledger().rows[0].session, 'er-i41a2');
 });
 
+test('a blocked usage-limit stop is retried when a failed log read still reports the limit', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })], accounts: ['A1', 'A2'] });
+  w.issues[41] = { refined: true };
+  const id = w.agent('er-i41a', { state: 'blocked', stage: 'implement', issue: 41 });
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  w.stopFails = true;
+  const first = w.tick(T(12));
+  assert.deepEqual(first.events.filter(e => e.type === 'stop-failed').map(e => e.session), ['er-i41a']);
+  assert.equal(w.sessions()[0].limited, true);
+
+  w.stopFails = false;
+  const ctx = w.ctx(T(12, 5));
+  ctx.claude = (cmd, args, opts) => args[0] === 'logs' && args[1] === id
+    ? { code: 1, stdout: w.logs[id], stderr: 'read failed' } : w.claude(cmd, args, opts);
+  const { stopped, launched } = tick(ctx);
+  assert.deepEqual([stopped, launched], [['er-i41a'], ['er-i41a2']]);
+  const [current] = w.ledger().rows;
+  const replacement = w.sessions().at(-1);
+  assert.deepEqual([current.status, current.session], ['implementing', 'er-i41a2']);
+  assert.deepEqual([replacement.account, replacement.attempt], ['A2', 1]);
+});
+
 const graceNote = { type: 'user', isMeta: true, usageLimitNote: 'wrap_up' };
 const turnEnd = { type: 'system', subtype: 'turn_duration' };
 const resetText = "You've hit your 5-hour limit · resets 2:10am (Australia/Melbourne)";
