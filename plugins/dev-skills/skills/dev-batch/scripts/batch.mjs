@@ -601,11 +601,12 @@ function launchStage(dir, flags) {
   const task = taskOf(flags.task, settingsOf(dir), ledgerOf(dir)); // D11
   const { issue, repo, ref } = task;
   const stage = Object.hasOwn(STAGES, flags.stage ?? '') ? flags.stage : bad('--stage must be refine, implement, review or merge');
+  if (flags['fresh-run'] && stage !== 'review') bad('--fresh-run requires --stage review');
   const pre = settingsOf(dir); // #58: with a loop running, a full slot refuses before the lease as well as under it, so it stops no loop
   const same = sameTask(pre, task);
   // D8: a row's labels are read in its own repository
   if (Array.isArray(pre.slots) && loopHere(leaseOf(dir), dir) && ledgerOf(dir).rows.some(same)) {
-    slotCheck(pre, codex.observedRecords(dir), same, stage, issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { ...pre, repo }).labels);
+    slotCheck(pre, codex.observedRecords(dir), same, stage, issueFacts(fetchFacts({ repo, issues: [issue], gh }), issue, { ...pre, repo, gh }).labels);
   }
   return underLease(dir, () => {
     const s = settingsOf(dir);
@@ -685,7 +686,7 @@ function launchStage(dir, flags) {
     const onCodex = codex.usesCodex(s, stage);
     let prompt;
     try {
-      prompt = stagePrompt({ stage, issue, pr, goal: facts.goal, codex: onCodex, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
+      if (stage !== 'review') prompt = stagePrompt({ stage, issue, pr, goal: facts.goal, codex: onCodex, settings: s, authorization: s.authorization, ledgerUrl: sourceUrl(s.repo, s.src) });
     } catch (e) { refuse('launch-refused', { detail: e.message }); }
 
     if (onCodex && (facts.pr || facts.verdict?.state !== 'ready' || facts.verdict.revision !== facts.task.revision)) {
@@ -723,6 +724,13 @@ function launchStage(dir, flags) {
     const lockRepo = repo === s.repo ? undefined : repo;
     const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
     if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
+    let run = {};
+    if (stage === 'review') {
+      try {
+        run = reviewRun(stage, s, facts.pr.previousReview, { dir, fresh: flags['fresh-run'] });
+        prompt = stagePrompt({ stage, pr, settings: s, rounds: run.rounds });
+      } catch (e) { refuse('launch-refused', { detail: e.message }); }
+    }
     const reader = codex.usageReader(dir, now);
     let selection;
     if (onCodex) {
@@ -751,7 +759,7 @@ function launchStage(dir, flags) {
     const compaction = stageCompaction(s, onCodex);
     const { model, effort } = stageModels(s, stage);
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt: 1, account: choice.alias, id: null, sessionId: null, startedAt, endedAt: null, state: 'working', effort, autocompact: compaction.window ?? null };
-    Object.assign(rec, reviewRun(stage, s));
+    Object.assign(rec, run);
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, selection));
     if (slots.length) rec.slots = slots;
     writeJson(join(dir, 'sessions.json'), [...records, rec]); // R9: recorded before it launches, as the loop does
@@ -768,7 +776,7 @@ function launchStage(dir, flags) {
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
       { ...rec, id: launched.id, compaction: onCodex ? launched.compaction : compaction }]);
     changeLedger(dir, (l) => Object.assign(l.rows.find(same), { status: STAGES[stage], pr, session: name, next: '',
-      ...(stage === 'review' && { reviewProgress: null }) }));
+      ...(stage === 'review' && run.runId !== facts.pr?.run && { reviewProgress: null }) }));
     events.appendEvent(dir, { type: 'launch', task: issue, ...(v2 && { repo }), stage, session: name, account: choice.alias,
       detail: rec.codex_usage ? { transport: 'codex', profile: rec.profile } : 'relaunched by the coordinator' }, now);
     return { launched: name, account: choice.alias, compaction: onCodex ? launched.compaction : compaction,
@@ -1248,7 +1256,7 @@ const M = { type: 'string', multiple: true };
 const IDENTITY_FLAGS = { coordinator: S, 'session-label': S, 'claude-account': M, 'codex-profile': S, 'refine-owner': S };
 const FLAGS = {
   ask: {}, init: { ...IDENTITY_FLAGS, src: S, tasks: S, settings: S, authorization: S, checkout: M, 'repo-abbr': M }, setup: { acct: M, apply: B },
-  add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S, comment: S, selection: S }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
+  add: { tasks: S, pos: S, hold: S, checkout: M, 'repo-abbr': M }, rm: { task: S, stop: B }, launch: { task: S, stage: S, comment: S, selection: S, 'fresh-run': B }, handover: { acct: S }, takeover: { ...IDENTITY_FLAGS, force: B },
   pause: {}, resume: {}, config: { authorization: S, checkout: M }, status: {}, clear: {}, start: {}, stop: { force: B, attempt: S }, run: {}, tick: {}, wait: { timeout: S, wake: B, selection: S },
   decision: { selection: S, task: S, comment: S, action: S, fingerprint: S, 'body-file': S },
   coordinators: { text: B }, wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },

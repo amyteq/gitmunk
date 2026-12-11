@@ -8,6 +8,7 @@ import { resolveSettings } from './config.mjs';
 import { queueJudgment, takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { askingStage, reconcile, run, tick } from './loop.mjs';
+import { reviewRun } from './prompts.mjs';
 import { noTable, stubBin, tempDir, withPath } from './test-helpers.mjs';
 import { scan } from './wake.mjs';
 
@@ -156,7 +157,7 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
     const id = (0xb0000000 + ++ids).toString(16);
     w.agents[acct(alias).dir].push({ id, sessionId: `session-${id}`, name, state, status, cwd, startedAt: '' });
     if (record) {
-      w.records.push({ name, stage, issue, ...(repo && { repo }), pr, attempt: 1, account: alias, id, sessionId: `session-${id}`, startedAt: new Date(T(10)).toISOString(), endedAt: null, state });
+      w.records.push({ name, stage, issue, ...(repo && { repo }), pr, ...reviewRun(stage, settings), attempt: 1, account: alias, id, sessionId: `session-${id}`, startedAt: new Date(T(10)).toISOString(), endedAt: null, state });
       writeFileSync(join(dir, 'sessions.json'), JSON.stringify(w.records));
     }
     return id;
@@ -3105,6 +3106,79 @@ const roundReport = (repo, pr, round, minute) => ({
   url: `https://github.com/${repo}/pull/${pr}#issuecomment-${round}`,
 });
 
+function publishedRound(run, round, verdict = 'continue', head = HEAD) {
+  const report = roundReport(REPO, 50, round, round);
+  report.body = `<!-- dev-review-pr: ${run} round=${round} phase=review -->
+## Review — ${round} / 10
+Base: [base](https://github.com/${REPO}/commit/${BASE}) · Reviewed head: [head](https://github.com/${REPO}/commit/${head})
+Ledger: none
+Verdict: ${verdict}`;
+  return report;
+}
+
+test('automatic review relaunch passes the unfinished ID and original budget, and rotates after a terminal review', () => {
+  for (const [verdict, legacy] of [['continue', false], ['continue', true], ['approval-eligible', false]]) {
+    const w = world({ rows: [row(1, 41)] });
+    configure(w, { reviewer_model: 'example-model', reviewer_effort: 'high' });
+    const pr = { number: 50 };
+    w.issues[41] = { pr };
+    assert.deepEqual(w.tick(T(10)).launched, ['er-pr50']);
+    const original = w.sessions()[0].runId;
+    if (legacy) {
+      const records = w.sessions();
+      delete records[0].reviewConfig; // the launch event still has the delivered role settings
+      writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(records));
+    }
+    pr.reports = [publishedRound(original, 1, verdict, BASE)];
+    if (verdict === 'continue') {
+      const writer = publishedRound(original, 1, 'blocked');
+      writer.body = writer.body.replace('phase=review', 'phase=writer');
+      pr.reports.push(writer);
+    }
+    configure(w, { rounds: '12' });
+    w.set('er-pr50', 'stopped');
+    assert.deepEqual(w.tick(T(11)).launched, ['er-pr502']);
+    const { runId, rounds } = w.sessions().at(-1);
+    assert.equal(runId === original, verdict === 'continue');
+    assert.equal(rounds, verdict === 'continue' ? 10 : 12);
+    const args = w.launches().at(-1).args;
+    assert.ok(args.at(-2).includes(`Use ${runId} as the run ID`));
+    assert.equal(args.at(-1), `/dev-review-pr pr=50 ${rounds} codex claude`);
+  }
+});
+
+test('review-long counts distinct published rounds across runs on the same PR', () => {
+  const w = world({ rows: [
+    row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' }),
+    row(2, 42, { status: 'reviewing', pr: 51, session: 'er-pr51' }),
+  ] });
+  for (const [issue, pr] of [[41, 50], [42, 51]]) w.agent(`er-pr${pr}`, { stage: 'review', issue, pr, state: 'working' });
+  const reports = [1, 2, 3].map(r => publishedRound('first', r));
+  const publish = (run, round, phase) => {
+    const report = publishedRound(run, round);
+    report.body = report.body.replace('phase=review', `phase=${phase}`);
+    report.createdAt = new Date(T(10, reports.length + 1)).toISOString();
+    report.url = `https://github.com/${REPO}/pull/50#issuecomment-${reports.length + 1}`;
+    reports.push(report);
+    return report.url;
+  };
+  publish('second', 1, 'review');
+  publish('second', 1, 'writer');
+  w.issues[41] = { pr: { number: 50, reports } };
+  w.issues[42] = { pr: { number: 51, reports: [roundReport(REPO, 51, 1, 5)] } };
+  configure(w, { review_long_round: '5' });
+  w.tick(T(11));
+  assert.deepEqual(w.pending(), []);
+  const crossing = publish('second', 2, 'review');
+  publish('second', 2, 'writer');
+  w.tick(T(11, 1));
+  w.tick(T(11, 2));
+  assert.deepEqual(w.pending().map(e => [e.type, e.detail.run, e.detail.round, e.detail.publishedRounds, e.detail.url]),
+    [['review-long', 'second', 2, 5, crossing]]);
+  assert.equal(w.status()[41], 'reviewing');
+  assert.deepEqual(w.launches(), []);
+});
+
 function reviewWorld(options = {}) {
   const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' })] });
   w.agent('er-pr50', { state: 'working', stage: 'review', issue: 41, pr: 50 });
@@ -3196,6 +3270,7 @@ test('each long-review threshold fires independently on the first qualifying obs
     [5, 3, { review_long_round: 6, review_long_reopens: 3 }, 1],
   ]) {
     const w = reviewWorld(settings);
+    for (let r = 1; r < round; r++) w.report(r, '');
     w.report(round, count == null ? '' : count === 0 ? 'Ledger: none' : `Ledger: F001 reopens=${count}`);
     const tick = w.tick(T(11));
     assert.deepEqual([tick.launched, tick.stopped, w.pending().length], [[], [], alerts]);
@@ -3336,7 +3411,7 @@ test('long-review judgment survives pending and delivered restarts and links the
   assert.equal(w.pending().length, 1);
   const [event] = w.pending();
   assert.deepEqual([event.type, event.repo, event.task, event.stage, event.detail],
-    ['review-long', REPO, 41, 'review', { pr: 50, run: 'example', round: 3, phase: 'review', budget: 8, reopens: 2, url: first.url }]);
+    ['review-long', REPO, 41, 'review', { pr: 50, run: 'example', round: 3, phase: 'review', budget: 8, reopens: 2, publishedRounds: 1, url: first.url }]);
   const restart = () => {
     rmSync(join(w.dir, 'loop.json'));
     return w.tick(T(11, 5));
@@ -3652,7 +3727,7 @@ test('a PR label pins the recorded PR and its own review progress across ticks',
   report.body += '\n## Review — 3 / 8\nLedger: F001 reopens=2';
   w.issues[41] = {
     mention: { number: 51, author: 'other-dev', head: BASE, reports: [report] },
-    pr: { number: 50, reports: [roundReport(REPO, 50, 6, 10)] },
+    pr: { number: 50, reports: [publishedRound('earlier', 6, 'budget-exhausted')] },
   };
   w.onLabels = (_repo, n) => ok([n === 51 ? [{ name: 'hold' }] : []]);
   assert.deepEqual(w.tick(T(11)).launched, []);
@@ -3672,7 +3747,8 @@ test('a late review hold preserves the limited worker and the outstanding headro
   const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' })], accounts: ['A1', 'A2'], cap: 1 });
   const id = w.agent('er-pr50', { state: 'blocked', stage: 'review', issue: 41, pr: 50 });
   w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
-  w.issues[41] = { pr: { number: 50, reports: [roundReport(REPO, 50, 5, 5)] } };
+  const { runId } = w.sessions()[0];
+  w.issues[41] = { pr: { number: 50, reports: [1, 2, 3, 4, 5].map(r => publishedRound(runId, r)) } };
   configure(w, { review_usage_cap: '70' });
   const usage = (pct) => writeFileSync(join(w.accts[1].dir, 'dev-batch-usage.json'),
     JSON.stringify({ five_hour: { used_percentage: 10 }, seven_day: { used_percentage: pct } }));
@@ -3687,7 +3763,7 @@ test('a late review hold preserves the limited worker and the outstanding headro
   assert.deepEqual([held.launched, held.stopped], [[], []]);
   assert.deepEqual(w.sessions().map((s) => [s.id, s.state]), [[id, 'limited']]);
   const [r] = w.ledger().rows;
-  assert.deepEqual([r.labelHolds, r.reviewProgress], [[prHold(50)], 'round 5/? · max reopens unknown']);
+  assert.deepEqual([r.labelHolds, r.reviewProgress], [[prHold(50)], 'round 5/10 · max reopens 0']);
 
   delete w.onLabels;
   usage(70);
@@ -3696,7 +3772,7 @@ test('a late review hold preserves the limited worker and the outstanding headro
   usage(69);
   const released = w.tick(T(11, 15));
   assert.deepEqual([released.stopped, released.launched], [['er-pr50'], ['er-pr502']]);
-  assert.deepEqual([w.sessions().at(-1).account, w.ledger().rows[0].reviewProgress], ['A2', undefined]);
+  assert.deepEqual([w.sessions().at(-1).account, w.ledger().rows[0].reviewProgress], ['A2', 'round 5/10 · max reopens 0']);
   assert.deepEqual(w.tick(T(11, 20)).events, []);
 });
 
