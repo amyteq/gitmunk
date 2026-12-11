@@ -1,9 +1,12 @@
-// Stage prompts and scope (spec §9, §11). Pure functions.
+// Stage prompts and scope (spec §9, §11).
 import { resolveSettings } from './config.mjs';
 import { profileArgument } from '../../../scripts/settings.mjs';
 import { GOAL_LIMIT, goalConditionLength } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { resumeReview } from '../../dev-review-pr/scripts/review-history.mjs';
+import { read } from './state.mjs';
 
 export { coordinatorName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 
@@ -42,7 +45,7 @@ export function coveredRepos(line, repos, source) {
   return new Set(named.length ? named : [source]);
 }
 
-export function stagePrompt({ stage, issue, pr, goal, codex, settings = {}, authorization, ledgerUrl }) {
+export function stagePrompt({ stage, issue, pr, goal, codex, settings = {}, authorization, ledgerUrl, rounds = settings.rounds }) {
   switch (stage) {
     case 'refine': return `/dev-refine-issue ${issue}\n\n${DECISION_POLICY}`;
     case 'implement':
@@ -54,7 +57,7 @@ export function stagePrompt({ stage, issue, pr, goal, codex, settings = {}, auth
         if (length > GOAL_LIMIT) throw new Error(`the /goal condition is ${length} characters; Claude Code takes at most ${GOAL_LIMIT}`);
       }
       return goal;
-    case 'review': return `/dev-review-pr pr=${pr} ${settings.rounds} ${settings.reviewer} ${settings.fixer}`;
+    case 'review': return `/dev-review-pr pr=${pr} ${rounds} ${settings.reviewer} ${settings.fixer}`;
     case 'merge':
       if (!authorization || !ledgerUrl) throw new Error('a merge prompt needs authorization and ledgerUrl');
       return `/dev-merge pr=${pr} issues=${issue} cleanup=own -- Squash merge PR #${pr} under the owner authorization quoted here: "${authorization}" (${ledgerUrl}). Leave the dev-batch ledger region between its markers unchanged; the batch loop updates it.`;
@@ -62,8 +65,68 @@ export function stagePrompt({ stage, issue, pr, goal, codex, settings = {}, auth
   }
 }
 
-// Store these launch fields together on the session and give the reporting coordinator the same ID.
-export const reviewRun = (stage, settings) => stage === 'review' ? { runId: randomUUID(), rounds: settings.rounds } : {};
+const roleKeys = ['reviewer', 'reviewer_model', 'reviewer_effort', 'fixer', 'fixer_model', 'fixer_effort'];
+
+// Before reviewConfig was recorded, automatic launches saved the delivered scope in the event log.
+function archivedConfig(dir, { session, runId }) {
+  if (!dir || !session) return null;
+  for (const line of (read(join(dir, 'events.jsonl')) ?? '').split('\n').reverse()) {
+    if (!line.includes(runId)) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (event.type !== 'launch' || event.stage !== 'review' || event.session !== session || !Array.isArray(event.detail)) continue;
+    const paragraphs = event.detail.at(-2)?.split('\n\n') ?? [];
+    const index = paragraphs.indexOf(`Use ${runId} as the run ID for this review and its published report markers.`);
+    if (index < 0) continue;
+    const roles = /^The owner's choice for the review phases: reviewer (codex|claude): (.+); fixer (codex|claude): (.+)\.$/.exec(paragraphs[index + 1]);
+    if (!roles) continue;
+    const config = { reviewer: roles[1], fixer: roles[3] };
+    for (const [role, fields] of [['reviewer', roles[2]], ['fixer', roles[4]]]) {
+      config[`${role}_model`] = fields.match(/(?:^|, )model ([^,]+)/)?.[1] ?? null;
+      config[`${role}_effort`] = fields.match(/(?:^|, )effort (\S+)$/)?.[1] ?? null;
+    }
+    return config;
+  }
+  return null;
+}
+
+// Older launches did not snapshot the two role configurations. A signed phase identifies its
+// provider and any pinned model/effort; CLI defaults still need the review skill's phase check.
+function publishedConfig(reports) {
+  const config = {};
+  for (const { reviewer, body } of reports) {
+    const role = reviewer ? 'reviewer' : 'fixer';
+    const signature = body.match(/^(?:🔎|✏️) (claude|codex)·([^·\n]+)·([^·\n]+) · /m);
+    if (!signature) continue;
+    config[role] = signature[1];
+    for (const [index, field] of [[2, 'model'], [3, 'effort']]) {
+      const value = signature[index].replace(/ \(requested\)$/, '');
+      if (value === 'N/A (not emitted)' && field === 'effort') config[`${role}_effort`] = null;
+      else if (!['unverified', 'N/A (not emitted)'].includes(value)) config[`${role}_${field}`] = value;
+    }
+  }
+  return config;
+}
+
+export function reviewRun(stage, settings, previous, { fresh = false, dir } = {}) {
+  if (stage !== 'review') return {};
+  const reviewConfig = Object.fromEntries(roleKeys.map(key => [key, settings[key] ?? null]));
+  const start = () => ({ runId: randomUUID(), rounds: settings.rounds, reviewConfig });
+  if (!previous || fresh || ['approval-eligible', 'blocked', 'budget-exhausted'].includes(previous.verdict)) return start();
+  const { runId, reports } = previous;
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(runId ?? '') || runId === '.' || runId === '..') {
+    throw new Error('recover the previous review run ID from the launch record or published markers');
+  }
+  const recorded = previous.config ?? archivedConfig(dir, previous);
+  const prior = recorded ?? publishedConfig(reports);
+  const compare = roleKeys.filter(key => recorded || reviewConfig[key] !== null);
+  if (compare.some(key => Object.hasOwn(prior, key) && prior[key] !== reviewConfig[key])) return start();
+  const missing = roleKeys.filter(key => !Object.hasOwn(prior, key));
+  if (missing.length) throw new Error(`recover the previous ${missing.join(', ')} for review run ${runId}`);
+  const rounds = reports.length ? resumeReview(reports, runId, previous.rounds).budget : previous.rounds;
+  if (!Number.isSafeInteger(rounds) || rounds < 1) throw new Error(`recover the original round budget for review run ${runId}`);
+  return { runId, rounds, reviewConfig };
+}
 
 export function appendedScope({ stage, issue, settings = {}, authorization, extra, coordinator = false, runId }) {
   const parts = [];
