@@ -20,6 +20,7 @@ import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './
 import { generatedLocator, publicAccount, publicLocator, publicProfileNames, stageSummary } from './summary.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
+import { reviewItemKey } from '../../../scripts/review-items.mjs';
 import * as sessions from './sessions.mjs';
 import * as codex from './codex.mjs';
 
@@ -826,6 +827,7 @@ export function tick(ctx) {
     return marker(latest);
   };
 
+  const seenReviewItems = new Set(judgments.filter(e => e?.type === 'review-item').map(e => reviewItemKey(e.detail)));
   // 8. Events: a stage-done for each stage the facts finished, then advance's own events.
   const announced = new Set(judgments.filter(e => e?.type === 'review-default')
     .flatMap(({ detail }) => detail.choices.map(({ id }) => `${detail.url}#${id}`)));
@@ -848,6 +850,15 @@ export function tick(ctx) {
       const recorded = d.facts.recorded;
       const report = held && recorded?.number === d.next.pr ? recorded : pr;
       d.next.reviewProgress = !d.startedReview && report?.round && report.number === d.next.pr ? reviewProgressText(report) : null;
+      if (report && report.number === d.next.pr) {
+        for (const item of report.reviewItems) {
+          const key = reviewItemKey(item);
+          if (seenReviewItems.has(key)) continue;
+          ev({ type: 'review-item', repo: repoOf(d.row), task: d.row.issue, stage: 'review', judgment: true,
+            detail: { pr: report.number, ...item } });
+          seenReviewItems.add(key);
+        }
+      }
     }
     if (pr?.run && pr.number === d.next.pr && !isHeld(d.row) && (d.row.status === 'reviewing' || d.next.status === 'reviewing')) {
       const repo = repoOf(d.row);
