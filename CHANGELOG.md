@@ -2,11 +2,9 @@
 
 ## Unreleased
 
-<<<<<<< HEAD
-- `dev-skills` 0.10.36 recovers a Claude worker that finishes its usage-limit grace turn and stays listed as working. The batch cools the subscription and relaunches the stage at the same attempt when an eligible account is available (#204).
-=======
+- `dev-skills` 0.10.37 recovers a Claude worker that finishes its usage-limit grace turn and stays listed as working. The batch cools the subscription and relaunches the stage at the same attempt when an eligible account is available (#204).
+
 - `dev-skills` 0.10.36 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
->>>>>>> 77ead43d66ffdc8df3041e4626f84742e512b491
 
 - `dev-skills` 0.10.35 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
 
