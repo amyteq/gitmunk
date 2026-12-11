@@ -1,10 +1,6 @@
 import { isAbsolute, resolve } from 'node:path';
 import { coordinatorName, nextFreeName } from '../../../scripts/session.mjs';
-<<<<<<< HEAD
-import { chooseAccount, limitCooling, readSnapshot, saturatedUntil } from './accounts.mjs';
-=======
-import { chooseAccount, readSnapshot } from './accounts.mjs';
->>>>>>> 53ba2d80ca953eba80acb2d36f7ad78a5a092c56
+import { chooseAccount, readSnapshot, saturatedUntil } from './accounts.mjs';
 import { stageCompaction } from './config.mjs';
 import { sourceUrl } from './facts.mjs';
 import { appendedScope } from './prompts.mjs';

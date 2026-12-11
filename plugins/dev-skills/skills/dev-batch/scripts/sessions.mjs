@@ -3,10 +3,9 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { statedReset } from './accounts.mjs';
 
 import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
-import { limitCooling } from './accounts.mjs';
+import { limitCooling, statedReset } from './accounts.mjs';
 export { listAgents } from '../../../scripts/session.mjs';
 
 // C29, §14: a session listed under a batch's name is the batch's only when it runs in the batch's checkout (or a worktree
@@ -68,7 +67,6 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
-<<<<<<< HEAD
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function textLines(value) {
   if (typeof value === 'string') return value.split(/\r\n|\r|\n/);
@@ -121,7 +119,8 @@ export function workerGraceStop(dir, sessionId, now) {
   const at = Number.isFinite(stamp) ? stamp : null;
   const limits = turn.reverse().flatMap(textLines).filter(line => /hit your [^\n]*limit/i.test(line));
   return { key: JSON.stringify([sessionId, identity]), at, reset: statedReset(limits.join('\n'), at ?? now) };
-=======
+}
+
 // Look up only the notice selected from this session's log. Later work and file modification times
 // cannot date an earlier reset. Older listings or missing transcripts fall back to the tick time.
 function limitTimestamp(configDir, sessionId, message) {
@@ -154,9 +153,8 @@ function limitTimestamp(configDir, sessionId, message) {
   return null;
 }
 
-export function blockedUntil(ctx, agent, now) {
-  return limitCooling(logs(ctx, agent.id ?? agent.name), now, message => limitTimestamp(ctx.configDir, agent.sessionId, message));
->>>>>>> 53ba2d80ca953eba80acb2d36f7ad78a5a092c56
+export function blockedUntil(ctx, agent, now, text = logs(ctx, agent.id ?? agent.name)) {
+  return limitCooling(text, now, message => limitTimestamp(ctx.configDir, agent.sessionId, message));
 }
 
 // Each transcript copy contributes its latest evidence for each field independently.

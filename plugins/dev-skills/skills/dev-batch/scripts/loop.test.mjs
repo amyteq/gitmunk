@@ -549,13 +549,26 @@ test('an idle relaunched implementer releases its slot when a new task PR replac
 });
 
 for (const graceNote of [false, true]) {
-  test(`an idle/working implementation without its PR keeps its slot until stall (grace note=${graceNote})`, () => {
+  const outcome = graceNote ? 'keeps its limited slot through four hours' : 'keeps its slot until stall';
+  test(`an idle/working implementation without its PR ${outcome} (grace note=${graceNote})`, () => {
     const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42)], cap: 1 });
     w.issues[41] = { refined: true };
     const id = w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'working', status: 'idle' });
-    if (graceNote) writeTranscript(w.accts[0], `session-${id}`, [
-      { type: 'user', isMeta: true, usageLimitNote: 'wrap_up' }, { type: 'system', subtype: 'turn_duration' },
-    ]);
+    if (graceNote) {
+      writeTranscript(w.accts[0], `session-${id}`, [
+        { type: 'user', isMeta: true, usageLimitNote: 'wrap_up' }, { type: 'system', subtype: 'turn_duration' },
+      ]);
+      for (const now of [T(13, 59), T(14)]) {
+        const result = w.tick(now);
+        assert.deepEqual(w.events().filter(e => e.type === 'limit').map(e => e.session), ['er-i41a']);
+        assert.deepEqual(w.loop().cooling, { A1: T(14, 59) });
+        assert.deepEqual(w.sessions().map(s => [s.id, s.state, s.limited, s.attempt]), [[id, 'limited', 'grace', 1]]);
+        assert.deepEqual([result.stopped, result.launched], [[], []]);
+        assert.deepEqual(w.status(), { 41: 'implementing', 42: 'queued' });
+        assert.equal(w.pending().some(e => e.type === 'stall'), false);
+      }
+      return;
+    }
     for (const [now, status, judgments] of [[T(13, 59), 'implementing', []], [T(14), 'blocked', ['stall']]]) {
       const result = w.tick(now);
       assert.deepEqual([result.stopped, result.launched], [[], []]);

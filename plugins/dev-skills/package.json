@@ -1,10 +1,6 @@
 {
   "name": "dev-skills",
-<<<<<<< HEAD
-  "version": "0.10.38",
-=======
-  "version": "0.10.39",
->>>>>>> 53ba2d80ca953eba80acb2d36f7ad78a5a092c56
+  "version": "0.10.40",
   "private": true,
   "description": "Helpers and tests for the dev-review-pr, dev-refine-issue, dev-explain, dev-interview, dev-compact, dev-merge, dev-track, dev-analyse-rp, dev-refine-story, dev-batch, dev-reply, dev-export, dev-clean, dev-eval, dev-schedule, dev-cloud-bills and dev-github agent skills.",
   "type": "module",
