@@ -4,6 +4,7 @@ import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { editCli, headings, sectionRange, unfenced } from '../../../scripts/edit-body.mjs';
+import { reviewItems } from '../../../scripts/review-items.mjs';
 import { prWorktreeRoot, underPrDirectory } from '../../../scripts/worktree-layout.mjs';
 import { readSettings } from '../../../scripts/settings.mjs';
 import { parse, positiveNumber } from '../../../scripts/target.mjs';
@@ -134,6 +135,11 @@ function markedFields(body = '') {
   return { eligible: /^Verdict:\s*approval-eligible\b/.test(verdicts[0]), head: sha(text, 'Reviewed head:'), base: sha(text, 'Base:') };
 }
 
+function acceptedEvidence(kind, publication, base) {
+  const items = reviewItems([publication]);
+  return { ok: true, kind, url: publication.url ?? null, base, ...(items.length && { items }) };
+}
+
 /** AC-3d: the latest trusted marked review when it is approval-eligible at the head, or a trusted APPROVED review of the head that is newer than it. */
 export function reviewEvidence(pr) {
   const head = pr.headRefOid;
@@ -148,11 +154,11 @@ export function reviewEvidence(pr) {
   const terminal = (pr.comments ?? []).filter((c) => marked(c) && trusted(c)).at(-1);
   const report = terminal ? markedFields(terminal.body ?? '') : null;
   if (report?.eligible && report.head === head) {
-    return { ok: true, kind: 'terminal-comment', url: terminal.url, base: report.base };
+    return acceptedEvidence('terminal-comment', terminal, report.base);
   }
   const approval = current.filter((r) => approves(r) && trusted(r)).at(-1);
   // A marked review that is not approval-eligible at this head withdraws eligibility; only a later approval overrides it.
-  if (approval && (!terminal || when(approval) > when(terminal))) return { ok: true, kind: 'approved-review', url: approval.url ?? null, base: null };
+  if (approval && (!terminal || when(approval) > when(terminal))) return acceptedEvidence('approved-review', approval, null);
   const untrusted = (pr.comments ?? []).some((c) => marked(c) && !trusted(c)) || current.some((r) => approves(r) && !trusted(r));
   return fail(terminal ? 'review-evidence-stale' : untrusted ? 'review-evidence-untrusted' : 'no-review-evidence',
     'needs a marked review with Verdict: approval-eligible, or an APPROVED review on the current head, from an owner, member or collaborator');
@@ -283,7 +289,8 @@ export function gate(input) {
   const versions = pluginVersionStop(plugins);
   if (versions) return stop(versions.reason, versions.detail);
   const moved = pr.mergeStateStatus === 'BEHIND' || evidence.base !== main || ancestryExit !== 0;
-  const result = { head: pr.headRefOid, main, base: evidence.base, moved, evidence: { kind: evidence.kind, url: evidence.url }, lang };
+  const { kind, url, items } = evidence;
+  const result = { head: pr.headRefOid, main, base: evidence.base, moved, evidence: { kind, url, ...(items && { items }) }, lang };
   // Without the head tree the merge could not be verified afterwards, so the gate stops instead of passing.
   if (!moved) return objectId(input.headTree) ? { verdict: 'pass', reason: 'base-unchanged', expectedTree: input.headTree, ...result } : stop('head-tree-missing');
   if (input.mergeTree?.conflict) return stop('merge-conflict');
@@ -441,6 +448,16 @@ const NEXT = new Set(Object.values(LOCALES).flatMap((texts) => texts['next.headi
 // A repository name may hold dots and other metacharacters, which must match literally inside a link pattern.
 const escapeRe = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+function reviewSteps(gate, existing = '') {
+  const steps = [];
+  const listed = unfenced(existing);
+  for (const { kind, id, url, description } of gate?.evidence?.items ?? []) {
+    const link = `[${kind} ${id}](${url})`;
+    if (!listed.includes(link)) steps.push(`${link} — ${description}`);
+  }
+  return steps;
+}
+
 export function discoverTargets(input) {
   const warnings = [];
   const body = input.prBody ?? '';
@@ -491,6 +508,16 @@ export function discoverTargets(input) {
     }
   }
   if (!next.length) warnings.push({ code: 'no-next' });
+  for (const target of next) {
+    const steps = reviewSteps(input.gate, target.was);
+    if (!steps.length) continue;
+    const content = steps.map(step => `- ${step}`).join('\n');
+    if (target.action === 'create') target.reviewEdit = { create: { heading: `## ${target.section}`, content } };
+    else if (target.was !== undefined) target.reviewEdit = {
+      section: target.section, was: target.was, content: [target.was.replace(/[\r\n]+$/, ''), content].filter(Boolean).join('\n\n'),
+    };
+    else target.reviewSteps = steps; // An explicit next= target is read when the coordinator drafts its edit.
+  }
   return { issues, discussions, trackers, next, warnings };
 }
 
@@ -584,6 +611,8 @@ export function renderCloseout(input) {
     list(input.validation, lang),
   ];
   if (mode === 'handover') parts.push('', t(lang, 'closeout.handover'), '', list(input.handover, lang));
+  const steps = reviewSteps(gated);
+  if (steps.length) parts.push('', `### ${t(lang, 'next.heading')}`, '', list(steps, lang));
   parts.push('', t(lang, 'closeout.cleanup'), '', cleanupSection(input.cleanup ?? [], lang));
   if (input.warnings?.length) parts.push('', t(lang, 'closeout.warnings'), '', list(input.warnings.map((w) => warningText(w, lang).replace(/^⚠️\s*/, '')), lang));
   return `${parts.join('\n')}\n`;
@@ -614,7 +643,7 @@ export function renderReport(input) {
     '',
     t(lang, 'report.next'),
     '',
-    list(input.next, lang),
+    list([...(input.next ?? []), ...reviewSteps(input.gate, (input.next ?? []).join('\n'))], lang),
     '',
   ].join('\n');
 }
