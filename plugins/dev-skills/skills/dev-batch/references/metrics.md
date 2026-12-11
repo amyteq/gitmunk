@@ -67,6 +67,8 @@ A judgment is an event that the coordinator must handle. Its record goes to `eve
 
 One record per session that the loop launched, written when the loop stops the session or the session ends by itself. It is read from the session's transcript and its subagents' transcripts.
 
+If the loop sees a stopped Claude session working again, its first record stays in the journal until the next stop or end. The loop then replaces the row for that native session ID with a summary of the full transcript, including work before and after the resume. Repeated `done` listings keep the last stop receipt and its metrics.
+
 | Field | Content |
 |---|---|
 | `name`, `stage`, `task`, `pr`, `account`, `sessionId` | The session, its row and its account alias |
