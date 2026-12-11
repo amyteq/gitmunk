@@ -9,7 +9,7 @@ import { currentAccountDir } from '../plugins/dev-skills/scripts/session.mjs';
 
 const script = new URL('./coordinators.mjs', import.meta.url).pathname;
 
-function fixture({ retryErrors = [], sandbox = false, warning } = {}) {
+function fixture({ retryErrors = [], sandbox = false, warning, claudeActionExit = 0 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'coordinators-'));
   after(() => rmSync(home, { recursive: true, force: true }));
   const a1 = join(home, 'a1');
@@ -47,6 +47,7 @@ if [ "$1" = agents ]; then
   cat "$CLAUDE_CONFIG_DIR/agents.json"
   exit "$(cat "$CLAUDE_CONFIG_DIR/exit-code")"
 else echo "{\\"$1\\":\\"$2\\",\\"caller\\":\\"$CLAUDE_CONFIG_DIR\\"}" >> "${calls}"; fi
+exit ${claudeActionExit}
 `);
   write(join(home, 'bin', 'codex'), `#!/bin/sh
 echo "{\\"codex\\":\\"$1 $2\\"}" >> "${calls}"
@@ -220,11 +221,14 @@ test('stop pauses, stops the loop with its own helper, turns off the wake and st
   assert.equal(active.loop.pid, loop.pid);
   assert.equal(active.loop.alive, true);
   assert.equal(active.paused, false);
+  assert.equal(f.run('b', 'x-i1c', 'status').status, 0);
+  assert.equal(f.run('b', 'x-i1c', 'status', '--helper', f.helpers['0.10.0']).status, 0);
   f.write(join(f.dir('d2'), 'wake-binding.json'), { threadId: 't-1', cwd: f.checkout, host: hostname() });
   const r = f.run('stop', 'x-i1c', 'example-org/example-repo/d2', '--apply');
   assert.equal(r.status, 0, r.stderr);
   const step = (c) => (c.args ? [c.version, c.args[0], c.args[2].slice(-2), ...c.args.slice(3)].join(' ') : c.stop ? `stop ${c.stop}` : c.codex);
   assert.deepEqual(f.called().map(step), [
+    '0.9.9 status i1', '0.10.0 status i1',
     '0.9.9 pause i1', '0.9.9 stop i1', 'stop s1',
     '0.10.0 pause d2', '0.10.0 wake-config d2 --off', 'archive t-1',
   ]);
@@ -820,6 +824,7 @@ test('a local wake binding identifies an unnamed Codex coordinator even without 
   const list = f.run('list');
   assert.equal(list.status, 0, list.stderr);
   assert.ok(list.stdout.includes(`codex unknown, thread ${threadId}`), list.stdout);
+  assert.ok(f.run('attach', key).stdout.includes(`Codex coordinator (unnamed): codex resume ${threadId}`));
   assert.ok(f.run('add', key, 'A2', '--apply').stdout.includes(`Codex thread ${threadId} is still open: use switch A2 --from codex --batch ${key}`));
   assert.ok(f.run('stop', key).stdout.includes(`archive Codex thread ${threadId}`));
   assert.deepEqual(f.called(), []);
@@ -993,6 +998,8 @@ test('bulk switch --from A1 hands over only the batches that call the source A1'
 
 test('b runs an owner-safe subcommand with the batch\'s helper and refuses the rest', () => {
   const f = fixture();
+  const older = f.helpers['0.9.9'];
+  f.write(older.replace(f.a2, f.a1), readFileSync(older, 'utf8'));
   const r = f.run('b', 'x-i1c', 'status');
   assert.equal(r.status, 0, r.stderr);
   assert.doesNotMatch(r.stdout, /registry:/);
@@ -1001,6 +1008,11 @@ test('b runs an owner-safe subcommand with the batch\'s helper and refuses the r
   assert.equal(refused.status, 1);
   assert.match(refused.stdout, /b runs only status, pause, resume, clear, start; ask the coordinator to run launch/);
   assert.equal(f.called().length, 1);
+  assert.equal(f.run('stop', 'x-i7c', '--apply').status, 0);
+  assert.equal(f.called().at(-1).version, '0.9.9');
+  f.batch('i1', { settings: { accounts: [{ alias: 'A2', dir: f.a2 }, { alias: 'A1', dir: f.a1 }] } });
+  assert.equal(f.run('b', 'x-i1c', 'status').status, 0);
+  assert.equal(f.called().at(-1).version, '0.10.0');
 });
 
 test('attach opens the coordinator\'s background session from its account', () => {
@@ -1010,8 +1022,50 @@ test('attach opens the coordinator\'s background session from its account', () =
   assert.match(f.run('attach', 'example-org/example-repo/d2').stdout, /Codex coordinator x-d2c: codex resume t-1/);
   const gone = f.run('attach', 'example-org/example-repo/i7');
   assert.equal(gone.status, 1);
-  assert.match(gone.stdout, /no running background session for x-i7c; maybe x-i7d \(A1\)/);
+  assert.match(gone.stdout, /no running background session found for x-i7c; maybe x-i7d \(A1\)/);
   const sandboxed = fixture({ sandbox: true }).run('attach', 'example-org/example-repo/i1');
   assert.equal(sandboxed.status, 1);
   assert.match(sandboxed.stdout, /session listing unavailable/);
+});
+
+const startWarning = /no running coordinator was found\. Judgment events wait without one\./;
+
+test('b start warns for a missing or unidentified coordinator and stays quiet for a running one', () => {
+  const f = fixture();
+  f.batch('i8', { files: { 'wake-binding.json': { threadId: 'bound-only', host: hostname(), cwd: f.checkout } } });
+  for (const batch of ['x-i7c', batchKey('i8')]) {
+    const missing = f.run('b', batch, 'start');
+    assert.equal(missing.status, 0, missing.stderr);
+    assert.match(missing.stdout, startWarning);
+  }
+  assert.match(f.run('attach', batchKey('i8')).stdout, /no running background session found for its coordinator/);
+  for (const batch of ['x-i1c', 'x-d2c']) {
+    const running = f.run('b', batch, 'start');
+    assert.equal(running.status, 0, running.stderr);
+    assert.doesNotMatch(running.stdout, startWarning);
+  }
+});
+
+test('attach and b start report unidentified, ambiguous and archived Codex threads', () => {
+  const f = fixture();
+  f.write(join(f.home, '.codex', 'archived_sessions', 't-1.jsonl'), '');
+  for (const [state, ids] of [['unidentified', []], ['ambiguous', ['t-1', 't-2']], ['archived', ['t-1']]]) {
+    f.write(join(f.home, '.codex', 'session_index.jsonl'), ids.map((id) => JSON.stringify({ id, thread_name: 'x-d2c' })).join('\n'));
+    const attach = f.run('attach', 'x-d2c');
+    assert.equal(attach.status, 1, attach.stdout);
+    assert.doesNotMatch(attach.stdout, /codex resume/);
+    assert.ok(attach.stdout.includes(`Codex coordinator thread is ${state}`), attach.stdout);
+    const start = f.run('b', 'x-d2c', 'start');
+    assert.equal(start.status, 0, start.stderr);
+    assert.match(start.stdout, startWarning);
+  }
+});
+
+test('b and attach return status 1 when their child fails', () => {
+  const busy = fixture({ retryErrors: ['lease-held'] }).run('b', 'x-i1c', 'start');
+  assert.match(busy.stdout, /lease-held/);
+  assert.equal(busy.status, 1);
+  const f = fixture({ claudeActionExit: 17 });
+  assert.equal(f.run('attach', 'x-i1c').status, 1);
+  assert.deepEqual(f.called(), [{ attach: 's1', caller: f.a1 }]);
 });

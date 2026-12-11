@@ -188,8 +188,8 @@ function showCandidates(c) {
   for (const x of c.candidates ?? []) console.log(`  ? maybe the old coordinator: ${x.name} (${x.account ?? x.dir} ${x.state}, id ${x.id})`);
 }
 
-function newestHelper(accountDir) { // the newest dev-skills installed in that account, which its takeover will run
-  const found = dirs(join(accountDir, 'plugins', 'cache')).flatMap((m) => dirs(join(m, 'dev-skills')))
+function newestHelper(...accountDirs) {
+  const found = accountDirs.flatMap((dir) => dirs(join(dir, 'plugins', 'cache'))).flatMap((m) => dirs(join(m, 'dev-skills')))
     .map((v) => join(v, 'skills', 'dev-batch', 'scripts', 'batch.mjs')).filter((p) => existsSync(p));
   const ver = (p) => p.split(/[\\/]/).at(-5).split('.').map(Number);
   return found.sort((a, b) => { const x = ver(a); const y = ver(b); return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]); })[0] ?? null;
@@ -246,19 +246,17 @@ function handover(b, target, { helper: B0, stopOld, apply }) {
   return true;
 }
 
-// The helper the batch's loop runs, else the newest one installed in its accounts; called from the coordinator's account.
-const ownHelper = (b, B0) => B0 ?? b.loop?.helper ?? b.accounts.map((a) => newestHelper(a.dir)).find(Boolean) ?? null;
 const callerOf = (b) => b.coordinator.accountDir ?? b.accounts[0]?.dir ?? join(HOME, '.claude');
-const openThread = (c) => c.agent === 'codex' && c.thread && !c.thread.ambiguous && !c.thread.archived;
+const openThread = (c) => c.agent === 'codex' && !!c.thread?.id && !c.thread.archived;
 
 const FORWARD = ['status', 'pause', 'resume', 'clear', 'start'];
 function forward(b, sub, { helper: B0 }) {
   if (!FORWARD.includes(sub)) { console.log(`b runs only ${FORWARD.join(', ')}; ask the coordinator to run ${sub}`); return false; }
-  const B = ownHelper(b, B0);
+  const B = B0 ?? b.loop?.helper ?? newestHelper(...b.accounts.map((a) => a.dir));
   if (!B) { console.log('no dev-skills helper is installed in this batch\'s accounts: pass --helper <batch.mjs>'); return false; }
   const c = b.coordinator;
   if (sub === 'start' && !c.sessionUnknown && !live(c.session) && !openThread(c)) {
-    console.log(`${b.batch} has no running coordinator: its judgment events wait until one is added`);
+    console.log(`${b.batch}: no running coordinator was found. Judgment events wait without one.`);
   }
   return spawnSync(process.execPath, [B, sub, '--batch', b.dir], { env: { ...env, CLAUDE_CONFIG_DIR: callerOf(b) }, stdio: 'inherit' }).status === 0;
 }
@@ -268,15 +266,19 @@ function attach(b, listingError) {
   const s = c.session;
   if (c.sessionUnknown) return report(b.batch, { error: listingError ?? 'session listing unavailable' });
   if (live(s)) return spawnSync('claude', ['attach', s.id], { env: { ...env, CLAUDE_CONFIG_DIR: s.dir }, stdio: 'inherit' }).status === 0;
-  if (openThread(c)) { console.log(`${b.batch}: Codex coordinator ${c.name}: codex resume ${c.thread.id}`); return true; }
+  if (openThread(c)) { console.log(`${b.batch}: Codex coordinator ${c.name ?? '(unnamed)'}: codex resume ${c.thread.id}`); return true; }
+  if (c.agent === 'codex') {
+    const state = c.thread.ambiguous ? 'ambiguous' : c.thread.archived ? 'archived' : 'unidentified';
+    return report(b.batch, { error: `Codex coordinator thread is ${state}` });
+  }
   const maybe = c.candidates?.length ? `; maybe ${c.candidates.map((x) => `${x.name} (${x.account ?? x.dir})`).join(', ')}` : '';
-  console.log(`${b.batch}: no running background session for ${c.name ?? 'its coordinator'}${maybe}`);
+  console.log(`${b.batch}: no running background session found for ${c.name ?? 'its coordinator'}${maybe}`);
   return false;
 }
 
 function stopBatch(b, { helper: B0, apply }) {
   const c = b.coordinator;
-  const B = ownHelper(b, B0);
+  const B = B0 ?? b.loop?.helper ?? b.accounts.map((a) => newestHelper(a.dir)).find(Boolean) ?? null;
   const caller = callerOf(b);
   const steps = [];
   if (b.paused !== true) steps.push(['pause the batch', () => helper(B, b, ['pause'], caller)]);
