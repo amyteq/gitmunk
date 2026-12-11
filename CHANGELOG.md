@@ -4,6 +4,8 @@
 
 - `dev-skills` 0.10.36 lets `dev-batch` release a Claude worker waiting at its prompt once GitHub confirms implementation, review or merge. A time-only usage reset expires at the deadline calculated from the matching transcript entry, even when a blocked session reports the same message later (#227).
 
+- `dev-skills` 0.10.36 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
+
 - `dev-skills` 0.10.35 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).
 
 - `dev-skills` 0.10.34 updates `dev-refine-issue` to cite existing behaviour at the task's base commit and account for files that required tests keep in sync. A pre-publication checklist and a worked shared-setting example show how to review both rules (#214).

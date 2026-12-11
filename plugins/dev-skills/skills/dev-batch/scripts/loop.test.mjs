@@ -3225,6 +3225,59 @@ function reviewWorld(options = {}) {
   return w;
 }
 
+test('a new proposal and beyond-AC fix each reach the owner once while auto merge proceeds', async () => {
+  const w = reviewWorld();
+  const calls = [];
+  const gh = w.gh;
+  w.gh = args => { calls.push(args); return gh(args); };
+  w.report(1, 'Reviewed the change.\n| F001 | fixed-pending-review | — | Restore accepted behaviour. |');
+  w.tick(T(11));
+  assert.deepEqual(w.pending(), []);
+
+  const proposal = w.report(1, '| Scope proposal S1 | Offer a preview? |');
+  w.tick(T(11, 1));
+  assert.equal(w.pending().length, 1);
+  const [notice] = w.pending();
+  assert.deepEqual([notice.type, notice.task, notice.detail], ['review-item', 41,
+    { pr: 50, kind: 'Scope proposal', id: 'S1', description: 'Offer a preview?', url: proposal.url }]);
+  w.tick(T(11, 2));
+  assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events, [notice]);
+  assert.equal(w.events().filter(e => e.type === 'review-item').length, 1);
+
+  const fix = w.report(1, '| F001 | fixed-pending-review | beyond-AC B1 | Missing input exits with code 2. | narrow | test | verify |', { phase: 'writer' });
+  w.tick(T(11, 3));
+  assert.deepEqual(w.pending().map(e => e.detail), [
+    { pr: 50, kind: 'beyond-AC', id: 'B1', description: 'Missing input exits with code 2.', url: fix.url },
+  ]);
+  w.report(2, [
+    `Base: [base](https://github.com/${REPO}/commit/${BASE}) · Reviewed head: [head](https://github.com/${REPO}/commit/${HEAD})`,
+    `| Scope proposal [S1](${proposal.url}) | Offer a preview? |`,
+    `| beyond-AC [B1](${fix.url}) | Missing input exits with code 2. |`,
+    'Verdict: approval-eligible',
+  ].join('\n'), { phase: 'final-review' });
+  w.set('er-pr50', 'done');
+  assert.deepEqual(w.tick(T(11, 4)).launched, ['er-pr50m']);
+  assert.equal(w.status()[41], 'merging');
+  assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events.map(e => e.type), ['review-item']);
+  assert.equal(w.events().filter(e => e.type === 'review-item').length, 2);
+  assert.equal(w.events().some(e => e.type === 'owner-question'), false);
+  assert.ok(calls.every(args => args[0] === 'api' && !args.includes('POST') && !args.some(arg => arg.includes('createIssue'))));
+});
+
+test('two new proposals in the same approval reach the queue on the merge launch tick', () => {
+  const w = reviewWorld();
+  const approval = w.report(1, [
+    `Base: [base](https://github.com/${REPO}/commit/${BASE}) · Reviewed head: [head](https://github.com/${REPO}/commit/${HEAD})`,
+    '| Scope proposal S1 | Offer previews? |',
+    '| Scope proposal S2 | Include archived entries? |',
+    'Verdict: approval-eligible',
+  ].join('\n'));
+  w.set('er-pr50', 'done');
+  assert.deepEqual(w.tick(T(11)).launched, ['er-pr50m']);
+  assert.deepEqual(w.pending().map(e => [e.type, e.detail.id, e.detail.url]),
+    [['review-item', 'S1', approval.url], ['review-item', 'S2', approval.url]]);
+});
+
 test('one tick publishes each marked choice in the ledger and one owner notice linking the PR comment', async () => {
   const w = reviewWorld();
   const marked = w.report(1, '<!-- dev-review-pr:default F003 -->\nUse one queue.\n\n<!-- dev-review-pr:default F004 -->\nKeep the input order.');
