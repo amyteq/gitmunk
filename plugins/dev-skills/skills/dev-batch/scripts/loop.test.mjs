@@ -602,25 +602,67 @@ test('#171 AC-1 repeated done listings preserve the original Claude stop and met
   assert.equal(attempts(), 1);
 });
 
-test('#171 AC-2 resumed Claude work stops again without recounting the transcript', () => {
+for (const end of ['done', 'stopped']) test(`#171 #228 resumed Claude work has one complete metrics record after ${end}`, () => {
   const { w, sessionId, metrics, attempts, poll } = finishedImplementation();
   const project = join(w.accts[0].dir, 'projects', 'fixture');
   mkdirSync(project, { recursive: true });
-  const request = id => JSON.stringify({ type: 'assistant', message: { id, usage: { input_tokens: 10 } } }) + '\n';
   const transcript = join(project, `${sessionId}.jsonl`);
-  writeFileSync(transcript, request('first'));
+  const request = (id, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens) => ({
+    type: 'assistant', message: { id, usage: { input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens } },
+  });
+  const compact = (timestamp, trigger, preTokens, postTokens) => ({
+    type: 'system', subtype: 'compact_boundary', timestamp, compactMetadata: { trigger, preTokens, postTokens },
+  });
+  const append = (...entries) => fs.appendFileSync(transcript, entries.map(entry => JSON.stringify(entry) + '\n').join(''));
+  const before = new Date(T(10, 2)).toISOString(), after = new Date(T(10, 12)).toISOString();
+  append(request('first', 2, 3, 5, 7), compact(before, 'auto', 100, 40), { type: 'cost-state', totalCostUSD: 0.25 });
   poll(5, 'done', 'stop');
   const original = metrics();
   assert.deepEqual(original.map(m => m.requests), [1]);
+  assert.deepEqual(original[0].tokens, { input: 2, output: 3, cacheWrite: 5, cacheRead: 7 });
+  const firstBoundary = { at: before, trigger: 'auto', pre: 100, post: 40 };
+  assert.deepEqual(original[0].compactions, [firstBoundary]);
+  assert.equal(original[0].costUsd, 0.25);
+
+  const journal = join(w.dir, 'metrics.jsonl');
+  const other = { ...original[0], sessionId: 'another-session' };
+  fs.appendFileSync(journal, JSON.stringify(other) + '\n');
   const resumed = poll(10, 'working');
   assert.deepEqual([resumed.state, resumed.endedAt, attempts()], ['working', null, 1]);
-  writeFileSync(transcript, request('second'), { flag: 'a' });
-  const finished = poll(15, 'done', 'stop');
+  assert.deepEqual(metrics(), original);
+  append(request('second', 11, 13, 17, 19), compact(after, 'manual', 140, 55), { type: 'cost-state', totalCostUSD: 0.75 });
+  const finished = poll(15, end, end === 'done' ? 'stop' : undefined);
   assert.deepEqual([finished.state, finished.endedAt], ['stopped', new Date(T(10, 15)).toISOString()]);
-  assert.deepEqual(metrics(), original);
+  const final = metrics();
+  assert.deepEqual(final.map(m => m.requests), [2]);
+  assert.deepEqual(final[0].tokens, { input: 13, output: 16, cacheWrite: 22, cacheRead: 26 });
+  assert.deepEqual(final[0].compactions, [firstBoundary, { at: after, trigger: 'manual', pre: 140, post: 55 }]);
+  assert.equal(final[0].costUsd, 0.75);
+  assert.deepEqual(lines(journal), [final[0], other]);
   assert.deepEqual(poll(20, 'done'), finished);
-  assert.equal(attempts(), 2);
-  assert.deepEqual(metrics(), original);
+  assert.equal(attempts(), end === 'done' ? 2 : 1);
+  assert.deepEqual(lines(journal), [final[0], other]);
+});
+
+test('#228 a resumed Claude session keeps its first metrics row when its transcript is missing', () => {
+  const { w, sessionId, metrics, poll } = finishedImplementation();
+  const project = join(w.accts[0].dir, 'projects', 'fixture');
+  mkdirSync(project, { recursive: true });
+  const transcript = join(project, `${sessionId}.jsonl`);
+  const usage = { input_tokens: 2, output_tokens: 3, cache_creation_input_tokens: 5, cache_read_input_tokens: 7 };
+  writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { id: 'first', usage } }) + '\n');
+  poll(5, 'done', 'stop');
+  const firstStop = metrics();
+  assert.deepEqual(firstStop.map(m => m.requests), [1]);
+  assert.deepEqual(firstStop[0].tokens, { input: 2, output: 3, cacheWrite: 5, cacheRead: 7 });
+
+  assert.equal(poll(10, 'working').state, 'working');
+  rmSync(transcript);
+  const ended = poll(15, 'stopped');
+  assert.deepEqual([ended.endedAt, ended.metrics], [new Date(T(10, 15)).toISOString(), true]);
+  assert.deepEqual(metrics(), firstStop, 'the missing transcript preserves the first-stop row');
+  assert.deepEqual(poll(20, 'done'), ended);
+  assert.deepEqual(metrics(), firstStop);
 });
 
 test('#171 AC-3 a failed Claude stop retries until the first success', () => {

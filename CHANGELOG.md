@@ -4,6 +4,10 @@
 
 - `dev-skills` 0.10.37 lets `dev-batch` release a Claude worker waiting at its prompt once GitHub confirms implementation, review or merge. A time-only usage reset expires at the deadline calculated from the matching transcript entry, even when a blocked session reports the same message later (#227).
 
+- `dev-skills` 0.10.38 adds an optional named Remote Control background session for Claude reviewers in `/dev-review-pr`. The launcher measures a local packet against a per-run token budget, collects the final report and transcript usage, and records the size and SHA-256 of each input file on every route (#208).
+
+- `dev-skills` 0.10.37 counts the full transcript when a resumed Claude batch worker ends, keeping one metrics record per native session. `/dev-batch status` reports usage unknown for a subscription whose snapshot is over seven days old (#228).
+
 - `dev-skills` 0.10.36 links user-visible fix behaviour beyond the acceptance cases and open scope proposals in review approvals, terminal reports, merge closeouts and tracker next steps. The batch coordinator relays each item to the owner once while an eligible automatic merge can proceed (#213).
 
 - `dev-skills` 0.10.35 resumes interrupted PR reviews with their original run ID, findings, round budget and growth baseline. The batch long-review advisory counts distinct published rounds across runs of the same PR (#211).

@@ -23,7 +23,9 @@ Each account's status line writes `<config dir>/dev-batch-usage.json` at every r
 
 `at` is in epoch milliseconds and `resets_at` in epoch seconds. A window missing from Claude Code's status-line input keeps its previous value. The status line prints the owner's previous status line first, if any, then `5h 42% · 7d 18%`.
 
-Reading a snapshot: a window whose `resets_at` has passed counts as 0%. Otherwise the last value stands; usage can only have risen since, so it is a lower bound. A subscription with no snapshot has unknown usage. Metered accounts ignore these files, including any windows left by an earlier subscription.
+When the batch chooses an account, a window whose `resets_at` has passed counts as 0%. Until then, the last value is a lower bound on current usage. A subscription with no snapshot has unknown usage. Metered accounts ignore these files, including any windows left by an earlier subscription.
+
+`/dev-batch status` lists a warning under `warnings` for each configured subscription whose snapshot `at` is more than seven days old. The warning names the account alias and reports `usage unknown` even when the account has no worker. It clears when the status line refreshes the snapshot.
 
 ## Account choice
 
