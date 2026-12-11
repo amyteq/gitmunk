@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { goalLine, selectTask } from '../../dev-refine-issue/scripts/check-refinement.mjs';
 import { reviewEvidence } from '../../dev-merge/scripts/check-merge.mjs';
 import { unfenced } from '../../../scripts/edit-body.mjs';
+import { fromMarkdown } from 'mdast-util-from-markdown';
 
 const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
@@ -251,17 +252,34 @@ function ledgerReopens(body) {
   return counts.length ? Math.max(...counts) : null;
 }
 
+// A declaration is a top-level Markdown comment. Examples in code blocks and quotes are just text.
+function markedDefaults({ url, body }) {
+  if (!url || !body?.includes('<!-- dev-review-pr:default ')) return [];
+  const nodes = fromMarkdown(body).children;
+  const lines = body.split(/\r\n|[\r\n]/);
+  const choices = new Map();
+  for (const [i, node] of nodes.entries()) {
+    const id = node.type === 'html' && /^<!-- dev-review-pr:default (F\d{3,}) -->$/.exec(node.value.trim())?.[1];
+    if (!id || choices.has(id)) continue;
+    const next = nodes[i + 1];
+    const choice = ['paragraph', 'list', 'heading'].includes(next?.type) ? lines[next.position.start.line - 1].trim() : '';
+    choices.set(id, choice);
+  }
+  return choices.size ? [{ url, choices: Array.from(choices, ([id, choice]) => ({ id, choice })) }] : [];
+}
+
 // Read the current run in publication order. Each observation keeps its permalink, including the
 // reviewer report that first qualified when a later writer disposition is already on the PR.
 function reviewProgress(pr, login, sessions) {
-  const publications = [...pr.comments.nodes, ...pr.reviews.nodes.filter((r) => r.submittedAt)
+  const trusted = c => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login);
+  const comments = pr.comments.nodes.filter(trusted);
+  const publications = [...comments, ...pr.reviews.nodes.filter((r) => r.submittedAt && trusted(r))
     .map((r) => ({ ...r, createdAt: r.submittedAt }))];
-  const reports = publications.filter((c) => isTrusted({ association: c.authorAssociation, author: c.author?.login }, login))
-    .sort(byTime).flatMap((c) => {
-      const marker = REPORT.exec(firstLine(c.body));
-      if (!marker || !Number.isSafeInteger(+marker[2]) || +marker[2] < 1) return [];
-      return [{ run: marker[1], round: Number(marker[2]), phase: marker[3], publication: c }];
-    });
+  const reports = publications.sort(byTime).flatMap((c) => {
+    const marker = REPORT.exec(firstLine(c.body));
+    if (!marker || !Number.isSafeInteger(+marker[2]) || +marker[2] < 1) return [];
+    return [{ run: marker[1], round: Number(marker[2]), phase: marker[3], publication: c }];
+  });
   const latest = reports.at(-1);
   const launches = sessions.filter((s) => s.stage === 'review' && s.pr === pr.number && s.runId);
   const launch = launches.at(-1);
@@ -282,7 +300,7 @@ function reviewProgress(pr, login, sessions) {
   });
   const last = observations.at(-1);
   return { run, round: last?.round ?? null, phase: last?.phase ?? null,
-    budget, reopens, reviewEnded, observations };
+    budget, reopens, reviewEnded, observations, defaults: comments.flatMap(markedDefaults) };
 }
 
 function prFacts(pr, login, sessions) {

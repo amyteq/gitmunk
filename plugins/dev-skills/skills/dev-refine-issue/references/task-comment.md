@@ -57,6 +57,26 @@ Use a stable first-line marker. A new task begins at revision 1; replacing a dis
 Closeout: exact base/final HEAD and branch, deliverable links, AC/evidence mapping, changed paths, command outcomes and skipped reasons, independent review identity, unresolved findings and remaining human gates.
 ````
 
+## Refinement-review checklist
+
+1. **Do the linked lines at the task's base establish each claim of existing behaviour?** Flag “commands already wait for the tick” if the task gives no permalink showing the wait at that commit. Add the supporting permalink or describe waiting as new behaviour with its own acceptance case. For example, start a command during a tick and check that it proceeds only after the tick finishes.
+2. **Does the write boundary account for each file the required tests keep in sync?** Follow both sides of each relevant comparison. If the task lists the shared JSON schema but omits the Python inventory compared with its shipped copy, flag the missing `plugins/dev-skills/skills/dev-clean/scripts/dev_clean.py`. Include the path or explain how the test can still pass with that file excluded.
+
+## Worked task excerpt — add a shared setting
+
+**Goal.** In `example-org/example-repo`, a hypothetical fork at upstream commit `321e24dc3ec6d6749b5c8ce9d89fbe7697359c16`, add `dev-batch.report_format` to the shared settings inventory with the allowed values `text` and `json`.
+
+**Write boundary**
+
+- Edit `shared/settings-schema.json` to declare the enum under `dev-batch`. [Source schema at the base](https://github.com/amyteq/gitmunk/blob/321e24dc3ec6d6749b5c8ce9d89fbe7697359c16/shared/settings-schema.json#L14-L22)
+- Regenerate `plugins/dev-skills/scripts/settings-schema.json` with `node scripts/sync-shared.mjs`. The script copies the source into the plugin's scripts directory. [Copy step at the base](https://github.com/amyteq/gitmunk/blob/321e24dc3ec6d6749b5c8ce9d89fbe7697359c16/scripts/sync-shared.mjs#L7-L24)
+- Edit `plugins/dev-skills/skills/dev-clean/scripts/dev_clean.py` to add the same enum to `SETTINGS_SCHEMA`. The required test `the standalone Python inventory matches every shipped setting` in `plugins/dev-skills/tests/settings.test.mjs` loads this inventory and asserts deep equality with the shipped JSON. The test itself stays read-only because its comparison already covers the whole inventory. [Cleaner path at the base](https://github.com/amyteq/gitmunk/blob/321e24dc3ec6d6749b5c8ce9d89fbe7697359c16/plugins/dev-skills/tests/settings.test.mjs#L10-L15) · [Equality assertion at the base](https://github.com/amyteq/gitmunk/blob/321e24dc3ec6d6749b5c8ce9d89fbe7697359c16/plugins/dev-skills/tests/settings.test.mjs#L559-L563)
+
+**Acceptance criteria**
+
+- **AC-1** — Declare the report format in the shared settings inventory. Shown at: PR head.
+  - **Allowed formats.** Verify the source entry for `dev-batch.report_format` is `{"enum":["text","json"]}`. Run `node scripts/sync-shared.mjs --check` and `node --test --test-name-pattern='the standalone Python inventory matches every shipped setting' plugins/dev-skills/tests/settings.test.mjs`. Both checks must pass.
+
 ## Select, publish and read back
 
 Use literal files or structured connector arguments. Never interpolate issue/comment text into shell commands. Examples use placeholders only for documentation; substitute verified values before execution. Save the issue body with `jq -j '.body // ""'` so no newline is added, and set `scanComplete` to `true` only when the paginated comments command exited `0`:
