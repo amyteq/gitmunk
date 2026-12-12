@@ -197,13 +197,21 @@ const SUBS = ['status', 'init', 'add', 'rm', 'pause', 'resume', 'config', 'clear
 // #56: `checkout=owner/repo=<dir>` and `repo_abbr=owner/repo=<abbr>` name a repository's checkout and abbreviation (D4, D5).
 const SUB_KEYS = ['src', 'label', 'milestone', 'pos', 'deps', 'task', 'stop', 'acct', 'session', 'force', 'apply', 'confirm', 'checkout', 'repo_abbr'];
 const KEYS = new Set([...SETTINGS.map((s) => s.key), ...SUB_KEYS, ...Object.keys(BATCH_ALIASES)]);
+const CONFIG_WORDS = new Set(['from', 'model_effort', ...ROLE_ACCOUNT_KEYS]);
 
-/** `<sub> key=value… extra="…"` → { sub, args, extra }. Unknown sub-commands and keys throw. */
-export function parseInvocation(input) {
+function invocationWords(input) {
   // #201: a role list quoted as a whole word reads `\"` as `"` and `\\` as `\`, so an alias can hold a space and a `"`.
-  const words = [...input.matchAll(/(?<!\S)((?:impl|reviewer|fixer)_accounts)="((?:[^"\\]|\\[\s\S])*)"(?!\S)|([^\s="]+)=(?:"([^"]*)"|(\S*))|(\S+)/g)]
+  return [...input.matchAll(/(?<!\S)((?:impl|reviewer|fixer)_accounts)="((?:[^"\\]|\\[\s\S])*)"(?!\S)|([^\s="]+)=(?:"([^"]*)"|(\S*))|(\S+)/g)]
     .map((m) => m[1] ? { key: m[1], value: m[2].replace(/\\(["\\])/g, '$1'), hasValue: true }
       : m[3] === undefined ? { key: m[6], hasValue: false } : { key: m[3], value: m[4] ?? m[5], hasValue: true });
+}
+
+/** The skill passes invocation text. A direct config preview can pass shell arguments with spaces in their values. */
+export function parseInvocation(input) {
+  const words = Array.isArray(input) ? input.map((word) => {
+    const eq = word.indexOf('=');
+    return eq < 0 ? { key: word, hasValue: false } : { key: word.slice(0, eq), value: word.slice(eq + 1), hasValue: true };
+  }) : invocationWords(input);
   let sub = 'status';
   if (words.length && !words[0].hasValue) {
     sub = words.shift().key;
@@ -213,7 +221,7 @@ export function parseInvocation(input) {
   for (const { key, value, hasValue } of words) {
     if (!hasValue) fail(`expected key=value, got "${key}"`);
     if (key === 'extra') extra = value;
-    else if (KEYS.has(key) || (sub === 'config' && ROLE_ACCOUNT_KEYS.includes(key))) args[key] = value; // #201 D6: only config
+    else if (KEYS.has(key) || (sub === 'config' && CONFIG_WORDS.has(key))) args[key] = value;
     else fail(`unknown key "${key}"`);
   }
   return { sub, args: normalizeAliases(args, BATCH_ALIASES, 'invocation'), extra };
@@ -276,50 +284,80 @@ function roleAccountList(value, key, pool) {
 }
 
 // Preview and apply the same edits to the batch snapshot. Only inherited role fields follow an agent change.
-export function resolveConfig(saved, args, env, file, shared = {}) {
+export function resolveConfig(saved, args, env, file = {}, shared = {}, fromFile = false) {
   const stored = {};
-  const changed = Object.keys(args);
+  const changed = new Set(Object.keys(args));
+  const agents = fromFile ? { ...saved, ...shared, ...file, ...args } : args;
+  if (fromFile) {
+    for (const { key } of SETTINGS) {
+      if (key !== 'abbr' && (Object.hasOwn(file, key) || sharedSetting(shared, key, agents) !== undefined)) changed.add(key);
+    }
+  }
   for (const role of ['impl', 'reviewer', 'fixer']) {
-    stored[role] = saved[role] ?? 'none';
-    stored[`${role}_profile`] = saved[`${role}_profile`] ?? 'none';
-    if (args[role] === undefined || args[role] === saved[role]) continue;
+    if (!changed.has(role)) stored[role] = saved[role] ?? 'none';
+    const profile = `${role}_profile`;
+    if (!changed.has(profile)) stored[profile] = saved[profile] ?? 'none';
+    if (!changed.has(role) || agents[role] === saved[role]) continue;
     for (const field of ['model', 'effort', 'profile']) {
       const key = `${role}_${field}`;
       const source = saved.sources?.[key];
-      const inherited = source === 'shared' || (source === 'default' && sharedSetting(shared, key, args) !== undefined);
-      if (!(key in args) && inherited) {
+      const inherited = source === 'shared' || (source === 'default' && sharedSetting(shared, key, agents) !== undefined);
+      if (!changed.has(key) && inherited) {
         delete stored[key];
-        changed.push(key);
+        changed.add(key);
       }
     }
   }
   // An existing batch keeps its saved account pool unless this edit supplies accounts.
-  const configEnv = { ...env, DEV_BATCH_ACCOUNTS: undefined };
+  const configEnv = fromFile ? Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith('DEV_BATCH_')))
+    : { ...env, DEV_BATCH_ACCOUNTS: undefined };
   const resolved = resolveSettings({ ...stored, ...args }, configEnv, file, shared);
   for (const { key } of SETTINGS) {
-    if (changed.includes(key)) continue;
+    if (changed.has(key)) continue;
     if (!(key in stored)) resolved.values[key] = saved[key] ?? null;
-    resolved.sources[key] = key in stored ? 'stored' : saved.sources?.[key] ?? 'stored';
+    resolved.sources[key] = !fromFile && key in stored ? 'stored' : saved.sources?.[key] ?? 'stored';
   }
   // #201: the batch keeps its role lists; an edit is checked against the pool and agents after this edit (D2, D3).
   resolved.values.roleAccounts = { ...saved.roleAccounts };
   for (const key of ROLE_ACCOUNT_KEYS) {
     const role = roleOf(key);
     resolved.sources[key] = args[key] === undefined ? roleSource(saved, key) : 'config';
-    if (args[key] === undefined) continue;
+    if (args[key] === undefined) {
+      if (fromFile && shared[key]) {
+        resolved.values.roleAccounts[role] = shared[key];
+        resolved.sources[key] = 'shared';
+        changed.add(key);
+      }
+      continue;
+    }
     const list = roleAccountList(args[key], key, resolved.values.accounts);
     if (!list) delete resolved.values.roleAccounts[role];
     else if (resolved.values[role] !== 'claude') fail(`${key} requires ${role}=claude: ${role} is ${resolved.values[role]}`);
     else resolved.values.roleAccounts[role] = list;
   }
   for (const key of ['review_usage_cap', 'codex_usage_cap']) {
-    if (changed.includes('usage_cap') && !changed.includes(key) && saved.sources?.[key] === 'default') {
+    if (changed.has('usage_cap') && !changed.has(key) && saved.sources?.[key] === 'default') {
       resolved.values[key] = resolved.values.usage_cap;
       resolved.sources[key] = 'default';
-      changed.push(key);
+      changed.add(key);
     }
   }
-  return { ...resolved, changed };
+  if (!fromFile) return { ...resolved, changed: [...changed] };
+
+  const before = { ...saved, ...roleAccountSettings(saved) };
+  const after = { ...resolved.values, ...roleAccountSettings(resolved.values) };
+  const previousSources = { ...saved.sources, ...roleAccountSources(saved) };
+  const changes = [];
+  for (const key of changed) {
+    const previous = before[key] ?? null;
+    if (!Object.hasOwn(args, key) && isDeepStrictEqual(previous, after[key])) {
+      resolved.sources[key] = previousSources[key] ?? 'stored';
+      continue;
+    }
+    if (Object.hasOwn(args, key)) resolved.sources[key] = 'config';
+    changes.push({ key, saved: previous, value: after[key], source: resolved.sources[key] });
+  }
+  return { ...resolved, changes, changed: changes.map(({ key }) => key) };
 }
 
 /** Initials of the hyphen/underscore/dot-separated words; one word gives its first two letters. */
@@ -383,7 +421,7 @@ export function askQuestions(sub, resolved, context = {}) {
     if (missing('task')) q.push({ key: 'task', question: 'Which row to remove?', options: context.candidates ?? [] });
     if (missing('stop')) q.push({ key: 'stop', question: 'Stop its running session?', options: [opt('no'), opt('yes')] });
   } else if (sub === 'config') {
-    if (!Object.keys(args).some((k) => SETTINGS.some((s) => s.key === k) || ROLE_ACCOUNT_KEYS.includes(k))) {
+    if (!Object.keys(args).some((k) => SETTINGS.some((s) => s.key === k) || CONFIG_WORDS.has(k))) {
       const keep = (key, alternatives) => ({ key, question: `${key} (now ${values[key]}, ${sources[key]})?`, options: [opt('keep', `keep ${values[key]}`), ...alternatives.map((v) => opt(v))] });
       q.push(keep('cap', ['2', '6']), keep('usage_cap', ['70', '90']), keep('merge', [values.merge === 'auto' ? 'off' : 'auto']),
         { key: 'model_effort', question: `model · effort (now ${values.model} · ${values.effort})?`, options: [opt('keep', 'keep'), ...modelEffort(resolved)] });

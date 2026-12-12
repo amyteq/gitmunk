@@ -405,12 +405,17 @@ function mergeGate({ merge, authorization }) {
 
 // ---- Sub-commands ----
 
-function ask(words, flags = {}) {
-  const { sub, args, extra } = parseInvocation(words.join(' '));
+function ask(invocation, flags = {}) {
+  const { sub, args, extra } = parseInvocation(invocation);
   for (const k of ['confirm', 'stop', 'force', 'apply']) if (args[k] !== undefined && !['yes', 'no'].includes(args[k])) bad(`${k} must be yes or no: ${args[k]}`);
   if (sub !== 'config' && flags.batch) bad('ask takes --batch <dir> only before a config invocation');
-  const saved = sub === 'config' ? settingsOf(locate(flags, args)) : null;
-  const resolved = saved ? resolveConfig(saved, args, env, batchFile, sharedDefaults) : resolveSettings(args, env, batchFile, sharedDefaults);
+  const settingsEnv = loadSettings(args.from);
+  const fromFile = args.from !== undefined;
+  const dir = sub === 'config' ? locate(flags, args) : null;
+  // Use config's checkout for relative argument values after loading the named file in the caller's directory.
+  const saved = dir ? settingsOf(fromFile ? enter(dir, 'config') : dir) : null;
+  const resolved = saved ? resolveConfig(saved, configArgs(args), settingsEnv, batchFile, sharedDefaults, fromFile)
+    : resolveSettings(args, env, batchFile, sharedDefaults);
   if (sub === 'init' || sub === 'config') validateStageAccounts(resolved.values, sub === 'config');
   const context = { args };
   if (sub === 'takeover') {
@@ -422,7 +427,8 @@ function ask(words, flags = {}) {
       context.batches = (e.out.candidates ?? []).map((c) => ({ value: c.src, label: `${c.src} (${c.coordinator})` }));
     }
   }
-  return { sub, args, extra, settings: resolved.values, sources: resolved.sources, warnings: resolved.warnings, questions: askQuestions(sub, resolved, context) };
+  return { sub, args, extra, settings: resolved.values, sources: resolved.sources, warnings: resolved.warnings,
+    ...(fromFile && { changes: resolved.changes }), questions: askQuestions(sub, resolved, context) };
 }
 
 // §6: an older region is replaced and kept folded right after the new one; otherwise a GitHub task list that names
@@ -450,7 +456,8 @@ function init(flags) {
   let args;
   try { args = JSON.parse(flags.settings); } catch (e) { bad(`--settings: ${e.message}`); }
   if (!args || typeof args !== 'object' || Array.isArray(args)) bad('--settings must be a JSON object of the key=value arguments');
-  for (const key of ROLE_ACCOUNT_KEYS) if (Object.hasOwn(args, key)) bad(`unknown key "${key}"`); // #201 D6: init reads roles.<role>.accounts
+  // init reads roles.<role>.accounts (#201 D6), and only config accepts from.
+  for (const key of ['from', ...ROLE_ACCOUNT_KEYS]) if (Object.hasOwn(args, key)) bad(`unknown key "${key}"`);
   const { values, sources, warnings } = resolveSettings(settingArgs(args), env, batchFile, sharedDefaults);
   validateStageAccounts(values);
   const extra = args.extra ? String(args.extra) : null;
@@ -1045,25 +1052,31 @@ function recordCheckouts(s, ledger, pairs) {
   return repos;
 }
 
-function config(dir, flags, words) {
+function configArgs(words) {
+  return settingArgs(Object.fromEntries(Object.entries(words).filter(([key]) => SETTING_WORDS.includes(key) || ROLE_ACCOUNT_KEYS.includes(key))));
+}
+
+function config(dir, flags, words, settingsEnv) {
   const s = settingsOf(dir);
-  const { src, session, extra, ...rest } = words;
-  const args = settingArgs(rest);
+  const { from, extra } = words;
+  const args = configArgs(words);
   const show = () => ({ settings: { ...Object.fromEntries([...SETTINGS.map((x) => x.key), 'extra', 'authorization', 'paused'].map((k) => [k, s[k] ?? null])),
     ...roleAccountSettings(s) }, sources: { ...s.sources, ...roleAccountSources(s) },
     ...(s.repos && { repos: s.repos }) });
-  if (!Object.keys(args).length && extra === undefined && flags.authorization === undefined && !flags.checkout) return show();
+  const otherEdits = extra !== undefined || flags.authorization !== undefined || flags.checkout;
+  if (from === undefined && !Object.keys(args).length && !otherEdits) return show();
   const checkouts = recordCheckouts(s, ledgerOf(dir), flags.checkout ?? []); // checked before anything changes
-  const { values, sources, changed } = resolveConfig(s, args, env, batchFile, sharedDefaults);
+  const { values, sources, changed } = resolveConfig(s, args, settingsEnv, batchFile, sharedDefaults, from !== undefined);
   validateStageAccounts(values, true);
   for (const k of changed) {
     if (!ROLE_ACCOUNT_KEYS.includes(k)) s[k] = values[k];
     s.sources[k] = k in args ? 'config' : sources[k];
   }
-  if (ROLE_ACCOUNT_KEYS.some((key) => key in args)) s.roleAccounts = values.roleAccounts; // #201: an unrelated edit leaves them as saved
+  if (changed.some((key) => ROLE_ACCOUNT_KEYS.includes(key))) s.roleAccounts = values.roleAccounts;
   if (extra !== undefined) s.extra = extra || null;
   if (flags.authorization !== undefined) s.authorization = authLine(flags.authorization);
-  if (args.merge !== undefined || flags.authorization !== undefined) mergeGate(s);
+  if (args.merge !== undefined || changed.includes('merge') || flags.authorization !== undefined) mergeGate(s);
+  if (!changed.length && !otherEdits) return { changed, ...show() };
   if (flags.authorization !== undefined) setAuthorizationLine(s);
   if (checkouts) s.repos = checkouts;
   saveSettings(dir, s);
@@ -1271,7 +1284,7 @@ const FLAGS = {
   coordinators: { text: B }, wake: {}, 'wake-config': { socket: S, off: B, reconciled: B },
 };
 const SETTING_WORDS = [...SETTINGS.map((s) => s.key), ...Object.keys(BATCH_ALIASES), 'model_effort'];
-const WORDS = { config: [...SETTING_WORDS, ...ROLE_ACCOUNT_KEYS, 'extra'], setup: SETTING_WORDS, takeover: SETTING_WORDS };
+const WORDS = { config: [...SETTING_WORDS, ...ROLE_ACCOUNT_KEYS, 'extra', 'from'], setup: SETTING_WORDS, takeover: SETTING_WORDS };
 function setPaused(dir, paused) {
   saveSettings(dir, { ...settingsOf(dir), paused });
   events.appendEvent(dir, { type: 'setting-change', detail: paused ? 'paused' : 'resumed' });
@@ -1287,6 +1300,18 @@ const HANDLERS = {
   tick: (dir) => underLease(dir, () => loop.tick({ ...loopCtx(dir), retryThreads: true })),
 };
 
+// Load the selected layers once, before entering the batch checkout. A named file supplies its own routing.
+function loadSettings(from) {
+  if (from === '') bad('from needs a settings file path');
+  const selected = from === undefined ? env : { ...env, DEV_SKILLS_CONFIG: resolve(expandHome(from, env)) };
+  const settings = readSettings(selected);
+  batchFile = settings['dev-batch'];
+  sharedDefaults = roleDefaults(settings, ['impl', 'reviewer', 'fixer']);
+  if (Object.hasOwn(settings, LIMIT)) sharedDefaults[LIMIT] = settings[LIMIT];
+  if (settings.accounts) sharedDefaults.accounts = settings.accounts;
+  return selected;
+}
+
 async function main([sub, ...argv]) {
   if (sub === 'coordinators') {
     if (argv.length && (argv.length !== 1 || argv[0] !== '--text')) bad('coordinators takes only --text');
@@ -1299,13 +1324,11 @@ async function main([sub, ...argv]) {
     if (argv.length) bad('wake scans host-local state and takes no arguments');
     return scan(batchStateRoot(env));
   }
-  const settings = readSettings(env);
-  batchFile = settings['dev-batch'];
-  sharedDefaults = roleDefaults(settings, ['impl', 'reviewer', 'fixer']);
-  if (Object.hasOwn(settings, LIMIT)) sharedDefaults[LIMIT] = settings[LIMIT];
-  if (settings.accounts) sharedDefaults.accounts = settings.accounts;
   if (!Object.hasOwn(FLAGS, sub ?? '')) bad(`expected a sub-command: ${Object.keys(FLAGS).join(', ')}`);
-  if (sub === 'ask') return argv[0] === '--batch' ? ask(argv.slice(2), { batch: argv[1] || bad('ask --batch needs a directory') }) : ask(argv);
+  if (sub === 'ask') {
+    if (argv[0] === 'config' && argv[1] === '--batch') return ask(['config', ...argv.slice(3)], { batch: argv[2] || bad('ask --batch needs a directory') });
+    return argv[0] === '--batch' ? ask(argv.slice(2).join(' '), { batch: argv[1] || bad('ask --batch needs a directory') }) : ask(argv.join(' '));
+  }
   const located = Object.hasOwn(HANDLERS, sub);
   let parsed;
   try {
@@ -1323,11 +1346,12 @@ async function main([sub, ...argv]) {
     if (i < 1 || !allowed.includes(word.slice(0, i))) bad(`unexpected argument: ${word}`);
     words[word.slice(0, i)] = word.slice(i + 1);
   }
+  const settingsEnv = loadSettings(words.from);
   if (sub === 'init') return init(flags);
   if (sub === 'setup') return setup(flags, words);
   if (sub === 'takeover') return takeover(flags, words); // it may rebuild a batch that is not here yet
   const dir = enter(locate(flags, words), sub);
-  const invoke = () => HANDLERS[sub](dir, flags, words);
+  const invoke = () => HANDLERS[sub](dir, flags, words, settingsEnv);
   if (['config', 'pause', 'resume'].includes(sub)) return waitForCommandLock(dir, () => events.tryLeaseLock(dir, invoke));
   return invoke();
 }
