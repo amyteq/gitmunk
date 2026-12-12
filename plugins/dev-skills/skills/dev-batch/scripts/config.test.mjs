@@ -127,10 +127,13 @@ test('a file edit resolves shared fields for the final agent and keeps absent ke
   const saved = { ...initial.values, sources: initial.sources };
   const shared = { reviewer: 'codex', reviewer_model: 'review-model', reviewer_profile: ['first', 'second'] };
   const env = { DEV_BATCH_REVIEWER_MODEL: 'env-model', DEV_BATCH_ROUNDS: 'invalid' };
-  const file = { cap: 5, abbr: 'next' };
+  const file = { cap: 5, abbr: 'next', merge: 'auto' };
   const preview = resolveConfig(saved, { reviewer: 'claude' }, env, file, shared, true);
-  assert.deepEqual(preview.changes, [{ key: 'cap', saved: 4, value: 5, source: 'file' }]);
-  assert.deepEqual([preview.values.rounds, preview.sources.rounds, preview.sources.reviewer], [7, 'argument', 'argument']);
+  assert.deepEqual(preview.changes.sort((a, b) => a.key.localeCompare(b.key)), [
+    { key: 'cap', saved: 4, value: 5, source: 'file' },
+    { key: 'reviewer', saved: 'claude', value: 'claude', source: 'config' },
+  ]);
+  assert.deepEqual([preview.values.rounds, preview.sources.rounds, preview.sources.merge], [7, 'argument', 'default']);
   const routed = resolveConfig(saved, {}, env, file, shared, true);
   assert.deepEqual(routed.changes.find(({ key }) => key === 'reviewer_profile'),
     { key: 'reviewer_profile', saved: null, value: ['first', 'second'], source: 'shared' });

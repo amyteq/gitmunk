@@ -350,7 +350,7 @@ export function resolveConfig(saved, args, env, file = {}, shared = {}, fromFile
   const changes = [];
   for (const key of changed) {
     const previous = before[key] ?? null;
-    if (isDeepStrictEqual(previous, after[key])) {
+    if (!Object.hasOwn(args, key) && isDeepStrictEqual(previous, after[key])) {
       resolved.sources[key] = previousSources[key] ?? 'stored';
       continue;
     }

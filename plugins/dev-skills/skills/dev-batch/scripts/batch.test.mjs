@@ -753,6 +753,36 @@ test('config from a file applies explicit keys first and validates the resulting
   }
 });
 
+test('config from a file pins an explicit review cap even when its value stays the same', (t) => {
+  const w = world();
+  t.after(() => rmSync(w.root, { recursive: true, force: true }));
+  assert.equal(w.init().code, 0);
+  saveJson(join(w.root, 'routes.json'), { 'dev-batch': { review_usage_cap: 60 } });
+  const args = ['from=routes.json', 'review_usage_cap=80'];
+  const saved = json(w.file('settings.json'));
+  assert.deepEqual([saved.review_usage_cap, saved.sources.review_usage_cap], [80, 'default']);
+  const before = stateFiles(w.dir);
+  const events = lines(w.file('events.jsonl'));
+  const preview = w.cli('ask', 'config', '--batch', w.dir, ...args);
+  assert.equal(preview.code, 0, preview.text);
+  assert.deepEqual(preview.out.changes, [{ key: 'review_usage_cap', saved: 80, value: 80, source: 'config' }]);
+  assert.deepEqual(stateFiles(w.dir), before);
+
+  const applied = w.cli('config', ...args);
+  assert.equal(applied.code, 0, applied.text);
+  assert.deepEqual(applied.out.changed, ['review_usage_cap']);
+  assert.deepEqual(json(w.file('settings.json')), { ...saved, sources: { ...saved.sources, review_usage_cap: 'config' } });
+  const after = lines(w.file('events.jsonl'));
+  assert.deepEqual(after.slice(0, -1), events);
+  assert.deepEqual([after.at(-1).type, after.at(-1).detail], ['setting-change', 'config: review_usage_cap']);
+  const otherFiles = (files) => files.filter(([name]) => name !== 'settings.json' && name !== 'events.jsonl');
+  assert.deepEqual(otherFiles(stateFiles(w.dir)), otherFiles(before));
+
+  const later = w.cli('config', 'usage_cap=70');
+  assert.equal(later.code, 0, later.text);
+  assert.deepEqual([later.out.settings.review_usage_cap, later.out.sources.review_usage_cap], [80, 'config']);
+});
+
 test('config from a file preserves every state file after a read error or a refused merge', (t) => {
   const w = world();
   t.after(() => rmSync(w.root, { recursive: true, force: true }));
