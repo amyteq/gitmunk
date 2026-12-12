@@ -331,7 +331,7 @@ export function resolveConfig(saved, args, env, file = {}, shared = {}, fromFile
     else resolved.values.roleAccounts[role] = list;
   }
   for (const key of ['review_usage_cap', 'codex_usage_cap']) {
-    if (args.usage_cap !== undefined && !changed.has(key) && saved.sources?.[key] === 'default') {
+    if (changed.has('usage_cap') && !changed.has(key) && saved.sources?.[key] === 'default') {
       resolved.values[key] = resolved.values.usage_cap;
       resolved.sources[key] = 'default';
       changed.add(key);

@@ -127,6 +127,18 @@ test('a file edit resolves shared fields for the final agent and keeps absent ke
   assert.deepEqual([routed.values.reviewer_effort, routed.sources.reviewer_effort], ['high', 'argument']);
 });
 
+test('default review and Codex caps follow usage_cap from a file', () => {
+  const { values, sources } = resolveSettings({}, {}, { usage_cap: 80 });
+  const saved = { ...values, sources };
+  const changes = (usage_cap) => resolveConfig(saved, {}, {}, { usage_cap }, {}, true).changes;
+  assert.deepEqual(changes(80), []);
+  assert.deepEqual(changes(60).sort((a, b) => a.key.localeCompare(b.key)), [
+    { key: 'codex_usage_cap', saved: 80, value: 60, source: 'default' },
+    { key: 'review_usage_cap', saved: 80, value: 60, source: 'default' },
+    { key: 'usage_cap', saved: 80, value: 60, source: 'file' },
+  ]);
+});
+
 test('invalid values are refused', () => {
   for (const bad of [{ cap: '0' }, { usage_cap: '101' }, { merge: 'maybe' }, { autocompact: '50k' }, { mcp: '../x.txt' }, { rounds: 'x' }, { reviewer: 'gpt' }])
     assert.throws(() => resolveSettings(bad, {}), InputError, JSON.stringify(bad));

@@ -4084,6 +4084,14 @@ test('#201 AC-2 and AC-4: config and its ask set role account lists from the poo
   assert.deepEqual(w.cli('config', `reviewer_accounts=${acme}`).out.settings.reviewer_accounts, [acme]);
 });
 
+test('init refuses from in --settings before writing state', (t) => {
+  const w = world();
+  t.after(() => rmSync(w.root, { recursive: true, force: true }));
+  const result = w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings', '{"from":"x.json"}', '--authorization', AUTH);
+  assert.deepEqual([result.code, result.out.detail], [2, 'unknown key "from"'], result.text);
+  assert.equal(existsSync(w.env.XDG_STATE_HOME), false);
+});
+
 test('#201 AC-5 D6: init refuses the role account keys and creates no batch', () => {
   const w = world({ accounts: ['A1', 'A2'] });
   for (const key of ROLE_LISTS) {

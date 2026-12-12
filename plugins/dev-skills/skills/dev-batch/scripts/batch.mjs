@@ -456,6 +456,7 @@ function init(flags) {
   let args;
   try { args = JSON.parse(flags.settings); } catch (e) { bad(`--settings: ${e.message}`); }
   if (!args || typeof args !== 'object' || Array.isArray(args)) bad('--settings must be a JSON object of the key=value arguments');
+  // init reads roles.<role>.accounts (#201 D6), and only config accepts from.
   for (const key of ['from', ...ROLE_ACCOUNT_KEYS]) if (Object.hasOwn(args, key)) bad(`unknown key "${key}"`);
   const { values, sources, warnings } = resolveSettings(settingArgs(args), env, batchFile, sharedDefaults);
   validateStageAccounts(values);
