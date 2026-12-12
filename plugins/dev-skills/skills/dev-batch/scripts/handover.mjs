@@ -97,7 +97,7 @@ function targetChoice({ settings: s, now, st, accountStatus, failedWorkers }, so
       accounts.push({ ...a, ...auth });
     }
   }
-  return chooseAccount({ accounts, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, now });
+  return chooseAccount({ accounts, snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap, order: s.account_order, now });
 }
 
 function stopRetired({ settings, cli, ev }, state, current) {

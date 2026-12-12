@@ -702,7 +702,7 @@ export function tick(ctx) {
       });
     }
     const accountOptions = !needsAccount ? null : { accounts: stageAccounts(s, stage, choosable), snapshots, cooling: new Map(Object.entries(st.cooling)), usageCap: s.usage_cap,
-      coordinatorAlias: coordinator.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
+      order: s.account_order, coordinatorAlias: coordinator.alias, now, occupied: new Set(records.filter((r) => RUNNING.has(r.state) && !limited.includes(r)).map((r) => r.account)) };
     const choice = !needsAccount ? { alias: null } : chooseAccount({ ...accountOptions, reviewUsageCap: stage === 'review' ? s.review_usage_cap : null });
     if (needsAccount && !choice.alias) {
       if (stage === 'review' && d.row.status === 'implementing') {
@@ -974,7 +974,7 @@ export function tick(ctx) {
     summary: stageSummary(s, identity, refineOwner, accountStatus(publicAccount(identity, s.accounts), false).metered) // #202 F035: an Active header keeps its Refine line present or absent
       .filter((l) => !l.startsWith('- Refine:') || !current.summary || current.summary.some((x) => x.startsWith('- Refine:'))),
     header: { ...base.header, alias: coordinator.alias, coordinator: publicLocator(coordinator.coordinator, s.src), mergeClause: current.header.mergeClause,
-      loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, waiting: pendingCount(dir) },
+      loop: complete ? 'stopped' : paused ? 'paused' : 'running', cap: s.cap, merge: s.merge, accountOrder: s.account_order, waiting: pendingCount(dir) },
     authorization: current.authorization, // never written back once the owner edits or deletes it
     ...(v2 && { repos: base.repos }),
     // D12: the header and each row's extra cells as GitHub has them now, never read for a decision. A row GitHub lacks

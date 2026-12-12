@@ -152,6 +152,8 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
     throw new Error(`unexpected claude ${args.join(' ')}`);
   };
   const acct = (alias) => accts.find((a) => a.alias === alias);
+  w.usage = (index, five, seven, reset) => writeFileSync(join(w.accts[index].dir, 'dev-batch-usage.json'),
+    JSON.stringify({ five_hour: { used_percentage: five, resets_at: reset && reset / 1000 }, seven_day: { used_percentage: seven, resets_at: reset && reset / 1000 } }));
   // An agent listed by `claude agents`; `record` also puts it in the batch's sessions.json.
   w.agent = (name, { alias = 'A1', state = 'done', status, record = true, stage, issue, repo, pr = null, cwd = repo && repo !== REPO ? checkouts[repo] : '/w' } = {}) => {
     const id = (0xb0000000 + ++ids).toString(16);
@@ -3765,6 +3767,37 @@ test('automatic review uses one metered-only slot while the next review waits', 
   assert.deepEqual(w.status(), { 41: 'reviewing', 42: 'queued' });
 });
 
+test('account order routes each new Claude worker through the first available subscription', () => {
+  const w = world({ rows: [41, 42, 43, 44].map((issue, i) => row(i + 1, issue)), accounts: ['A2', 'A1'] });
+  configure(w, { account_order: 'pool', usage_cap: '95' });
+  w.usage(1, 10, 10);
+  for (const [index, [five, seven, cooling, expected]] of [
+    [40, 40, false, 'A2'], [95, 40, false, 'A1'], [40, 40, true, 'A1'], [30, 30, false, 'A2'],
+  ].entries()) {
+    configure(w, { cap: String(index + 1) }); // Admit one new worker per tick.
+    w.usage(0, five, seven);
+    if (cooling) writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ ...w.loop(), cooling: { A2: T(13) } }));
+    assert.deepEqual(w.tick(T(10 + index)).launched, [`er-i${41 + index}r`]);
+    assert.equal(w.sessions().at(-1).account, expected);
+  }
+});
+
+test('pool ordered reviews apply both usage windows and the reviewer account list', () => {
+  for (const [five, seven, restricted, expected] of [
+    [40, 40, false, 'A2'], [75, 75, false, 'A1'], [40, null, false, 'A1'], [40, 40, true, 'A1'],
+  ]) {
+    const w = world({ rows: [row(1, 41)], accounts: ['A2', 'A1'] });
+    w.issues[41] = { pr: { number: 50 } };
+    configure(w, { account_order: 'pool', reviewer: 'claude', usage_cap: '95', review_usage_cap: '70' });
+    w.usage(0, five, seven);
+    w.usage(1, 50, 50);
+    const ctx = w.ctx(T(10));
+    if (restricted) ctx.settings.roleAccounts = { reviewer: ['A1'] };
+    assert.deepEqual(tick(ctx).launched, ['er-pr50']);
+    assert.equal(w.sessions()[0].account, expected);
+  }
+});
+
 test('automatic review defers for missing subscription windows', () => {
   const w = world({ rows: [row(1, 41)] });
   w.issues[41] = { pr: { number: 50 } };
@@ -5015,13 +5048,26 @@ function failoverWorld({ setting = 'on', rows = [], paused = false, accounts = [
   };
   w.source();
   w.put('lease.json', { host: 'test-host', pid: process.pid, nonce: 'original', coordinator: 'er-i40c', alias: 'A1' });
-  w.usage = (index, five, seven, reset) => writeFileSync(join(w.accts[index].dir, 'dev-batch-usage.json'),
-    JSON.stringify({ five_hour: { used_percentage: five, resets_at: reset && reset / 1000 }, seven_day: { used_percentage: seven, resets_at: reset && reset / 1000 } }));
   if (accounts.length > 1) w.usage(1, 40, 40);
   if (accounts.length > 2) w.usage(2, 20, 20);
   w.handoffs = () => w.launches().filter(c => c.args.at(-1).startsWith('/dev-batch takeover '));
   return w;
 }
+
+test('failover follows account order among eligible alternatives to the limited coordinator', () => {
+  for (const [order, usage, cooling, target] of [
+    ['usage', 60, false, 'A3'], ['pool', 60, false, 'A2'], ['pool', 95, false, 'A3'], ['pool', 60, true, 'A3'],
+  ]) {
+    const w = failoverWorld();
+    configure(w, { account_order: order, usage_cap: '95' });
+    w.usage(0, 100, 10, T(14));
+    w.usage(1, usage, usage);
+    if (cooling) w.put('loop.json', { cooling: { A2: T(14) } });
+    w.tick(T(10));
+    assert.deepEqual(w.handoffs().map(c => c.cfg), [w.accts.find(a => a.alias === target).dir]);
+    assert.equal(w.get('coordinator.json').alias, target);
+  }
+});
 
 test('a failed worker read excludes its account from every automatic handover target selection', () => {
   for (const source of ['Claude', 'extended window', 'Codex wake']) {

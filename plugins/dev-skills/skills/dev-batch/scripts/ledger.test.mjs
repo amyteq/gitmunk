@@ -56,6 +56,31 @@ test('canonical merge settings round-trip and hand-written merge text stays verb
   }
 });
 
+test('the batch line displays pool order separately from its merge clause', () => {
+  for (const accountOrder of ['pool', 'usage']) {
+    for (const merge of ['auto', 'off', 'merge with signoff ·  manual note']) {
+      const ledger = example();
+      ledger.summary = ['Active coordinator: unknown'];
+      ledger.header.accountOrder = accountOrder;
+      if (merge.startsWith('merge ')) ledger.header.mergeClause = merge;
+      else ledger.header.merge = merge;
+      for (const changed of ['', '2026-11-18 10:12 UTC']) {
+        ledger.header.changed = changed;
+        const text = renderLedger(ledger);
+        const clause = ledger.header.mergeClause ?? `merge ${merge}`;
+        const order = accountOrder === 'pool' ? ' · account order pool' : '';
+        const time = changed ? ` · changed ${changed}` : '';
+        assert.equal(text.split('\n').find(line => line.startsWith('Batch:')), `Batch: 🟢 running · cap 4 workers · ${clause}${order}${time}`);
+        const parsed = parseLedger(text).ledger;
+        assert.equal(parsed.header.cap, 4);
+        assert.equal(parsed.header.mergeClause, ledger.header.mergeClause);
+        assert.equal(parsed.header.merge, ledger.header.mergeClause ? null : merge);
+        assert.equal(renderLedger(parsed), text);
+      }
+    }
+  }
+});
+
 test('the old `cap N` Coordinator line reads as `cap N workers` and renders in the new form', () => {
   const text = renderLedger(example());
   assert.ok(text.includes('· cap 4 workers ·'));
