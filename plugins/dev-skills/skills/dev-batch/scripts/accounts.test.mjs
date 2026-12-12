@@ -18,6 +18,9 @@ test('account order ranks eligible subscriptions after the cap and cooling check
   assert.deepEqual(chooseAccount({ ...options, order: 'usage' }), { alias: 'A1' });
   const pool = () => chooseAccount({ ...options, order: 'pool' });
   assert.deepEqual(pool(), { alias: 'A2' });
+  const unreadFirst = { ...options, accounts: [accounts[2], ...options.accounts], order: 'pool' };
+  assert.deepEqual(chooseAccount(unreadFirst), { alias: 'A2' });
+  assert.deepEqual(chooseAccount({ ...unreadFirst, occupied: new Set(['A3']) }), { alias: 'A2' });
   options.snapshots.A2 = snap(40, 95);
   assert.deepEqual(pool(), { alias: 'A1' });
   options.snapshots.A2 = snap(40, 40);
