@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.43 makes `dev-track` write ledger row summaries and other free text in each discussion's language. New meeting TODOs use their digest row's language, and merged TODOs keep the existing item's language (#246).
+
 - `dev-skills` 0.10.42 adds `from=<file>` to `/dev-batch config`. The preview shows each changed setting with its saved value, new value and source. Explicit keys override the file (#224).
 
 - `dev-skills` 0.10.41 adds `account_order=pool` to `dev-batch`. Claude worker and review launches, handovers without a named target and coordinator failover choose the first eligible subscription in `accounts` order. The default is `usage` (#229).

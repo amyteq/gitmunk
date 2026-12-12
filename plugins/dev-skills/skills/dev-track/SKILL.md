@@ -181,7 +181,9 @@ Reply in the invoker's language with one table: discussion | what was done | tra
 
 **Default**: the body gets only the done mark and the back-ref line (`H body` without `--digest`/`--fold`); the tracker gets one ledger row (its existing columns, else the F2 template's) with status `✅`; the title gets `✅`.
 
-A digest and the back-ref label follow the language of their discussion; tracker entries follow the tracker's language. `--prompt` is natural language mapped onto the options: "Fold the Transcript, drop the timestamped recording links from the Summary and keep one recording link" is `--fold Transcript --unlink 'fathom\.video'`, with the digest keeping one recording link.
+A digest follows the language of its discussion. For each tracker entry you write or refresh, use the language of the discussion it registers for all free text, including a ledger row's one-line summary. Choose the same language as the back-ref label, using the digest's language when the playbook writes one and the language of the discussion body otherwise. Keep the tracker's headings, lead-in lines, column headers and status emoji in the tracker's language. Leave existing entries as written unless the run refreshes them. A `redo` (`--only n` on a registered discussion) applies this rule to the refreshed entry.
+
+`--prompt` is natural language mapped onto the options: "Fold the Transcript, drop the timestamped recording links from the Summary and keep one recording link" is `--fold Transcript --unlink 'fathom\.video'`, with the digest keeping one recording link.
 
 ## Write boundary
 

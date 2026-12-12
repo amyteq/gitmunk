@@ -88,13 +88,13 @@ Change only the **TODO list** and the **Meeting Ledger**; keep every other byte.
 
 - If the list numbers its items (`T1 …`, which digests cite), keep the numbers and give new items the next one; never reuse a number. Otherwise add no numbers.
 - `🔄` in progress and `⛔` blocked go right after the checkbox; ticked means done.
-- The same work is one item: merge by meaning and append this meeting's source link for each merged row to the sources. Update owner or time in place when the meeting changed them; reword the item only when the meeting changed the work.
+- Write a new item in the language of its source digest row. If a row describes the same work as an existing item, append its source link unchanged, even when the row is in another language. Update the owner or time in place when the meeting changed them. Reword the item only when the meeting changed the work. Use the existing item's language for any rewording, owner or time updates, and evidence.
 - A source link names its digest row: `[MM-DD D39-T2](meeting link)`, the row ID from the digest's `ID` column. An item merged from several digest rows lists one source link per row, each with its row ID, also when two of those rows come from the same meeting (`[MM-DD D39-T2](meeting link), [MM-DD D39-T5](meeting link)`). The Tracker column leads from a digest row to its item, the source link from an item back to its rows. Source links without a row ID, and digests published without an `ID` column, stay as they are; a later meeting adds its own link, with its row ID, next to them. A `redo` (`--only n` on a discussion that has a done mark) cites the row IDs of that discussion's published digest, and no row ID when that digest has no `ID` column; it still never changes the body.
 - Keep every existing item, its tick state and its position; append new items at the end of their subsection; **never untick, delete or move an item** — the one exception is the tracker pass folding a duplicate into its twin. People reorder by dragging.
 - Tick an item only when completion is confirmed — this meeting says it is done, or a merged PR or recorded decision delivered it; mark it `🔄` when the meeting reports work under way ("fixed, deploying tonight" is `🔄` until the deploy is confirmed). Write the evidence after `——`.
 - An item that fits no subsection goes into the closest one; suggest a new subsection in the report rather than adding it.
 
-**Meeting Ledger.** A table, one row per meeting, with the columns and order the tracker already has; the new-tracker default is `Date | Meeting | Attendees | Status | TODO | Recording`, oldest first.
+**Meeting Ledger.** A table, one row per meeting, with the columns and order the tracker already has; the new-tracker default is `Date | Meeting | Attendees | Status | TODO | Recording`, oldest first. Write the row's free text in the meeting digest's language (§1). Keep the column headers, status and any fixed meeting-name form the ledger uses in the tracker's language.
 
 Status is the ledger's digested value (`✅` unless the ledger uses another); update an existing row for the same discussion instead of adding one. Two discussions of the same meeting share one row whose meeting cell links both; say so in the report. When the ledger names meetings in a fixed form (such as `#number YYYYMMDD Meeting notes`), the meeting cell follows it, and a TODO column counts the TODO rows in that meeting's digest, not its highest `k`. Older per-meeting TODO sections stay in their fold; add no new ones.
 
@@ -122,7 +122,7 @@ Status is always `✅️`. When the ledger names meetings in a fixed form such a
 
 ## 6. Tracker pass
 
-Once per run, after the meetings: read the whole TODO list and merge items that are the same work, including across subsections and across older meetings. The surviving item is the one higher in the list, stays where it is and takes every source link (each keeping its row ID) and evidence of the other, reworded if needed so no detail of either is lost; it is ticked only if one of the merged items was ticked with evidence, and a conflict between a ticked and an unticked item goes in the report instead of being resolved silently. Then check that every ledger row links a discussion that exists, and report any that does not.
+Once per run, after the meetings: read the whole TODO list and merge items that are the same work, including across subsections and across older meetings. Keep the item higher in the list in its position and language. Incorporate the other item's details and evidence in the surviving item's language and carry over every source link unchanged, including its row ID. The surviving item is ticked only if one of the merged items was ticked with evidence, and a conflict between a ticked and an unticked item goes in the report instead of being resolved silently. Then check that every ledger row links a discussion that exists, and report any that does not.
 
 ## 7. Report
 
