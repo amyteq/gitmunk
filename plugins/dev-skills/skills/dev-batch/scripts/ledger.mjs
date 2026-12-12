@@ -224,6 +224,10 @@ export function parseLedger(regionText, { repo, previous, src, headerOnly = fals
       }
       const [loop, cap] = fields.splice(0, 2).map((s) => s.trim());
       const changed = /^changed \d{4}-\d\d-\d\d \d\d:\d\d UTC$/.test(fields.at(-1)?.trim()) ? fields.pop().trim() : '';
+      if (fields.length > 1 && fields.at(-1).trim() === 'account order pool') {
+        fields.pop();
+        ledger.header.accountOrder = 'pool';
+      }
       const clause = fields.join(' · ');
       const manual = clause && !['merge auto', 'merge off'].includes(clause.trim());
       Object.assign(ledger.header, {
@@ -398,7 +402,8 @@ export function renderLedger(ledger, { eol = '\n' } = {}) {
   const logRow = (e) => `| ${e.time} | ${escapeCell(e.event)} |`;
   const overflow = Math.max(0, ledger.log.length - LOG_KEEP);
   const earlier = [...ledger.log.slice(0, Math.min(overflow, ledger.imported ?? 0)).reverse(), ...(ledger.earlierLog ?? [])];
-  const batch = `${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · ${h.mergeClause ?? `merge ${h.merge}`}${h.changed ? ` · changed ${h.changed}` : ''}`;
+  const accountOrder = h.accountOrder === 'pool' ? ' · account order pool' : '';
+  const batch = `${LOOP[h.loop]} ${h.loop} · cap ${h.cap} workers · ${h.mergeClause ?? `merge ${h.merge}`}${accountOrder}${h.changed ? ` · changed ${h.changed}` : ''}`;
   const out = [
     v2 ? OPEN2 : OPEN, '### Batch ledger', '',
     ...(ledger.summary ? [ledger.summary[0], '', ...ledger.summary.slice(1), '', `Batch: ${batch}`]

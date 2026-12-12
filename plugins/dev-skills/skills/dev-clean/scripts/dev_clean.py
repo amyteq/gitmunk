@@ -658,6 +658,7 @@ SETTINGS_SCHEMA = {
     "model_auto_compact_token_limit": {"type":"integer"},
     "cap": {"type":"integer","min":1},
     "usage_cap": {"type":"integer","min":1,"max":100},
+    "account_order": {"enum":["usage","pool"]},
     "coordinator_failover": {"enum":["off","on"]},
     "codex_usage_cap": {"type":"integer","min":1,"max":100},
     "review_usage_cap": {"type":"integer","min":1,"max":100},

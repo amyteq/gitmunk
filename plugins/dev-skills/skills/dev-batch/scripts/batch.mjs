@@ -496,7 +496,8 @@ function init(flags) {
     decisions: marker({ active: digest(selection) }),
     ...(joined.v2 && { version: 2 }),
     summary: stageSummary({ ...values, sources }, identity, refineOwner, metered.has(publicAccount(identity, values.accounts))),
-    header: { alias: coordinator?.alias, coordinator: locator, loop: 'running', cap: values.cap, merge: values.merge, changed: `${utc()} UTC`, waiting: 0 },
+    header: { alias: coordinator?.alias, coordinator: locator, loop: 'running', cap: values.cap, merge: values.merge,
+      accountOrder: values.account_order, changed: `${utc()} UTC`, waiting: 0 },
     authorization, ...(joined.v2 && { repos: joined.repos }), rows: tasks.map((t, i) => ({ ...newRow(t, batches.get(rowKey(t))), n: i + 1 })), log: [],
   };
 
@@ -716,7 +717,7 @@ function launchStage(dir, flags) {
     const held = retiring.find((r) => accounts.some((a) => a.alias === r.account && a.metered));
     if (held) refuse('session-working', { detail: `${held.name} holds its metered account: stop it and tick before relaunching` });
     const choice = onCodex ? { alias: null } : chooseAccount({
-      accounts: stageAccounts(s, stage, accounts),
+      accounts: stageAccounts(s, stage, accounts), order: s.account_order,
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
       cooling: new Map(Object.entries(workerCooling(readJson(join(dir, 'loop.json'), {}).cooling, records, now))), usageCap: s.usage_cap,
       reviewUsageCap: stage === 'review' ? s.review_usage_cap : null, coordinatorAlias: base.header.alias, now,
@@ -814,7 +815,7 @@ function handoverTarget(dir, s, requested) {
     return target;
   }
   const accounts = s.accounts.filter((a) => resolve(a.dir) !== current).map(withLogin);
-  const choice = chooseAccount({ accounts, snapshots: Object.fromEntries(accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
+  const choice = chooseAccount({ accounts, order: s.account_order, snapshots: Object.fromEntries(accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
     cooling: new Map(Object.entries(readJson(join(dir, 'loop.json'), {}).cooling ?? {})), usageCap: s.usage_cap, now });
   return accounts.find((a) => a.alias === choice.alias)
     ?? warn("no eligible handover account. Check the other accounts' login, usage and cooling state");
@@ -1009,7 +1010,7 @@ function status(dir) {
   let lastTick = null;
   try { lastTick = statSync(join(dir, 'loop.json')).mtime.toISOString(); } catch { /* never ticked */ }
   return {
-    dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), rollCall, warnings,
+    dir, src: sourceUrl(s.repo, s.src), coordinator: l.header.coordinator, account: accountLabel(l.header.alias), account_order: s.account_order, rollCall, warnings,
     codexUsage: `Codex usage: ${reading}${usage ? ' at ' + usage.at : ''}`, codexCooling: state.codexCooling ?? {},
     rows: table.map(({ n, repo, issue, title, status: st, pr, session, next, line, reason, labelHolds }) =>
       line ? { n, line, reason, ...(labelHolds && { labelHolds }) } : { n, ...(labelHolds && { labelHolds }), ...(repo && { repo }), issue, title, status: st, pr, session, next }),

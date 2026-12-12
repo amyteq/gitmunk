@@ -24,7 +24,7 @@ const high = (s) => Math.max(s.five ?? 0, s.seven ?? 0);
 
 export const isMetered = (auth, firstParty = FIRST_PARTY_PROVIDER) => !!auth?.apiProvider && auth.apiProvider !== firstParty;
 
-export function chooseAccount({ accounts, snapshots = {}, cooling = new Map(), usageCap, reviewUsageCap, coordinatorAlias, occupied = new Set(), now }) {
+export function chooseAccount({ accounts, snapshots = {}, cooling = new Map(), usageCap, reviewUsageCap, order = 'usage', coordinatorAlias, occupied = new Set(), now }) {
   const subscriptions = accounts.filter((a) => a.loggedIn && !a.metered);
   const available = subscriptions.filter((a) => !(cooling.get(a.alias) > now));
   const known = available.filter((a) => snapshots[a.alias]);
@@ -32,6 +32,7 @@ export function chooseAccount({ accounts, snapshots = {}, cooling = new Map(), u
   const underCap = known.filter(({ alias }) => high(snapshots[alias]) < limit);
   const below = reviewUsageCap == null ? underCap
     : underCap.filter(({ alias }) => snapshots[alias].five != null && snapshots[alias].seven != null);
+  if (order === 'pool' && below.length) return { alias: below[0].alias };
   const coord = below.find((a) => a.alias === coordinatorAlias);
   if (coord) return { alias: coord.alias };
   if (below.length) return { alias: below.reduce((m, a) => (high(snapshots[a.alias]) < high(snapshots[m.alias]) ? a : m)).alias };

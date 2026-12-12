@@ -4,6 +4,8 @@
 
 - `dev-skills` 0.10.41 adds `from=<file>` to `/dev-batch config`. The preview shows each changed setting with its saved value, new value and source. Explicit keys override the file (#224).
 
+- `dev-skills` 0.10.41 adds `account_order=pool` to `dev-batch`. Claude worker and review launches, handovers without a named target and coordinator failover choose the first eligible subscription in `accounts` order. The default is `usage` (#229).
+
 - `dev-skills` 0.10.40 recovers a Claude worker that finishes its usage-limit grace turn and stays listed as working. The batch cools the subscription and relaunches the stage at the same attempt when an eligible account is available (#204).
 
 - `scripts/coordinators.mjs` gains `b <batch> status|pause|resume|clear|start`, which runs that `dev-batch` subcommand with the helper version the batch uses and refuses the subcommands that need the coordinator's judgment, and `attach <batch>`, which opens the coordinator's Claude background session from its account. The script is now executable, so it can be linked onto the `PATH`.
