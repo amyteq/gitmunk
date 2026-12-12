@@ -219,23 +219,24 @@ function world({ association = 'OWNER', body = 'Intro text.\n', accounts = ['A1'
 
 const activeSummary = (body) => region(body).split(/^Owner authorization|^Roll call:/m)[0];
 
+function stateFiles(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { recursive: true }).sort()
+    .filter((name) => statSync(join(dir, name)).isFile())
+    .map((name) => [name, readFileSync(join(dir, name))]);
+}
+
 test('a missing explicit settings file stops init, config, takeover and their previews before any writes or gh calls', (t) => {
   const w = world();
   t.after(() => rmSync(w.root, { recursive: true, force: true }));
   const state = w.env.XDG_STATE_HOME;
   const missing = join(w.root, 'missing.json');
-  function files() {
-    if (!existsSync(state)) return [];
-    return readdirSync(state, { recursive: true }).sort()
-      .filter((name) => statSync(join(state, name)).isFile())
-      .map((name) => [name, readFileSync(join(state, name))]);
-  }
   function refused(run) {
-    const before = files(), calls = w.calls('gh').length;
+    const before = stateFiles(state), calls = w.calls('gh').length;
     const result = run();
     assert.equal(result.code, 2, result.text);
     assert.ok(result.text.includes(missing), result.text);
-    assert.deepEqual(files(), before);
+    assert.deepEqual(stateFiles(state), before);
     assert.equal(w.calls('gh').length, calls);
   }
   w.env.DEV_SKILLS_CONFIG = missing;
@@ -662,6 +663,117 @@ test('config prints sources', () => {
   assert.equal(w.ledger().authorization, again);
   assert.equal(json(w.file('settings.json')).authorization, again);
   assert.equal(w.cli('config', '--authorization', 'merge everything').code, 2);
+});
+
+test('config from a file previews and writes only the routing differences from the saved batch', (t) => {
+  const w = multi({ accounts: ['A1', 'A2'] });
+  t.after(() => rmSync(w.root, { recursive: true, force: true }));
+  delete w.env.DEV_BATCH_ACCOUNTS;
+  const claude = { agent: 'claude', model: 'opus', effort: 'high' };
+  const codex = { agent: 'codex', model: 'gpt-5', effort: 'medium', profile: 'azure' };
+  w.env.DEV_SKILLS_CONFIG = join(w.root, 'initial.json');
+  saveJson(w.env.DEV_SKILLS_CONFIG, { accounts: w.accts, 'dev-batch': { abbr: 'er', merge: 'off' },
+    roles: { coordinator: claude, impl: codex, fixer: codex, reviewer: claude } });
+  saveJson(join(w.root, 'next route.json'), { accounts: [w.accts[1]], model_auto_compact_token_limit: 200000,
+    'dev-batch': { abbr: 'next', merge: 'auto', impl: 'claude' },
+    roles: { coordinator: claude, impl: claude, fixer: claude, reviewer: codex } });
+  const init = w.initWith([T41, EL7]);
+  assert.equal(init.code, 0, init.text);
+  const edit = w.cli('config', 'rounds=7', 'extra=Use the saved rules.');
+  assert.equal(edit.code, 0, edit.text);
+  const before = edit.out;
+  assert.deepEqual(before.repos, { [LIB]: { cwd: w.lib, abbr: 'el' } });
+  const snapshot = stateFiles(w.dir);
+  Object.assign(w.env, { DEV_BATCH_IMPL: 'codex', DEV_BATCH_REVIEWER_PROFILE: 'env-profile', DEV_BATCH_ROUNDS: '9',
+    DEV_BATCH_ACCOUNTS: JSON.stringify(w.accts) });
+  const same = w.cli('ask', '--batch', w.dir, 'config from=~/initial.json');
+  assert.equal(same.code, 0, same.text);
+  assert.deepEqual(same.out.changes, []);
+  assert.deepEqual(stateFiles(w.dir), snapshot);
+
+  const preview = w.cli('ask', 'config', '--batch', w.dir, 'from=next route.json');
+  assert.equal(preview.code, 0, preview.text);
+  const updates = {
+    impl: ['claude', 'file'], fixer: ['claude', 'shared'], reviewer: ['codex', 'shared'],
+    impl_model: ['opus', 'shared'], impl_effort: ['high', 'shared'], impl_profile: [null, 'default'],
+    fixer_model: ['opus', 'shared'], fixer_effort: ['high', 'shared'], fixer_profile: [null, 'default'],
+    reviewer_model: ['gpt-5', 'shared'], reviewer_effort: ['medium', 'shared'], reviewer_profile: ['azure', 'shared'],
+    accounts: [[w.accts[1]], 'shared'], model_auto_compact_token_limit: [200000, 'shared'], merge: ['auto', 'file'],
+  };
+  const byKey = (a, b) => a.key.localeCompare(b.key);
+  assert.deepEqual(preview.out.changes.sort(byKey), Object.entries(updates)
+    .map(([key, [value, source]]) => ({ key, saved: before.settings[key], value, source })).sort(byKey));
+  assert.deepEqual(preview.out.questions, []);
+  assert.deepEqual(stateFiles(w.dir), snapshot);
+
+  const apply = w.cli('config', '--batch', w.dir, 'from=next route.json');
+  assert.equal(apply.code, 0, apply.text);
+  assert.deepEqual(apply.out.changed.sort(), Object.keys(updates).sort());
+  const shown = w.cli('config', '--batch', w.dir);
+  assert.equal(shown.code, 0, shown.text);
+  for (const [key, saved] of Object.entries(before.settings)) {
+    assert.deepEqual([shown.out.settings[key], shown.out.sources[key]], updates[key] ?? [saved, before.sources[key]], key);
+  }
+  assert.deepEqual(shown.out.repos, before.repos);
+  const written = stateFiles(w.dir);
+  assert.deepEqual(w.cli('config', '--batch', w.dir, 'from=next route.json').out.changed, []);
+  assert.deepEqual(stateFiles(w.dir), written);
+});
+
+test('config from a file applies explicit keys first and validates the resulting Claude account lists', (t) => {
+  const w = world({ accounts: ['A1', 'A2'] });
+  t.after(() => rmSync(w.root, { recursive: true, force: true }));
+  assert.equal(w.init().code, 0);
+  assert.equal(w.cli('config', 'cap=4', 'fixer_accounts=A2').code, 0);
+  const path = join(w.root, 'routes.json');
+  const file = { accounts: w.accts, 'dev-batch': { cap: 5 }, roles: { reviewer: { agent: 'claude', accounts: ['A2'] } } };
+  saveJson(path, file);
+  const before = stateFiles(w.dir);
+  const args = ['from=routes.json', 'cap=2'];
+  const preview = w.cli('ask', 'config', '--batch', w.dir, ...args);
+  assert.equal(preview.code, 0, preview.text);
+  assert.deepEqual(preview.out.changes.find((c) => c.key === 'cap'), { key: 'cap', saved: 4, value: 2, source: 'config' });
+  assert.deepEqual(preview.out.changes.find((c) => c.key === 'reviewer_accounts'),
+    { key: 'reviewer_accounts', saved: null, value: ['A2'], source: 'shared' });
+  assert.deepEqual(stateFiles(w.dir), before);
+  const applied = w.cli('config', ...args);
+  assert.equal(applied.code, 0, applied.text);
+  const { settings, sources } = w.cli('config').out;
+  assert.deepEqual([settings.cap, sources.cap, settings.reviewer, settings.reviewer_accounts, sources.reviewer_accounts,
+    settings.fixer_accounts, sources.fixer_accounts], [2, 'config', 'claude', ['A2'], 'shared', ['A2'], 'config']);
+
+  file.roles.reviewer.accounts = ['A1'];
+  saveJson(path, file);
+  const unchanged = stateFiles(w.dir);
+  for (const command of [['ask', 'config'], ['config']]) {
+    const denied = w.cli(...command, 'from=routes.json');
+    assert.equal(denied.code, 2, denied.text);
+    assert.match(denied.out.detail, /review: no batch account satisfies reviewer_accounts and fixer_accounts/);
+    assert.deepEqual(stateFiles(w.dir), unchanged);
+  }
+});
+
+test('config from a file preserves every state file after a read error or a refused merge', (t) => {
+  const w = world();
+  t.after(() => rmSync(w.root, { recursive: true, force: true }));
+  const line = AUTH.replace(', and squash merge each approval-eligible PR.', '.');
+  const init = w.cli('init', '--src', '40', '--tasks', w.tasks([T41]), '--settings', '{"merge":"off"}', '--authorization', line);
+  assert.equal(init.code, 0, init.text);
+  const before = stateFiles(w.dir);
+  const file = join(w.root, 'routes.json');
+  for (const content of [undefined, '{']) {
+    if (content !== undefined) writeFileSync(file, content);
+    for (const command of [['ask', 'config', '--batch', w.dir], ['config']]) {
+      const missing = w.cli(...command, 'from=routes.json');
+      assert.deepEqual([missing.code, missing.out.error], [2, 'usage'], missing.text);
+      assert.ok(missing.out.detail.includes(file), missing.text);
+      assert.deepEqual(stateFiles(w.dir), before);
+    }
+  }
+  saveJson(file, { 'dev-batch': { merge: 'auto', cap: 1 } });
+  const denied = w.cli('config', '--batch', w.dir, 'from=routes.json');
+  assert.deepEqual([denied.code, denied.out.error], [1, 'merge-not-authorized'], denied.text);
+  assert.deepEqual(stateFiles(w.dir), before);
 });
 
 test('config checks a Codex profile against the batch\'s stored roles, not the environment\'s defaults (#103 AC2)', () => {

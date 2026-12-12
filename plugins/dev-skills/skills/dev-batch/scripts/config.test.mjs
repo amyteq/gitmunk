@@ -112,6 +112,21 @@ test('config keeps the stored account pool when an unused environment override n
   assert.equal(resolved.sources.accounts, 'file');
 });
 
+test('a file edit resolves shared fields for the final agent and keeps absent keys and equal values at their saved source', () => {
+  const initial = resolveSettings({ reviewer: 'claude', reviewer_effort: 'high', rounds: '7' }, {});
+  const saved = { ...initial.values, sources: initial.sources };
+  const shared = { reviewer: 'codex', reviewer_model: 'review-model', reviewer_profile: ['first', 'second'] };
+  const env = { DEV_BATCH_REVIEWER_MODEL: 'env-model', DEV_BATCH_ROUNDS: 'invalid' };
+  const file = { cap: 5, abbr: 'next' };
+  const preview = resolveConfig(saved, { reviewer: 'claude' }, env, file, shared, true);
+  assert.deepEqual(preview.changes, [{ key: 'cap', saved: 4, value: 5, source: 'file' }]);
+  assert.deepEqual([preview.values.rounds, preview.sources.rounds, preview.sources.reviewer], [7, 'argument', 'argument']);
+  const routed = resolveConfig(saved, {}, env, file, shared, true);
+  assert.deepEqual(routed.changes.find(({ key }) => key === 'reviewer_profile'),
+    { key: 'reviewer_profile', saved: null, value: ['first', 'second'], source: 'shared' });
+  assert.deepEqual([routed.values.reviewer_effort, routed.sources.reviewer_effort], ['high', 'argument']);
+});
+
 test('invalid values are refused', () => {
   for (const bad of [{ cap: '0' }, { usage_cap: '101' }, { merge: 'maybe' }, { autocompact: '50k' }, { mcp: '../x.txt' }, { rounds: 'x' }, { reviewer: 'gpt' }])
     assert.throws(() => resolveSettings(bad, {}), InputError, JSON.stringify(bad));
@@ -126,6 +141,10 @@ test('parseInvocation reads quoted values and extra', () => {
     { sub: 'init', args: { src: '40', merge: 'off' }, extra: 'no UI work' });
   assert.equal(parseInvocation('').sub, 'status');
   assert.deepEqual(parseInvocation('config cap=2 label="a b"').args, { cap: '2', label: 'a b' });
+  assert.deepEqual(parseInvocation('config from="next route.json"').args, { from: 'next route.json' });
+  for (const sub of ['init', 'status', 'takeover', 'setup', 'add']) {
+    assert.throws(() => parseInvocation(`${sub} from=routes.json`), { message: 'unknown key "from"' });
+  }
   assert.throws(() => parseInvocation('frobnicate'), InputError);
   assert.throws(() => parseInvocation('init bogus=1'), InputError);
   assert.throws(() => parseInvocation('init src'), InputError);
