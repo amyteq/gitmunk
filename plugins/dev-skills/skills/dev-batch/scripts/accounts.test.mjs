@@ -11,6 +11,38 @@ const accounts = [{ alias: 'A1', dir: '/a1', loggedIn: true }, { alias: 'A2', di
 const snap = (five, seven = 0, fiveResetsAt = now + 3600_000) => ({ at: now, five, seven, fiveResetsAt, sevenResetsAt: now + 86400_000 });
 const base = { accounts, usageCap: 80, now, cooling: new Map() };
 
+test('account order ranks eligible subscriptions after the cap and cooling checks', () => {
+  const options = { ...base, accounts: [accounts[1], accounts[0]], coordinatorAlias: 'A1', usageCap: 95,
+    snapshots: { A2: snap(40, 40), A1: snap(10, 10) } };
+  assert.deepEqual(chooseAccount(options), { alias: 'A1' });
+  assert.deepEqual(chooseAccount({ ...options, order: 'usage' }), { alias: 'A1' });
+  const pool = () => chooseAccount({ ...options, order: 'pool' });
+  assert.deepEqual(pool(), { alias: 'A2' });
+  const unreadFirst = { ...options, accounts: [accounts[2], ...options.accounts], order: 'pool' };
+  assert.deepEqual(chooseAccount(unreadFirst), { alias: 'A2' });
+  assert.deepEqual(chooseAccount({ ...unreadFirst, occupied: new Set(['A3']) }), { alias: 'A2' });
+  options.snapshots.A2 = snap(40, 95);
+  assert.deepEqual(pool(), { alias: 'A1' });
+  options.snapshots.A2 = snap(40, 40);
+  options.cooling = new Map([['A2', now + 60_000]]);
+  assert.deepEqual(pool(), { alias: 'A1' });
+  options.cooling.clear();
+  options.snapshots.A2 = snap(30, 30);
+  assert.deepEqual(pool(), { alias: 'A2' });
+});
+
+test('account order preserves review fallbacks when no subscription qualifies', () => {
+  const options = { ...base, accounts: [accounts[0], { ...accounts[1], metered: true }],
+    usageCap: 95, reviewUsageCap: 70 };
+  for (const reading of [snap(95, 10), snap(50, null)]) {
+    const choose = order => chooseAccount({ ...options, order, snapshots: { A1: reading } });
+    const result = choose('pool');
+    assert.deepEqual(result, choose('usage'));
+    if (reading.seven === null) assert.equal(result.none, 'review-usage-unknown');
+    else assert.equal(result.alias, 'A2');
+  }
+});
+
 test('review headroom requires both observed windows and preserves existing metered slots', () => {
   const metered = { ...accounts[2], metered: true };
   const pool = [accounts[0], metered];

@@ -664,6 +664,68 @@ test('config prints sources', () => {
   assert.equal(w.cli('config', '--authorization', 'merge everything').code, 2);
 });
 
+function accountOrderWorld() {
+  const w = world({ accounts: ['A1', 'A2'] });
+  w.env.DEV_BATCH_ACCOUNTS = JSON.stringify([w.accts[1], w.accts[0]]);
+  w.env.DEV_BATCH_USAGE_CAP = '95';
+  reviewSnapshot(w.accts[0].dir, 10, 10);
+  reviewSnapshot(w.accts[1].dir, 40, 40);
+  return w;
+}
+
+test('account order defaults on a saved batch and config takes effect on the next tick', () => {
+  const w = accountOrderWorld();
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  const path = w.file('settings.json');
+  const saved = json(path);
+  delete saved.account_order;
+  delete saved.sources.account_order;
+  saveJson(path, saved);
+  const config = w.cli('config').out;
+  assert.deepEqual([config.settings.account_order, config.sources.account_order, w.cli('status').out.account_order], ['usage', 'default', 'usage']);
+  const state = () => readdirSync(w.dir, { recursive: true }).sort()
+    .map(name => [name, statSync(w.file(name)).isFile() ? readFileSync(w.file(name)) : null]);
+  const before = state();
+  const refused = w.cli('config', 'account_order=first');
+  assert.equal(refused.code, 2, refused.text);
+  assert.deepEqual(state(), before);
+
+  // A new stage for the same issue lets the next tick choose again.
+  assert.equal(w.cli('tick').code, 0);
+  assert.deepEqual(w.calls('claude', '--bg').map(c => c.env.CLAUDE_CONFIG_DIR), [w.accts[0].dir]);
+  const [refiner] = json(w.file('sessions.json'));
+  w.set(v => {
+    v.nodes = { [REPO + '#41']: refinedNode(REPO, 41) };
+    v.agents[w.accts[0].dir] = [{ id: refiner.id, name: refiner.name, cwd: w.checkout, state: 'done' }];
+  });
+  const changed = w.cli('config', 'account_order=pool');
+  assert.equal(changed.code, 0, changed.text);
+  assert.deepEqual([changed.out.settings.account_order, changed.out.sources.account_order, w.cli('status').out.account_order], ['pool', 'config', 'pool']);
+  assert.equal(w.cli('tick').code, 0);
+  assert.deepEqual(w.calls('claude', '--bg').map(c => c.env.CLAUDE_CONFIG_DIR), [w.accts[0].dir, w.accts[1].dir]);
+  assert.equal(w.ledger().header.accountOrder, 'pool');
+});
+
+test('account order from init settings controls explicit launches', () => {
+  for (const [order, source, expected] of [['pool', 'file', 'A2'], ['pool', 'environment', 'A2'], ['usage', 'file', 'A1']]) {
+    const w = accountOrderWorld();
+    w.env.DEV_SKILLS_CONFIG = join(w.root, 'dev-skills.json');
+    saveJson(w.env.DEV_SKILLS_CONFIG, { 'dev-batch': { account_order: source === 'environment' ? 'usage' : order } });
+    if (source === 'environment') w.env.DEV_BATCH_ACCOUNT_ORDER = order;
+    const init = w.init();
+    assert.equal(init.code, 0, init.text);
+    const saved = json(w.file('settings.json'));
+    assert.deepEqual([saved.account_order, saved.sources.account_order], [order, source]);
+    assert.equal(w.ledger().header.accountOrder, order === 'pool' ? 'pool' : undefined);
+    assert.equal(w.cli('pause').code, 0);
+    const launch = w.cli('launch', '--task', '41', '--stage', 'refine');
+    assert.equal(launch.code, 0, launch.text);
+    assert.equal(launch.out.account, expected);
+    assert.deepEqual(w.calls('claude', '--bg').map(c => c.env.CLAUDE_CONFIG_DIR), [w.accts.find(a => a.alias === expected).dir]);
+  }
+});
+
 test('config checks a Codex profile against the batch\'s stored roles, not the environment\'s defaults (#103 AC2)', () => {
   const w = world();
   w.init();
@@ -1242,6 +1304,24 @@ test('automatic handover records the lowest-usage eligible alternative', () => {
   assert.equal(r.out.handedOver, 'A3');
   assert.equal(json(w.file('coordinator.json')).alias, 'A3');
   assert.deepEqual(w.calls('claude', '--bg').map((c) => c.env.CLAUDE_CONFIG_DIR), [w.accts[2].dir]);
+});
+
+test('handover without a target follows account order and skips capped or cooling subscriptions', () => {
+  for (const [order, usage, cooling, target] of [
+    ['usage', 60, false, 'A3'], ['pool', 60, false, 'A2'], ['pool', 95, false, 'A3'], ['pool', 60, true, 'A3'],
+  ]) {
+    const w = world({ accounts: ['A1', 'A2', 'A3'] });
+    w.env.DEV_BATCH_ACCOUNT_ORDER = order;
+    w.env.DEV_BATCH_USAGE_CAP = '95';
+    const init = w.init();
+    assert.equal(init.code, 0, init.text);
+    for (const [index, value] of [100, usage, 20].entries()) reviewSnapshot(w.accts[index].dir, value, value);
+    if (cooling) saveJson(w.file('loop.json'), { cooling: { A2: Date.now() + 60_000 } });
+    const result = w.cli('handover');
+    assert.equal(result.code, 0, result.text);
+    assert.equal(result.out.handedOver, target);
+    assert.deepEqual(w.calls('claude', '--bg').map(c => c.env.CLAUDE_CONFIG_DIR), [w.accts.find(a => a.alias === target).dir]);
+  }
 });
 
 test('manual handover records the metered fallback and skips occupied successor names across the pool', () => {

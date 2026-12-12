@@ -24,6 +24,16 @@ test('argument beats environment beats default', () => {
   assert.equal(values.model, 'claude-opus-5-5'); assert.equal(sources.model, 'environment');
 });
 
+test('the shared settings check accepts both batch account orders', () => {
+  const env = { DEV_SKILLS_CONFIG: join(tempDir(), 'settings.json') };
+  const check = (order) => {
+    writeFileSync(env.DEV_SKILLS_CONFIG, JSON.stringify({ 'dev-batch': { account_order: order } }));
+    return readSettings(env)['dev-batch'].account_order;
+  };
+  for (const order of ['usage', 'pool']) assert.equal(check(order), order);
+  for (const invalid of ['first', '', 1, null]) assert.throws(() => check(invalid), /dev-batch\.account_order: expected usage or pool/);
+});
+
 test('review thresholds and cap resolve through the batch settings paths', () => {
   const keys = ['review_long_round', 'review_long_reopens', 'review_usage_cap'];
   const args = parseInvocation('init review_long_round=6 review_long_reopens=3 review_usage_cap=70').args;
