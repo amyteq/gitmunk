@@ -89,6 +89,10 @@ def claude_entries(config_dir):
     return json.loads(out or "[]"), None
 
 
+def claude_versions(entries):
+    return [e["version"] for e in entries if e.get("id", "").startswith("dev-skills@") and e.get("version")]
+
+
 def current_plugin(entries):
     cwd, best = Path.cwd(), None
     for entry in entries:
@@ -324,8 +328,7 @@ def check(args):
         selected = current_plugin(items)
         auth = claude_auth(folder)
         check_account(alias, folder, folder == active_dir, selected, error, auth)
-        if selected:
-            installed.append((alias, selected["version"]))
+        installed.extend((alias, version) for version in claude_versions(items))
         if folder in pool_dirs and auth.get("loggedIn") and auth.get("apiProvider") in (None, "", "firstParty"):
             check_usage_file(alias, folder)
     if settings.get("dev-batch", {}).get("accounts"):
@@ -338,6 +341,7 @@ def check(args):
     check_processes(helper, highest_version(v for _, v in installed))
 
     # shortcut: exclude config.toml's default selector, DEV_BATCH_* / DEV_REVIEW_PR_* variables and invocation arguments.
+    print("\nCodex profiles")
     print("    checking profiles named in dev-skills.json (excludes config.toml's default selector, "
           "DEV_BATCH_* / DEV_REVIEW_PR_* variables and invocation arguments)")
     used = {f"{skill}.{role}": value for skill in PROFILE_ROLES for role, value in codex_profiles(settings, skill).items()}
@@ -506,6 +510,8 @@ def json_object(path):
         obj = json.loads(path.read_text())
     except FileNotFoundError:
         return {}
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
     if not isinstance(obj, dict):
         raise ValueError(f"{path}: expected a JSON object")
     return obj
@@ -573,10 +579,11 @@ def use_account(args):
     if not path or not path.is_file():
         raise ValueError(f"settings file does not exist: {path or 'discovery disabled'}")
     # A literal path can be used to recover from an incomplete active installation.
-    folder = expand(args.account)
-    if not folder:
+    if not args.account:
         raise ValueError("expected a Claude account alias or folder")
-    if not folder.is_dir() and "/" not in args.account and not args.account.startswith("~"):
+    if "/" in args.account or args.account in ("~", ".", ".."):
+        folder = expand(args.account)
+    else:
         entries, _ = claude_entries(active_account())
         home, _, markets = codex_config()
         _, cached = newest_install(home, [m for m in markets if markets[m]])
@@ -630,7 +637,7 @@ def execute_plan(actions, apply, home):
 
 def claude_upgrades(entries, folder):
     actions = []
-    skills = [e for e in entries if e["id"].startswith("dev-skills@") and e.get("enabled")]
+    skills = [e for e in entries if e["id"].startswith("dev-skills@")]
     if not skills:
         return actions
     env = {"CLAUDE_CONFIG_DIR": str(folder)}
@@ -723,7 +730,7 @@ def maintenance(args):
         execute_plan(actions, args.apply, home)
     else:
         listings.update({d: claude_entries(d) for _, d in accounts if d != active})
-        actions = upgrade_plan(accounts, listings, home, enabled)
+        actions = upgrade_plan(accounts, listings, home, markets)
         if not actions and not PROBLEMS:
             print("Nothing to upgrade.")
         execute_plan(actions, args.apply, home)
@@ -732,9 +739,8 @@ def maintenance(args):
             listings = {d: claude_entries(d) for _, d in accounts}
             claude_dir = current_plugin(listings[active][0]).get("installPath")
             helper = installed_helper(claude_dir, home, markets)
-            _, cached = newest_install(home, enabled)
-        versions = [e["version"] for items, _ in listings.values() for e in items
-                    if e["id"].startswith("dev-skills@") and e.get("enabled")]
+        _, cached = newest_install(home, markets)
+        versions = [version for items, _ in listings.values() for version in claude_versions(items)]
         if cached:
             versions.append(cached.name)
         check_processes(helper, highest_version(versions), upgrade=True)
@@ -1367,8 +1373,8 @@ class FixtureHost:
         self.fail = None
         self.new_cache = False
 
-    def status_line(self, folder):
-        command = f'node "{folder}/dev-batch-statusline.mjs"'
+    def status_line(self, folder, script="dev-batch-statusline.mjs"):
+        command = f'node "{folder}/{script}"'
         (folder / "settings.json").write_text(json.dumps({"statusLine": {"type": "command", "command": command}}))
 
     def usage_age(self, hours):
@@ -1431,14 +1437,23 @@ class FixtureHost:
 
 
 def self_test_host_check(h):
+    from unittest.mock import patch
+
+    h.batches.append({"dir": str(h.root / "unfinished"), "loop": {"state": "stopped"}})
     clean, _ = h.invoke("check", "-n")
     assert "0 problem(s)" in clean and clean == h.invoke("-n")[0] == h.invoke()[0]
+    assert "\nCodex profiles\n    checking profiles named in dev-skills.json" in clean
     h.entries[h.a2][0]["version"] = "0.10.24"
     out, _ = h.invoke("check", "-n", status=1)
     assert "1 problem(s)" in out and "versions differ: A1 0.10.23, A2 0.10.24, Codex 0.10.23" in out
     batch = h.loop("0.10.23")
-    out, _ = h.invoke("check", "-n", status=1)
-    assert f"{batch} (loop PID 31): helper 0.10.23 is older than installed dev-skills 0.10.24" in out
+    old_helper = f"{batch} (loop PID 31): helper 0.10.23 is older than installed dev-skills 0.10.24"
+    assert old_helper in h.invoke("check", "-n", status=1)[0]
+    with patch.dict(h.entries[h.a2][0], enabled=False):
+        out, _ = h.invoke("check", "-n", status=1)
+        assert old_helper in out and "versions differ: A1 0.10.23, A2 0.10.24, Codex 0.10.23" in out
+        del h.entries[h.a2][0]["version"]
+        assert "0 problem(s)" in h.invoke("check", "-n")[0]
     h.loop("0.10.24")
     assert "1 problem(s)" in h.invoke("check", "-n", status=1)[0]
     h.entries[h.a2][0]["version"] = "0.10.23"
@@ -1450,6 +1465,8 @@ def self_test_host_check(h):
     (h.a1 / "dev-batch-usage.json").unlink()
     out, _ = h.invoke("check", "-n", status=1)
     assert str(h.a1 / "dev-batch-usage.json") in out and "1 problem(s)" in out
+    with patch.dict(h.auth[h.a1], loggedIn=False):
+        assert "dev-batch-usage.json" not in h.invoke("check", "-n", status=1)[0]
     h.usage_age(25)
     assert "older than 24 hours" in h.invoke("check", "-n", status=1)[0]
     h.usage_age(1)
@@ -1461,7 +1478,6 @@ def self_test_host_check(h):
     assert "orphaned batch.mjs wait (PID 42, parent 40)" in h.invoke("check", "-n", status=1)[0]
     h.process(40, ["bash"], name="bash")
     assert "0 problem(s)" in h.invoke("check", "-n")[0]
-    from unittest.mock import patch
     with patch(f"{__name__}.PROC", h.root / "no-proc"):
         out, _ = h.invoke("check", "-n")
         assert "Loop helper check skipped" in out and "Orphaned wait check skipped" in out
@@ -1487,12 +1503,21 @@ def self_test_upgrade(h):
                 if env else shlex.join(cmd) for cmd, env, _ in expected]
     assert out.splitlines()[:len(expected)] == commands
     assert stop in out and takeover in out and str(h.a3) not in out
+    h.entries[h.a2][0]["enabled"] = False
+    (h.home / "config.toml").write_text('[plugins."dev-skills@gitmunk"]\nenabled = false')
+    assert h.invoke("upgrade")[0] == out
     h.new_cache = True
     out, _ = h.invoke("upgrade", "--apply", readonly=False)
     newest = h.cached.parent / "0.11.0"
     assert h.actions == expected[:-1] + [([*npm, str(newest)], None, None)], h.actions
     assert out.count(OK) == len(expected) and out.count("(exit 0)") == len(expected)
     assert stop in out and takeover in out
+    assert "older than installed dev-skills 0.11.0" in out
+    manifest = newest / "package.json"
+    manifest.write_text("{}")
+    out, _ = h.invoke("upgrade")
+    assert "older than installed dev-skills 0.11.0" in out and shlex.join(npm) not in out
+    manifest.unlink()
     newest.rmdir()
     h.new_cache = False
     h.fail = market, h.a1
@@ -1535,14 +1560,24 @@ def self_test_fix(h):
     (h.cached / "node_modules").mkdir()
     h.status_line(h.a1)
     assert h.invoke("fix", "--apply") == ("Nothing needs fixing.\n", "")
+    (h.cached / "node_modules").rmdir()
+    (h.cached / "package.json").write_text("{}")
+    h.status_line(h.a1, "custom-status.mjs")
+    h.invoke("fix", "--apply", readonly=False)
+    assert h.actions == [setup]
+    alias_path.write_text('{"statusLine": ')
+    for args in (("check", "-n"), ("fix",)):
+        _, err = h.invoke(*args, status=1)
+        assert f"{alias_path}: Expecting value" in err
 
 
 def self_test_use(h):
+    from contextlib import chdir
     from unittest.mock import patch
 
     # Both selectors need shell quoting. Use an independent file for the explicit selection.
     selected = h.root / "user's settings.json"
-    selected.write_text(json.dumps({"accounts": [str(h.a1), str(h.a2)]}))
+    selected.write_text(json.dumps({"accounts": [{"alias": "~work", "dir": str(h.a1)}, str(h.a2)]}))
     export = f"export CLAUDE_CONFIG_DIR={shlex.quote(str(h.a2))}\n"
     def exports(path):
         return export + "export DEV_SKILLS_CONFIG=" + shlex.quote(str(path)) + "\n"
@@ -1553,16 +1588,27 @@ def self_test_use(h):
                                          "bash", out])
     assert evaluated.split(b"\0") == [os.fsencode(h.a2), os.fsencode(selected)]
     assert h.invoke("use", str(h.a2), "--config", str(selected))[0] == out
+    assert h.invoke("use", "~work", "--config", str(selected)) == h.invoke("use", str(h.a1), "--config", str(selected))
     unusual = h.root / "user's\nsettings.json"
     unusual.touch()
     out, _ = h.invoke("use", str(h.a2), "--config", str(unusual))
     assert len(out.splitlines()) == 2
     assert subprocess.check_output(["bash", "-c", 'eval "$1" && printf %s "$DEV_SKILLS_CONFIG"', "bash", out]) == os.fsencode(unusual)
-    assert h.invoke("use", "A2")[0] == exports(h.path)
+    (h.a2 / "A2").symlink_to(h.a1, target_is_directory=True)
+    with chdir(h.a2), patch.dict(os.environ, HOME=str(h.a2)):
+        for account in ("A2", ".", "~"):
+            assert h.invoke("use", account) == (exports(h.path), "")
+        assert h.invoke("use", "./A2") == h.invoke("use", str(h.a1))
+    with chdir(h.a1 / "plugins"):
+        assert h.invoke("use", "..") == h.invoke("use", str(h.a1))
+    with chdir(h.root):
+        out, err = h.invoke("use", h.a2.name, status=1)
+        assert not out and "unknown Claude account" in err
     with patch.dict(os.environ):
         del os.environ["DEV_SKILLS_CONFIG"]
         assert h.invoke("use", "A2")[0] == exports(h.path)
-    for args, reason in ((["no-such-alias"], "unknown Claude account"), ([str(h.root / "missing")], "folder does not exist"),
+    for args, reason in (([""], "expected a Claude account"), (["no-such-alias"], "unknown Claude account"),
+                         ([str(h.root / "missing")], "folder does not exist"),
                          (["A3"], "not logged in"), (["A2", "--config", str(h.root / "missing")], "settings file does not exist")):
         out, err = h.invoke("use", *args, status=1)
         assert out == "" and reason in err
