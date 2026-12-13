@@ -690,7 +690,7 @@ def upgrade(args):
     if plan:
         status = execute(plan, args.apply)
     else:
-        print("Nothing to upgrade: dev-skills is not installed.")
+        print("No upgrade commands planned.")
         status = 0
 
     if not Path(PROC).is_dir():
@@ -1124,7 +1124,9 @@ def self_test_settings():
         assert read_settings(scratch) == (None, f"no settings reader in {scratch}")
         code, problems, warnings = check()
         assert code == 1 and warnings == [override_warning]
-        assert len(problems) == 3 and all(str(selected) in p for p in problems), problems
+        unread = f"{selected}: cannot read settings (ENOENT)"
+        assert sorted(problems) == [f"{selected}: settings file does not exist"] + [
+            f"settings via {a}'s dev-skills: {unread}" for a in ("Claude", "Codex")], problems
         for agent in ("Claude", "Codex"):
             assert any(p.startswith(f"settings via {agent}'s dev-skills:") for p in problems)
         override_warning = pin("")
@@ -1445,6 +1447,7 @@ def doctor_self_test():
                 user.write_text(json.dumps({**json_object(user.read_text() if user.is_file() else ""), "enabledPlugins": enabled}))
 
         host, calls, printed = {}, [], []
+        unread = "{}: no readable {}, so dev-batch cannot tell its usage (gitmunk_doctor.py fix)".format
         wait = ["node", str(root / "claude/0.10.24" / HELPER), "wait", "--batch", str(root / "state/b1")]
 
         def reset():
@@ -1479,7 +1482,7 @@ def doctor_self_test():
             if cmd == ["claude", "auth", "status", "--json"]:
                 return 0, json.dumps(host["auth"].get(config, {"loggedIn": False})), ""
             if cmd == ["claude", "plugin", "list", "--json"]:
-                return 0, json.dumps(host["plugins"].get(config, [])), ""
+                return host["results"].get((*cmd, config), (0, json.dumps(host["plugins"].get(config, [])), ""))
             if cmd[:2] == ["node", "--input-type=module"]:
                 selected = {**os.environ, **(env or {})}.get("DEV_SKILLS_CONFIG") or ""
                 if not Path(selected).is_file():
@@ -1495,10 +1498,6 @@ def doctor_self_test():
             return {str(p): p.read_bytes() if p.is_file() else None for p in sorted(root.rglob("*"))}
 
         default_codex = codex("0.10.24")[0]
-        real_exists = Path.exists
-
-        def exists(path, **kwargs):  # the doctor's search for a project's .git stops at the fixture root
-            return (path.name != ".git" or path.is_relative_to(root)) and real_exists(path, **kwargs)
 
         def doctor(*argv, env=None, proc_dir=proc, reads_only=True, writes=False, cwd=root):
             calls.clear()
@@ -1509,7 +1508,7 @@ def doctor_self_test():
                        "CODEX_HOME": str(default_codex), "DEV_SKILLS_CONFIG": str(settings_file), **(env or {})}
             with patch.dict(os.environ, {k: v for k, v in environ.items() if v is not None}, clear=True), \
                     patch(f"{__name__}.run", runner), patch(f"{__name__}.PROC", str(proc_dir)), chdir(cwd), \
-                    patch("time.time", return_value=now / 1000), patch.object(Path, "exists", exists), \
+                    patch("time.time", return_value=now / 1000), \
                     patch(f"{__name__}.PROBLEMS", []) as problems, patch(f"{__name__}.WARNINGS", []) as warnings, \
                     redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
                 code = main(list(argv))
@@ -1535,7 +1534,7 @@ def doctor_self_test():
         reset()
         code, out, _, problems, warnings = doctor("check", "-n")
         assert (code, problems, warnings) == (0, [], []), (problems, warnings, out)
-        assert "dev-skills 0.10.24 in every install" in out
+        assert "    ✅ dev-skills 0.10.24 in every install" in out.splitlines(), out
         assert all(probe in [cmd for cmd, _, _ in calls] for probe in reads), calls
         assert doctor("-n")[:2] == (0, out)  # check is the default subcommand
         assert any(cmd[2:] == ["coordinators"] for cmd, _, _ in calls)
@@ -1549,13 +1548,13 @@ def doctor_self_test():
         host["plugins"][str(a1)] = []  # without the active account's dev-skills, Codex's reader names the accounts (D1)
         (a2 / USAGE_FILE).unlink()
         code, out, _, problems, _ = doctor("check", "-n")
-        assert code == 1 and f"A2: no readable {a2 / USAGE_FILE}" in " ".join(problems), problems
+        assert code == 1 and unread("A2", a2 / USAGE_FILE) in problems, problems
 
         reset()
         (a1 / USAGE_FILE).unlink()
         del host["auth"][str(a1)]["apiProvider"]  # a subscription login without the field is not metered (D3)
         code, _, _, problems, _ = doctor("check", "-n")
-        assert code == 1 and len(problems) == 1 and problems[0].startswith(f"A1: no readable {a1 / USAGE_FILE}"), problems
+        assert code == 1 and problems == [unread("A1", a1 / USAGE_FILE)], problems
         for age, expected in ((25 * hour, "is 25 hours old"), (24 * hour + 1, "is 24 hours old"), (24 * hour, None), (hour, None)):
             (a1 / USAGE_FILE).write_text(json.dumps({"at": now - age}))
             problems = doctor("check", "-n")[3]
@@ -1573,6 +1572,7 @@ def doctor_self_test():
         reset()
         batch = {"dir": str(root / "state/b1"), "source": "https://github.com/example-org/example-repo/issues/7",
                  "loop": {"state": "running", "pid": 4242}}
+        stale = f"loop {batch['dir']} (pid 4242) runs dev-skills 0.10.23, older than the installed 0.10.24 (gitmunk_doctor.py upgrade)"
         host["coordinators"] = {"batches": [batch, {"dir": str(root / "state/b2"), "loop": {"state": "stopped"}},
                                             {"dir": str(root / "state/b3"), "loop": {"state": "stopped", "pid": 4243}}]}
 
@@ -1584,13 +1584,14 @@ def doctor_self_test():
         loop("0.10.23")
         host["plugins"][str(a1)] = [entry("dev-skills", "0.10.23")]  # 0.10.23 and 0.10.24 installed: 0.10.24 is the highest
         code, _, _, problems, _ = doctor("check", "-n")
-        assert code == 1 and len(problems) == 2 and all(s in problems[1] for s in (batch["dir"], "4242", "0.10.23", "0.10.24"))
+        assert code == 1 and problems == ["dev-skills versions differ: A1 0.10.23, A2 0.10.24, Codex 0.10.24 "
+                                          "(gitmunk_doctor.py upgrade)", stale], problems
         host["plugins"][str(a1)] = [entry("dev-skills")]
         loop("0.10.24")
         assert doctor("check", "-n")[3] == []
         loop(None)
         code, _, _, problems, warnings = doctor("check", "-n")
-        assert (code, problems) == (0, []) and len(warnings) == 1 and "4242" in warnings[0], warnings
+        assert (code, problems, warnings) == (0, [], [f"loop {batch['dir']} (pid 4242): no dev-skills version in its command line"])
         process(4242, ["node", f"/dev-skills/0.10.23/{HELPER}", "run", "--batch", str(root / "state/b9")], 1)
         assert doctor("check", "-n")[3:] == ([], [])  # the pid now runs another batch's loop, so this one ended
 
@@ -1601,8 +1602,10 @@ def doctor_self_test():
         host["coordinators"] = {"batches": [batch]}
         loop("0.10.23")
         code, out, _, problems, _ = doctor("check", "-n", env={"CODEX_HOME": str(codex("0.10.23")[0])})
-        assert code == 1 and len(problems) == 2 and "A1 0.10.24" in problems[0] and "0.10.20" not in problems[0], problems
-        assert "older than the installed 0.10.24" in problems[1] and "dev-skills 0.10.23 (dev-skills@gitmunk-beta, user scope)" in out
+        assert code == 1 and problems == ["dev-skills versions differ: A1 0.10.23, A1 0.10.24, A2 0.10.23, Codex 0.10.23 "
+                                          "(gitmunk_doctor.py upgrade)", stale], problems
+        assert f"  ▶ A1   {a1}  max, firstParty, login until 2027-01-01  dev-skills 0.10.23 (dev-skills@gitmunk-beta, user scope)" \
+            in out.splitlines(), out
 
         reset()
         process(501, wait, 1)
@@ -1611,10 +1614,11 @@ def doctor_self_test():
         process(503, [*wait[:2], "status", *wait[3:]], 1)  # another helper command under init is no orphaned wait
         process(504, ["node", "/srv/nightly-batch.mjs", "wait"], 1)  # neither is another script named like the helper
         code, _, _, problems, _ = doctor("check", "-n")
-        assert code == 1 and len(problems) == 2 and "pid 501 " in problems[0] and "pid 502 " in problems[1], problems
+        assert code == 1 and problems == [f"`B wait` pid {pid} outlived its coordinator (its parent is init) and moves events "
+                                          "from pending/ to delivered/" for pid in (501, 502)], problems
         loop("0.10.23")
         code, out, _, problems, _ = doctor("check", "-n", proc_dir=root / "no-proc")
-        assert (code, problems) == (0, []) and "process checks skipped" in out
+        assert (code, problems) == (0, []) and f"    process checks skipped: no {root / 'no-proc'} on this host" in out.splitlines()
         assert not any(cmd[2:] == ["coordinators"] for cmd, _, _ in calls)
 
         # AC-3: upgrade plans per account and for Codex, prints each command before it runs, and runs only with --apply.
@@ -1635,14 +1639,15 @@ def doctor_self_test():
                 f"{e1} claude plugin update dev-hooks@gitmunk-beta --scope user", f"{e2} claude plugin marketplace update gitmunk-beta",
                 f"{e2} claude plugin update dev-skills@gitmunk-beta --scope user", "codex plugin marketplace upgrade gitmunk",
                 f"npm ci --prefix {q(str(codex('0.10.24')[1]))}"]
+        note = "      with --apply, `npm ci` runs for the copy the Codex upgrade leaves newest, when it declares dependencies"
         code, out, *_ = doctor("upgrade")
-        assert code == 0 and dollar(out) == plan and "`npm ci` runs for the copy the Codex upgrade leaves newest" in out, out
+        assert code == 0 and dollar(out) == plan and out.splitlines()[-1] == note, out
         code, out, *_ = doctor("upgrade", "--apply", reads_only=False)
         assert code == 0 and actions() == steps and ran(out) == [(line, "✅ exit 0") for line in plan], out
         assert printed == [f"    $ {line}" for line in plan], printed  # each command is shown before it runs
 
         home, _ = codex("0.10.24", name="codex-upgraded", deps="{}")  # dependencies first appear with the upgrade
-        assert "npm" not in " ".join(dollar(doctor("upgrade", env={"CODEX_HOME": str(home)})[1]))
+        assert dollar(doctor("upgrade", env={"CODEX_HOME": str(home)})[1]) == plan[:-1]
         doctor("upgrade", "--apply", env={"CODEX_HOME": str(home)}, reads_only=False)
         assert actions()[-1][0][0] == "codex", actions()
         newer = home / "plugins/cache/gitmunk/dev-skills/0.10.25"
@@ -1662,20 +1667,25 @@ def doctor_self_test():
                                     entry("dev-hooks", scope="local", projectPath=str(root / "gone"))]
         step = ([*update, "dev-skills@gitmunk-beta", "--scope", "project"], env2, str(project))
         out = doctor("upgrade")[1]
-        assert f"cd {q(str(project))} && {e2} claude plugin update dev-skills@gitmunk-beta --scope project" in dollar(out)
-        assert "--scope local" not in out and f"{root / 'gone'} no longer exists" in out, out
+        assert dollar(out) == [*plan[:4], f"cd {q(str(project))} && {e2} claude plugin update dev-skills@gitmunk-beta --scope project",
+                               *plan[5:]], out
+        assert f"    ⚠️ A2: skipped dev-hooks@gitmunk-beta (local scope): {root / 'gone'} no longer exists" in out.splitlines(), out
         doctor("upgrade", "--apply", reads_only=False)
         assert step in actions(), actions()
+        host["plugins"][str(a2)], host["results"][("claude", "plugin", "list", "--json", str(a1))] = [], (1, "", "timed out")
+        code, out, *_ = doctor("upgrade", env={"CODEX_HOME": str(root / "no-codex")})  # a failed listing shows no absence
+        assert (code, out.splitlines()[-2:]) == (0, [f"    ⚠️ A1 {a1}: timed out", "No upgrade commands planned."]), out
+        host["results"].clear()
 
         host["coordinators"] = {"batches": [batch]}
         host["plugins"].update({str(a): [entry("dev-skills", "0.10.23")] for a in (a1, a2)})  # Codex has 0.10.24, the highest
         loop("0.10.23")
         for argv in (["upgrade"], ["upgrade", "--apply"]):
             out = doctor(*argv, reads_only=False)[1]
-            assert all(s in out for s in (f"    {batch['dir']} (pid 4242, dev-skills 0.10.23)",
-                                          shlex.join(["node", str(root / "claude/0.10.23" / HELPER), "stop", "--batch", batch["dir"]]),
-                                          f"/dev-skills:dev-batch takeover src={batch['source']}")), out
-            assert not any("stop" in cmd or "takeover" in " ".join(cmd) for cmd, _, _ in calls)
+            assert out.splitlines()[-3:] == [f"    {batch['dir']} (pid 4242, dev-skills 0.10.23)", "      " + shlex.join(
+                ["node", str(root / "claude/0.10.23" / HELPER), "stop", "--batch", batch["dir"]]),
+                f"      /dev-skills:dev-batch takeover src={batch['source']}"], out
+            assert actions() == ([steps[i] for i in (0, 1, 3, 4, 5, 6)] if "--apply" in argv else []), actions()
 
         reset()  # every install goes from 0.10.24 to 0.10.25 while a 0.10.24 loop runs
         host["coordinators"] = {"batches": [batch]}
@@ -1683,18 +1693,18 @@ def doctor_self_test():
         for folder in (a1, a2):
             host["effects"][(*update, "dev-skills@gitmunk-beta", "--scope", "user", str(folder))] = \
                 lambda folder=folder: (host["plugins"].update({str(folder): [entry("dev-skills", "0.10.25")]}), sync())
-        assert "0.10.24)" not in doctor("upgrade")[1]
+        assert doctor("upgrade")[1].splitlines()[-1] == note  # no loop runs a helper older than 0.10.24
         out = doctor("upgrade", "--apply", reads_only=False, writes=True)[1]
-        assert shlex.join(["node", str(root / "claude/0.10.25" / HELPER), "stop", "--batch", batch["dir"]]) in out, out
+        assert "      " + shlex.join(["node", str(root / "claude/0.10.25" / HELPER), "stop", "--batch", batch["dir"]]) in out.splitlines()
 
         # AC-4: fix plans and runs only Codex's npm ci and the dev-batch setup of a pool account without the status line.
         reset()
         home, copy = codex("0.10.24", modules=False)
 
-        def setup(helper, alias, folder):  # the shown setup line, with the one-account pool that pins --acct to the folder
+        def setup(helper, alias, folder, config=settings_file):  # the shown line; a one-account pool pins --acct to the folder
             pin = json.dumps([{"alias": alias, "dir": str(folder)}])
-            return (f"DEV_SKILLS_CONFIG={q(str(settings_file))} DEV_BATCH_ACCOUNTS={q(pin)} node {q(str(helper))} setup "
-                    f"--acct {alias} --apply"), {"DEV_SKILLS_CONFIG": str(settings_file), "DEV_BATCH_ACCOUNTS": pin}
+            return (f"DEV_SKILLS_CONFIG={q(str(config))} DEV_BATCH_ACCOUNTS={q(pin)} node {q(str(helper))} setup "
+                    f"--acct {alias} --apply"), {"DEV_SKILLS_CONFIG": str(config), "DEV_BATCH_ACCOUNTS": pin}
 
         helper = root / "claude/0.10.24" / HELPER
         (a1 / "settings.json").write_text('{"statusLine": {"type": "command", "command": "echo earlier"}}')
@@ -1726,14 +1736,15 @@ def doctor_self_test():
                 (a2 / name).touch()
                 link.unlink(missing_ok=True)
                 alias(a2 / name)
-                code, out, *_ = doctor("fix", env={"DEV_SKILLS_CONFIG": str(link)})
-                assert (code, dollar(out)) == (0, []) and f"A2: setup skipped: it would write {link}," in out, out
+                code, out, _, _, warnings = doctor("fix", env={"DEV_SKILLS_CONFIG": str(link)})
+                assert (code, dollar(out), warnings) == (0, [], [f"A2: setup skipped: it would write {link}, the dev-skills settings "
+                                                                 "file fix never edits"]), out
                 assert out.endswith("\nNo fix to run: each repair above was skipped.\n"), out
         assert same_file(a2 / "new.json", a3 / "../account two/new.json")  # one resolved path, before the file exists
         for line in ({}, {"statusLine": {"command": f'node "{a1 / STATUS_LINE}"'}}):  # nothing to chain: setup keeps it
             (a2 / "settings.json").write_text(json.dumps(line))
-            out = doctor("fix", env={"DEV_SKILLS_CONFIG": str(link)})[1]
-            assert len(dollar(out)) == 1 and "setup --acct A2 --apply" in out and "skipped" not in out, out
+            code, out, _, _, warnings = doctor("fix", env={"DEV_SKILLS_CONFIG": str(link)})
+            assert (dollar(out), warnings) == ([setup(helper, "A2", a2, link)[0]], []), out
         for file in (chain, a2 / STATUS_LINE):
             file.unlink()
         host["settings"]["dev-batch"] = {"accounts": [str(a1)]}  # the pool: A2 is listed but outside it
@@ -1760,7 +1771,7 @@ def doctor_self_test():
         exports = f"export CLAUDE_CONFIG_DIR={shlex.quote(str(a2))}\nexport DEV_SKILLS_CONFIG={shlex.quote(str(config))}\n"
         for account in ("A2", str(a2)):
             assert doctor("use", account, "--config", str(config))[:3] == (0, exports, "")
-        assert doctor("use", "A1", "--config", str(config))[1].startswith(f"export CLAUDE_CONFIG_DIR={q(str(a1))}\n")
+        assert doctor("use", "A1", "--config", str(config))[1] == f"export CLAUDE_CONFIG_DIR={q(str(a1))}\n{exports.splitlines()[1]}\n"
         shell = subprocess.run(["bash", "-c", 'eval "$1"; printf "%s\\n" "$CLAUDE_CONFIG_DIR" "$DEV_SKILLS_CONFIG"', "-",
                                 exports], capture_output=True, text=True)
         assert shell.stdout.splitlines() == [str(a2), str(config)], shell
@@ -1770,18 +1781,19 @@ def doctor_self_test():
         assert doctor("use", "A2", env=unset)[:2] == (1, "")
         default.parent.mkdir(parents=True)
         default.write_text("{}")
-        assert doctor("use", "A2", env=unset)[1].endswith(f"export DEV_SKILLS_CONFIG={q(str(default))}\n")
-        for argv, reason in ((["A9"], "A9 is neither"), ([str(root / "missing")], "does not exist"),
-                             ([str(a3)], "not logged in"), (["A2", "--config", str(root / "missing.json")], "missing.json does not exist")):
-            code, out, err, *_ = doctor("use", *argv)
-            assert (code, out) == (1, "") and reason in err, (argv, err)
+        assert doctor("use", "A2", env=unset)[1] == f"{exports.splitlines()[0]}\nexport DEV_SKILLS_CONFIG={q(str(default))}\n"
+        for argv, reason in ((["A9"], "A9 is neither an account alias (A1, A2) nor a folder"),
+                             ([str(root / "missing")], f"folder {root / 'missing'} does not exist"),
+                             ([str(a3)], f"{a3} is not logged in (CLAUDE_CONFIG_DIR={q(str(a3))} claude auth login)"),
+                             (["A2", "--config", str(root / "missing.json")], f"settings file {root / 'missing.json'} does not exist")):
+            assert doctor("use", *argv)[:3] == (1, "", f"gitmunk_doctor.py use: {reason}\n"), argv
         host["plugins"][str(a1)] = [entry("dev-skills", installPath=str(root / "no-reader"))]
         assert doctor("use", "A2", "--config", str(config))[:2] == (0, exports)  # Codex's reader reads it instead
         host["plugins"][str(a1)] = []  # no installed settings reader: a folder still works, an alias cannot be read
         bare = {"CODEX_HOME": str(root / "no-codex")}
         assert doctor("use", str(a2), "--config", str(config), env=bare)[:3] == (0, exports, "")
-        code, out, err, *_ = doctor("use", "A2", "--config", str(config), env=bare)
-        assert (code, out) == (1, "") and "dev-skills is not installed" in err, err
+        assert doctor("use", "A2", "--config", str(config), env=bare)[:3] == (
+            1, "", f"gitmunk_doctor.py use: settings file {config}: dev-skills is not installed\n")
         with redirect_stdout(StringIO()) as text:
             try:
                 main(["--help"])
@@ -1789,7 +1801,7 @@ def doctor_self_test():
                 assert done.code == 0
         script = "'" + str(SELF).replace("'", "'\\''") + "'"  # single-quoted for bash and zsh, apostrophes included
         function = f"gmu() {{\n  eval \"$(python3 {script} use \"$@\")\"\n}}\n"
-        assert function in text.getvalue()
+        assert (lines := text.getvalue().splitlines())[lines.index("gmu() {"):][:3] == function.splitlines()
         odd = Path("/srv/team's checkout/gitmunk_doctor.py")
         quoted = gmu(odd)[gmu(odd).index("gmu() {"):]
         for shell in ("bash", "zsh"):
@@ -1823,14 +1835,14 @@ def doctor_self_test():
                     '    impl: "codex" -> "claude" (source shared)', "", "To apply them, run in the batch's coordinator session:",
                     f"    /dev-batch config {word}"], out
             for reply, expected in (
-                    ((0, json.dumps({"changes": []}), ""), (0, "Nothing would change")),
-                    ((1, json.dumps({"error": "no-batch"}), ""), (1, "no-batch")),
-                    ((1, json.dumps({"error": "lease-held", "changes": []}), ""), (1, "lease-held")),
-                    ((2, json.dumps({"error": "usage", "detail": "unexpected argument"}), ""), (1, "usage: unexpected argument"))):
+                    ((0, json.dumps({"changes": []}), ""), (0, f"Nothing would change in {batch_dir}.")),
+                    ((1, json.dumps({"error": "no-batch"}), ""), (1, "⛔ ask config (exit 1): no-batch")),
+                    ((1, json.dumps({"error": "lease-held", "changes": []}), ""), (1, "⛔ ask config (exit 1): lease-held")),
+                    ((2, json.dumps({"error": "usage", "detail": "unexpected argument"}), ""),
+                     (1, "⛔ ask config (exit 2): usage: unexpected argument"))):
                 host["results"][(*ask, None)] = reply
                 code, out, *_ = doctor("config-diff", "state/b1", file, reads_only=False)
-                assert calls == [(ask, None, None)] and code == expected[0] and expected[1] in out, out
-                assert "/dev-batch config" not in out, out
+                assert (calls, code, out) == ([(ask, None, None)], expected[0], expected[1] + "\n"), out
 
         # D8: enabledPlugins chooses between two marketplaces' installs in either record order: the account's settings.json,
         # then the working directory's .claude/settings.json, then .claude/settings.local.json. A key it omits is disabled.
@@ -1870,21 +1882,41 @@ def doctor_self_test():
         loop("0.10.23")
         helper = codex_copy / HELPER
         problems = doctor("check", "-n")[3]
-        assert len(problems) == 1 and "older than the installed 0.10.24" in problems[0], problems
-        assert shlex.join(["node", str(helper), "stop", "--batch", batch["dir"]]) in doctor("upgrade")[1]
+        assert problems == [stale], problems
+        assert "      " + shlex.join(["node", str(helper), "stop", "--batch", batch["dir"]]) in doctor("upgrade")[1].splitlines()
         assert dollar(doctor("fix")[1]) == [setup(helper, "A1", a1)[0], setup(helper, "A2", a2)[0]]
         assert asked() == [str(helper)]
-        out = doctor("fix", env={"CODEX_HOME": str(root / "no-codex")})[1]  # a reader but no helper: no fix can run
-        assert "A2: no dev-batch status line" in out and out.endswith("\nNo fix to run: each repair above was skipped.\n"), out
+        _, out, _, _, warnings = doctor("fix", env={"CODEX_HOME": str(root / "no-codex")})  # a reader but no helper: no fix
+        assert warnings == [f"{a}: no dev-batch status line, and no installed dev-batch helper to add it" for a in ("A1", "A2")]
+        assert out.endswith("\nNo fix to run: each repair above was skipped.\n"), out
 
 
 def self_test():
+    from contextlib import chdir
     from unittest.mock import patch
 
-    with tempfile.TemporaryDirectory() as empty, patch(f"{__name__}.PROC", empty):
-        check_self_test()  # the base check's cases, with no process in the fixture /proc
-    usage_self_test()
-    doctor_self_test()
+    outer = []  # each .git probe and .claude settings read above the fixture root that reaches the disk
+
+    def disk(real):
+        def call(path, *args, **kwargs):
+            if (path.name == ".git" or path.parent.name == ".claude") and not Path(os.path.abspath(path)).is_relative_to(top):
+                outer.append(str(path))
+            return real(path, *args, **kwargs)
+        return call
+
+    def exists(path, **kwargs):  # every case's search for a project's .git stops at the fixture root
+        return (path.name != ".git" or Path(os.path.abspath(path)).is_relative_to(top)) and probe(path, **kwargs)
+
+    probe = disk(Path.exists)
+    with tempfile.TemporaryDirectory() as scratch, chdir(scratch):  # every case's files and working directory lie under it
+        top = Path(scratch).resolve()
+        with patch("tempfile.tempdir", str(top)), patch.object(Path, "exists", exists), \
+                patch.object(Path, "read_text", disk(Path.read_text)):
+            with tempfile.TemporaryDirectory() as empty, patch(f"{__name__}.PROC", empty):
+                check_self_test()  # the base check's cases, with no process in the fixture /proc
+            usage_self_test()
+            doctor_self_test()
+    assert outer == [], outer
     print("self-test OK")
     return 0
 
