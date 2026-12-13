@@ -1495,6 +1495,10 @@ def doctor_self_test():
             return {str(p): p.read_bytes() if p.is_file() else None for p in sorted(root.rglob("*"))}
 
         default_codex = codex("0.10.24")[0]
+        real_exists = Path.exists
+
+        def exists(path, **kwargs):  # the doctor's search for a project's .git stops at the fixture root
+            return (path.name != ".git" or path.is_relative_to(root)) and real_exists(path, **kwargs)
 
         def doctor(*argv, env=None, proc_dir=proc, reads_only=True, writes=False, cwd=root):
             calls.clear()
@@ -1505,7 +1509,7 @@ def doctor_self_test():
                        "CODEX_HOME": str(default_codex), "DEV_SKILLS_CONFIG": str(settings_file), **(env or {})}
             with patch.dict(os.environ, {k: v for k, v in environ.items() if v is not None}, clear=True), \
                     patch(f"{__name__}.run", runner), patch(f"{__name__}.PROC", str(proc_dir)), chdir(cwd), \
-                    patch("time.time", return_value=now / 1000), \
+                    patch("time.time", return_value=now / 1000), patch.object(Path, "exists", exists), \
                     patch(f"{__name__}.PROBLEMS", []) as problems, patch(f"{__name__}.WARNINGS", []) as warnings, \
                     redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
                 code = main(list(argv))
