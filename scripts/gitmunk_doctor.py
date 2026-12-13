@@ -1,0 +1,1625 @@
+#!/usr/bin/env python3
+"""Check, upgrade and fix the agent setup that gitmunk dev-skills uses on this host.
+
+  check (default)        show and check the setup; exit 1 when a check fails (check --help)
+  upgrade [--apply]      update dev-skills, and dev-hooks where enabled, in every listed Claude account and in Codex
+  fix [--apply]          install Codex's missing npm dependencies and each pool account's dev-batch status line
+  use <alias|folder> [--config <file>]
+                         print `export` lines for CLAUDE_CONFIG_DIR and DEV_SKILLS_CONFIG
+  config-diff <batch> <file>
+                         show the settings a batch would change with `/dev-batch config from=<file>`
+  usage [options]        Azure OpenAI token usage and estimated cost (usage --help)
+
+`check` and `config-diff` change nothing. `upgrade` and `fix` print their plan and run it only with --apply.
+No subcommand stops or starts a loop, a session or a process, deletes a plugin cache or edits the dev-skills
+settings file. Needs Python 3.11+, node, claude and codex.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.parse
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+PROBLEMS, WARNINGS = [], []
+OK, BAD, WARN = "✅", "⛔", "⚠️ "
+PROFILE_ROLES = {"dev-batch": ("coordinator", "impl", "fixer", "reviewer"), "dev-review-pr": ("reviewer", "fixer")}
+# shortcut: keep the allowed provider keys in sync with launch-phase.mjs and codex-worker.py.
+PROVIDER_SETTINGS = {"name", "base_url", "env_key", "env_key_instructions", "wire_api", "query_params", "env_http_headers",
+                     "requires_openai_auth", "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms"}
+PROC = "/proc"  # the self-test points this at a fixture tree
+HELPER = Path("skills/dev-batch/scripts/batch.mjs")
+USAGE_FILE, STATUS_LINE = "dev-batch-usage.json", "dev-batch-statusline.mjs"
+SELF = Path(__file__).resolve()
+CHECK_DOC = """Show and check the agent setup that gitmunk dev-skills uses on this host.
+
+- Claude: the active account (CLAUDE_CONFIG_DIR), its login and dev-skills version, and every account
+  in the settings file's pool.
+- Codex: CLI version, login, dev-skills version and npm dependencies, and each Codex profile named
+  by the dev-batch or dev-review-pr file settings: its location, provider and API-key variable status.
+- The dev-skills settings file (DEV_SKILLS_CONFIG or ~/.config/gitmunk/dev-skills.json), checked by the
+  installed plugin's own reader for both agents.
+- dev-batch: dev-skills versions that differ across the listed Claude accounts and Codex, pool accounts whose
+  usage file is missing or older than 24 hours, loops running a helper older than the installed plugin, and
+  `B wait` processes whose parent is init. The two process checks need /proc.
+- Optionally one small Azure call per API-key profile, after `Run a quick azure test [Y/n]?`.
+
+Read-only apart from that call. Exit 1 when a check fails.
+"""
+GMU = f"""To switch a terminal to an account and a settings file, add this function to ~/.bashrc or ~/.zshrc
+and run `gmu <alias|folder> [--config <file>]`:
+
+gmu() {{
+  eval "$(python3 '{SELF}' use "$@")"
+}}
+"""
+
+
+def run(cmd, env=None, timeout=60, cwd=None):
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd, env={**os.environ, **(env or {})})
+        return out.returncode, out.stdout.strip(), out.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 127, "", str(error)
+
+
+def problem(text):
+    PROBLEMS.append(text)
+    print(f"    {BAD} {text}")
+
+
+def warn(text):
+    WARNINGS.append(text)
+    print(f"    {WARN}{text}")
+
+
+def expand(path):
+    return Path(os.path.expanduser(path)).resolve() if path else None
+
+
+def json_object(text):
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def version_key(version):
+    return tuple(int(n) for n in re.findall(r"\d+", version))
+
+
+def selector_path(raw):
+    if not raw:
+        return None
+    if raw == "~" or raw.startswith("~/"):
+        raw = os.path.expanduser(raw)
+    return Path(os.path.abspath(raw))  # File-relative settings use the selector's directory, including symlinks.
+
+
+def settings_path():
+    raw = os.environ.get("DEV_SKILLS_CONFIG")
+    if raw is not None:
+        return selector_path(raw), "DEV_SKILLS_CONFIG"
+    base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+    return selector_path(os.path.join(base, "gitmunk", "dev-skills.json")), "default"
+
+
+def read_settings(plugin_dir, env=None):
+    """The plugin's own reader: (settings, error). Older plugins that cannot read the file report it."""
+    if {**os.environ, **(env or {})}.get("DEV_SKILLS_CONFIG") == "":
+        return {}, None
+    reader = Path(plugin_dir) / "scripts" / "settings.mjs"
+    if not reader.is_file():
+        return None, f"no settings reader in {plugin_dir}"
+    code = f"import({json.dumps(reader.as_uri())}).then(m => console.log(JSON.stringify(m.readSettings())))" \
+           ".catch(e => { console.error(e.message); process.exit(2); })"
+    rc, out, err = run(["node", "--input-type=module", "-e", code], env=env)
+    return (json.loads(out), None) if rc == 0 else (None, err or out or f"exit {rc}")
+
+
+def plugin_list(config_dir):
+    """(entries, error) of `claude plugin list --json` for one config directory."""
+    rc, out, err = run(["claude", "plugin", "list", "--json"], env={"CLAUDE_CONFIG_DIR": str(config_dir)})
+    return (None, err or "claude plugin list failed") if rc else (json.loads(out or "[]"), None)
+
+
+def claude_plugin(config_dir):
+    """(version, install path, where) of the dev-skills copy Claude Code loads in this directory."""
+    entries, error = plugin_list(config_dir)
+    if error:
+        return None, None, error
+    cwd, best = Path.cwd(), None
+    for entry in entries:
+        if not entry.get("id", "").startswith("dev-skills@") or not entry.get("enabled"):
+            continue
+        project = entry.get("projectPath")
+        if project and not (cwd == Path(project) or Path(project) in cwd.parents):
+            continue
+        rank = len(project) if project else 0  # the most specific scope wins
+        if best is None or rank > best[0]:
+            best = (rank, entry)
+    if not best:
+        return None, None, "dev-skills is not installed or not enabled"
+    e = best[1]
+    return e["version"], e["installPath"], f"{e['id']}, {e['scope']} scope"
+
+
+def auth_status(config_dir):
+    rc, out, _ = run(["claude", "auth", "status", "--json"], env={"CLAUDE_CONFIG_DIR": str(config_dir)})
+    return json_object(out) if rc == 0 else {}
+
+
+def claude_account(alias, config_dir, active):
+    """Print one account; return (its dev-skills version, its auth status)."""
+    mark = "▶" if active else " "
+    auth = auth_status(config_dir)
+    version, path, where = claude_plugin(config_dir)
+    login = (f"{auth.get('subscriptionType', '?')}, {auth.get('apiProvider', '?')}, login until "
+             f"{auth.get('loginExpiresAt', '?')[:10]}") if auth.get("loggedIn") else "not logged in"
+    print(f"  {mark} {alias or '-':4} {config_dir}  {login}  dev-skills {version or '-'} ({where})")
+    if not auth.get("loggedIn"):
+        (problem if active else warn)(f"{alias or config_dir}: not logged in (claude auth login)")
+    if not version:
+        (problem if active else warn)(f"{alias or config_dir}: {where}")
+    return version, auth
+
+
+def named(pool):
+    return [(a.get("alias", f"A{i + 1}"), expand(a["dir"])) if isinstance(a, dict) else (f"A{i + 1}", expand(a))
+            for i, a in enumerate(pool or [])]
+
+
+def listed_accounts(settings, active_dir):
+    """(the Claude accounts the doctor lists, the dev-batch pool).
+
+    Listed: the settings file's `accounts`, then `dev-batch.accounts` entries not among them, plus the active account
+    as `-`. Pool: `dev-batch.accounts`, else `accounts`, as dev-batch resolves it."""
+    declared = named(settings.get("accounts"))
+    batch_pool = named(settings.get("dev-batch", {}).get("accounts"))
+    accounts = declared + [a for a in batch_pool if a[1] not in {d for _, d in declared}]
+    if active_dir not in {d for _, d in accounts}:
+        accounts.insert(0, ("-", active_dir))
+    return accounts, batch_pool or declared
+
+
+def active_dir():
+    return expand(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+
+
+def codex_dir():
+    return expand(os.environ.get("CODEX_HOME") or "~/.codex")
+
+
+def codex_install(codex_home):
+    """(config.toml, {marketplace: enabled} of dev-skills, cached copies oldest first as (version, marketplace, dir))."""
+    base_file = codex_home / "config.toml"
+    base = tomllib.loads(base_file.read_text()) if base_file.is_file() else {}
+    # `codex plugin list` also fetches the remote catalog (minutes); config.toml and the cache answer offline.
+    # shortcut: the newest cached version is taken as the loaded one; check `codex plugin list` if they differ.
+    enabled = {k.split("@", 1)[1]: v.get("enabled", True) for k, v in base.get("plugins", {}).items() if k.startswith("dev-skills@")}
+    copies = sorted((tuple(int(n) for n in d.name.split(".")), market, d)
+                    for market in enabled for d in (codex_home / "plugins" / "cache" / market / "dev-skills").glob("*")
+                    if re.fullmatch(r"\d+\.\d+\.\d+", d.name))
+    return base, enabled, copies
+
+
+def newest_enabled(enabled, copies):
+    return next((d for _, market, d in reversed(copies) if enabled[market]), None)
+
+
+def installed_plugin():
+    """The dev-skills copy whose helpers the doctor runs: the active Claude account's, else Codex's newest enabled one."""
+    path = claude_plugin(active_dir())[1]
+    if path:
+        return Path(path)
+    _, enabled, copies = codex_install(codex_dir())
+    return newest_enabled(enabled, copies)
+
+
+def helper_in(plugin):
+    return Path(plugin) / HELPER if plugin and (Path(plugin) / HELPER).is_file() else None
+
+
+def codex_npm(codex_home, missing=False):
+    """`npm ci` for Codex's newest cached dev-skills when it declares dependencies (with missing: and lacks node_modules)."""
+    copies = codex_install(codex_home)[2]
+    if not copies:
+        return None
+    plugin = copies[-1][2]
+    try:
+        needed = json.loads((plugin / "package.json").read_text()).get("dependencies")
+    except (OSError, ValueError):
+        return None
+    if needed and not (missing and (plugin / "node_modules").is_dir()):
+        return ["npm", "ci", "--prefix", str(plugin)]
+    return None
+
+
+def has_status_line(config_dir):
+    try:
+        return STATUS_LINE in json.loads((config_dir / "settings.json").read_text())["statusLine"]["command"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, dict):
+        key = lambda k: k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k)
+        return "{" + ", ".join(f"{key(k)} = {toml_value(v)}" for k, v in value.items()) + "}"
+    return json.dumps(str(value))
+
+
+def codex_profiles(settings, skill="dev-batch"):
+    """Configured Codex roles for one skill, preserving fixed names, ordered lists and the default (None)."""
+    roles, section = settings.get("roles", {}), settings.get(skill, {})
+    used = {}
+    configured = roles.keys() | {key.partition("_")[0] for key in section}
+    for role in PROFILE_ROLES[skill]:
+        if role not in configured:
+            continue
+        spec = roles.get(role, {})
+        agent = section.get(role, spec.get("agent", "codex" if role == "reviewer" else "claude"))
+        if agent == "codex":
+            profile = section.get(f"{role}_profile", spec.get("profile", "none"))
+            used[role] = None if profile == "none" else profile
+    return used
+
+
+def overlay(base, profile):
+    """Match the batch worker's recursive overlay of TOML tables."""
+    merged = dict(base)
+    for key, value in profile.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            value = overlay(base[key], value)
+        merged[key] = value
+    return merged
+
+
+def valid_provider(name, provider, definition, impl_phase=False):
+    allowed = PROVIDER_SETTINGS - {"env_key_instructions"} if impl_phase else PROVIDER_SETTINGS
+    if not isinstance(definition, dict):
+        problem(f"profile {name}: invalid provider definition")
+    elif unsupported := definition.keys() - allowed:
+        problem(f"profile {name}: unsupported provider settings: {', '.join(sorted(unsupported))}")
+    elif not re.fullmatch(r"[A-Za-z0-9_-]+", provider):
+        problem(f"profile {name}: invalid provider name")
+    else:
+        return True
+    return False
+
+
+def check_profile(name, base, codex_home, launcher_reads_files, *, review_phase=False, impl_phase=False):
+    """Check the profile location, provider definition and key variable. Return route details for the test."""
+    table = base.get("profiles", {}).get(name)
+    file = codex_home / f"{name}.config.toml"
+    layer = tomllib.loads(file.read_text()) if file.is_file() else None
+    places = [p for p, hit in (("[profiles.%s] in config.toml" % name, table), (file.name, layer)) if hit is not None]
+    if not places:
+        problem(f"profile {name}: defined nowhere (config.toml table or {file.name})")
+        return None
+    profile = layer if layer is not None else table
+    if review_phase:
+        # shortcut: keep this pattern in sync with MODEL_SETTING in launch-phase.mjs.
+        extra = [key for key in profile if not re.fullmatch(r"model(?:_(?!providers$)[a-z_]+)?", key)]
+        if extra:
+            problem(f"profile {name} also sets {', '.join(extra)} (review and fix phases accept only model settings)")
+            return None
+    cfg = {**base, **profile}
+    provider = cfg.get("model_provider")
+    definition = overlay(base.get("model_providers", {}), profile.get("model_providers", {})).get(provider)
+    if (review_phase or impl_phase) and definition is not None and not valid_provider(name, provider, definition, impl_phase):
+        return None
+    key = definition.get("env_key") if isinstance(definition, dict) else None
+    route = f"provider {provider or 'openai (ChatGPT login)'}, model {cfg.get('model', '?')}, effort {cfg.get('model_reasoning_effort', '-')}"
+    print(f"    {name}: {' + '.join(places)}; {route}")
+    if provider and definition is None and provider not in ("openai", "oss"):
+        problem(f"profile {name}: provider {provider} has no [model_providers.{provider}]")
+    if key:
+        (print(f"      {OK} {key} is set") if os.environ.get(key) else problem(f"profile {name}: {key} is not set in this environment"))
+    if table is not None and layer is not None:
+        problem(f"profile {name}: both forms exist. File-capable launchers prefer {file.name}. "
+                f"Migrate legacy profile tables and remove the profile selector for `codex --profile {name}`")
+    elif layer is not None and not launcher_reads_files:
+        problem(f"profile {name}: upgrade dev-skills to read {file.name}")
+    elif table is not None:
+        print(f"      note: with file-capable dev-skills, move [profiles.{name}] to {file.name}. "
+              f"Migrate remaining legacy tables and remove the profile selector for `codex --profile {name}`")
+    return {"name": name, "provider": provider, "definition": definition, "key": key,
+            "model": cfg.get("model"), "effort": cfg.get("model_reasoning_effort")}
+
+
+def azure_test(profile):
+    """Try the pinned model with the selected provider and low reasoning effort."""
+    if not isinstance(profile["model"], str) or not profile["model"]:
+        problem(f"{profile['name']}: no model is pinned for the Azure test")
+        return
+    if not valid_provider(profile["name"], profile["provider"], profile["definition"]):
+        return
+    cmd = ["codex", "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json",
+           "-c", f"model={toml_value(profile['model'])}", "-c", f"model_provider={toml_value(profile['provider'])}",
+           "-c", f"model_providers.{profile['provider']}={toml_value(profile['definition'])}",
+           "-c", 'model_reasoning_effort="low"']
+    with tempfile.TemporaryDirectory() as scratch:
+        last = Path(scratch) / "last.txt"
+        started = time.monotonic()
+        rc, out, err = run([*cmd, "-o", str(last), "Reply with exactly: OK"], timeout=180)
+        reply = last.read_text().strip() if last.is_file() else ""
+    usage = {}
+    for line in out.splitlines():
+        if '"turn.completed"' in line:
+            usage = json.loads(line).get("usage", {})
+    seconds = time.monotonic() - started
+    if rc == 0 and "OK" in reply:
+        print(f"    {OK} {profile['name']}: replied {reply!r} in {seconds:.0f}s; tokens in {usage.get('input_tokens', '?')} "
+              f"(cached {usage.get('cached_input_tokens', '?')}), out {usage.get('output_tokens', '?')}")
+    else:
+        detail = (err or out).strip().splitlines()[-3:]
+        problem(f"{profile['name']}: Azure test failed (exit {rc}): {' | '.join(detail) or reply or 'no reply'}")
+
+
+def running_loops(helper):
+    """(batch, pid, dev-skills version or None) for each loop the helper's `coordinators` reports running here."""
+    if helper is None:
+        print("    loop check skipped: no installed dev-batch helper")
+        return []
+    rc, out, err = run(["node", str(helper), "coordinators"])
+    batches = json_object(out).get("batches")
+    if rc or not isinstance(batches, list):
+        warn(f"loop check: coordinators failed (exit {rc}): {err or out}")
+        return []
+    loops = []
+    for batch in batches:
+        loop = batch.get("loop") or {}
+        if loop.get("state") != "running":
+            continue
+        try:
+            cmdline = (Path(PROC) / str(loop["pid"]) / "cmdline").read_bytes().decode(errors="replace")
+        except (OSError, KeyError):
+            continue  # the loop ended since coordinators looked
+        found = re.search(r"/dev-skills/(\d+\.\d+\.\d+)/", cmdline)
+        loops.append((batch, loop["pid"], found and found.group(1)))
+    return loops
+
+
+def old_loops(helper, highest):
+    """Running loops whose helper is older than the highest installed dev-skills; warn about an unreadable version."""
+    old = []
+    for batch, pid, version in running_loops(helper):
+        if version is None:
+            warn(f"loop {batch['dir']} (pid {pid}): no dev-skills version in its command line")
+        elif highest and version_key(version) < version_key(highest):
+            old.append((batch, pid, version))
+    return old
+
+
+def orphaned_waits():
+    """PIDs of `batch.mjs wait` processes whose parent is PID 1 or the systemd user manager (dev-clean's orphan rule)."""
+    proc, found = Path(PROC), []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            if not any(arg.endswith("batch.mjs") and argv[i + 1:i + 2] == ["wait"] for i, arg in enumerate(argv)):
+                continue
+            ppid = (entry / "stat").read_text().rsplit(")", 1)[1].split()[1]
+            if ppid == "1" or (proc / ppid / "comm").read_text().strip() == "systemd":
+                found.append(int(entry.name))
+        except (OSError, IndexError):
+            continue
+    return sorted(found)
+
+
+def batch_checks(installs, pool, auths, helper):
+    """The dev-batch checks: versions that differ, stale usage files, loops on an older helper, orphaned `B wait`."""
+    print("\ndev-batch")
+    versions = {version for _, version in installs}
+    if len(versions) > 1:
+        problem("dev-skills versions differ: " + ", ".join(f"{name} {version}" for name, version in installs)
+                + " (gitmunk_doctor.py upgrade)")
+    elif versions:
+        print(f"    {OK} dev-skills {versions.pop()} in every install")
+    now = time.time() * 1000
+    for alias, folder in pool:
+        auth = auths.get(folder, {})
+        if not auth.get("loggedIn") or auth.get("apiProvider", "firstParty") != "firstParty":
+            continue  # metered accounts ignore usage files
+        file = folder / USAGE_FILE
+        try:
+            hours = (now - json.loads(file.read_text())["at"]) / 3_600_000
+        except (OSError, ValueError, KeyError, TypeError):
+            problem(f"{alias}: no readable {file}, so dev-batch cannot tell its usage (gitmunk_doctor.py fix)")
+            continue
+        if hours > 24:
+            problem(f"{alias}: {file} is {hours:.0f} hours old, so dev-batch reads stale usage")
+        else:
+            print(f"    {OK} {alias}: usage file {hours:.0f} hours old")
+    if not Path(PROC).is_dir():
+        print(f"    process checks skipped: no {PROC} on this host")
+        return
+    highest = max((version for _, version in installs), key=version_key, default=None)
+    for batch, pid, version in old_loops(helper, highest):
+        problem(f"loop {batch['dir']} (pid {pid}) runs dev-skills {version}, older than the installed {highest} "
+                "(gitmunk_doctor.py upgrade)")
+    for pid in orphaned_waits():
+        problem(f"`B wait` pid {pid} outlived its coordinator (its parent is init) and moves events from pending/ to delivered/")
+
+
+def check(args):
+    path, source = settings_path()
+    print(f"dev-skills settings: {path or 'discovery disabled'} ({source})")
+    if path is not None:
+        try:
+            path.stat()
+        except FileNotFoundError:
+            if source == "default":
+                warn("the file does not exist: every skill uses its defaults")
+            else:
+                problem(f"{path}: settings file does not exist")
+        except OSError:
+            pass  # The installed readers report other read errors.
+
+    # Claude
+    active = active_dir()
+    print(f"\nClaude Code ({run(['claude', '--version'])[1] or 'not found'}), active account CLAUDE_CONFIG_DIR={active}")
+    _, claude_dir, where = claude_plugin(active)
+    settings, error = read_settings(claude_dir) if claude_dir else (None, where)
+    if error:
+        problem(f"settings via Claude's dev-skills: {error}")
+    claude_settings = active / "settings.json"
+    if claude_settings.is_file():
+        pinned = json.loads(claude_settings.read_text()).get("env", {}).get("DEV_SKILLS_CONFIG")
+        if pinned is not None and (source == "default" or selector_path(pinned) != path):
+            warn(f"{claude_settings} env.DEV_SKILLS_CONFIG={pinned!r} overrides this shell's value inside Claude sessions")
+    accounts, pool = listed_accounts(settings or {}, active)
+    installs, auths = [], {}
+    for alias, folder in accounts:
+        version, auths[folder] = claude_account(alias, folder, folder == active)
+        if version:
+            installs.append((folder if alias == "-" else alias, version))
+    if pool:
+        print(f"    dev-batch pool: {', '.join(alias for alias, _ in pool)} (dev-batch.accounts, else accounts)")
+
+    # Codex
+    codex_home = codex_dir()
+    version_lines = run(["codex", "--version"])[1].splitlines()
+    print(f"\nCodex ({version_lines[-1] if version_lines else 'not found'}, home {codex_home})")
+    rc, out, err = run(["codex", "login", "status"])
+    login = [line for line in (out + "\n" + err).splitlines() if line.strip() and "WARNING" not in line]
+    print(f"    login: {login[-1] if login else '?'}")
+    base, enabled, versions = codex_install(codex_home)
+    launcher_reads_files = False
+    codex_settings = None
+    if not versions:
+        problem("Codex: dev-skills is not installed (codex plugin add dev-skills@gitmunk)")
+    else:
+        _, market, plugin = versions[-1]
+        installs.append(("Codex", plugin.name))
+        print(f"    dev-skills {plugin.name} (dev-skills@{market}, {'enabled' if enabled[market] else 'disabled'})")
+        if not enabled[market]:
+            problem("Codex: dev-skills is not enabled")
+        if json.loads((plugin / "package.json").read_text()).get("dependencies") and not (plugin / "node_modules").is_dir():
+            problem(f"Codex: npm dependencies missing; run: npm ci --prefix {plugin}")
+        launcher = plugin / "skills" / "dev-review-pr" / "scripts" / "launch-phase.mjs"
+        launcher_reads_files = (plugin / "scripts/codex-profiles.mjs").is_file() or (
+            launcher.is_file() and ".config.toml" in launcher.read_text())
+        codex_settings, error = read_settings(plugin)
+        if error:
+            problem(f"settings via Codex's dev-skills: {error}")
+    settings = settings or codex_settings or {}
+    # shortcut: exclude config.toml's default selector, DEV_BATCH_* / DEV_REVIEW_PR_* variables and invocation arguments.
+    print("    checking profiles named in dev-skills.json (excludes config.toml's default selector, "
+          "DEV_BATCH_* / DEV_REVIEW_PR_* variables and invocation arguments)")
+    used = {f"{skill}.{role}": value for skill in PROFILE_ROLES for role, value in codex_profiles(settings, skill).items()}
+    profiles = []
+    if used:
+        print("    roles in Codex: " + ", ".join(f"{r}={p or 'default'}" for r, p in used.items()))
+        roles_by_name = {}
+        for role, value in used.items():
+            if value is None:
+                continue
+            for name in value if isinstance(value, list) else [value]:
+                roles_by_name.setdefault(name, set()).add(role)
+        for name, roles in roles_by_name.items():
+            review_phase = any(role.endswith((".reviewer", ".fixer")) for role in roles)
+            profile = check_profile(name, base, codex_home, launcher_reads_files,
+                                    review_phase=review_phase, impl_phase="dev-batch.impl" in roles)
+            if profile:
+                profiles.append(profile)
+    else:
+        print("    no Codex role is configured")
+
+    batch_checks(installs, pool, auths, helper_in(claude_dir or newest_enabled(enabled, versions)))
+
+    # Azure test
+    keyed = [pr for pr in profiles if pr["key"] and os.environ.get(pr["key"]) and pr["definition"]]
+    if keyed and not args.no_test:
+        print("\nAzure test")
+        answer = "y" if args.yes else (input("    Run a quick azure test [Y/n]? ").strip().lower() if sys.stdin.isatty() else "n")
+        if answer in ("", "y", "yes"):
+            for profile in keyed:
+                azure_test(profile)
+        else:
+            print("    skipped")
+
+    print(f"\n{BAD if PROBLEMS else OK} {len(PROBLEMS)} problem(s), {len(WARNINGS)} warning(s)")
+    return 1 if PROBLEMS else 0
+
+
+def context():
+    """(listed Claude accounts, dev-batch pool, dev-batch helper) as the installed plugin reads the settings file."""
+    plugin = installed_plugin()
+    settings, error = read_settings(plugin) if plugin else (None, "dev-skills is not installed")
+    if error:
+        print(f"    {WARN}settings: {error}")
+    accounts, pool = listed_accounts(settings or {}, active_dir())
+    return accounts, pool, helper_in(plugin)
+
+
+def shown(cmd, env=None, cwd=None):
+    """One shell line for a planned command, with its environment and working directory."""
+    line = " ".join([*(f"{key}={shlex.quote(value)}" for key, value in (env or {}).items()), shlex.join(cmd)])
+    return f"cd {shlex.quote(cwd)} && {line}" if cwd else line
+
+
+def execute(plan, apply):
+    """Print the plan of (command, env, cwd) steps, or with apply run them in order and report each; 1 if one failed."""
+    print("Running:" if apply else "Plan (run again with --apply to run it):")
+    failed = False
+    for cmd, env, cwd in plan:
+        cmd = cmd() if callable(cmd) else cmd  # a step that depends on an earlier one is resolved at its turn
+        if not cmd:
+            continue
+        if not apply:
+            print(f"    $ {shown(cmd, env, cwd)}")
+            continue
+        rc, out, err = run(cmd, env=env, cwd=cwd, timeout=900)
+        print(f"    {OK if rc == 0 else BAD} {shown(cmd, env, cwd)} (exit {rc})")
+        if rc:
+            failed = True
+            for line in (err or out).splitlines()[-3:]:
+                print(f"        {line}")
+    return 1 if failed else 0
+
+
+def upgrade(args):
+    accounts, _, helper = context()
+    plan, versions = [], []
+    for alias, folder in accounts:
+        entries, error = plugin_list(folder)
+        if error:
+            print(f"    {WARN}{alias} {folder}: {error}")
+            continue
+        skills = [e for e in entries if e.get("id", "").startswith("dev-skills@")]
+        if not skills:
+            continue
+        hooks = [e for e in entries if e.get("id", "").startswith("dev-hooks@") and e.get("enabled")]
+        versions += [e["version"] for e in skills if e.get("version")]
+        env = {"CLAUDE_CONFIG_DIR": str(folder)}
+        plan += [(["claude", "plugin", "marketplace", "update", market], env, None)
+                 for market in dict.fromkeys(e["id"].split("@", 1)[1] for e in skills + hooks)]
+        for e in skills + hooks:
+            project = e.get("projectPath")  # a project or local install is updated from its project directory
+            if project and not Path(project).is_dir():
+                print(f"    {WARN}{alias}: skipped {e['id']} ({e['scope']} scope): {project} no longer exists")
+                continue
+            plan.append((["claude", "plugin", "update", e["id"], "--scope", e["scope"]], env, project))
+    codex_home = codex_dir()
+    _, markets, copies = codex_install(codex_home)
+    versions += [copies[-1][2].name] if copies else []
+    plan += [(["codex", "plugin", "marketplace", "upgrade", market], None, None) for market in markets]
+    if markets:
+        plan.append((lambda: codex_npm(codex_home), None, None))  # the copy the marketplace upgrade leaves newest
+    if plan:
+        status = execute(plan, args.apply)
+    else:
+        print("Nothing to upgrade: dev-skills is not installed.")
+        status = 0
+
+    if not Path(PROC).is_dir():
+        print(f"\nLoop check skipped: no {PROC} on this host")
+        return status
+    highest = max(versions, key=version_key, default=None)
+    old = old_loops(helper, highest)
+    if old:
+        print(f"\nLoops still running a dev-skills helper older than {highest}. "
+              "Stop each loop, then take its batch over from its coordinator session:")
+    for batch, pid, version in old:
+        print(f"    {batch['dir']} (pid {pid}, dev-skills {version})")
+        print(f"      {shlex.join(['node', str(helper), 'stop', '--batch', batch['dir']])}")
+        print(f"      /dev-skills:dev-batch takeover src={batch.get('source')}")
+    if args.apply:
+        print("\nRun gitmunk_doctor.py check to list the loops older than the upgraded version.")
+    return status
+
+
+def fix(args):
+    _, pool, helper = context()
+    plan = []
+    npm = codex_npm(codex_dir(), missing=True)
+    if npm:
+        plan.append((npm, None, None))
+    config = settings_path()[0]
+    for alias, folder in pool:
+        if has_status_line(folder):
+            continue
+        if helper is None:
+            print(f"    {WARN}{alias}: no dev-batch status line, and no installed dev-batch helper to add it")
+            continue
+        # setup changes only this account's Claude settings.json, after its own backup; no key=value words.
+        plan.append((["node", str(helper), "setup", "--acct", alias, "--apply"], {"DEV_SKILLS_CONFIG": str(config)}, None))
+    if not plan:
+        print("Nothing needs fixing.")
+        return 0
+    return execute(plan, args.apply)
+
+
+def use(args):
+    def fail(reason):
+        print(f"gitmunk_doctor.py use: {reason}", file=sys.stderr)
+        return 1
+
+    config = selector_path(args.config) if args.config is not None else settings_path()[0]
+    if config is None or not config.is_file():
+        return fail(f"settings file {config or '(discovery disabled)'} does not exist")
+    plugin = installed_plugin()
+    settings, error = read_settings(plugin, {"DEV_SKILLS_CONFIG": str(config)}) if plugin else (None, "dev-skills is not installed")
+    if error:
+        return fail(f"settings file {config}: {error}")
+    aliases = {alias: folder for alias, folder in listed_accounts(settings, active_dir())[0] if alias != "-"}
+    folder = aliases.get(args.account) or expand(args.account)
+    if args.account not in aliases and "/" not in args.account and not folder.is_dir():
+        return fail(f"{args.account} is neither an account alias ({', '.join(aliases) or 'none'}) nor a folder")
+    if not folder.is_dir():
+        return fail(f"folder {folder} does not exist")
+    if not auth_status(folder).get("loggedIn"):
+        return fail(f"{folder} is not logged in (CLAUDE_CONFIG_DIR={shlex.quote(str(folder))} claude auth login)")
+    print(f"export CLAUDE_CONFIG_DIR={shlex.quote(str(folder))}")
+    print(f"export DEV_SKILLS_CONFIG={shlex.quote(str(config))}")
+    return 0
+
+
+def config_diff(args):
+    helper = helper_in(installed_plugin())
+    if helper is None:
+        print(f"{BAD} no installed dev-batch helper")
+        return 1
+    batch, file = os.path.abspath(args.batch), os.path.abspath(args.file)
+    rc, out, err = run(["node", str(helper), "ask", "config", "--batch", batch, f"from={file}"])
+    result = json_object(out)
+    changes = result.get("changes")
+    if rc or not isinstance(changes, list):
+        detail = f": {result['detail']}" if result.get("detail") else ""
+        print(f"{BAD} ask config (exit {rc}): {result.get('error') or err or out or 'no result'}{detail}")
+        return 1
+    if not changes:
+        print(f"Nothing would change in {batch}.")
+        return 0
+    print(f"Settings that {file} would change in {batch}:")
+    for change in changes:
+        print(f"    {change['key']}: {json.dumps(change.get('saved'))} -> {json.dumps(change.get('value'))} "
+              f"(source {change.get('source')})")
+    print(f"\nTo apply them, run in the batch's coordinator session:\n    /dev-batch config from={file}")
+    return 0
+
+
+# usage: Azure OpenAI token usage and estimated cost
+
+USAGE_DOC = """Azure OpenAI token usage and estimated cost per deployment, from Azure Monitor metrics.
+
+The same counters as a deployment's Monitor tab in the Foundry portal: requests, input, cached input
+and output tokens. Needs the Azure CLI signed in (`az login`) with read access to the accounts.
+Metrics belong to the Foundry (AIServices / OpenAI) account, so a project selects its parent account.
+
+The cost is an estimate: tokens x the public list price (Azure Retail Prices API, USD) for the
+deployment's model, region and SKU. "est" uses short-context prices, "long" the long-context ones.
+Cache writes, discounts and taxes are not included; the invoice is in Cost Management.
+
+Examples:
+  gitmunk_doctor.py usage                          # every account in the subscription, last 7 days
+  gitmunk_doctor.py usage -d 30 -p my-project      # the project's account, 30 days
+  gitmunk_doctor.py usage -a my-account -m gpt-6.2-astra --daily
+  gitmunk_doctor.py usage --price gpt-6.2-astra=8,0.4,40   # USD per 1M input, cached, output
+"""
+KINDS = {"AIServices", "OpenAI"}
+METRICS = ["ModelRequests", "InputTokens", "cacheReadInputTokens", "AzureOpenAIContextTokensCacheMatchRate", "OutputTokens"]
+SKU_TIER = {"GlobalStandard": "stdgl", "DataZoneStandard": "stddz"}  # shortcut: other SKUs need --price
+PRICES_URL = "https://prices.azure.com/api/retail/prices"
+
+
+def az(*args):
+    run = subprocess.run(["az", *args, "-o", "json"], capture_output=True, text=True)
+    if run.returncode:
+        sys.exit(f"az {' '.join(args[:3])}: {run.stderr.strip() or 'failed'}")
+    return json.loads(run.stdout or "null")
+
+
+def norm(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def classify(meter, model, sku):
+    """('short'|'long', 'input'|'cached'|'output') for a retail meter of this model and SKU, else None."""
+    key = norm(re.sub(r"^gpt-", "", model, flags=re.I))
+    name = norm(meter)
+    if not name.startswith(key):
+        return None
+    hit = re.match(r"(shco|shortco|loco|longco)?(cdinp|inp|opt)(.*)", name[len(key):])
+    tier = SKU_TIER.get(sku)
+    if not hit or not tier or not hit.group(3).startswith(tier):
+        return None
+    context = "long" if hit.group(1) in ("loco", "longco") else "short"
+    return context, {"cdinp": "cached", "inp": "input", "opt": "output"}[hit.group(2)]
+
+
+def retail_prices(region, model, sku, cache={}, note=print):
+    """USD per 1M tokens: {'short': {...}, 'long': {...}}, or None when prices are unavailable."""
+    token = re.sub(r"^gpt-", "", model, flags=re.I).split("-")[0]
+    if (region, token) not in cache:
+        query = f"serviceName eq 'Foundry Models' and armRegionName eq '{region}' and contains(meterName, '{token}')"
+        url, items = f"{PRICES_URL}?{urllib.parse.urlencode({'$filter': query})}", []
+        try:
+            while url:
+                with urllib.request.urlopen(url, timeout=30) as response:
+                    page = json.load(response)
+                items += page.get("Items", [])
+                url = page.get("NextPageLink")
+        except (OSError, ValueError) as error:
+            note(f"Retail Prices API lookup for {token} in {region} failed: {error}")
+            items = []  # Discard incomplete pages and skip this lookup for the rest of this report.
+        cache[(region, token)] = items
+    found = defaultdict(dict)
+    for item in cache[(region, token)]:
+        unit = {"1M": 1, "1K": 1000}.get(item.get("unitOfMeasure"))
+        kind = classify(item["meterName"], model, sku)
+        if kind and unit and item.get("type") == "Consumption":
+            found[kind[0]][kind[1]] = item["retailPrice"] * unit
+    if not found:
+        return None
+    if "long" not in found:
+        found["long"] = found["short"]
+    return found if all(len(found[c]) == 3 for c in ("short", "long")) else None
+
+
+def cost(usage, price):
+    uncached = usage["input"] - usage["cached"]
+    return (uncached * price["input"] + usage["cached"] * price["cached"] + usage["output"] * price["output"]) / 1e6
+
+
+def parse_metrics(result):
+    """{(deployment, day): {requests, input, cached, rate, output}} from one `az monitor metrics list`."""
+    rows = defaultdict(lambda: defaultdict(float))
+    field = {"ModelRequests": "requests", "InputTokens": "input", "cacheReadInputTokens": "cached",
+             "AzureOpenAIContextTokensCacheMatchRate": "rate", "OutputTokens": "output"}
+    for metric in result.get("value", []):
+        name = field[metric["name"]["value"]]
+        for series in metric.get("timeseries", []):
+            labels = {m["name"]["value"].lower(): m["value"] for m in series.get("metadatavalues", [])}
+            deployment = labels.get("modeldeploymentname", "?")
+            for point in series.get("data", []):
+                value = point.get("average") if name == "rate" else point.get("total")
+                if value:
+                    rows[(deployment, point["timeStamp"][:10])][name] += value
+    return rows
+
+
+def settle(day):
+    """Cached tokens: the cache-read counter when present, else input x the day's cache match rate."""
+    cached, source = day["cached"], "metric"
+    if not cached and day["rate"]:
+        cached, source = day["input"] * day["rate"] / 100, "rate"
+    return {"requests": day["requests"], "input": day["input"], "cached": min(cached, day["input"]),
+            "output": day["output"], "source": source if cached else "none"}
+
+
+def select_accounts(args):
+    sub = ["--subscription", args.subscription] if args.subscription else []
+    accounts = [a for a in az("resource", "list", "--resource-type", "Microsoft.CognitiveServices/accounts", *sub)
+                if a.get("kind") in KINDS]
+    wanted = set(args.account)
+    if args.project:
+        projects = az("resource", "list", "--resource-type", "Microsoft.CognitiveServices/accounts/projects", *sub)
+        for name in args.project:
+            parents = {p["name"].split("/")[0] for p in projects if p["name"] == name or p["name"].endswith("/" + name)}
+            if not parents:
+                sys.exit(f"project {name}: not found in the subscription")
+            wanted |= parents
+    if wanted:
+        missing = wanted - {a["name"] for a in accounts}
+        if missing:
+            sys.exit(f"account not found: {', '.join(sorted(missing))}")
+        accounts = [a for a in accounts if a["name"] in wanted]
+    return accounts, sub
+
+
+def fmt(n):
+    return f"{n:,.0f}"
+
+
+def table(rows, headers):
+    widths = [max(len(str(r[i])) for r in [headers, *rows]) for i in range(len(headers))]
+    for r in [headers, ["-" * w for w in widths], *rows]:
+        print("  ".join(str(c).ljust(w) if i < 2 else str(c).rjust(w) for i, (c, w) in enumerate(zip(r, widths))))
+
+
+def usage(args):
+    if not 1 <= args.days <= 93:
+        args.error("--days must be 1-93 (Azure Monitor keeps 93 days of metrics)")
+    overrides = {}
+    for spec in args.price:
+        model, _, values = spec.partition("=")
+        try:
+            i, c, o = (float(v) for v in values.split(","))
+        except ValueError:
+            args.error(f"--price {spec}: expected MODEL=IN,CACHED,OUT")
+        overrides[model] = {"input": i, "cached": c, "output": o}
+
+    end = datetime.now(timezone.utc).replace(microsecond=0)
+    start = end - timedelta(days=args.days)
+    accounts, sub = select_accounts(args)
+    print(f"Azure OpenAI usage {start:%Y-%m-%d %H:%M} - {end:%Y-%m-%d %H:%M} UTC, {len(accounts)} account(s)\n")
+    summary, daily, notes, totals = [], [], set(), defaultdict(float)
+    price_cache, cost_suffix = {}, ""
+    for account in accounts:
+        deployments = {d["name"]: d for d in az("cognitiveservices", "account", "deployment", "list", *sub,
+                                                "-g", account["resourceGroup"], "-n", account["name"])}
+        result = az("monitor", "metrics", "list", "--resource", account["id"], "--metrics", *METRICS,
+                    "--aggregation", "Total", "Average", "--interval", "P1D", "--filter", "ModelDeploymentName eq '*'",
+                    "--start-time", start.isoformat(), "--end-time", end.isoformat())
+        per_deployment = defaultdict(list)
+        for (name, day), values in sorted(parse_metrics(result).items()):
+            per_deployment[name].append((day, settle(values)))
+        names = args.deployment or sorted(per_deployment)
+        for name in names:
+            if args.deployment and name not in deployments and name not in per_deployment:
+                continue
+            info = deployments.get(name, {})
+            model = info.get("properties", {}).get("model", {}).get("name", name)
+            sku = info.get("sku", {}).get("name", "?")
+            if model in overrides:
+                prices = {"short": overrides[model], "long": overrides[model]}
+            else:
+                prices = retail_prices(account["location"], model, sku, price_cache, notes.add)
+                if not prices:
+                    cost_suffix = " (partial)"
+                    notes.add(f"{model} ({sku}, {account['location']}): no retail price found; pass --price {model}=IN,CACHED,OUT")
+            usage = defaultdict(float)
+            for day, values in per_deployment.get(name, []):
+                for k in ("requests", "input", "cached", "output"):
+                    usage[k] += values[k]
+                if values["source"] == "rate":
+                    notes.add("~ cached input estimated from the cache match rate (no cache-read counter)")
+                if values["source"] == "none" and values["input"]:
+                    notes.add("cached input 0: no cache counter or match rate for those days, so 'est' is an upper bound")
+                if args.daily:
+                    daily.append([day, f"{account['name']}/{name}", fmt(values["requests"]), fmt(values["input"]),
+                                  ("~" if values["source"] == "rate" else "") + fmt(values["cached"]), fmt(values["output"]),
+                                  f"{cost(values, prices['short']):.2f}" if prices else "n/a"])
+            est = cost(usage, prices["short"]) if prices else None
+            high = cost(usage, prices["long"]) if prices else None
+            for k in ("requests", "input", "cached", "output"):
+                totals[k] += usage[k]
+            totals["est"] += est or 0
+            totals["high"] += high or 0
+            summary.append([f"{account['name']}/{name}", f"{model} {sku}", fmt(usage["requests"]), fmt(usage["input"]),
+                            fmt(usage["cached"]), fmt(usage["output"]),
+                            f"{est:.2f}" if est is not None else "n/a", f"{high:.2f}" if high is not None else "n/a"])
+    if not summary:
+        print("No usage in this period.")
+        return
+    summary.append(["TOTAL", "", fmt(totals["requests"]), fmt(totals["input"]), fmt(totals["cached"]), fmt(totals["output"]),
+                    f"{totals['est']:.2f}{cost_suffix}", f"{totals['high']:.2f}{cost_suffix}"])
+    table(summary, ["account/deployment", "model sku", "requests", "input", "cached", "output", "est USD", "long USD"])
+    if daily:
+        print()
+        table(daily, ["day (UTC)", "account/deployment", "requests", "input", "cached", "output", "est USD"])
+    for note in sorted(notes):
+        print(f"note: {note}")
+
+
+COMMANDS = ("check", "upgrade", "fix", "use", "config-diff", "usage")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] not in (*COMMANDS, "-h", "--help", "--self-test"):
+        argv = ["check", *argv]  # `gitmunk_doctor.py -n` is `check -n`
+    raw = argparse.RawDescriptionHelpFormatter
+    p = argparse.ArgumentParser(prog="gitmunk_doctor.py", description=__doc__, epilog=GMU, formatter_class=raw)
+    p.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
+    sub = p.add_subparsers(dest="command", metavar="{check,upgrade,fix,use,config-diff,usage}")
+    s = sub.add_parser("check", help="show and check the setup (default)", description=CHECK_DOC, formatter_class=raw)
+    s.add_argument("-y", "--yes", action="store_true", help="run the Azure test without asking")
+    s.add_argument("-n", "--no-test", action="store_true", help="skip the Azure test")
+    s.set_defaults(run=check)
+    for name, run_it, summary, text in (
+            ("upgrade", upgrade, "update dev-skills and dev-hooks in every install",
+             "Update dev-skills, and dev-hooks where installed and enabled, in every listed Claude account from its "
+             "marketplace, then Codex's marketplace and npm dependencies. List the loops still running an older helper "
+             "with the steps to move them."),
+            ("fix", fix, "install missing Codex dependencies and dev-batch status lines",
+             "Install Codex's missing npm dependencies, and run the installed dev-batch setup for each pool account "
+             "without the dev-batch status line. Nothing else.")):
+        s = sub.add_parser(name, help=summary, description=text)
+        s.add_argument("--apply", action="store_true", help="run the plan instead of only printing it")
+        s.set_defaults(run=run_it)
+    s = sub.add_parser("use", help="print `export` lines for an account and a settings file", epilog=GMU, formatter_class=raw,
+                       description="Check an account folder, its login and a settings file, then print "
+                                   "`export CLAUDE_CONFIG_DIR=…` and `export DEV_SKILLS_CONFIG=…`. "
+                                   "A failed check exits 1 and prints nothing on stdout.")
+    s.add_argument("account", metavar="alias|folder", help="an alias of the settings file's accounts, or a Claude config folder")
+    s.add_argument("--config", metavar="FILE",
+                   help="dev-skills settings file (default: DEV_SKILLS_CONFIG, else ~/.config/gitmunk/dev-skills.json)")
+    s.set_defaults(run=use)
+    s = sub.add_parser("config-diff", help="show the settings a batch would change from a file",
+                       description="Preview `/dev-batch config from=<file>` through the installed helper's "
+                                   "`ask config --batch <dir> from=<file>`. Writes nothing.")
+    s.add_argument("batch", help="the batch state directory, as the helper's `coordinators` lists it")
+    s.add_argument("file", help="the dev-skills settings file to compare")
+    s.set_defaults(run=config_diff)
+    s = sub.add_parser("usage", help="Azure OpenAI token usage and estimated cost", description=USAGE_DOC, formatter_class=raw)
+    s.add_argument("-d", "--days", type=int, default=7, help="past days, 1-93 (default 7)")
+    s.add_argument("-p", "--project", action="append", default=[], help="Foundry project name (repeatable)")
+    s.add_argument("-a", "--account", action="append", default=[], help="Foundry/OpenAI account name (repeatable)")
+    s.add_argument("-m", "--deployment", action="append", default=[], help="deployment name (repeatable)")
+    s.add_argument("-s", "--subscription", help="subscription ID or name (default: az account show)")
+    s.add_argument("--daily", action="store_true", help="also list each day")
+    s.add_argument("--price", action="append", default=[], metavar="MODEL=IN,CACHED,OUT",
+                   help="USD per 1M tokens, overrides the retail lookup (repeatable)")
+    s.set_defaults(run=usage, error=s.error)
+    args = p.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if not args.command:
+        p.error("name a subcommand")
+    return args.run(args)
+
+
+def self_test_settings():
+    from unittest.mock import patch
+
+    real_run = run
+
+    def offline(cmd, **kwargs):
+        if cmd[0] == "node":
+            return real_run(cmd, **kwargs)
+        if cmd[:3] == ["claude", "plugin", "list"]:
+            entry = {"id": "dev-skills@test", "enabled": True, "version": "1.0.0", "scope": "user", "installPath": str(plugin)}
+            return 0, json.dumps([entry]), ""
+        if cmd[:3] == ["claude", "auth", "status"]:
+            return 0, '{"loggedIn":true}', ""
+        return 0, "", ""
+
+    def check():
+        with patch(f"{__name__}.PROBLEMS", []) as problems, patch(f"{__name__}.WARNINGS", []) as warnings:
+            return main(), problems, warnings
+
+    with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {
+            "DEV_SKILLS_CONFIG": "", "XDG_CONFIG_HOME": scratch, "CODEX_HOME": scratch, "CLAUDE_CONFIG_DIR": scratch,
+            "PATH": os.environ["PATH"]}, clear=True), patch(f"{__name__}.run", side_effect=offline), \
+            patch("builtins.print") as output, patch.object(sys, "argv", ["check", "-n"]):
+        home = Path(scratch)
+        plugin = home / "plugins/cache/test/dev-skills/1.0.0"
+        plugin.mkdir(parents=True)
+        (plugin / "scripts").symlink_to(Path(__file__).resolve().parents[1] / "plugins/dev-skills/scripts")
+        (plugin / "package.json").write_text("{}")
+        (home / "config.toml").write_text('[plugins."dev-skills@test"]\nenabled = true')
+        path, source = settings_path()
+        assert (path, source) == (None, "DEV_SKILLS_CONFIG") and read_settings(scratch) == ({}, None)
+        local = home / "settings.json"
+        local.write_text('{"env": {"DEV_SKILLS_CONFIG": ""}}')
+        assert check() == (0, [], [])
+        output.assert_any_call("dev-skills settings: discovery disabled (DEV_SKILLS_CONFIG)")
+
+        del os.environ["DEV_SKILLS_CONFIG"]
+        default = home / "gitmunk/dev-skills.json"
+        assert settings_path() == (default, "default")
+        defaults_warning = "the file does not exist: every skill uses its defaults"
+        local.write_text("{}")
+        assert check() == (0, [], [defaults_warning])
+        default.parent.touch()
+        status, problems, warnings = check()
+        error = f"{default}: cannot read settings (ENOTDIR)"
+        expected = [f"settings via {agent}'s dev-skills: {error}" for agent in ("Claude", "Codex")]
+        assert sorted(problems) == expected, problems
+        assert (status, warnings) == (1, []), (status, warnings)
+        default.parent.unlink()
+
+        def pin(path):
+            local.write_text(json.dumps({"env": {"DEV_SKILLS_CONFIG": str(path)}}))
+            return f"{local} env.DEV_SKILLS_CONFIG={str(path)!r} overrides this shell's value inside Claude sessions"
+
+        override_warning = pin(default)
+        assert check() == (0, [], [defaults_warning, override_warning])
+        selected = home / "missing.json"
+        selected.symlink_to(default)
+        os.environ["DEV_SKILLS_CONFIG"] = str(selected)
+        assert settings_path() == (selected, "DEV_SKILLS_CONFIG")
+        assert read_settings(scratch) == (None, f"no settings reader in {scratch}")
+        code, problems, warnings = check()
+        assert code == 1 and warnings == [override_warning]
+        assert len(problems) == 3 and all(str(selected) in p for p in problems), problems
+        for agent in ("Claude", "Codex"):
+            assert any(p.startswith(f"settings via {agent}'s dev-skills:") for p in problems)
+        override_warning = pin("")
+        assert check()[2] == [override_warning]
+        link = home / "link"
+        link.symlink_to(plugin)
+        selector = link / ".." / selected.name
+        os.environ["DEV_SKILLS_CONFIG"] = str(selector)
+        pin(selector)
+        assert settings_path()[0] == selected
+        assert check()[2] == []
+
+
+def check_self_test():
+    from unittest.mock import patch
+
+    assert overlay({"a": {}}, {"a": 1, "b": {}}) == {"a": 1, "b": {}}
+    assert toml_value({"name": "A (b)", "query_params": {"api-version": "preview", "a.b": 1}, "b": True}) == \
+        '{name = "A (b)", query_params = {api-version = "preview", "a.b" = 1}, b = true}'
+    assert codex_profiles({"roles": {"impl": {"agent": "codex", "profile": "azure"}, "reviewer": {"agent": "claude"}},
+                           "dev-batch": {"fixer": "codex", "fixer_profile": "chatgpt"}}) == {"impl": "azure", "fixer": "chatgpt"}
+    assert codex_profiles({"roles": {"impl": {"agent": "codex"}}, "dev-batch": {"impl": "claude"}}) == {}
+    assert codex_profiles({"roles": {"reviewer": {"profile": "azure"}}}) == {"reviewer": "azure"}
+    assert codex_profiles({"dev-batch": {"reviewer_profile": "azure"}}) == {"reviewer": "azure"}
+    assert codex_profiles({"roles": {"impl": {"profile": "azure"}, "fixer": {"profile": "azure"}}}) == {}
+    assert codex_profiles({"roles": {"reviewer": {"profile": "azure"}}, "dev-batch": {"reviewer": "claude"}}) == {}
+    pr = "dev-review-pr"
+    assert codex_profiles({pr: {"reviewer_profile": "azure"}}, pr) == {"reviewer": "azure"}
+    assert codex_profiles({pr: {"fixer": "codex"}}, pr) == {"fixer": None}
+    assert codex_profiles({pr: {"reviewer_profile": ["none"]}}, pr) == {"reviewer": ["none"]}
+    assert codex_profiles({pr: {"reviewer": "claude", "fixer": "codex", "fixer_profile": ["fix"]}}, pr) == {"fixer": ["fix"]}
+    routes = {"roles": {"coordinator": {"agent": "codex", "profile": "coord"},
+                        "impl": {"agent": "codex", "profile": ["build", "batch"]},
+                        "reviewer": {"profile": ["chatgpt", "azure"]},
+                        "fixer": {"agent": "codex", "profile": "shared"}},
+              "dev-batch": {"fixer_profile": ["batch"]}, pr: {"reviewer_profile": ["azure", "standalone"], "fixer_profile": "none"}}
+    assert codex_profiles({"roles": routes["roles"]}, pr) == {"reviewer": ["chatgpt", "azure"], "fixer": "shared"}
+    assert codex_profiles({"roles": {"coordinator": {"agent": "codex", "profile": "coord"}}}) == {"coordinator": "coord"}
+
+    profile = {"name": "example", "provider": "azure", "model": "test-model", "definition": {"env_key": "TEST_KEY"}}
+    with patch(f"{__name__}.run", return_value=(0, "", "")) as launch, patch(f"{__name__}.problem") as issue:
+        for model in (None, "", 42):
+            azure_test({**profile, "model": model})
+            issue.assert_called_with("example: no model is pinned for the Azure test")
+        azure_test({**profile, "definition": {"http_headers": {"test": "literal"}}})
+        issue.assert_called_with("profile example: unsupported provider settings: http_headers")
+        azure_test({**profile, "provider": "example.invalid"})
+        issue.assert_called_with("profile example: invalid provider name")
+        launch.assert_not_called()
+        azure_test(profile)
+        assert 'model_providers.azure={env_key = "TEST_KEY"}' in launch.call_args.args[0]
+
+    self_test_settings()
+    with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {
+            "DEV_SKILLS_CONFIG": "", "CODEX_HOME": scratch, "CLAUDE_CONFIG_DIR": scratch}, clear=True), \
+            patch(f"{__name__}.run", return_value=(0, "", "")), patch(f"{__name__}.problem"), \
+            patch(f"{__name__}.warn"), patch("builtins.print") as output, patch.object(sys, "argv", ["check", "-n"]):
+        home = Path(scratch)
+        table = {"profiles": {"test": {"model": "table"}}}
+        with patch(f"{__name__}.problem") as location:
+            assert check_profile("test", table, home, False)["model"] == "table"
+            output.assert_any_call("      note: with file-capable dev-skills, move [profiles.test] to test.config.toml. "
+                                   "Migrate remaining legacy tables and remove the profile selector for `codex --profile test`")
+            (home / "test.config.toml").write_text('model = "file"')
+            output.reset_mock()
+            result = check_profile("test", {}, home, True)
+            assert result["model"] == "file" and result["definition"] is None
+            assert output.call_count == 1  # Only the file and route are reported.
+            for provider in ("openai", "oss", "Azure-2_test"):
+                cfg = {"model_provider": provider, "model_providers": {"Azure-2_test": {}}}
+                assert (route := check_profile("test", cfg, home, True, review_phase=True)) and route["definition"] == cfg["model_providers"].get(provider)
+            location.assert_not_called()
+            check_profile("test", {}, home, False)
+            location.assert_called_once_with("profile test: upgrade dev-skills to read test.config.toml")
+            assert check_profile("test", table, home, True)["model"] == "file"
+            location.assert_called_with("profile test: both forms exist. File-capable launchers prefer test.config.toml. "
+                                        "Migrate legacy profile tables and remove the profile selector for `codex --profile test`")
+            check_profile("test", {"model_provider": "custom"}, home, True)
+            location.assert_called_with("profile test: provider custom has no [model_providers.custom]")
+
+        providers = {"azure": {"name": "Base", "base_url": "base", "env_key": "TEST_KEY", "query_params": {"a": "1", "b": "2"}}}
+        os.environ["TEST_KEY"] = "set"
+        file = home / "review.config.toml"
+        settings = 'model = "test"\nmodel_provider = "azure"\nmodel_providers_extra = true\n'
+        file.write_text(settings)
+        with patch(f"{__name__}.problem") as issue:
+            review = check_profile("review", {"model_providers": providers}, home, True, review_phase=True)
+            assert review and review["definition"] == providers["azure"]
+            file.write_text(settings + '[model_providers.azure]\nbase_url = "override"\nquery_params.b = "3"')
+            assert check_profile("review", {}, home, True)["definition"] == {"base_url": "override", "query_params": {"b": "3"}}
+            impl = check_profile("review", {"model_providers": providers}, home, True, impl_phase=True)
+            assert impl["key"] == "TEST_KEY" and impl["definition"] == {**providers["azure"], "base_url": "override",
+                                                                       "query_params": {"a": "1", "b": "3"}}
+            assert providers["azure"]["query_params"]["b"] == "2"
+            issue.assert_not_called()
+            assert check_profile("review", {}, home, True, review_phase=True) is None
+            issue.assert_called_once_with("profile review also sets model_providers (review and fix phases accept only model settings)")
+            for keys in (("approval_policy",), ("model_", "model_v2", "model_X", "submodel_x")):
+                legacy = {"model": "test", "model_provider": "azure", **dict.fromkeys(keys, "on-request")}
+                base = {"profiles": {"legacy": legacy}, "model_providers": providers}
+                assert check_profile("legacy", base, home, True, review_phase=True) is None
+                issue.assert_called_with(f"profile legacy also sets {', '.join(keys)} (review and fix phases accept only model settings)")
+            for provider, entry, key, error in (
+                    ("azure", {"http_headers": {"test": "literal"}, "env_key": "TEST_KEY"}, "TEST_KEY", "unsupported provider settings: http_headers"),
+                    ("bad.name", {}, None, "invalid provider name"), ("azure", "scalar", None, "invalid provider definition")):
+                base = {"model_provider": provider, "model_providers": {provider: entry}}
+                assert (coord := check_profile("test", base, home, True)) and coord["definition"] == entry and coord["key"] == key
+                for phase in ({"review_phase": True}, {"impl_phase": True}):
+                    assert check_profile("test", base, home, True, **phase) is None
+                    issue.assert_called_with(f"profile test: {error}")
+            base = {"model_provider": "azure", "model_providers": {"azure": {"env_key_instructions": "Set the key"}}}
+            issue.reset_mock()
+            assert check_profile("test", base, home, True, review_phase=True)["definition"] == base["model_providers"]["azure"]
+            issue.assert_not_called()
+            assert check_profile("test", base, home, True, review_phase=True, impl_phase=True) is None
+            issue.assert_called_once_with("profile test: unsupported provider settings: env_key_instructions")
+        plugin = home / "plugins/cache/test/dev-skills/1.0.0"
+        launcher = plugin / "skills/dev-review-pr/scripts/launch-phase.mjs"
+        reader = plugin / "scripts/codex-profiles.mjs"
+        launcher.parent.mkdir(parents=True)
+        reader.parent.mkdir()
+        (home / "config.toml").write_text('[plugins."dev-skills@test"]\nenabled = true')
+        with patch(f"{__name__}.read_settings", return_value=(routes, None)), \
+                patch(f"{__name__}.check_profile", return_value=None) as checked:
+            for source_file, content, reads_files in ((plugin / "package.json", "{}", False), (launcher, ".config.toml", True),
+                                                       (launcher, "import { loadCodexProfile }", False), (reader, "", True)):
+                source_file.write_text(content)
+                checked.reset_mock()
+                assert main() == 0
+                assert [(c.args[0], c.args[3], c.kwargs["review_phase"], c.kwargs["impl_phase"]) for c in checked.call_args_list] == [
+                    (name, reads_files, name not in ("coord", "build"), name in ("build", "batch"))
+                    for name in ("coord", "build", "batch", "chatgpt", "azure", "standalone")]
+            output.assert_any_call("    roles in Codex: dev-batch.coordinator=coord, dev-batch.impl=['build', 'batch'], "
+                                   "dev-batch.fixer=['batch'], dev-batch.reviewer=['chatgpt', 'azure'], "
+                                   "dev-review-pr.reviewer=['azure', 'standalone'], "
+                                   "dev-review-pr.fixer=default")
+            routes[pr]["fixer_profile"] = ["none"]
+            checked.reset_mock()
+            assert main() == 0
+            assert checked.call_args.args[0] == "none" and checked.call_args.kwargs["review_phase"] is True
+
+
+# What the former standalone Azure report printed at the base for usage_self_test's mocks and clock.
+USAGE_REPORT = """\
+Azure OpenAI usage 2026-12-01 06:30 - 2026-12-08 06:30 UTC, 1 account(s)
+
+account/deployment  model sku                     requests  input  cached  output         est USD        long USD
+------------------  ----------------------------  --------  -----  ------  ------  --------------  --------------
+example/lookup      gpt-6.2-astra GlobalStandard         0      0       0       0             n/a             n/a
+example/d1          d1 ?                                 0      5       0       0            0.01            0.01
+TOTAL                                                    0      5       0       0  0.01 (partial)  0.01 (partial)
+note: Retail Prices API lookup for 6.2 in region failed: offline
+note: cached input 0: no cache counter or match rate for those days, so 'est' is an upper bound
+note: gpt-6.2-astra (GlobalStandard, region): no retail price found; pass --price gpt-6.2-astra=IN,CACHED,OUT
+Azure OpenAI usage 2026-12-01 06:30 - 2026-12-08 06:30 UTC, 1 account(s)
+
+account/deployment  model sku                     requests  input  cached  output  est USD  long USD
+------------------  ----------------------------  --------  -----  ------  ------  -------  --------
+example/lookup      gpt-6.2-astra GlobalStandard         0      0       0       0     0.00      0.00
+example/d1          d1 ?                                 0      5       0       0     0.01      0.01
+TOTAL                                                    0      5       0       0     0.01      0.01
+note: cached input 0: no cache counter or match rate for those days, so 'est' is an upper bound
+"""
+
+
+def usage_self_test():
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import BytesIO, StringIO
+    from unittest.mock import patch
+
+    model, sku = "gpt-6.2-astra", "GlobalStandard"
+    assert classify("6.2-astra ShCo Inp Std Gl 1M Tokens", model, sku) == ("short", "input")
+    assert classify("6.2-astra LoCo Cd Inp Std Gl 1M Tokens", model, sku) == ("long", "cached")
+    assert classify("6.2-astra ShCo Opt Std DZ 1M Tokens", model, sku) is None
+    assert classify("6.2-astra ShCo Cd Wr Std Gl 1M Tokens", model, sku) is None
+    assert classify("6.2-astra ShCo Inp Flex Gl 1M Tokens", model, sku) is None
+    assert classify("5.6 terra LongCo Cd Inp Std Gl 1M Tokens", "gpt-5.6-terra", sku) == ("long", "cached")
+    assert classify("6.2-sol ShCo Inp Std Gl 1M Tokens", model, sku) is None
+    usage = {"input": 1_000_000, "cached": 800_000, "output": 100_000}
+    assert abs(cost(usage, {"input": 8, "cached": 0.4, "output": 40}) - (1.6 + 0.32 + 4.0)) < 1e-9
+    day = settle({"requests": 2, "input": 1000, "cached": 0, "rate": 50, "output": 10})
+    assert day["cached"] == 500 and day["source"] == "rate"
+    metrics = {"value": [{"name": {"value": "InputTokens"}, "timeseries": [
+        {"metadatavalues": [{"name": {"value": "modeldeploymentname"}, "value": "d1"}],
+         "data": [{"timeStamp": "2026-12-01T00:00:00Z", "total": 5.0}]}]}]}
+    rows = parse_metrics(metrics)
+    assert rows[("d1", "2026-12-01")]["input"] == 5.0
+    meters = [{"meterName": f"6.2-astra {kind} Std Gl", "type": "Consumption", "unitOfMeasure": "1M", "retailPrice": 1}
+              for kind in ("Inp", "Cd Inp", "Opt")]
+    for bad_page, detail in ((OSError("offline"), "offline"), (BytesIO(b"!"), "Expecting value")):
+        cache, notes = {}, set()
+        first = BytesIO(json.dumps({"Items": meters, "NextPageLink": "page-2"}).encode())
+        with patch.object(urllib.request, "urlopen", side_effect=[first, bad_page, BytesIO(b"{}")]) as fetch:
+            assert retail_prices("region", model, sku, cache, notes.add) is None
+            assert any("Retail Prices API" in note and detail in note for note in notes)
+            assert retail_prices("region", model, sku, cache, notes.add) is None and fetch.call_count == 2
+    account = {"name": "example", "resourceGroup": "group", "location": "region", "id": "account"}
+    deployments = [{"name": "lookup", "properties": {"model": {"name": model}}, "sku": {"name": sku}}, {"name": "d1"}]
+    argv = ["usage", "--price", "d1=2000,1,1", "-m", "lookup", "-m", "d1"]
+    retry = BytesIO(json.dumps({"Items": meters}).encode())
+    with patch(f"{__name__}.select_accounts", return_value=([account], [])), \
+            patch(f"{__name__}.az", side_effect=[deployments, metrics] * 2), patch(f"{__name__}.table") as render, \
+            patch.object(urllib.request, "urlopen", side_effect=[OSError("offline"), retry]), patch("builtins.print") as output:
+        for price, total in (("n/a", "0.01 (partial)"), ("0.00", "0.01")):
+            main(argv)
+            assert render.call_args.args[0][0][-2:] == [price, price]
+            assert render.call_args.args[0][-1][-2:] == [total, total]
+        assert any("offline" in str(call) for call in output.call_args_list)
+
+    # The same two reports, printed in full with a fixed clock, match the former script's text.
+    fixed = datetime(2026, 12, 8, 6, 30, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed
+
+    retry = BytesIO(json.dumps({"Items": meters}).encode())
+    with patch(f"{__name__}.select_accounts", return_value=([account], [])), \
+            patch(f"{__name__}.az", side_effect=[deployments, metrics] * 2), patch(f"{__name__}.datetime", Clock), \
+            patch.object(urllib.request, "urlopen", side_effect=[OSError("offline"), retry]), \
+            redirect_stdout(StringIO()) as report:
+        main(argv)
+        main(argv)
+    assert report.getvalue() == USAGE_REPORT, report.getvalue()
+
+    with redirect_stdout(StringIO()) as text:
+        try:
+            main(["usage", "--help"])
+        except SystemExit as done:
+            assert done.code == 0
+    for option in ("-d", "--days", "-p", "--project", "-a", "--account", "-m", "--deployment", "-s", "--subscription",
+                   "--daily", "--price"):
+        assert re.search(rf"(^|[\s,]){option}\b", text.getvalue()), option
+    with redirect_stderr(StringIO()) as error, patch(f"{__name__}.az", side_effect=AssertionError("no live az call")):
+        try:
+            main(["usage", "-d", "0"])
+        except SystemExit as done:
+            assert done.code == 2
+    assert "--days must be 1-93" in error.getvalue()
+
+
+def doctor_self_test():
+    """The new dev-batch checks and the upgrade, fix, use and config-diff subcommands, on fixtures and a mocked runner."""
+    import shutil
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    hour = 3_600_000
+    reads = (["claude", "--version"], ["claude", "auth", "status", "--json"], ["claude", "plugin", "list", "--json"],
+             ["codex", "--version"], ["codex", "login", "status"])
+
+    def is_read(cmd):  # the read-only commands check may run: these, the settings reader and the helper's coordinators
+        return cmd in reads or cmd[:2] == ["node", "--input-type=module"] or (cmd[0] == "node" and cmd[2:] == ["coordinators"])
+
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch).resolve()
+        a1, a2, a3, proc, project = (root / name for name in ("a1", "account two", "a3", "proc", "project"))
+        settings_file = root / "dev-skills.json"
+        for folder in (a1, a2, a3, proc, project):
+            folder.mkdir()
+        settings_file.write_text("{}")  # the mocked reader answers with host["settings"]
+        def plugin_copy(path):  # the helper and settings reader files; the mocked runner answers for them
+            for file in (HELPER, Path("scripts/settings.mjs")):
+                (path / file).parent.mkdir(parents=True, exist_ok=True)
+                (path / file).write_text("")
+
+        for version in ("0.10.23", "0.10.24"):
+            plugin_copy(root / "claude" / version)
+
+        def codex(version, modules=True, name=None):
+            home = root / (name or f"codex-{version}-{modules}")
+            copy = home / "plugins/cache/gitmunk/dev-skills" / version
+            if not copy.exists():
+                plugin_copy(copy)
+                (copy / "package.json").write_text('{"dependencies": {"example": "1.0.0"}}')
+                if modules:
+                    (copy / "node_modules").mkdir()
+                (home / "config.toml").write_text('[plugins."dev-skills@gitmunk"]\nenabled = true\n')
+            return home, copy
+
+        def entry(plugin, version="0.10.24", **more):
+            return {"id": f"{plugin}@gitmunk-beta", "version": version, "scope": "user", "enabled": True,
+                    "installPath": str(root / "claude" / version), **more}
+
+        def process(pid, argv, ppid, comm="node"):
+            (proc / str(pid)).mkdir(exist_ok=True)
+            (proc / str(pid) / "cmdline").write_bytes("\0".join(argv).encode() + b"\0")
+            (proc / str(pid) / "stat").write_text(f"{pid} ({comm}) S {ppid} {pid} {pid} 0 -1")
+            (proc / str(pid) / "comm").write_text(comm + "\n")
+
+        host, calls = {}, []
+        wait = ["node", str(root / "claude/0.10.24" / HELPER), "wait", "--batch", str(root / "state/b1")]
+
+        def reset():
+            host.clear()
+            host.update(plugins={str(a1): [entry("dev-skills")], str(a2): [entry("dev-skills")]},
+                        auth={str(a): {"loggedIn": True, "subscriptionType": "max", "apiProvider": "firstParty",
+                                       "loginExpiresAt": "2027-01-01T00:00:00Z"} for a in (a1, a2)},
+                        settings={"accounts": [{"alias": "A1", "dir": str(a1)}, {"alias": "A2", "dir": str(a2)}]},
+                        coordinators={"batches": []}, results={}, effects={})
+            for folder in (a1, a2, a3):
+                for name in (USAGE_FILE, "settings.json"):
+                    (folder / name).unlink(missing_ok=True)
+            for folder in (a1, a2):
+                (folder / USAGE_FILE).write_text(json.dumps({"at": time.time() * 1000 - hour}))
+            for pid in proc.iterdir():
+                for file in pid.iterdir():
+                    file.unlink()
+                pid.rmdir()
+            process(300, ["-bash"], 299, "bash")
+            process(301, wait, 300)  # a `B wait` whose shell still runs
+
+        def runner(cmd, env=None, timeout=60, cwd=None):
+            calls.append((cmd, env, cwd))
+            config = (env or {}).get("CLAUDE_CONFIG_DIR")
+            reply = {("claude", "--version"): "2.1.0 (Claude Code)", ("codex", "--version"): "codex-cli 0.177.0",
+                     ("codex", "login", "status"): "Logged in using ChatGPT"}.get(tuple(cmd))
+            if reply:
+                return 0, reply, ""
+            if cmd == ["claude", "auth", "status", "--json"]:
+                return 0, json.dumps(host["auth"].get(config, {"loggedIn": False})), ""
+            if cmd == ["claude", "plugin", "list", "--json"]:
+                return 0, json.dumps(host["plugins"].get(config, [])), ""
+            if cmd[:2] == ["node", "--input-type=module"]:
+                selected = {**os.environ, **(env or {})}.get("DEV_SKILLS_CONFIG") or ""
+                if not Path(selected).is_file():
+                    return 2, "", f"{selected}: cannot read settings (ENOENT)"
+                return 0, json.dumps(host["settings"]), ""
+            if cmd[0] == "node" and cmd[2:] == ["coordinators"]:
+                return 0, json.dumps(host["coordinators"]), ""
+            key = (*cmd, config)
+            host["effects"].get(key, lambda: None)()
+            return host["results"].get(key, (0, "", ""))
+
+        def tree():
+            return {str(p): p.read_bytes() if p.is_file() else None for p in sorted(root.rglob("*"))}
+
+        default_codex = codex("0.10.24")[0]
+
+        def doctor(*argv, env=None, proc_dir=proc, reads_only=True, writes=False):
+            calls.clear()
+            before = tree()
+            environ = {"PATH": os.environ["PATH"], "HOME": str(root), "CLAUDE_CONFIG_DIR": str(a1),
+                       "CODEX_HOME": str(default_codex), "DEV_SKILLS_CONFIG": str(settings_file), **(env or {})}
+            with patch.dict(os.environ, {k: v for k, v in environ.items() if v is not None}, clear=True), \
+                    patch(f"{__name__}.run", runner), patch(f"{__name__}.PROC", str(proc_dir)), \
+                    patch(f"{__name__}.PROBLEMS", []) as problems, patch(f"{__name__}.WARNINGS", []) as warnings, \
+                    redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                code = main(list(argv))
+            if reads_only:
+                assert all(is_read(cmd) for cmd, _, _ in calls), calls
+            if not writes:
+                assert tree() == before, "the fixture changed"
+            return code, out.getvalue(), err.getvalue(), problems, warnings
+
+        def actions():
+            return [call for call in calls if not is_read(call[0])]
+
+        # AC-2: check reports each new condition and passes on a clean host, read-only.
+        reset()
+        code, out, _, problems, warnings = doctor("check", "-n")
+        assert (code, problems, warnings) == (0, [], []), (problems, warnings, out)
+        assert "dev-skills 0.10.24 in every install" in out
+        assert doctor("-n")[:2] == (0, out)  # check is the default subcommand
+        assert any(cmd[2:] == ["coordinators"] for cmd, _, _ in calls)
+
+        host["plugins"][str(a1)] = [entry("dev-skills", "0.10.23")]
+        code, _, _, problems, _ = doctor("check", "-n", env={"CODEX_HOME": str(codex("0.10.23")[0])})
+        assert code == 1 and problems == ["dev-skills versions differ: A1 0.10.23, A2 0.10.24, Codex 0.10.23 "
+                                          "(gitmunk_doctor.py upgrade)"], problems
+
+        reset()
+        (a1 / USAGE_FILE).unlink()
+        code, _, _, problems, _ = doctor("check", "-n")
+        assert code == 1 and len(problems) == 1 and problems[0].startswith(f"A1: no readable {a1 / USAGE_FILE}"), problems
+        (a1 / USAGE_FILE).write_text(json.dumps({"at": time.time() * 1000 - 25 * hour}))
+        code, _, _, problems, _ = doctor("check", "-n")
+        assert code == 1 and problems == [f"A1: {a1 / USAGE_FILE} is 25 hours old, so dev-batch reads stale usage"], problems
+        (a1 / USAGE_FILE).write_text(json.dumps({"at": time.time() * 1000 - hour}))
+        host["auth"][str(a2)]["apiProvider"] = "bedrock"
+        (a2 / USAGE_FILE).unlink()
+        code, _, _, problems, warnings = doctor("check", "-n")
+        assert (code, problems, warnings) == (0, [], []), problems  # a metered account needs no usage file
+        host["auth"][str(a2)] = {"loggedIn": False}
+        code, _, _, problems, warnings = doctor("check", "-n")
+        assert (code, problems) == (0, []) and warnings == ["A2: not logged in (claude auth login)"], (problems, warnings)
+
+        reset()
+        batch = {"dir": str(root / "state/b1"), "source": "https://github.com/example-org/example-repo/issues/7",
+                 "loop": {"state": "running", "pid": 4242}}
+        host["coordinators"] = {"batches": [batch, {"dir": str(root / "state/b2"), "loop": {"state": "stopped"}}]}
+
+        def loop(version):
+            helper = f"/cache/gitmunk-beta/dev-skills/{version}/{HELPER}" if version else f"/opt/{HELPER}"
+            process(4242, ["node", helper, "run", "--batch", batch["dir"]], 1)  # a detached loop's parent is init
+
+        loop("0.10.23")
+        code, _, _, problems, _ = doctor("check", "-n")
+        assert code == 1 and len(problems) == 1 and all(s in problems[0] for s in (batch["dir"], "4242", "0.10.23", "0.10.24"))
+        loop("0.10.24")
+        assert doctor("check", "-n")[3] == []
+        loop(None)
+        code, _, _, problems, warnings = doctor("check", "-n")
+        assert (code, problems) == (0, []) and len(warnings) == 1 and "4242" in warnings[0], warnings
+
+        reset()
+        process(501, wait, 1)
+        process(600, ["/usr/lib/systemd/systemd", "--user"], 1, "systemd")
+        process(502, wait, 600)
+        process(503, [*wait[:2], "status", *wait[3:]], 1)  # another helper command under init is no orphaned wait
+        code, _, _, problems, _ = doctor("check", "-n")
+        assert code == 1 and len(problems) == 2 and "pid 501 " in problems[0] and "pid 502 " in problems[1], problems
+        loop("0.10.23")
+        code, out, _, problems, _ = doctor("check", "-n", proc_dir=root / "no-proc")
+        assert (code, problems) == (0, []) and "process checks skipped" in out
+        assert not any(cmd[2:] == ["coordinators"] for cmd, _, _ in calls)
+
+        # AC-3: upgrade plans per account and for Codex, and runs the plan only with --apply.
+        reset()
+        host["settings"]["accounts"].append({"alias": "A3", "dir": str(a3)})
+        host["plugins"][str(a1)].append(entry("dev-hooks"))
+        host["plugins"][str(a2)].append(entry("dev-hooks", enabled=False))
+        host["plugins"][str(a3)] = [entry("dev-hooks")]
+        env1, env2 = {"CLAUDE_CONFIG_DIR": str(a1)}, {"CLAUDE_CONFIG_DIR": str(a2)}
+        market, update = ["claude", "plugin", "marketplace", "update", "gitmunk-beta"], ["claude", "plugin", "update"]
+        steps = [(market, env1, None), ([*update, "dev-skills@gitmunk-beta", "--scope", "user"], env1, None),
+                 ([*update, "dev-hooks@gitmunk-beta", "--scope", "user"], env1, None),
+                 (market, env2, None), ([*update, "dev-skills@gitmunk-beta", "--scope", "user"], env2, None),
+                 (["codex", "plugin", "marketplace", "upgrade", "gitmunk"], None, None),
+                 (["npm", "ci", "--prefix", str(codex("0.10.24")[1])], None, None)]
+        code, out, *_ = doctor("upgrade")
+        assert code == 0 and [line for line in out.splitlines() if line.startswith("    $ ")] == \
+            [f"    $ {shown(*step)}" for step in steps], out
+        code, out, *_ = doctor("upgrade", "--apply", reads_only=False)
+        assert code == 0 and actions() == steps, actions()
+        assert all(f"{OK} {shown(*step)} (exit 0)" in out for step in steps), out
+
+        home, _ = codex("0.10.24", name="codex-upgraded")
+        newer = home / "plugins/cache/gitmunk/dev-skills/0.10.25"
+        host["effects"][("codex", "plugin", "marketplace", "upgrade", "gitmunk", None)] = \
+            lambda: (newer.mkdir(), (newer / "package.json").write_text('{"dependencies": {"example": "1.0.0"}}'))
+        doctor("upgrade", "--apply", env={"CODEX_HOME": str(home)}, reads_only=False, writes=True)
+        assert actions()[-1] == (["npm", "ci", "--prefix", str(newer)], None, None), actions()
+        host["effects"].clear()
+
+        host["results"][(*market, str(a1))] = (1, "", "marketplace unreachable")
+        code, out, *_ = doctor("upgrade", "--apply", reads_only=False)
+        assert code == 1 and actions() == steps and f"{BAD} {shown(*steps[0])} (exit 1)" in out, out
+        host["results"].clear()
+
+        host["plugins"][str(a2)] = [entry("dev-skills", scope="project", projectPath=str(project)),
+                                    entry("dev-hooks", scope="local", projectPath=str(root / "gone"))]
+        step = ([*update, "dev-skills@gitmunk-beta", "--scope", "project"], env2, str(project))
+        out = doctor("upgrade")[1]
+        assert f"    $ {shown(*step)}" in out and "--scope local" not in out and f"{root / 'gone'} no longer exists" in out, out
+        doctor("upgrade", "--apply", reads_only=False)
+        assert step in actions(), actions()
+
+        host["coordinators"] = {"batches": [batch]}
+        loop("0.10.23")
+        helper = root / "claude/0.10.24" / HELPER
+        for argv in (["upgrade"], ["upgrade", "--apply"]):
+            out = doctor(*argv, reads_only=False)[1]
+            assert all(s in out for s in (f"    {batch['dir']} (pid 4242, dev-skills 0.10.23)",
+                                          f"node {helper} stop --batch {batch['dir']}",
+                                          f"/dev-skills:dev-batch takeover src={batch['source']}")), out
+            assert not any("stop" in cmd or "takeover" in " ".join(cmd) for cmd, _, _ in calls)
+
+        # AC-4: fix plans and runs only Codex's npm ci and the dev-batch setup of a pool account without the status line.
+        reset()
+        home, copy = codex("0.10.24", modules=False)
+        (a1 / "settings.json").write_text('{"statusLine": {"type": "command", "command": "echo earlier"}}')
+        line = {"statusLine": {"type": "command", "command": f'node "{a2 / STATUS_LINE}"'}}
+        (a2 / "settings.json").write_text(json.dumps(line))
+        fixes = [(["npm", "ci", "--prefix", str(copy)], None, None),
+                 (["node", str(helper), "setup", "--acct", "A1", "--apply"], {"DEV_SKILLS_CONFIG": str(settings_file)}, None)]
+        code, out, *_ = doctor("fix", env={"CODEX_HOME": str(home)})
+        assert code == 0 and [line for line in out.splitlines() if line.startswith("    $ ")] == \
+            [f"    $ {shown(*step)}" for step in fixes], out
+        code, out, *_ = doctor("fix", "--apply", env={"CODEX_HOME": str(home)}, reads_only=False)
+        assert code == 0 and actions() == fixes and all(f"{OK} {shown(*step)} (exit 0)" in out for step in fixes), out
+        line["statusLine"]["command"] = f'node "{a1 / STATUS_LINE}"'
+        (a1 / "settings.json").write_text(json.dumps(line))
+        for argv in (["fix"], ["fix", "--apply"]):
+            code, out, *_ = doctor(*argv)
+            assert (code, out, actions()) == (0, "Nothing needs fixing.\n", []), out
+
+        (a1 / "settings.json").unlink()
+        host["plugins"][str(a1)] = [entry("dev-skills", "0.10.23")]
+        (a1 / USAGE_FILE).write_text(json.dumps({"at": time.time() * 1000 - 25 * hour}))
+        host["coordinators"] = {"batches": [batch]}
+        loop("0.10.23")
+        process(501, wait, 1)
+        fixes[1] = (["node", str(root / "claude/0.10.23" / HELPER), *fixes[1][0][2:]], *fixes[1][1:])
+        assert doctor("check", "-n", env={"CODEX_HOME": str(home)})[0] == 1
+        out = doctor("fix", env={"CODEX_HOME": str(home)})[1]
+        assert [line for line in out.splitlines() if line.startswith("    $ ")] == [f"    $ {shown(*step)}" for step in fixes]
+        out = doctor("fix", env={"CODEX_HOME": str(home), "DEV_SKILLS_CONFIG": str(root / "missing.json")})[1]
+        assert [line for line in out.splitlines() if line.startswith("    $ ")] == [f"    $ {shown(*fixes[0])}"], out
+
+        # AC-5: use prints the two export lines, or exits 1 with nothing on stdout.
+        reset()
+        host["settings"]["accounts"].append({"alias": "A3", "dir": str(a3)})
+        config = root / "beta settings.json"
+        config.write_text("{}")
+        exports = f"export CLAUDE_CONFIG_DIR={shlex.quote(str(a2))}\nexport DEV_SKILLS_CONFIG={shlex.quote(str(config))}\n"
+        for account in ("A2", str(a2)):
+            assert doctor("use", account, "--config", str(config))[:3] == (0, exports, "")
+        shell = subprocess.run(["bash", "-c", 'eval "$1"; printf "%s\\n" "$CLAUDE_CONFIG_DIR" "$DEV_SKILLS_CONFIG"', "-",
+                                exports], capture_output=True, text=True)
+        assert shell.stdout.splitlines() == [str(a2), str(config)], shell
+        assert doctor("use", "A2")[1].endswith(f"export DEV_SKILLS_CONFIG={shlex.quote(str(settings_file))}\n")
+        default = root / "xdg/gitmunk/dev-skills.json"
+        unset = {"DEV_SKILLS_CONFIG": None, "XDG_CONFIG_HOME": str(root / "xdg")}
+        assert doctor("use", "A2", env=unset)[:2] == (1, "")
+        default.parent.mkdir(parents=True)
+        default.write_text("{}")
+        assert doctor("use", "A2", env=unset)[1].endswith(f"export DEV_SKILLS_CONFIG={default}\n")
+        for argv, reason in ((["A9"], "A9 is neither"), ([str(root / "missing")], "does not exist"),
+                             (["A3"], "not logged in"), (["A2", "--config", str(root / "missing.json")], "missing.json does not exist")):
+            code, out, err, *_ = doctor("use", *argv)
+            assert (code, out) == (1, "") and reason in err, (argv, err)
+        with redirect_stdout(StringIO()) as text:
+            try:
+                main(["--help"])
+            except SystemExit as done:
+                assert done.code == 0
+        function = f"gmu() {{\n  eval \"$(python3 '{SELF}' use \"$@\")\"\n}}\n"
+        assert function in text.getvalue()
+        for shell in ("bash", "zsh"):
+            if shell == "bash" or shutil.which(shell):
+                assert subprocess.run([shell, "-n", "-c", function]).returncode == 0, shell
+
+        # AC-6: config-diff previews through the installed helper's ask config and writes nothing.
+        reset()
+        plugin = root / "claude/0.10.24"
+        ask = ["node", str(plugin / HELPER), "ask", "config", "--batch", os.path.abspath("state/b1"),
+               f"from={os.path.abspath('next.json')}"]
+        changes = [{"key": "merge", "saved": "off", "value": "auto", "source": "file"},
+                   {"key": "impl", "saved": "codex", "value": "claude", "source": "shared"}]
+        for reply, expected in (
+                ((0, json.dumps({"sub": "config", "changes": changes}), ""), (0, ['    merge: "off" -> "auto" (source file)',
+                                                                                  '    impl: "codex" -> "claude" (source shared)',
+                                                                                  f"/dev-batch config from={ask[-1][5:]}"])),
+                ((0, json.dumps({"changes": []}), ""), (0, ["Nothing would change"])),
+                ((1, json.dumps({"error": "no-batch"}), ""), (1, ["no-batch"])),
+                ((1, json.dumps({"error": "lease-held", "changes": []}), ""), (1, ["lease-held"])),
+                ((2, json.dumps({"error": "usage", "detail": "unexpected argument"}), ""), (1, ["usage: unexpected argument"]))):
+            host["results"][(*ask, None)] = reply
+            with patch(f"{__name__}.installed_plugin", return_value=plugin):
+                code, out, *_ = doctor("config-diff", "state/b1", "next.json", reads_only=False)
+            assert calls == [(ask, None, None)] and code == expected[0] and all(s in out for s in expected[1]), out
+            assert ("/dev-batch config" in out) == bool(reply[0] == 0 and json.loads(reply[1])["changes"])
+
+
+def self_test():
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as empty, patch(f"{__name__}.PROC", empty):
+        check_self_test()  # the base check's cases, with no process in the fixture /proc
+    usage_self_test()
+    doctor_self_test()
+    print("self-test OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
