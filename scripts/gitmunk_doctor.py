@@ -227,12 +227,19 @@ def newest_enabled(enabled, copies):
     return next((d for _, market, d in reversed(copies) if enabled[market]), None)
 
 
+def project_root():
+    """Where Claude Code reads a project's settings: the nearest folder holding the working directory that has a `.git`
+    folder or worktree file, else the working directory."""
+    cwd = Path.cwd()
+    return next((d for d in (cwd, *cwd.parents) if (d / ".git").exists()), cwd)
+
+
 def claude_install(config_dir):
     """The account's dev-skills install Claude Code loads here, from files alone: the entries of
-    plugins/installed_plugins.json whose key `enabledPlugins` enables, where the working directory's
-    .claude/settings.local.json overrides its .claude/settings.json, which overrides the account's settings.json."""
-    enabled = {}
-    for file in (config_dir / "settings.json", Path(".claude/settings.json"), Path(".claude/settings.local.json")):
+    plugins/installed_plugins.json whose key `enabledPlugins` enables, where the project's .claude/settings.local.json
+    overrides its .claude/settings.json, which overrides the account's settings.json."""
+    enabled, project = {}, project_root() / ".claude"
+    for file in (config_dir / "settings.json", project / "settings.json", project / "settings.local.json"):
         try:
             enabled.update(json.loads(file.read_text())["enabledPlugins"])
         except (OSError, ValueError, KeyError, TypeError):
@@ -287,13 +294,21 @@ def codex_npm(codex_home, missing=False):
     return None
 
 
-def has_status_line(config_dir):
-    """True when the status line is exactly the command setup writes for this folder; setup rewrites any other form."""
+def status_command(config_dir):
+    """The account's status-line command, or None. Installed only when it is exactly the command setup writes for this
+    folder; setup rewrites any other form and saves another script's command in its chain file."""
     try:
-        command = json.loads((config_dir / "settings.json").read_text())["statusLine"]["command"]
+        return json.loads((config_dir / "settings.json").read_text())["statusLine"]["command"]
     except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def same_file(path, other):
+    """D10: one file, by resolved path or, when both exist, by device and inode (a hard link or bind mount)."""
+    try:
+        return path.resolve() == other.resolve() or path.samefile(other)
+    except OSError:
         return False
-    return command == f'node "{config_dir / STATUS_LINE}"'
 
 
 def toml_value(value):
@@ -433,6 +448,8 @@ def running_loops(helper):
             cmdline = (Path(PROC) / str(loop["pid"]) / "cmdline").read_bytes().decode(errors="replace")
         except (OSError, KeyError):
             continue  # the loop ended since coordinators looked
+        if cmdline.rstrip("\0").split("\0")[-3:] != ["run", "--batch", batch["dir"]]:
+            continue  # the helper's own test: the pid now runs another command, so this loop ended
         found = re.search(r"/dev-skills/(\d+\.\d+\.\d+)/", cmdline)
         loops.append((batch, loop["pid"], found and found.group(1)))
     return loops
@@ -701,13 +718,16 @@ def fix(args):
         plan.append((npm, None, None))
     config = settings_path()[0]
     for alias, folder in pool:
-        if has_status_line(folder):
+        command = status_command(folder)
+        if command == f'node "{folder / STATUS_LINE}"':
             continue
         if helper is None:
-            print(f"    {WARN}{alias}: no dev-batch status line, and no installed dev-batch helper to add it")
+            warn(f"{alias}: no dev-batch status line, and no installed dev-batch helper to add it")
             continue
-        if config.resolve() in {(folder / name).resolve() for name in ("settings.json", STATUS_LINE, "dev-batch-statusline.json")}:
-            print(f"    {WARN}{alias}: setup skipped: it would write {config}, the dev-skills settings file fix never edits")
+        chain = isinstance(command, str) and STATUS_LINE not in command  # setup saves it in its chain file
+        writes = ["settings.json", STATUS_LINE] + ["dev-batch-statusline.json"] * chain
+        if any(same_file(folder / name, config) for name in writes):
+            warn(f"{alias}: setup skipped: it would write {config}, the dev-skills settings file fix never edits")
             continue
         # setup backs up and rewrites this account's Claude settings.json, copies the status-line script into its folder
         # and may record the previous status line beside it; no key=value words. A one-account pool makes --acct select
@@ -715,7 +735,7 @@ def fix(args):
         pinned = {"DEV_SKILLS_CONFIG": str(config), "DEV_BATCH_ACCOUNTS": json.dumps([{"alias": alias, "dir": str(folder)}])}
         plan.append((["node", str(helper), "setup", "--acct", alias, "--apply"], pinned, None))
     if not plan:
-        print("Nothing needs fixing.")
+        print("No fix to run: each repair above was skipped." if WARNINGS else "Nothing needs fixing.")
         return 0
     return execute(plan, args.apply)
 
@@ -1379,7 +1399,7 @@ def doctor_self_test():
         root = Path(scratch).resolve()
         a1, a2, a3, proc, project = (root / name for name in ("a1", "account two", "a3", "proc", "project"))
         settings_file = root / "dev-skills.json"
-        for folder in (a1, a2, a3, proc, project):
+        for folder in (a1, a2, a3, proc, project, root / ".git"):  # the working directory is a repository's root
             folder.mkdir()
         settings_file.write_text("{}")  # the mocked reader answers with host["settings"]
         def plugin_copy(path):  # the helper and settings reader files; the mocked runner answers for them
@@ -1476,7 +1496,7 @@ def doctor_self_test():
 
         default_codex = codex("0.10.24")[0]
 
-        def doctor(*argv, env=None, proc_dir=proc, reads_only=True, writes=False):
+        def doctor(*argv, env=None, proc_dir=proc, reads_only=True, writes=False, cwd=root):
             calls.clear()
             printed.clear()
             sync()
@@ -1484,7 +1504,7 @@ def doctor_self_test():
             environ = {"PATH": os.environ["PATH"], "HOME": str(root), "CLAUDE_CONFIG_DIR": str(a1),
                        "CODEX_HOME": str(default_codex), "DEV_SKILLS_CONFIG": str(settings_file), **(env or {})}
             with patch.dict(os.environ, {k: v for k, v in environ.items() if v is not None}, clear=True), \
-                    patch(f"{__name__}.run", runner), patch(f"{__name__}.PROC", str(proc_dir)), chdir(root), \
+                    patch(f"{__name__}.run", runner), patch(f"{__name__}.PROC", str(proc_dir)), chdir(cwd), \
                     patch("time.time", return_value=now / 1000), \
                     patch(f"{__name__}.PROBLEMS", []) as problems, patch(f"{__name__}.WARNINGS", []) as warnings, \
                     redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
@@ -1567,6 +1587,8 @@ def doctor_self_test():
         loop(None)
         code, _, _, problems, warnings = doctor("check", "-n")
         assert (code, problems) == (0, []) and len(warnings) == 1 and "4242" in warnings[0], warnings
+        process(4242, ["node", f"/dev-skills/0.10.23/{HELPER}", "run", "--batch", str(root / "state/b9")], 1)
+        assert doctor("check", "-n")[3:] == ([], [])  # the pid now runs another batch's loop, so this one ended
 
         reset()  # every account loads 0.10.23 here; A1 also has 0.10.24 for a project, A2 0.10.20 for a removed one
         old = [entry("dev-skills", "0.10.23")]
@@ -1693,15 +1715,23 @@ def doctor_self_test():
         for argv in (["fix"], ["fix", "--apply"]):
             code, out, *_ = doctor(*argv)
             assert (code, out, actions()) == (0, "Nothing needs fixing.\n", []), out
-        (a2 / "settings.json").unlink()
-        link = root / "selected.json"
-        for name in ("settings.json", STATUS_LINE, "dev-batch-statusline.json"):  # D10: setup would write the selected file
-            (a2 / name).write_text("{}")
-            link.unlink(missing_ok=True)
-            link.symlink_to(a2 / name)
-            code, out, *_ = doctor("fix", env={"DEV_SKILLS_CONFIG": str(link)})
-            assert (code, dollar(out)) == (0, []) and f"A2: setup skipped: it would write {link}," in out, out
-            (a2 / name).unlink()
+        link, chain = root / "selected.json", a2 / "dev-batch-statusline.json"
+        for name in ("settings.json", STATUS_LINE, chain.name):  # D10: setup would write the selected file
+            for alias in (link.symlink_to, link.hardlink_to):  # by its resolved path, or as the same file on disk
+                (a2 / "settings.json").write_text('{"statusLine": {"command": "echo earlier"}}')  # setup chains it
+                (a2 / name).touch()
+                link.unlink(missing_ok=True)
+                alias(a2 / name)
+                code, out, *_ = doctor("fix", env={"DEV_SKILLS_CONFIG": str(link)})
+                assert (code, dollar(out)) == (0, []) and f"A2: setup skipped: it would write {link}," in out, out
+                assert out.endswith("\nNo fix to run: each repair above was skipped.\n"), out
+        assert same_file(a2 / "new.json", a3 / "../account two/new.json")  # one resolved path, before the file exists
+        for line in ({}, {"statusLine": {"command": f'node "{a1 / STATUS_LINE}"'}}):  # nothing to chain: setup keeps it
+            (a2 / "settings.json").write_text(json.dumps(line))
+            out = doctor("fix", env={"DEV_SKILLS_CONFIG": str(link)})[1]
+            assert len(dollar(out)) == 1 and "setup --acct A2 --apply" in out and "skipped" not in out, out
+        for file in (chain, a2 / STATUS_LINE):
+            file.unlink()
         host["settings"]["dev-batch"] = {"accounts": [str(a1)]}  # the pool: A2 is listed but outside it
         assert doctor("fix")[1] == "Nothing needs fixing.\n"
 
@@ -1769,6 +1799,9 @@ def doctor_self_test():
         # files alone (D8), so with Claude's record, a record without dev-skills or none, the runner receives only `ask config`.
         reset()
         batch_dir, codex_copy = str(root / "state/b1"), codex("0.10.24")[1]
+        (root / "state/b1").mkdir(parents=True, exist_ok=True)  # the batch's saved settings and both proposed files
+        for file in ("state/b1/settings.json", "next.json", "next settings.json"):
+            (root / file).write_text('{"merge": "off"}\n')
         changes = [{"key": "merge", "saved": "off", "value": "auto", "source": "file"},
                    {"key": "impl", "saved": "codex", "value": "claude", "source": "shared"}]
         hooks = entry("dev-hooks", "0.10.25", scope="project", projectPath=str(root))
@@ -1801,8 +1834,8 @@ def doctor_self_test():
         stable = {**{k: v for k, v in entry("dev-skills", "0.10.23").items() if k != "enabled"}, "id": "dev-skills@gitmunk"}
         shared = root / ".claude/settings.json"
 
-        def asked():  # the helper config-diff runs
-            doctor("config-diff", "state/b1", "next.json", reads_only=False)
+        def asked(cwd=root):  # the helper config-diff runs
+            doctor("config-diff", "state/b1", "next.json", reads_only=False, cwd=cwd)
             return [cmd[1] for cmd, _, _ in calls]
 
         for listed in ([stable, entry("dev-skills")], [entry("dev-skills"), stable]):
@@ -1811,6 +1844,15 @@ def doctor_self_test():
         shared.parent.mkdir()
         shared.write_text(json.dumps({"enabledPlugins": {"dev-skills@gitmunk": True, "dev-skills@gitmunk-beta": False}}))
         assert asked() == [str(root / "claude/0.10.23" / HELPER)]
+        deeper, git = root / "sub/deeper", root / ".git"  # a repository's root project settings reach its subfolders
+        deeper.mkdir(parents=True)
+        assert asked(deeper) == [str(root / "claude/0.10.23" / HELPER)]
+        git.rmdir()  # outside a repository, the working directory's own .claude counts, a parent's does not
+        assert asked(deeper) == [str(root / "claude/0.10.24" / HELPER)] and asked() == [str(root / "claude/0.10.23" / HELPER)]
+        git.write_text("gitdir: /srv/example-repo/.git/worktrees/root\n")  # a worktree's .git file
+        assert asked(deeper) == [str(root / "claude/0.10.23" / HELPER)]
+        git.unlink()
+        git.mkdir()
         (shared.parent / "settings.local.json").write_text(json.dumps({"enabledPlugins": {
             "dev-skills@gitmunk": False, "dev-skills@gitmunk-beta": True}}))
         assert asked() == [str(root / "claude/0.10.24" / HELPER)]
@@ -1828,6 +1870,8 @@ def doctor_self_test():
         assert shlex.join(["node", str(helper), "stop", "--batch", batch["dir"]]) in doctor("upgrade")[1]
         assert dollar(doctor("fix")[1]) == [setup(helper, "A1", a1)[0], setup(helper, "A2", a2)[0]]
         assert asked() == [str(helper)]
+        out = doctor("fix", env={"CODEX_HOME": str(root / "no-codex")})[1]  # a reader but no helper: no fix can run
+        assert "A2: no dev-batch status line" in out and out.endswith("\nNo fix to run: each repair above was skipped.\n"), out
 
 
 def self_test():
