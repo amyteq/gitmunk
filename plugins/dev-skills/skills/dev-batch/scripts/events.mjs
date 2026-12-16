@@ -38,7 +38,8 @@ function claim(dir) {
     try {
       renameSync(join(dir, 'pending', name), to);
       const event = JSON.parse(readFileSync(to, 'utf8'));
-      if (event.type !== 'coordinator-refine' || event.detail?.selection === readJson(join(dir, 'coordinator-display.json'))?.selection) events.push(event);
+      const selected = event.type === 'coordinator-refine' || event.type === 'coordinator-reset';
+      if (!selected || event.detail?.selection === readJson(join(dir, 'coordinator-display.json'))?.selection) events.push(event);
     } catch { /* claimed by another wait, or unreadable: skip, keep what is claimed */ }
   }
   return events.sort((a, b) => Number(a.type === 'owner-question') - Number(b.type === 'owner-question'));
