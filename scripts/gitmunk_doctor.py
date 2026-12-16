@@ -445,12 +445,13 @@ def running_loops(helper):
         if loop.get("state") != "running":
             continue
         try:
-            cmdline = (Path(PROC) / str(loop["pid"]) / "cmdline").read_bytes().decode(errors="replace")
+            argv = (Path(PROC) / str(loop["pid"]) / "cmdline").read_bytes().decode(errors="replace").rstrip("\0").split("\0")
         except (OSError, KeyError):
             continue  # the loop ended since coordinators looked
-        if cmdline.rstrip("\0").split("\0")[-3:] != ["run", "--batch", batch["dir"]]:
+        if argv[-3:] != ["run", "--batch", batch["dir"]]:
             continue  # the helper's own test: the pid now runs another command, so this loop ended
-        found = re.search(r"/dev-skills/(\d+\.\d+\.\d+)/", cmdline)
+        # D6: only the version folder directly above batch.mjs in the helper argument, never the batch or an outer folder
+        found = re.search(rf"/dev-skills/(\d+\.\d+\.\d+)/{re.escape(str(HELPER))}\Z", "".join(argv[-4:-3]))
         loops.append((batch, loop["pid"], found and found.group(1)))
     return loops
 
@@ -620,12 +621,12 @@ def check(args):
 
 
 def context():
-    """(listed Claude accounts, dev-batch pool, dev-batch helper) as the installed plugin reads the settings file."""
+    """(listed Claude accounts, dev-batch pool, dev-batch helper, settings error) as the installed plugin reads the file."""
     settings, error, found = plugin_settings()
     if error:
         print(f"    {WARN}settings: {error}")
     accounts, pool = listed_accounts(settings or {}, active_dir())
-    return accounts, pool, helper_in(found)
+    return accounts, pool, helper_in(found), error
 
 
 def shown(cmd, env=None, cwd=None):
@@ -711,7 +712,7 @@ def upgrade(args):
 
 
 def fix(args):
-    _, pool, helper = context()
+    _, pool, helper, unread = context()
     plan = []
     npm = codex_npm(codex_dir(), missing=True)
     if npm:
@@ -735,7 +736,8 @@ def fix(args):
         pinned = {"DEV_SKILLS_CONFIG": str(config), "DEV_BATCH_ACCOUNTS": json.dumps([{"alias": alias, "dir": str(folder)}])}
         plan.append((["node", str(helper), "setup", "--acct", alias, "--apply"], pinned, None))
     if not plan:
-        print("No fix to run: each repair above was skipped." if WARNINGS else "Nothing needs fixing.")
+        print("No fix to run: each repair above was skipped." if WARNINGS else  # unread settings: the pool is unknown
+              "No fix commands planned." if unread else "Nothing needs fixing.")
         return 0
     return execute(plan, args.apply)
 
@@ -1087,7 +1089,7 @@ def self_test_settings():
         home = Path(scratch)
         plugin = home / "plugins/cache/test/dev-skills/1.0.0"
         plugin.mkdir(parents=True)
-        (plugin / "scripts").symlink_to(Path(__file__).resolve().parents[1] / "plugins/dev-skills/scripts")
+        (plugin / "scripts").symlink_to(SELF.parents[1] / "plugins/dev-skills/scripts")
         (plugin / "package.json").write_text("{}")
         (home / "config.toml").write_text('[plugins."dev-skills@test"]\nenabled = true')
         path, source = settings_path()
@@ -1570,14 +1572,14 @@ def doctor_self_test():
         assert doctor("check", "-n")[4][-1] == "A2: dev-skills is not installed or not enabled"
 
         reset()
-        batch = {"dir": str(root / "state/b1"), "source": "https://github.com/example-org/example-repo/issues/7",
+        batch = {"dir": str(root / "dev-skills/0.10.20/b1"), "source": "https://github.com/example-org/example-repo/issues/7",
                  "loop": {"state": "running", "pid": 4242}}
         stale = f"loop {batch['dir']} (pid 4242) runs dev-skills 0.10.23, older than the installed 0.10.24 (gitmunk_doctor.py upgrade)"
         host["coordinators"] = {"batches": [batch, {"dir": str(root / "state/b2"), "loop": {"state": "stopped"}},
                                             {"dir": str(root / "state/b3"), "loop": {"state": "stopped", "pid": 4243}}]}
 
-        def loop(version, pid=4242):
-            helper = f"/cache/gitmunk-beta/dev-skills/{version}/{HELPER}" if version else f"/opt/{HELPER}"
+        def loop(version, pid=4242):  # the batch folder and a folder above the helper's version folder hold other versions
+            helper = "/dev-skills/0.10.25/" + (f"cache/gitmunk-beta/dev-skills/{version}/{HELPER}" if version else f"opt/{HELPER}")
             process(pid, ["node", helper, "run", "--batch", batch["dir"]], 1)  # a detached loop's parent is init
 
         loop("0.10.23", 4243)  # a stopped loop whose old pid still reads is no running loop
@@ -1749,6 +1751,8 @@ def doctor_self_test():
             file.unlink()
         host["settings"]["dev-batch"] = {"accounts": [str(a1)]}  # the pool: A2 is listed but outside it
         assert doctor("fix")[1] == "Nothing needs fixing.\n"
+        out = doctor("fix", env={"DEV_SKILLS_CONFIG": str(missing := root / "missing.json")})[1]  # an unread pool is no clean one
+        assert out.splitlines() == [f"    {WARN}settings: {missing}: cannot read settings (ENOENT)", "No fix commands planned."]
 
         (a1 / "settings.json").unlink()
         host["plugins"][str(a1)] = [entry("dev-skills", "0.10.23")]
@@ -1816,7 +1820,7 @@ def doctor_self_test():
         reset()
         batch_dir, codex_copy = str(root / "state/b1"), codex("0.10.24")[1]
         (root / "state/b1").mkdir(parents=True, exist_ok=True)  # the batch's saved settings and both proposed files
-        for file in ("state/b1/settings.json", "next.json", "next settings.json"):
+        for file in ("state/b1/settings.json", "next.json", "next settings.json", "next\u00a0settings.json"):
             (root / file).write_text('{"merge": "off"}\n')
         changes = [{"key": "merge", "saved": "off", "value": "auto", "source": "file"},
                    {"key": "impl", "saved": "codex", "value": "claude", "source": "shared"}]
@@ -1824,12 +1828,12 @@ def doctor_self_test():
         for listed, plugin in (([hooks, entry("dev-skills", "0.10.23"), entry("dev-skills", scope="project", projectPath=str(root))],
                                 root / "claude/0.10.24"), ([hooks], codex_copy), ([], codex_copy)):
             host["plugins"][str(a1)] = listed  # the project scope covering the working directory wins
-            for file in ("next.json", "next settings.json"):  # relative, inside the compared tree
+            for file in ("next.json", "next settings.json", "next\u00a0settings.json"):  # relative, inside the compared tree
                 path = str(root / file)
                 ask = ["node", str(plugin / HELPER), "ask", "config", "--batch", batch_dir, f"from={path}"]
                 host["results"][(*ask, None)] = (0, json.dumps({"sub": "config", "changes": changes}), "")
                 code, out, *_ = doctor("config-diff", "state/b1", file, reads_only=False)
-                word = f'from="{path}"' if " " in path else f"from={path}"  # dev-batch's invocation quoting
+                word = f'from="{path}"' if re.search(r"\s", path) else f"from={path}"  # config_diff's rule, any whitespace
                 assert (calls, code) == ([(ask, None, None)], 0) and out.splitlines() == [
                     f"Settings that {path} would change in {batch_dir}:", '    merge: "off" -> "auto" (source file)',
                     '    impl: "codex" -> "claude" (source shared)', "", "To apply them, run in the batch's coordinator session:",
@@ -1895,11 +1899,11 @@ def self_test():
     from contextlib import chdir
     from unittest.mock import patch
 
-    outer = []  # each .git probe and .claude settings read above the fixture root that reaches the disk
+    outer = []  # each open, read or probe that reaches the disk at a resolved location outside the fixture root
 
     def disk(real):
         def call(path, *args, **kwargs):
-            if (path.name == ".git" or path.parent.name == ".claude") and not Path(os.path.abspath(path)).is_relative_to(top):
+            if not any(Path(os.path.realpath(path)).is_relative_to(inside) for inside in (top, reader)):
                 outer.append(str(path))
             return real(path, *args, **kwargs)
         return call
@@ -1907,11 +1911,12 @@ def self_test():
     def exists(path, **kwargs):  # every case's search for a project's .git stops at the fixture root
         return (path.name != ".git" or Path(os.path.abspath(path)).is_relative_to(top)) and probe(path, **kwargs)
 
-    probe = disk(Path.exists)
+    probe, calls = disk(Path.exists), "open read_text read_bytes is_file is_dir stat samefile iterdir glob resolve".split()
     with tempfile.TemporaryDirectory() as scratch, chdir(scratch):  # every case's files and working directory lie under it
-        top = Path(scratch).resolve()
+        # the one exemption, a non-fixture input: the checkout's settings and profile readers the base check's plugin links
+        top, reader = Path(scratch).resolve(), (SELF.parents[1] / "plugins/dev-skills/scripts").resolve()
         with patch("tempfile.tempdir", str(top)), patch.object(Path, "exists", exists), \
-                patch.object(Path, "read_text", disk(Path.read_text)):
+                patch.multiple(Path, **{name: disk(getattr(Path, name)) for name in calls}):
             with tempfile.TemporaryDirectory() as empty, patch(f"{__name__}.PROC", empty):
                 check_self_test()  # the base check's cases, with no process in the fixture /proc
             usage_self_test()
