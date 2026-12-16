@@ -58,8 +58,8 @@ Read-only apart from that call. Exit 1 when a check fails.
 
 
 def gmu(path=SELF):
-    """The help text with the `gmu` function; the script path is single-quoted, apostrophes included, for bash and zsh."""
-    quoted = "'" + str(path).replace("'", "'\\''") + "'"
+    """The `gmu` help. The script path is single-quoted for bash and zsh, with '$'\\n'' and %''( so argparse cannot change it."""
+    quoted = "'" + str(path).replace("'", "'\\''").replace("\n", "'$'\\n''").replace("%(", "%''(") + "'"
     return f"""To switch a terminal to an account and a settings file, add this function to ~/.bashrc or ~/.zshrc
 and run `gmu <alias|folder> [--config <file>]`:
 
@@ -189,15 +189,15 @@ def named(pool):
             for i, a in enumerate(pool or [])]
 
 
-def listed_accounts(settings, active_dir):
+def listed_accounts(settings, active_dir=None):
     """(the Claude accounts the doctor lists, the dev-batch pool).
 
     Listed: the settings file's `accounts`, then `dev-batch.accounts` entries not among them, plus the active account
-    as `-`. Pool: `dev-batch.accounts`, else `accounts`, as dev-batch resolves it."""
+    as `-` when given. Pool: `dev-batch.accounts`, else `accounts`, as dev-batch resolves it."""
     declared = named(settings.get("accounts"))
     batch_pool = named(settings.get("dev-batch", {}).get("accounts"))
     accounts = declared + [a for a in batch_pool if a[1] not in {d for _, d in declared}]
-    if active_dir not in {d for _, d in accounts}:
+    if active_dir and active_dir not in {d for _, d in accounts}:
         accounts.insert(0, ("-", active_dir))
     return accounts, batch_pool or declared
 
@@ -751,9 +751,8 @@ def use(args):
     if config is None or not config.is_file():
         return fail(f"settings file {config or '(discovery disabled)'} does not exist")
     settings, error, _ = plugin_settings({"DEV_SKILLS_CONFIG": str(config)})  # a folder argument works without it
-    listed = [account for account in listed_accounts(settings or {}, active_dir())[0] if account[0] != "-"]
-    aliases = dict(reversed(listed))  # the file's `accounts` keep their aliases ahead of batch-only entries (D1)
-    folder = aliases.get(args.account) or expand(args.account)
+    aliases = dict(reversed(listed_accounts(settings or {})[0]))  # declared aliases only, `-` included; the file's `accounts`
+    folder = aliases.get(args.account) or expand(args.account)  # keep their aliases ahead of batch-only entries (D1)
     if args.account not in aliases and "/" not in args.account and not folder.is_dir():
         return fail(f"settings file {config}: {error}" if error else
                     f"{args.account} is neither an account alias ({', '.join(sorted(aliases)) or 'none'}) nor a folder")
@@ -786,10 +785,10 @@ def config_diff(args):
     for change in changes:
         print(f"    {change['key']}: {json.dumps(change.get('saved'))} -> {json.dumps(change.get('value'))} "
               f"(source {change.get('source')})")
-    word = f'from="{file}"' if re.search(r"\s", file) else f"from={file}"  # dev-batch's invocation quoting, where "…" ends
+    word = f'from="{file}"' if re.search(r"[^\S\x1c-\x1f\x85]|\ufeff", file) else f"from={file}"  # JavaScript's \s, as
     tail = f"run in the batch's coordinator session:\n    /dev-batch config {word}" if word[5] != '"' or '"' not in file \
         else "save the file under a path without a double quote: dev-batch cannot read a path with whitespace and a double quote"
-    print(f"\nTo apply them, {tail}")  # at the next ", so no invocation word holds both
+    print(f"\nTo apply them, {tail}")  # dev-batch's invocation words read it; "…" ends at the next ", so none holds both
     return 0
 
 
@@ -1776,6 +1775,7 @@ def doctor_self_test():
         host["settings"] = {"accounts": [str(a1), {"dir": str(a2)}], "dev-batch": {"accounts": [str(a3)]}}
         host["files"] = {str(settings_file): {"accounts": [str(a2), str(a1)]}}  # the shell's file has A2 = a1
         config, broken = root / "beta settings.json", root / "beta\nsettings.json"
+        host["files"][str(broken)] = {"accounts": [{"alias": "-", "dir": str(a2)}, str(a2)]}  # `-` declared, the active a1 not
         for file in (config, broken):
             file.write_text("{}")
 
@@ -1786,6 +1786,7 @@ def doctor_self_test():
             assert doctor("use", account, "--config", str(config))[:3] == (0, exports, "")
         assert doctor("use", "A1", "--config", str(config))[1] == export("CLAUDE_CONFIG_DIR", a1) + second
         assert (two := doctor("use", "A2", "--config", str(broken))[1]) == first + export("DEV_SKILLS_CONFIG", broken)  # two lines
+        assert doctor("use", "-", "--config", str(broken))[1] == two  # the declared alias `-`, not the active account
         shell = subprocess.run(["bash", "-c", 'for e; do eval "$e"; printf "%s\\n" "$CLAUDE_CONFIG_DIR" "$DEV_SKILLS_CONFIG"; done', "-",
                                 exports, two], capture_output=True, text=True)
         assert shell.stdout == f"{a2}\n{config}\n{a2}\n{broken}\n", shell
@@ -1813,15 +1814,13 @@ def doctor_self_test():
                 main(["--help"])
             except SystemExit as done:
                 assert done.code == 0
-        script = "'" + str(SELF).replace("'", "'\\''") + "'"  # single-quoted for bash and zsh, apostrophes included
+        script = "'" + str(SELF).replace("'", "'\\''").replace("\n", "'$'\\n''").replace("%(", "%''(") + "'"  # gmu's rule
         function = f"gmu() {{\n  eval \"$(python3 {script} use \"$@\")\"\n}}\n"
         assert text.getvalue().endswith("\n" + function), text.getvalue()  # the help's trailing block
-        odd = Path("/srv/team's checkout/gitmunk_doctor.py")
+        odd = Path("/srv/team's\n%(prog)s checkout/gitmunk_doctor.py")
         quoted = gmu(odd)[gmu(odd).index("gmu() {"):]
-        for shell in ("bash", "zsh"):
-            if shell == "bash" or shutil.which(shell):
-                for text in (function, quoted):
-                    assert subprocess.run([shell, "-n", "-c", text]).returncode == 0, (shell, text)
+        for shell, text in [(s, t) for s in ("bash", "zsh") if s == "bash" or shutil.which(s) for t in (function, quoted)]:
+            assert subprocess.run([shell, "-n", "-c", text]).returncode == 0, (shell, text)
         stub = 'python3() { printf "printf %%s %q" "$1"; }\n'  # prints the script path gmu passes
         assert subprocess.run(["bash", "-c", stub + quoted + "gmu"], capture_output=True, text=True).stdout == str(odd)
 
@@ -1831,7 +1830,7 @@ def doctor_self_test():
         batch_dir, codex_copy = str(root / "state/b1"), codex("0.10.24")[1]
         (root / "state/b1").mkdir(parents=True, exist_ok=True)  # the batch's saved settings and every proposed file
         for file in ("state/b1/settings.json", *(names := ("next.json", "next settings.json", 'say"next".json', 'say "next".json',
-                                                         "next\u00a0settings.json"))):
+                     "next\u00a0settings.json", 'say\ufeff"next".json', 'say\x85\x1c\x1f"next".json'))):
             (root / file).write_text('{"merge": "off"}\n')
         changes = [{"key": "merge", "saved": "off", "value": "auto", "source": "file"},
                    {"key": "impl", "saved": "codex", "value": "claude", "source": "shared"}]
@@ -1844,7 +1843,7 @@ def doctor_self_test():
                 ask = ["node", str(plugin / HELPER), "ask", "config", "--batch", batch_dir, f"from={path}"]
                 host["results"][(*ask, None)] = (0, json.dumps({"sub": "config", "changes": changes}), "")
                 code, out, *_ = doctor("config-diff", "state/b1", file, reads_only=False)
-                word = f'from="{path}"' if re.search(r"\s", path) else f"from={path}"  # config_diff's rule, any whitespace
+                word = f'from="{path}"' if re.search(r"[^\S\x1c-\x1f\x85]|\ufeff", path) else f"from={path}"  # config_diff's rule
                 tail = "save the file under a path without a double quote: dev-batch cannot read a path with whitespace and a " \
                     "double quote" if '"' in path and word[5] == '"' else f"run in the batch's coordinator session:\n    /dev-batch config {word}"
                 assert (calls, code) == ([(ask, None, None)], 0) and out == "\n".join([
@@ -1908,7 +1907,7 @@ def doctor_self_test():
 
 
 def self_test():
-    from contextlib import chdir
+    from contextlib import chdir, suppress
     from unittest.mock import patch
 
     outer, gate = [], {}  # each open, listing or probe at a resolved location outside the fixture root and the exemptions
@@ -1931,14 +1930,18 @@ def self_test():
     with tempfile.TemporaryDirectory() as scratch, chdir(scratch):  # every case's files and working directory lie under it
         top, library = Path(scratch).resolve(), Path(os.__file__).resolve().parent  # exempt: Python's standard library, for imports
         readers = {(folder / name).resolve() for name in ("settings.mjs", "codex-profiles.mjs")}  # exempt: the base check's fixture readers
+        probes = ("stat", "lstat", "is_file", "is_dir", "is_symlink", "is_mount", "readlink", "resolve")  # direct disk probes, 3.11-3.14
         with patch.dict(gate, on=True), patch("tempfile.tempdir", str(top)), patch.object(Path, "exists", exists), \
-                patch.multiple(Path, **{name: disk(getattr(Path, name)) for name in ("is_file", "is_dir", "stat", "resolve")}):
+                patch.multiple(Path, **{name: disk(getattr(Path, name)) for name in probes}):
             with tempfile.TemporaryDirectory() as empty, patch(f"{__name__}.PROC", empty):
                 check_self_test()  # the base check's cases, with no process in the fixture /proc
             usage_self_test()
             doctor_self_test()
             os.listdir(folder), os.scandir(folder).close(), open(SELF).close(), os.close(os.open(".", os.O_RDONLY))  # each seen
-    assert outer == [str(folder), str(folder), str(SELF), "."], outer  # the recorder's own check, and nothing from the cases
+            for name in (added := ("lstat", "is_symlink", "is_mount", "readlink")):  # outside the root, recorded before the call fails
+                with suppress(OSError): getattr(SELF.with_name(name), name)()  # a path each: 3.11 and 3.12 record some twice, via stat
+    assert outer[:4] == [str(folder), str(folder), str(SELF), "."] and list(dict.fromkeys(outer[4:])) == [
+        str(SELF.with_name(name)) for name in added], outer  # the recorder's own check, and nothing from the cases
     print("self-test OK")
     return 0
 
