@@ -5390,6 +5390,16 @@ test('#252 AC-1: off tracks the later reset without choosing a target or stoppin
   assert.ok(!w.claudeCalls.some(c => c.cfg === w.accts[1].dir && c.args[0] === 'auth'));
 });
 
+test('#252 AC-1: switching failover from off to on hands over before the reset', () => {
+  const w = resetWorld();
+  w.tick(T(10));
+  assert.equal(w.loop().failover.retry.resetOnly, true);
+  assert.deepEqual(w.handoffs(), []);
+  w.put('settings.json', { ...w.get('settings.json'), coordinator_failover: 'on' });
+  w.tick(T(11));
+  assert.deepEqual(w.handoffs().map(handoff => handoff.cfg), [w.accts[1].dir]);
+});
+
 test('#252 AC-1: off respects pause, authorization and the source subscription', () => {
   for (const hold of ['paused', 'authorization', 'metered', 'logged out']) {
     const w = resetWorld();
@@ -5448,6 +5458,36 @@ test('#252 AC-2/3: only this session’s descendant wait for this absolute batch
     checkReset(w);
   }
 });
+
+for (const [entry, code, resume] of [
+  ['stat', 'ENOENT', true], ['stat', 'ESRCH', true], ['record', 'ENOENT', true],
+  ['stat', 'EACCES', false], ['record', 'ESRCH', false],
+]) {
+  test(`#252 AC-2/3: ${code} reading an unrelated ${entry} during the reset scan`, (t) => {
+    const w = resetWorld();
+    w.live('idle');
+    w.tick(T(10));
+    w.process(300, 1, ['other']);
+    const record = join(w.accts[0].dir, 'sessions', '300.json');
+    writeFileSync(record, JSON.stringify({ pid: 300, sessionId: 'other', status: 'idle' }));
+    const target = entry === 'stat' ? join(w.procRoot, '300', 'stat') : record;
+    const real = fs.readFileSync;
+    const reads = t.mock.method(fs, 'readFileSync', (path, ...rest) => {
+      if (path === target) {
+        if (code !== 'ENOENT') throw Object.assign(new Error(code), { code });
+        rmSync(path); // The directory scan already listed this file.
+      }
+      return real(path, ...rest);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
+    w.tick(reset);
+    assert.ok(reads.mock.calls.some(call => call.arguments[0] === target));
+    checkReset(w);
+    assert.deepEqual(w.actions(), resume ? w.resumeCalls : []);
+    assert.equal(w.ledger().log.some(l => l.event.includes('could not be read')), !resume);
+  });
+}
 
 function preventStop(w, condition) {
   w.live(condition === 'busy' ? 'busy' : 'idle');

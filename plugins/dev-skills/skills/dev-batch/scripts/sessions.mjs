@@ -203,6 +203,8 @@ export function activeSince(configDir, agent, since, assistantOnly = false) {
   }
 }
 
+const vanished = (err, entry) => err.code === 'ENOENT' || (entry === 'stat' && err.code === 'ESRCH');
+
 function liveSession(configDir, sessionId) {
   const dir = join(configDir, 'sessions');
   let files;
@@ -214,7 +216,9 @@ function liveSession(configDir, sessionId) {
   for (const file of files) {
     if (!file.name.endsWith('.json')) continue;
     if (!file.isFile()) throw new Error('invalid live record');
-    const record = JSON.parse(utf8.decode(readFileSync(join(dir, file.name))));
+    let data;
+    try { data = readFileSync(join(dir, file.name)); } catch (err) { if (vanished(err, 'record')) continue; throw err; }
+    const record = JSON.parse(utf8.decode(data));
     if (record.sessionId !== sessionId) continue;
     const { pid, status } = record;
     if (live || !Number.isSafeInteger(pid) || pid <= 0 || !['busy', 'idle', 'shell'].includes(status)) {
@@ -240,7 +244,8 @@ function armedWait(root, pid, dir) {
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     // The parenthesized command can itself contain spaces and parentheses.
-    const stat = readFileSync(join(root, name, 'stat'), 'utf8');
+    let stat;
+    try { stat = readFileSync(join(root, name, 'stat'), 'utf8'); } catch (err) { if (vanished(err, 'stat')) continue; throw err; }
     const match = /^\d+ \(.*\) \S (\d+)(?:\s|$)/s.exec(stat);
     if (!match) throw new Error('invalid process record');
     const parent = Number(match[1]);
