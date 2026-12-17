@@ -485,7 +485,7 @@ function readRegularFile(path, encoding) {
 }
 
 const tokenKeys = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'];
-const modelMessage = entry => entry?.type === 'assistant' && entry.message && !entry.isApiErrorMessage && entry.message.model !== '<synthetic>';
+const messageEnding = entry => entry.isApiErrorMessage ? 'API error' : entry.message?.model === '<synthetic>' ? 'synthetic entry' : null;
 
 // A message can span several JSONL entries with a shared id and cumulative counts. A user turn
 // invalidates the earlier answer even when no new model message follows it.
@@ -500,14 +500,18 @@ function readTranscript(env, session) {
   } catch (error) { return { ...empty, error: 'transcript: cannot read session ' + session + ' (' + (error.code ?? error.message) + ')' }; }
 
   const messages = new Map();
-  let text = '', lastId, model = null, cost = null, malformed = false;
+  let text = '', lastId, model = null, ending = null, cost = null, malformed = false;
   for (const line of stdout.split('\n')) {
     if (!line.trim()) continue;
     const entry = streamEvent(line);
     if (!entry) return { ...empty, stdout, error: 'transcript: invalid JSON entry for session ' + session, tokens: usageOf(null, {}) };
-    if (entry.type === 'user') { text = ''; lastId = undefined; model = null; }
+    if (entry.type === 'user') { text = ''; lastId = undefined; model = null; ending = null; }
     if (entry.type === 'cost-state' && Number.isFinite(entry.totalCostUSD) && entry.totalCostUSD >= 0) cost = entry.totalCostUSD;
-    if (!modelMessage(entry)) continue;
+    if (entry.type !== 'assistant') continue;
+    const reason = messageEnding(entry);
+    if (reason) { ending = reason; continue; }
+    if (!entry.message) continue;
+    ending = null;
     const { id, content, usage } = entry.message;
     if (!id || id !== lastId) text = '';
     lastId = id;
@@ -527,7 +531,7 @@ function readTranscript(env, session) {
   const rows = [...messages.values()];
   const tokens = usageOf(malformed || rows.includes(null) ? null : rows, { source: 'claude:transcript', cost_usd: cost });
   if (tokens.usage) tokens.usage.input += tokens.usage.cached_input + tokens.usage.cache_write;
-  return { stdout, tokens, text, model };
+  return { stdout, tokens, text, model, ending };
 }
 
 async function backgroundReview(request, record, scratch, packet, env, deadline, probeSeconds, redact) {
@@ -564,7 +568,7 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
       if (terminal || ['idle', 'blocked'].includes(entry.state)) {
         transcript = readTranscript(env, bg.session);
         const report = unwrapReport(transcript.text);
-        if (terminal || report.blocker || report.text.trim()) break;
+        if (terminal || transcript.ending || report.blocker || report.text.trim()) break;
       }
     }
     await delay(Math.min(5000, Math.max(0, deadline - Date.now())));
@@ -584,7 +588,11 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   transcript ??= { stdout: '', text: '', model: null, tokens: usageOf([], {}) };
   if (!timedOut && !failure && !retain) {
     const report = unwrapReport(transcript.text);
-    failure = transcript.error ?? (!report.blocker && !report.text.trim() ? 'report: the session ended (' + bg.state + ') without a final answer' : null);
+    failure = transcript.error;
+    if (!failure && (transcript.ending || (!report.blocker && !report.text.trim()))) {
+      const cause = transcript.ending ? ', ' + transcript.ending : '';
+      failure = `report: the session ended (${bg.state}${cause}) without a final answer`;
+    }
   }
   const observed = { provider: 'claude', session: bg.session ?? null, model: transcript.model, reported_model: transcript.model,
     effort: /Unknown --effort value/.test(launch.stderr) ? 'rejected' : null, context: 'N/A (not emitted)', completed: !failure && !timedOut,
@@ -755,7 +763,7 @@ async function runPhase(request, secrets) {
     phase = await call(cli, args, { cwd: request.worktree, env: phaseEnv, input,
       timeoutSeconds: request.timeout, label: `the ${request.role} phase`, onLine: events.line });
   }
-  if (phase.timedOut) callDeadline = deadline + probeSeconds * 1000;
+  callDeadline = deadline + probeSeconds * 1000;
   record.compaction = request.compaction;
   record.ended_at = new Date().toISOString();
   record.elapsed_seconds = Math.round((Date.now() - started) / 1000);
@@ -772,7 +780,8 @@ async function runPhase(request, secrets) {
     return { ...finish('blocked'), output: { output: phase.stdout, meta: phase.stderr } };
   }
   record.head_after = await gitIn(['rev-parse', 'HEAD']);
-  record.dirty_after = (await gitIn(['status', '--porcelain'])) !== '';
+  const statusAfter = await gitIn(['status', '--porcelain']);
+  record.dirty_after = statusAfter !== '';
   record.commits = record.head_after && record.head_after !== record.head_before
     ? ((await gitIn(['log', '--format=%H%x09%an <%ae>%x09%cn <%ce>', `${record.head_before}..${record.head_after}`])) ?? '')
       .split('\n').filter(Boolean).map((line) => { const [sha, author, committer] = line.split('\t'); return { sha, author, committer }; }) : [];
@@ -797,7 +806,10 @@ async function runPhase(request, secrets) {
   if (toolBlocker) record.blockers.push(toolBlocker);
   const report = isCodex ? lastMessage(lastPath) : unwrapReport(text);
   if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
-  if (request.role === 'reviewer' && (record.head_after !== record.head_before || record.dirty_after)) record.blockers.push('read-only violation: the reviewer changed the worktree');
+  if (request.role === 'reviewer') {
+    if (statusAfter === null) record.blockers.push('read-only check: git status could not be read after the phase');
+    if (record.head_after !== record.head_before || statusAfter) record.blockers.push('read-only violation: the reviewer changed the worktree');
+  }
   return { ...finish(record.blockers.length ? 'blocked' : 'completed'), output };
 }
 

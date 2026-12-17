@@ -439,10 +439,12 @@ export function tick(ctx) {
     if (rec.sessionId && !rec.endedAt) delete rec.metrics;
     const newNote = graceLimited && !rec.graceNotes?.includes(grace.key);
     if (newNote) {
+      // A prior note can already have cleared the wait. A mark alone does not establish that ordering.
+      const clearedByNote = rec.limited === 'grace' && rec.graceNotes?.length;
       (rec.graceNotes ??= []).push(grace.key);
       until = grace.reset ?? (saturatedUntil(account.get(rec.account).dir, now) || now + HOUR);
       const afterPrompt = !rec.promptAt || (grace.at == null ? agent.sessionId === rec.promptIn : grace.at > Date.parse(rec.promptAt));
-      rec.limited = afterPrompt ? 'grace' : true;
+      rec.limited = afterPrompt || clearedByNote ? 'grace' : true;
     }
     if (graceLimited || until != null) {
       rec.state = 'limited';
