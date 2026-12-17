@@ -236,11 +236,23 @@ test('PR by another login is not the task\'s PR', () => {
   assert.equal(facts(build()).pr.number, 50);
 });
 
-// ---- PR linkage (C1): the task's own PR, never one that only mentions the issue ----
+// ---- PR linkage (C1) ----
 
 const LAUNCHED = [{ stage: 'refine', startedAt: '2026-01-01T09:00:00Z', endedAt: '2026-01-01T09:30:00Z' }, { stage: 'implement', startedAt: '2026-01-02T00:00:00Z', endedAt: null }];
 const prNode = (number, over = {}) => ({ ...pr(base().data.repository.issue_41), number, ...over });
 const xref = (source, willCloseTarget = false) => ({ willCloseTarget, source });
+
+test('C1: a body edit removes the recorded PR when it stops closing the issue', () => {
+  const raw = build();
+  const node = raw.repository.issue_41;
+  const ref = xref(pr(node), true);
+  node.timelineItems.nodes.push(ref);
+  assert.equal(facts(raw, { pr: 50 }).pr.number, 50);
+
+  node.closedByPullRequestsReferences.nodes = [];
+  ref.willCloseTarget = false;
+  assert.equal(facts(raw, { pr: 50 }).pr, null);
+});
 
 test('C1: historical plain references on a hand-resumed issue need a verified closing relationship', () => {
   const raw = build((n) => { n.closedByPullRequestsReferences.nodes = []; });
@@ -249,13 +261,51 @@ test('C1: historical plain references on a hand-resumed issue need a verified cl
   assert.equal(facts(raw).pr, null);
   refs.push(xref(prNode(52)));
   assert.equal(facts(raw).pr, null);
-  assert.equal(facts(raw, { pr: 51 }).pr.number, 51);
+  assert.equal(facts(raw, { pr: 51 }).pr, null);
   refs[0].willCloseTarget = true;
   assert.equal(facts(raw).pr.number, 51);
   refs[0].source.author = { login: 'other-author' };
   assert.equal(facts(raw).pr, null);
   refs[0].source = prNode(51, { baseRepository: { nameWithOwner: 'example-org/other-repo' } });
   assert.equal(facts(raw).pr, null);
+});
+
+test('C1: a recorded cross-reference needs a closing link or creation since the first implement start', () => {
+  const sessions = [...LAUNCHED, { stage: 'implement', startedAt: '2026-01-03T00:00:00Z' }];
+  const raw = build(n => { n.closedByPullRequestsReferences.nodes = []; });
+  const refs = raw.repository.issue_41.timelineItems.nodes;
+  for (const merged of [false, true]) {
+    const source = prNode(51, { state: merged ? 'MERGED' : 'OPEN', merged, mergedAt: merged ? '2026-01-02T09:00:00Z' : null });
+    refs[0] = xref(source);
+    assert.equal(facts(raw, { pr: 51 }).pr, null);
+    const selected = facts(raw, { pr: 51, sessions }).pr;
+    assert.deepEqual([selected.number, selected.closesIssue], [51, false]);
+    source.createdAt = LAUNCHED[1].startedAt;
+    assert.equal(facts(raw, { pr: 51, sessions }).pr.number, 51);
+    source.createdAt = '2026-01-01T23:59:59Z';
+    assert.equal(facts(raw, { pr: 51, sessions }).pr, null);
+    refs[0].willCloseTarget = true;
+    const closing = facts(raw, { pr: 51 }).pr;
+    assert.deepEqual([closing.number, closing.closesIssue], [51, true]);
+  }
+});
+
+test('C1: a closing link from another repository cannot qualify a recorded mention with the same number', () => {
+  const raw = build(n => {
+    n.closedByPullRequestsReferences.nodes = [];
+    const foreign = prNode(51, { baseRepository: { nameWithOwner: 'example-org/other-repo' } });
+    n.timelineItems.nodes = [xref(prNode(51)), xref(foreign, true)];
+  });
+  assert.equal(facts(raw, { pr: 51 }).pr, null);
+  assert.equal(facts(raw, { pr: 51, sessions: LAUNCHED }).pr.closesIssue, false);
+});
+
+test('C1: dropping a recorded mention allows another qualifying reference to take its place', () => {
+  const raw = build(n => {
+    n.closedByPullRequestsReferences.nodes = [];
+    n.timelineItems.nodes = [xref(prNode(51)), xref(prNode(52), true)];
+  });
+  assert.equal(facts(raw, { pr: 51 }).pr.number, 52);
 });
 
 test('C1: a PR that only mentions the issue is not its PR', () => {

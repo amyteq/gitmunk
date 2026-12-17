@@ -8,7 +8,7 @@ import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-pr
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, recoverInputRow, refineBaseline, refinements, stageReached } from './advance.mjs';
+import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergedClosingPr, recoverInputRow, refineBaseline, refinements, stageReached } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -495,7 +495,7 @@ export function tick(ctx) {
   for (const x of records) if (x.slots === null && facts.has(keyOf(x))) x.slots = slotsNeeded(s, facts.get(keyOf(x)).labels, x.stage);
   const merged = new Set(rows.filter((r) => {
     const f = facts.get(keyOf(r));
-    return isHeld(r) ? f?.completed && f.recorded?.merged : r.status === 'merged' || f?.pr?.merged;
+    return isHeld(r) ? f?.completed && f.recorded?.merged : r.status === 'merged' || mergedClosingPr(f?.pr);
   }).map(keyOf));
   // An unrecorded merge session of the row's PR in the row's checkout, named with its repository's abbreviation in `v=2` (AC3.e).
   const listedMerge = (repo, pr) => Object.values(agents).some((l) => l?.some((x) => (x.state === 'working' || x.state === 'blocked') && inRepo(repo, x)

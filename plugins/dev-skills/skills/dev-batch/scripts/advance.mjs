@@ -45,7 +45,7 @@ export const dispatchOrder = (rows) => [...rows].sort((a, b) => rank(a.priority)
 const STATUS_OF = { refine: 'refining', implement: 'implementing', review: 'reviewing', merge: 'merging' };
 const STAGE_OF = Object.fromEntries(Object.entries(STATUS_OF).map(([stage, status]) => [status, stage]));
 // How far GitHub's facts have got (see `wanted`); a session's stage is finished once this rank is past it.
-const RANK = { refine: 0, implement: 1, 'no-goal': 1, owner: 1, 'not-ready': 1, review: 2, checks: 3, merge: 3, merged: 4 };
+const RANK = { refine: 0, implement: 1, 'no-goal': 1, owner: 1, 'not-ready': 1, review: 2, checks: 3, merge: 3, 'await-close': 4, merged: 4 };
 const LIVE = new Set(['working', 'blocked', 'limited', 'unknown']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable once the stage's fact is in; never working or unknown
 const JUDGMENT = new Set(['refine-not-ready', 'refine-owner-unknown', 'owner-reply', 'implement-handoff', 'review-blocked', 'review-budget-exhausted', 'stall', 'stage-failed', 'merge-stopped', 'session-blocked', 'issue-closed']);
@@ -58,13 +58,15 @@ const WAITING = {
   merge: 'waiting for merge authorization',
   lock: 'waiting for the merge lock',
   checks: 'waiting for checks to finish',
+  closure: 'merged; waiting for the issue to close',
 };
 
-// The step GitHub's facts ask for, sessions aside: merged, closed (the issue closed without a merged PR of ours), merge,
-// checks (approved, checks running), review, implement, no-goal (ready, but no /goal line to launch with), owner or
-// not-ready (the verdict stops it), else refine.
+export const mergedClosingPr = (pr) => pr?.merged && pr.closesIssue;
+
+// A merge finishes the worker's stage even when the row must wait for the issue to close.
 function wanted(f) {
-  if (f.pr?.merged) return 'merged';
+  if (mergedClosingPr(f.pr)) return 'merged';
+  if (f.pr?.merged) return 'await-close';
   if (f.closedAs) return 'closed';
   if (f.pr) return !f.pr.evidence.ok ? 'review' : f.pr.checks === 'pending' ? 'checks' : 'merge';
   const state = f.task?.action === 'use-current' && f.verdict?.revision === f.task.revision ? f.verdict.state : null;
@@ -141,7 +143,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (!recorded) return keep(row);
     const pr = { pr: recorded.number, head: recorded.head.slice(0, 7) };
     if (facts.closedAs) return facts.completed && recorded.merged ? { ...pr, ...to('merged') } : keep(row);
-    if (recorded.merged) return { ...pr, held: true, ...to('merging', 'merged; waiting for the issue to close') };
+    if (recorded.merged) return { ...pr, held: true, ...to('merging', WAITING.closure) };
     if (recorded.state !== 'OPEN') return keep(row);
     if (q && !facts.ownerAnswer && (!sessions.length || Date.parse(q.at) > Date.parse(sessions.at(-1).startedAt))) {
       const raised = row.status === 'owner' && row.next === decision;
@@ -213,6 +215,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   let out;
   if (want === 'merged') out = to('merged');
+  else if (want === 'await-close') out = to('merging', WAITING.closure);
   else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = refineWait ? goTo(want) : launch('refine', 1);
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
     const s = sessions.findLast((x) => x.name === row.session);
@@ -236,7 +239,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (delivery) out = inStage('implement', delivery);
     else out = inStage(stage, s);
   } else out = goTo(want); // queued, waiting, and the waits above
-  if (!out) return { ...keep(row), refineWait };
+  const previous = facts.droppedPr === row.pr ? { ...row, pr: null, head: null } : row;
+  if (!out) return { ...keep(previous), refineWait };
 
   let { status, next, actions } = out;
   const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
@@ -261,10 +265,10 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = actions.filter(a => a.type !== 'event' || (a.kind === 'owner-question' && (released || row.recheck)) || (released && a.kind === 'implement-handoff'));
   }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
-  const needsLock = want !== 'merged' && (actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
+  const needsLock = !facts.pr?.merged && (actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
   const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   // §11, I4: a worker that asked the owner ends; stopping it once idle closes its window, so a later comment is the answer.
   const asked = status === 'owner' && next === decision;
   const stops = sessions.filter((s) => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked)).map((s) => ({ type: 'stop', session: s.name }));
-  return { ...out, status, pr: facts.pr?.number ?? row.pr, head: facts.pr?.head?.slice(0, 7) ?? row.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
+  return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
 }

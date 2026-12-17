@@ -356,28 +356,32 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const ownerQuestion = q ? { url: q.url, at: q.createdAt, editedAt: q.editedAt, editor: q.editor, body: q.body, replies, beforeVerdict: mine.indexOf(q) < mine.indexOf(v) } : null;
   const ownerAnswer = replies?.length ? { at: replies[0].createdAt } : null;
 
-  // C1: the task's own PR, by the signed-in login into this repository. The row's PR stays unless it was closed
-  // unmerged, or it only mentions the issue and a closing PR now exists; otherwise a closing PR, else a cross-reference
-  // that will close the issue or came after the implement session started. A PR merged before the row's first launch
-  // is never this batch's work, except a closing PR of an issue closed as completed (NB1: a hand merge, or an issue added
-  // closed). C30: a closed issue takes only its own merged closing PR, and only when closed as completed.
+  // C1: recheck the recorded PR's link on every tick. Only a recorded closing PR or a completed
+  // issue (NB1) can bypass the first-launch floor for merges. C30 keeps closed issues separate.
   const since = (list) => list.map((x) => x.startedAt).filter(Boolean).sort()[0] ?? null;
   const after = (t, from) => !!from && Date.parse(t) >= Date.parse(from);
-  const ours = (p) => !!p?.number && p.author?.login === login && p.baseRepository?.nameWithOwner?.toLowerCase() === repo.toLowerCase();
-  const live = (p) => p.state === 'OPEN' || (p.merged && after(p.mergedAt, since(sessions)));
+  const firstLaunch = since(sessions);
+  const implementStart = since(sessions.filter((x) => x.stage === 'implement'));
+  const inRepo = (p) => !!p?.number && p.baseRepository?.nameWithOwner?.toLowerCase() === repo.toLowerCase();
+  const ours = (p) => inRepo(p) && p.author?.login === login;
+  const live = (p) => p.state === 'OPEN' || (p.merged && after(p.mergedAt, firstLaunch));
   const closedAs = node.state === 'CLOSED' ? (node.stateReason ?? 'closed').toLowerCase().replace(/_/g, ' ') : null;
   const completed = node.state === 'CLOSED' && (node.stateReason ?? 'COMPLETED') === 'COMPLETED'; // older data has no reason
-  const closing = node.closedByPullRequestsReferences.nodes.filter((p) => ours(p) && (live(p) || (completed && p.merged)));
-  const refs = node.timelineItems.nodes.filter(({ source: p, willCloseTarget }) => ours(p) && live(p)
-    && ((p.state === 'OPEN' && willCloseTarget) || after(p.createdAt, since(sessions.filter((x) => x.stage === 'implement'))))).map((t) => t.source);
-  const kept = rowPr && [...node.closedByPullRequestsReferences.nodes, ...(closing.length ? [] : node.timelineItems.nodes.map((t) => t.source))]
+  const links = node.closedByPullRequestsReferences.nodes;
+  const timeline = node.timelineItems.nodes;
+  const closingNumbers = new Set([...links, ...timeline.filter(t => t.willCloseTarget).map(t => t.source)].filter(inRepo).map(p => p.number));
+  const closing = links.filter((p) => ours(p) && (live(p) || (completed && p.merged)));
+  const refs = timeline.filter(({ source: p, willCloseTarget }) => ours(p) && live(p)
+    && ((p.state === 'OPEN' && willCloseTarget) || after(p.createdAt, implementStart))).map((t) => t.source);
+  const candidate = rowPr && [...links, ...(closing.length ? [] : timeline.map(t => t.source))]
     .find((p) => ours(p) && p.number === rowPr && p.state !== 'CLOSED');
+  const kept = candidate && (closingNumbers.has(rowPr) || after(candidate.createdAt, implementStart)) ? candidate : null;
   const best = closedAs ? completed && closing.find((p) => p.merged) : kept || (closing.length ? closing : refs).sort((x, y) => y.number - x.number)[0];
   // A held row reads its recorded PR for display only. It never selects the task's PR.
-  const recorded = raw.repository[`pr_${rowPr}`] ?? (held && [...node.closedByPullRequestsReferences.nodes, ...node.timelineItems.nodes.map((t) => t.source)]
-    .find((p) => p?.number === rowPr && p.baseRepository?.nameWithOwner?.toLowerCase() === repo.toLowerCase()));
+  const recorded = raw.repository[`pr_${rowPr}`] ?? (held && [...links, ...timeline.map(t => t.source)].find(p => inRepo(p) && p.number === rowPr));
   if (best && gh) completeLabels(gh, repo, best.number, best);
-  const pr = best ? prFacts(best, login, sessions, gh) : null;
+  const describe = (p) => p ? { ...prFacts(p, login, sessions, gh), closesIssue: closingNumbers.has(p.number) } : null;
+  const pr = describe(best);
   // A label on a different recorded PR can pin the display even at the final launch check.
   const inspectRecorded = held || (recorded && recorded.number !== pr?.number);
   for (const p of [recorded, best]) {
@@ -397,7 +401,8 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
     labelHolds,
     task, goal, taskBody: goal ? comments.find((c) => c.id === task.commentId).body : null,
     verdict, ownerQuestion, ownerAnswer, pr, closedAs, priority: priorityOf(labels), labels,
-    ...(inspectRecorded && { recorded: recorded ? prFacts(recorded, login, sessions, gh) : null }),
+    ...(!held && !closedAs && candidate && !kept && { droppedPr: rowPr }),
+    ...(inspectRecorded && { recorded: describe(recorded) }),
     ...(held && { completed }),
     lastActivity: newest([...comments.map((c) => c.createdAt), pr?.lastActivity]),
   };
