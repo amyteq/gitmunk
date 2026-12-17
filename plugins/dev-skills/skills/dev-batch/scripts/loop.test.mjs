@@ -5311,6 +5311,9 @@ const coordinatorFiles = ['coordinator.json', 'coordinator-display.json', 'lease
 
 function resumeWorld(options = {}) {
   const w = failoverWorld({ accounts: ['A1'], ...options });
+  // The fake stop takes effect immediately, even if the fixture PID is live on the host.
+  const ctx = w.ctx;
+  w.ctx = now => ({ ...ctx(now), resumeWait: { alive: () => false } });
   const cfg = w.accts[0].dir;
   const id = w.agent('er-i40c', { record: false });
   const agent = w.agents[cfg][0];
