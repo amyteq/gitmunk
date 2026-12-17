@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.44 makes `dev-batch` count each session once in cost alerts and batch summaries, even when older journals contain duplicate lines. A resumed Claude session updates its last metrics line (#248)
+- `dev-skills` 0.10.45 makes `dev-batch` count each session once in cost alerts and batch summaries, even when older journals contain duplicate lines. A resumed Claude session updates its last metrics line (#248)
 
 - `dev-skills` 0.10.44 wakes a Claude `dev-batch` coordinator when its usage limit resets, even with `coordinator_failover=off`. An idle session without an armed wait resumes in the same account. Retries stop after five failed turns in one window (#252).
 
