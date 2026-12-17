@@ -37,6 +37,7 @@ PROFILE_ROLES = {"dev-batch": ("coordinator", "impl", "fixer", "reviewer"), "dev
 PROVIDER_SETTINGS = {"name", "base_url", "env_key", "env_key_instructions", "wire_api", "query_params", "env_http_headers",
                      "requires_openai_auth", "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms"}
 PROC = "/proc"  # the self-test points this at a fixture tree
+READERS = ("settings.mjs", "codex-profiles.mjs")  # the base check's fixture readers
 HELPER = Path("skills/dev-batch/scripts/batch.mjs")
 USAGE_FILE, STATUS_LINE = "dev-batch-usage.json", "dev-batch-statusline.mjs"
 SELF = Path(__file__).resolve()
@@ -1090,7 +1091,7 @@ def self_test_settings():
         home = Path(scratch)
         plugin = home / "plugins/cache/test/dev-skills/1.0.0"
         plugin.mkdir(parents=True)
-        (plugin / "scripts").symlink_to(SELF.parents[1] / "plugins/dev-skills/scripts")
+        (plugin / "scripts").mkdir(), [(plugin / "scripts" / n).symlink_to(SELF.parents[1] / "plugins/dev-skills/scripts" / n) for n in READERS]
         (plugin / "package.json").write_text("{}")
         (home / "config.toml").write_text('[plugins."dev-skills@test"]\nenabled = true')
         path, source = settings_path()
@@ -1541,13 +1542,11 @@ def doctor_self_test():
         host["plugins"][str(a1)] = [entry("dev-skills", "0.10.23")]
         code, _, _, problems, _ = doctor("check", "-n", env={"CODEX_HOME": str(codex("0.10.23")[0])})
         assert code == 1 and problems == ["dev-skills versions differ: A1 0.10.23, A2 0.10.24, Codex 0.10.23 (gitmunk_doctor.py upgrade)"], problems
-
         reset()
         host["plugins"][str(a1)] = []  # without the active account's dev-skills, Codex's reader names the accounts (D1)
         (a2 / USAGE_FILE).unlink()
         code, out, _, problems, _ = doctor("check", "-n")
         assert code == 1 and unread("A2", a2 / USAGE_FILE) in problems, problems
-
         reset()
         (a1 / USAGE_FILE).unlink()
         del host["auth"][str(a1)]["apiProvider"]  # a subscription login without the field is not metered (D3)
@@ -1566,7 +1565,6 @@ def doctor_self_test():
         assert (code, problems) == (0, []) and warnings == ["A2: not logged in (claude auth login)"], (problems, warnings)
         host["plugins"][str(a2)] = [entry("dev-skills", enabled=False)]
         assert doctor("check", "-n")[4][-1] == "A2: dev-skills is not installed or not enabled"
-
         reset()
         batch = {"dir": str(root / "dev-skills/0.10.20/b1"), "source": "https://github.com/example-org/example-repo/issues/7",
                  "loop": {"state": "running", "pid": 4242}}
@@ -1592,7 +1590,6 @@ def doctor_self_test():
         assert (code, problems, warnings) == (0, [], [f"loop {batch['dir']} (pid 4242): no dev-skills version in its command line"])
         process(4242, ["node", f"/dev-skills/0.10.23/{HELPER}", "run", "--batch", str(root / "state/b9")], 1)
         assert doctor("check", "-n")[3:] == ([], [])  # the pid now runs another batch's loop, so this one ended
-
         reset()  # every account loads 0.10.23 here; A1 also has 0.10.24 for a project, A2 0.10.20 for a removed one
         old = [entry("dev-skills", "0.10.23")]
         host["plugins"].update({str(a1): [*old, entry("dev-skills", scope="project", projectPath=str(project))],
@@ -1605,7 +1602,6 @@ def doctor_self_test():
         assert out.startswith(f"dev-skills settings: {settings_file} (DEV_SKILLS_CONFIG)\n\nClaude Code (2.1.0 (Claude Code)), active "
                               f"account CLAUDE_CONFIG_DIR={a1}\n  ▶ A1   {a1}  max, firstParty, login until 2027-01-01  dev-skills "
                               "0.10.23 (dev-skills@gitmunk-beta, user scope)\n"), out
-
         reset()
         process(501, wait, 1)
         process(600, ["/usr/lib/systemd/systemd", "--user"], 1, "systemd")
@@ -1907,6 +1903,8 @@ def self_test():
 
     def audit(event, args):  # every open and listing by any route (Path methods, builtin and io open(), os.open), probes and globs
         event, args = ("probe", (Path(*args),)) if event in ("pathlib.Path.glob", "pathlib.Path.rglob") else (event, args)  # (root, pattern)
+        if gate and event in ("os.listdir", "os.scandir") and not isinstance(args[0], (str, bytes, os.PathLike)):  # implicit or by descriptor:
+            args = (os.readlink(fd) if os.path.islink(fd := f"/proc/self/fd/{args[0]}") else os.getcwd(),)  # its folder, where /proc shows it
         if gate and event in ("open", "os.listdir", "os.scandir", "probe") and isinstance(args[0], (str, bytes, os.PathLike)):
             name = os.fsdecode(args[0])  # the entry is the resolved folder and the final name: a link counts, followed or not
             where = Path(os.path.realpath(name)), Path(os.path.realpath(os.path.dirname(name)), os.path.basename(name))  # a relative name resolves in the
@@ -1926,7 +1924,7 @@ def self_test():
     sys.addaudithook(audit)  # a hook stays for the whole process: `gate` turns it on only while the cases run
     with tempfile.TemporaryDirectory() as scratch, chdir(scratch):  # every case's files and working directory lie under it
         top, library = Path(scratch).resolve(), Path(os.__file__).resolve().parent  # exempt: Python's standard library, for imports
-        readers = {(folder / name).resolve() for name in ("settings.mjs", "codex-profiles.mjs")}  # exempt: the base check's fixture readers
+        readers = {(folder / name).resolve() for name in READERS}  # exempt: the base check's fixture readers
         probes = ("stat", "lstat", "is_file", "is_dir", "is_symlink", "is_mount", "readlink", "resolve")  # direct disk probes, 3.11-3.14
         info = {"info": property(disk(Path.info.fget))} if hasattr(Path, "info") else {}  # Path.info's type queries, from 3.14
         with patch.dict(gate, on=True), patch.dict(os.environ, PYTHON_COLORS="0", NO_COLOR="1"), patch("tempfile.tempdir", str(top)), \
@@ -1937,10 +1935,12 @@ def self_test():
             doctor_self_test()
             os.listdir(folder), os.scandir(folder).close(), open(SELF).close(), os.close(os.open(".", os.O_RDONLY))  # each seen
             (link := top / "in/out").parent.mkdir(), link.symlink_to(SELF), open(link).close(), os.listdir(link.parent)  # a link in the root out
-            for name in (names := probes + ("exists", "glob", *info)):  # each probe, exists, glob and Path.info once, on its own link
+            with chdir(link.parent): os.listdir(), os.listdir(fd := os.open(link.parent, os.O_RDONLY)), os.close(fd)  # implicit, by descriptor
+            routes = ("stat", "lstat", "is_file", "is_dir", "is_symlink", "is_mount", "readlink", "resolve", "exists", "glob")  # each
+            for name in (names := routes + ("info",) * hasattr(Path, "info")):  # route once, listed apart from probes, on its own link
                 (path := top.with_name(f"{top.name}-{name}")).symlink_to(top)  # beside the root, named after it and into it: outside only as an entry
                 list(top.parent.glob(path.name)) if name == "glob" else path.info if name == "info" else getattr(path, name)(), path.unlink()
-    assert outer[:6] == [str(folder), str(folder), str(SELF), ".", str(link), str(link)] and set(outer[6:]) - {str(top.parent)} == {  # 3.11, 3.12 read it
+    assert outer[:8] == [str(folder), str(folder), str(SELF), ".", *[str(link)] * 4] and set(outer[8:]) - {str(top.parent)} == {  # 3.11, 3.12 read it
         str(top.with_name(f"{top.name}-{name}")) for name in names}, outer  # the recorder's own check, and nothing from the cases
     print("self-test OK")
     return 0
