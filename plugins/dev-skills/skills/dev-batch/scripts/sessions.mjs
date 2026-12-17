@@ -6,7 +6,10 @@ import { stripVTControlCharacters } from 'node:util';
 
 import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
 import { limitCooling, statedReset } from './accounts.mjs';
+import { pidAlive } from './events.mjs';
 export { listAgents } from '../../../scripts/session.mjs';
+
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // C29, §14: a session listed under a batch's name is the batch's only when it runs in the batch's checkout (or a worktree
 // under it): names alone collide across repositories that share an account and an abbreviation.
@@ -32,6 +35,37 @@ export function launch(ctx, options) {
 export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;
 export const readLogs = (ctx, id) => callClaude(ctx, ['logs', id]);
 export const logs = (ctx, id) => readLogs(ctx, id).stdout ?? '';
+
+// A missing record needs no wait. An unreadable or ambiguous scan blocks the stop.
+export function liveSession(configDir, sessionId) {
+  const dir = join(configDir, 'sessions');
+  let files;
+  try { files = readdirSync(dir); }
+  catch (e) { return e.code === 'ENOENT' ? { pid: null } : null; }
+  let pid = null;
+  for (const file of files) {
+    if (!file.endsWith('.json')) continue;
+    let record;
+    try { record = JSON.parse(utf8.decode(readFileSync(join(dir, file)))); }
+    catch { return null; }
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+    if (record.sessionId !== sessionId) continue;
+    if (pid !== null || !Number.isSafeInteger(record.pid) || record.pid <= 0) return null;
+    pid = record.pid;
+  }
+  return { pid };
+}
+
+export function waitForExit(pid, { timeoutMs = 30_000, intervalMs = 100, alive = pidAlive } = {}) {
+  const deadline = performance.now() + timeoutMs;
+  const delay = new Int32Array(new SharedArrayBuffer(4));
+  while (alive(pid)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    Atomics.wait(delay, 0, 0, Math.min(intervalMs, remaining));
+  }
+  return true;
+}
 
 export function resume(ctx, { id, sessionId }) {
   // Any extra option asks Claude to start a copy instead of waking the stopped session.
@@ -67,7 +101,6 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function textLines(value) {
   if (typeof value === 'string') return value.split(/\r\n|\r|\n/);
   return value && typeof value === 'object' ? Object.values(value).flatMap(textLines) : [];

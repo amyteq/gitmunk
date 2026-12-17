@@ -480,7 +480,8 @@ export function tick(ctx) {
   if (checked.down) return checked.down;
   const facts = checked.value;
   if (s.coordinator_failover === 'on' && !s.paused) {
-    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents, accountStatus, failedWorkers, cli, now, st, ev, lineOk });
+    coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s), agents,
+      accountStatus, failedWorkers, cli, now, st, ev, lineOk, resumeWait: ctx.resumeWait });
   }
   for (const rec of graceLimits) {
     const until = st.cooling[rec.account] ?? rec.coolUntil;

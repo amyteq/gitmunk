@@ -134,11 +134,20 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
     if (args[0] === 'agents') return w.unreadable.has(cfg) ? { code: 1, stdout: '', stderr: 'not logged in' } : ok(list);
     if (args[0] === 'auth') return w.auth[cfg] ?? ok({ loggedIn: true });
     if (args[0] === 'logs') return { code: 0, stdout: w.logs[args[1]] ?? '', stderr: '' };
-    if (args[0] === 'stop') { if (w.stopFails) return { code: 1, stdout: '', stderr: 'stop failed' }; const a = list.find((x) => x.id === args[1]); if (a) a.state = 'stopped'; return { code: a ? 0 : 1, stdout: '', stderr: '' }; }
+    if (args[0] === 'stop') {
+      if (w.stopFails) return { code: 1, stdout: '', stderr: 'stop failed' };
+      const a = list.find(x => x.id === args[1]);
+      if (a) {
+        a.state = 'stopped';
+        w.onStop?.(a);
+      }
+      return { code: a ? 0 : 1, stdout: '', stderr: '' };
+    }
     if (args[0] === '--bg' && args[1] === '--resume') {
       const a = list.find(x => x.sessionId === args[2]);
       if (a?.state !== 'stopped') return { code: 1, stderr: 'expected a stopped session' };
-      if (w.onResume) return w.onResume(a);
+      const receipt = w.onResume?.(a);
+      if (receipt) return receipt;
       a.state = 'working';
       return { code: 0, stdout: `note: woke session ${a.id} with its saved options\nbackgrounded · ${a.id} · ${a.name}\n` };
     }
@@ -5323,6 +5332,113 @@ function resumeWorld(options = {}) {
   ];
   return w;
 }
+
+// The listing and live record reflect the stop before the process actually exits.
+function liveResumeWorld(runningProbes, timeoutMs) {
+  const w = resumeWorld();
+  const cfg = w.accts[0].dir;
+  const agent = w.agents[cfg][0];
+  const dir = join(cfg, 'sessions');
+  mkdirSync(dir);
+  w.record = { sessionId: agent.sessionId, pid: 1234, status: 'idle' };
+  w.file = join(dir, '1234.json');
+  writeFileSync(w.file, JSON.stringify(w.record));
+  writeFileSync(join(dir, '1234.hash.key'), 'not JSON');
+  w.running = runningProbes > 0;
+  w.onStop = a => {
+    if (a === agent) rmSync(w.file, { force: true });
+  };
+  w.onResume = a => {
+    if (!w.running) return;
+    const copy = 'c0000001';
+    w.agents[cfg].push({ ...a, id: copy, sessionId: 'session-copy', state: 'working' });
+    return { code: 0, stdout: `backgrounded · ${copy} · ${a.name}\n` };
+  };
+  w.probes = [];
+  const alive = pid => {
+    assert.equal(existsSync(w.file), false);
+    assert.deepEqual(w.actions(), w.resumeCalls.slice(0, 1));
+    w.probes.push(pid);
+    w.running = w.probes.length <= runningProbes;
+    return w.running;
+  };
+  w.tick = now => tick({ ...w.ctx(now), resumeWait: { alive, timeoutMs, intervalMs: 1 } });
+  w.tick(T(10));
+  return w;
+}
+
+function assertResumed(w) {
+  const line = `resumed coordinator er-i40c after the limit reset at ${resetIso}`;
+  assert.deepEqual(w.events().filter(e => e.type === 'coordinator-resumed').map(e => e.detail), [line]);
+  assert.deepEqual(w.ledger().log.filter(l => l.event.startsWith('resumed ')).map(l => l.event), [line]);
+  assert.equal(w.loop().failover.retry, undefined);
+}
+
+test('#251 AC-1: resume the original session after a delayed exit or an already stale PID', () => {
+  for (const [now, runningProbes] of [[reset, 2], [T(14), 2], [reset, 0]]) {
+    const w = liveResumeWorld(runningProbes);
+    w.tick(now);
+    assert.deepEqual(w.actions(), w.resumeCalls);
+    assert.deepEqual(w.probes, runningProbes ? [1234, 1234, 1234] : [1234]);
+    assertResumed(w);
+  }
+});
+
+test('#251 AC-1: no sessions directory or only an unrelated record needs no probe', () => {
+  for (const missing of [true, false]) {
+    const w = liveResumeWorld(0);
+    if (missing) rmSync(dirname(w.file), { recursive: true });
+    else {
+      rmSync(w.file);
+      writeFileSync(join(dirname(w.file), '5678.json'), JSON.stringify({ sessionId: 'other', pid: 5678 }));
+    }
+    w.tick(reset);
+    assert.deepEqual(w.actions(), w.resumeCalls);
+    assert.deepEqual(w.probes, []);
+    assertResumed(w);
+  }
+});
+
+function assertResumeBackoff(w) {
+  const line = `resume failed for coordinator er-i40c after the limit reset at ${resetIso}, retry at 2026-11-19T12:05:00.000Z`;
+  assert.deepEqual(w.events().filter(e => e.type === 'coordinator-resume-failed').map(e => e.detail), [line]);
+  assert.deepEqual(w.ledger().log.filter(l => l.event.startsWith('resume failed')).map(l => l.event), [line]);
+  assert.equal(w.loop().failover.retry.at, T(12, 5));
+  assert.equal(w.loop().failover.retry.failures, 1);
+}
+
+test('#251 AC-2: a process still running at timeout defers the resume until the next retry', () => {
+  const w = liveResumeWorld(Infinity, 25);
+  w.tick(reset);
+  assert.deepEqual(w.actions(), w.resumeCalls.slice(0, 1));
+  assertResumeBackoff(w);
+  assert.ok(w.probes.length > 1);
+  const probes = w.probes.length;
+  w.tick(T(12, 1));
+  w.tick(T(12, 5) - 1);
+  assert.deepEqual(w.actions(), w.resumeCalls.slice(0, 1));
+  assertResumeBackoff(w);
+  w.running = false;
+  w.tick(T(12, 5));
+  assert.deepEqual(w.actions().slice(1), w.resumeCalls);
+  assert.equal(w.probes.length, probes);
+  assertResumed(w);
+});
+
+test('#251 AC-2: unreadable, ambiguous or invalid live records back off before stopping', () => {
+  for (const invalid of ['malformed', 'invalid UTF-8', 'duplicate', 0, -1, 1.5, '1234', 2 ** 53]) {
+    const w = liveResumeWorld(0);
+    const other = join(dirname(w.file), '5678.json');
+    if (invalid === 'malformed') writeFileSync(other, '{');
+    else if (invalid === 'invalid UTF-8') writeFileSync(other, '{"sessionId":"\xff"}', 'latin1');
+    else if (invalid === 'duplicate') writeFileSync(other, JSON.stringify({ ...w.record, pid: 5678 }));
+    else writeFileSync(w.file, JSON.stringify({ ...w.record, pid: invalid }));
+    w.tick(reset);
+    assert.deepEqual(w.actions(), [], String(invalid));
+    assert.deepEqual(w.probes, []);
+    assertResumeBackoff(w);
+  }
+});
 
 test('#203 AC-1: off and legacy batches do nothing across the only account’s reset', () => {
   for (const setting of ['off', 'legacy']) {

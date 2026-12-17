@@ -87,7 +87,11 @@ The target is another logged-in, non-cooling Claude subscription with readings i
 
 The retry stays due after the source reset. If the source is still limited through a later reset, the loop checks the other accounts again and caps the next retry at that reset. An edited authorization line holds the action until the owner re-records the line with `config --authorization`. A different coordinator selection cancels the old retry. If the account is logged out or metered, or the loop cannot uniquely identify the session in the checkout and read its transcript, it clears the retry and records the reason in the ledger.
 
-A working session or any transcript entry timestamped at or after the reset clears the retry. For an idle session with a readable transcript and no such entry, the loop runs `claude stop <id>`, then `claude --bg --resume <sessionId> -- continue` in the checkout under the same account. The resume receipt must name the original ID. The session keeps its name, context and selection. If the receipt identifies a copy, the loop stops the copy. Failed stops, resumes and successor launches retry after 5, 10, 20, 40 and then 60 minutes.
+A working session or any transcript entry timestamped at or after the reset clears the retry. For an idle session with a readable transcript and no such entry, the loop looks up the session's PID in the account's `sessions/*.json` files before running `claude stop <id>`. An unreadable record, multiple matches or an invalid PID on the matching record count as a failed resume and prevent the stop.
+
+After a successful stop, the loop waits up to 30 seconds for the recorded process to exit, checking every 100 ms. If the process is still running at the deadline, the loop counts a failed resume and skips `--resume`. Once the process exits, or immediately after the stop if there was no matching record, the loop runs `claude --bg --resume <sessionId> -- continue` in the checkout under the same account.
+
+The resume receipt must name the original ID. The session keeps its name, context and selection. If the receipt identifies a copy, the loop stops the copy. Failed stops, resumes and successor launches retry after 5, 10, 20, 40 and then 60 minutes.
 
 A Claude coordinator runs its background event `wait` with no `--timeout`. Re-arm it before ending any turn on a usage-limit note. A stop ends an armed wait, so re-arm it on the resumed turn as well.
 

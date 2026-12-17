@@ -45,7 +45,7 @@ Fields that do not apply are absent.
 | `coordinator-failover-deferred` | No target qualifies or the source account is still limited at the retry. The detail gives the next check time |
 | `coordinator-launch-failed` | The successor launch failed. The ledger records the retry time |
 | `coordinator-resumed` | After the source limit reset, the loop stopped the selected Claude session and confirmed its own ID on resume. The detail names the session and reset time |
-| `coordinator-resume-failed` | The stop failed or the resume did not confirm the same session ID. The detail and ledger give the next retry time |
+| `coordinator-resume-failed` | The live record was unreadable, ambiguous or invalid, the stop failed, the session process was still running after 30 seconds, or the resume did not confirm the same session ID. The detail and ledger give the next retry time |
 | `coordinator-stopped` | The loop stopped the uniquely identified old background coordinator |
 | `account-unreadable` | `claude agents` failed for an account |
 | `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value. Each problem (row and reason) is logged once, until its reason changes or it clears |

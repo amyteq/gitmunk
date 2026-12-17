@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.44 makes `dev-batch` wait up to 30 seconds for a stopped coordinator's process to exit before resuming the original session. If the process is still running, the loop backs off to avoid starting a copy (#251).
+
 - `dev-skills` 0.10.43 makes `dev-track` write ledger row summaries and other free text in each discussion's language. New meeting TODOs use their digest row's language, and merged TODOs keep the existing item's language (#246).
 
 - `dev-skills` 0.10.42 adds `from=<file>` to `/dev-batch config`. The preview shows each changed setting with its saved value, new value and source. Explicit keys override the file (#224).
