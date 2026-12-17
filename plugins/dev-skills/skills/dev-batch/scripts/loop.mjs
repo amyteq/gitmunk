@@ -187,7 +187,7 @@ function recordHolds(next, row, holds, repo) {
 // A resume or a retried tick can reach the same native session again. Keep unrelated journal lines verbatim.
 function writeClaudeRecord(file, record, hasTranscript) {
   const rows = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
-  const index = rows.findIndex(line => {
+  const index = rows.findLastIndex(line => {
     try { return JSON.parse(line)?.sessionId === record.sessionId; } catch { return false; }
   });
   const entry = JSON.stringify(record);
