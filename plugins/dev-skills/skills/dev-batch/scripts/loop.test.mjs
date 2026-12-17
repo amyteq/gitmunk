@@ -659,6 +659,26 @@ for (const end of ['done', 'stopped']) test(`#171 #228 resumed Claude work has o
   assert.deepEqual(lines(journal), [final[0], other]);
 });
 
+test('a resumed Claude session replaces only its last metrics line in a journal with duplicates', () => {
+  const { w, sessionId, poll } = finishedImplementation();
+  const first = { type: 'cost-state', totalCostUSD: 0.25 };
+  writeTranscript(w.accts[0], sessionId, [first]);
+  poll(5, 'done', 'stop');
+  const journal = join(w.dir, 'metrics.jsonl');
+  const original = readFileSync(journal, 'utf8');
+  const other = '{"sessionId": "another-session", "costUsd": 1}\n';
+  fs.appendFileSync(journal, other + original);
+
+  poll(10, 'working');
+  writeTranscript(w.accts[0], sessionId, [first, { type: 'cost-state', totalCostUSD: 0.75 }]);
+  poll(15, 'done', 'stop');
+  const updated = readFileSync(journal, 'utf8');
+  assert.ok(updated.startsWith(original + other));
+  const last = JSON.parse(updated.slice(original.length + other.length));
+  assert.equal(last.sessionId, sessionId);
+  assert.equal(last.costUsd, 0.75);
+});
+
 test('#228 a resumed Claude session keeps its first metrics row when its transcript is missing', () => {
   const { w, sessionId, metrics, poll } = finishedImplementation();
   const project = join(w.accts[0].dir, 'projects', 'fixture');
@@ -2531,14 +2551,23 @@ test('a session keeps its slot after its label is removed, until it leaves the f
   assert.deepEqual(slotsOf(w, 'er-i43r'), ['e2e']);
 });
 
-// metrics.jsonl lines as step 6 appends them; only `task` and `costUsd` count for the alert.
+// metrics.jsonl lines as step 6 appends them.
 const writeCosts = (w, costs) => writeFileSync(join(w.dir, 'metrics.jsonl'),
-  costs.map(([task, costUsd]) => `${JSON.stringify({ name: `s${task}`, stage: 'refine', task, costUsd })}\n`).join(''), { flag: 'a' });
+  costs.map(([task, costUsd, sessionId = null]) => `${JSON.stringify({ name: `s${task}`, sessionId, stage: 'refine', task, costUsd })}\n`).join(''), { flag: 'a' });
 const FOUR = () => [row(1, 41), row(2, 43), row(3, 44), row(4, 45)];
 const alerts = (w) => w.events().filter((e) => e.type === 'cost-alert');
 
+test('ten copies of one session in the journal raise no cost alert on a tick', () => {
+  const w = world({ rows: FOUR() });
+  configure(w, { cost_alert: '3' });
+  writeCosts(w, [...Array(10).fill([41, 10, 'a']), [43, 10], [44, 10], [45, 10]]);
+  w.tick(T(10));
+  assert.deepEqual(alerts(w), []);
+  assert.deepEqual(w.pending().filter(e => e.type === 'cost-alert'), []);
+});
+
 test('cost alert: one judgment for the row above 3× the median, never a second; the row goes on as without it (#58 AC-2 a, c, e)', () => {
-  const COSTS = [[41, 10], [43, 10], [44, 10], [45, 20], [45, 11]];
+  const COSTS = [[41, 10], [43, 10], [44, 10], [45, 20, 'a'], [45, 11, 'b']];
   const w = world({ rows: FOUR() });
   configure(w, { cost_alert: '3' });
   writeCosts(w, COSTS);
@@ -3007,7 +3036,7 @@ test('v=2 records: el#7\'s session record, launch event, metrics record and judg
 test('v=2 cost alert: one judgment for el#7 against the batch median, never a second; er#7 later gets its own (#56 AC1.n)', () => {
   const w = v2world([row2(1, REPO, 7), row2(2, LIB, 7), row2(3, REPO, 9), row2(4, LIB, 9)]);
   configure(w, { cost_alert: '2' });
-  const cost = (repo, task, costUsd) => writeFileSync(join(w.dir, 'metrics.jsonl'), `${JSON.stringify({ name: `s${task}`, stage: 'refine', task, ...(repo !== REPO && { repo }), costUsd })}\n`, { flag: 'a' });
+  const cost = (repo, task, costUsd, attempt = 'a') => writeFileSync(join(w.dir, 'metrics.jsonl'), `${JSON.stringify({ name: `${repo}-${task}${attempt}`, stage: 'refine', task, ...(repo !== REPO && { repo }), costUsd })}\n`, { flag: 'a' });
   cost(REPO, 7, 1); cost(LIB, 7, 5); cost(REPO, 9, 1); cost(LIB, 9, 1);
   w.tick(T(10));
   const raised = w.pending().filter((e) => e.type === 'cost-alert');
@@ -3017,7 +3046,7 @@ test('v=2 cost alert: one judgment for el#7 against the batch median, never a se
   for (const n of readdirSync(join(w.dir, 'pending'))) { writeFileSync(join(w.dir, 'delivered', n), readFileSync(join(w.dir, 'pending', n))); rmSync(join(w.dir, 'pending', n)); }
   w.tick(T(10, 5));
   assert.deepEqual(alerts(w).map((e) => [e.task, e.repo]), [[7, LIB]]);
-  cost(REPO, 7, 8); // er#7 at $9: costs 9, 5, 1, 1 make the median $3
+  cost(REPO, 7, 8, 'b'); // er#7 at $9: costs 9, 5, 1, 1 make the median $3
   w.tick(T(10, 10));
   assert.deepEqual(alerts(w).map((e) => [e.task, e.repo]), [[7, LIB], [7, REPO]]);
 });
