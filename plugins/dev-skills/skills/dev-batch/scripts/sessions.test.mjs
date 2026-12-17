@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { launch, launchArgs, listAgents, authStatus, blockedUntil, transcriptIdentity, transcriptPath } from './sessions.mjs';
+import { launch, launchArgs, listAgents, authStatus, blockedUntil, transcriptIdentity, transcriptPath, waitForExit } from './sessions.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const base = { name: 'repo-i1a', model: 'opus', effort: 'xhigh', autocompact: '300k', mcp: 'none', scope: 'scope text', prompt: '/dev-refine-issue 1' };
@@ -73,6 +74,13 @@ test('listAgents preserves the idle status alongside the native working state', 
 test('authStatus keeps only login and provider from the account probe', () => {
   const { dir } = setup('console.log(JSON.stringify({ loggedIn: true, apiProvider: "foundry", email: "x" }))');
   assert.deepEqual(authStatus({ configDir: dir }), { loggedIn: true, apiProvider: 'foundry' });
+});
+
+test('#251: waitForExit uses the default probe for a running process and a reaped child', () => {
+  assert.equal(waitForExit(process.pid, { timeoutMs: 20 }), false);
+  const child = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  assert.equal(child.status, 0);
+  assert.equal(waitForExit(child.pid), true);
 });
 
 test('transcriptPath searches projects/*/<sessionId>.jsonl', () => {

@@ -6,6 +6,7 @@ import { stripVTControlCharacters } from 'node:util';
 
 import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
 import { limitCooling, statedReset } from './accounts.mjs';
+import { pidAlive } from './events.mjs';
 export { listAgents } from '../../../scripts/session.mjs';
 
 // C29, §14: a session listed under a batch's name is the batch's only when it runs in the batch's checkout (or a worktree
@@ -32,6 +33,17 @@ export function launch(ctx, options) {
 export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;
 export const readLogs = (ctx, id) => callClaude(ctx, ['logs', id]);
 export const logs = (ctx, id) => readLogs(ctx, id).stdout ?? '';
+
+export function waitForExit(pid, { timeoutMs = 30_000, intervalMs = 100, alive = pidAlive } = {}) {
+  const deadline = performance.now() + timeoutMs;
+  const delay = new Int32Array(new SharedArrayBuffer(4));
+  while (alive(pid)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    Atomics.wait(delay, 0, 0, Math.min(intervalMs, remaining));
+  }
+  return true;
+}
 
 export function resume(ctx, { id, sessionId }) {
   // Any extra option asks Claude to start a copy instead of waking the stopped session.
@@ -266,7 +278,7 @@ function armedWait(root, pid, dir) {
 export function canStopCoordinator(configDir, sessionId, dir, procRoot = '/proc') {
   try {
     const live = liveSession(configDir, sessionId);
-    return live?.status !== 'busy' && !armedWait(procRoot, live?.pid, dir);
+    return live?.status !== 'busy' && !armedWait(procRoot, live?.pid, dir) && { pid: live?.pid ?? null };
   } catch {
     return null;
   }

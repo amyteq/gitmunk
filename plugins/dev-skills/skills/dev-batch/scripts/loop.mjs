@@ -483,7 +483,7 @@ export function tick(ctx) {
   const facts = checked.value;
   if (!s.paused) {
     coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s),
-      agents, accountStatus, failedWorkers, cli, now, st, ev, lineOk, procRoot: ctx.procRoot });
+      agents, accountStatus, failedWorkers, cli, now, st, ev, lineOk, procRoot: ctx.procRoot, resumeWait: ctx.resumeWait });
   }
   for (const rec of graceLimits) {
     const until = st.cooling[rec.account] ?? rec.coolUntil;

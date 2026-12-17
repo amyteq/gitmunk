@@ -46,7 +46,7 @@ Fields that do not apply are absent.
 | `coordinator-launch-failed` | The successor launch failed. The ledger records the retry time |
 | `coordinator-reset` | The usage window ended at `detail.reset`. Only the coordinator with `detail.selection` receives this judgment to pick up deferred work |
 | `coordinator-resumed` | After the source limit reset, the loop stopped the selected Claude session and confirmed its own ID on resume. The detail names the session and reset time |
-| `coordinator-resume-failed` | The stop failed, the resume did not confirm the same ID, or the resumed turn hit the limit again or ended without a successful assistant response. The detail and ledger give the next retry time or report the fifth failed turn for this window |
+| `coordinator-resume-failed` | The stop failed, the session process was still running at the end of the 30-second wait, the resume did not confirm the same ID, or the resumed turn hit the limit again or ended without a successful assistant response. The detail and ledger give the next retry time or report the fifth failed turn for this window |
 | `coordinator-stopped` | The loop stopped the uniquely identified old background coordinator |
 | `account-unreadable` | `claude agents` failed for an account |
 | `ledger-unreadable-row` | A row of the region could not be read; it keeps its previous value. Each problem (row and reason) is logged once, until its reason changes or it clears |

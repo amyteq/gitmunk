@@ -101,7 +101,10 @@ function retryAfterReset(ctx, retry, alias, listed) {
   if (safe === null) return clear(unreadable);
   if (!safe) return clear();
   const accountCli = { ...cli(alias), cwd: settings.cwd };
-  if (sessions.stop(accountCli, listed.id) && sessions.resume(accountCli, listed)) {
+  // The stop can remove the live record before the process exits. Resuming then starts a copy.
+  if (sessions.stop(accountCli, listed.id)
+    && (safe.pid === null || sessions.waitForExit(safe.pid, ctx.resumeWait))
+    && sessions.resume(accountCli, listed)) {
     Object.assign(retry, { resumedAt: now, awaitingTurn: true, failures: 0 });
     const line = `resumed ${detail}`;
     ev({ type: 'coordinator-resumed', account: alias, session, detail: line }, line);
