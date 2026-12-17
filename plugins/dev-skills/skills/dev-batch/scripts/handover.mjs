@@ -10,6 +10,7 @@ import { coordinatorOptions, publicAccount, publicLocator, publicName } from './
 import { invalidateWake, withLimitedWake } from './wake.mjs';
 
 const HOUR = 3_600_000;
+const MAX_FAILED_TURNS = 5;
 const nextAttempt = (now, failures) => now + Math.min(5 * 2 ** failures, 60) * 60_000;
 
 export function launchSuccessor({ dir, settings: s, route, display, agents, target, metered, cli, automatic = false }) {
@@ -57,35 +58,61 @@ function retryAfterReset(ctx, retry, alias, listed) {
   const reset = new Date(retry.windowEnd).toISOString();
   const session = publicLocator(retry.name, settings.src) ?? 'unknown';
   const detail = `coordinator ${session} after the limit reset at ${reset}`;
-  delete st.failover.retry;
+  function clear(reason) {
+    delete st.failover.retry;
+    if (reason) ev(null, `${detail}: ${reason}`);
+  }
+  function failed(at, cause = 'resume failed') {
+    const next = at ? `retry at ${new Date(at).toISOString()}` : 'no further resume in this window';
+    const line = `${cause} for ${detail}, ${next}`;
+    ev({ type: 'coordinator-resume-failed', account: alias, session, detail: line }, line);
+    if (at) retry.at = at;
+    else clear();
+  }
   if (agents[alias]) {
     const auth = accountStatus(alias, true);
-    if (!auth.loggedIn || auth.metered) {
-      ev(null, `${detail}: the account cannot resume the coordinator`);
-      return;
-    }
+    if (!auth.loggedIn || auth.metered) return clear('the account cannot resume the coordinator');
   }
   const unknownCheckout = agents[alias]?.some(a => a.name === retry.name && (typeof a.cwd !== 'string' || !isAbsolute(a.cwd)));
-  const active = unknownCheckout ? null : sessions.activeSince(retry.source, listed, retry.windowEnd);
-  if (active === null) {
-    ev(null, `${detail}: coordinator activity could not be read`);
-    return;
+  const unreadable = 'coordinator activity could not be read';
+  if (unknownCheckout || !listed || (retry.sessionId && (retry.sessionId !== listed.sessionId || retry.id !== listed.id))) return clear(unreadable);
+  const resumed = retry.resumedAt != null;
+  if (resumed && listed.state === 'working') return;
+  const active = sessions.activeSince(retry.source, listed, retry.resumedAt ?? retry.windowEnd, resumed);
+  if (active === null) return clear(unreadable);
+  if (active) return clear();
+
+  // Classify each confirmed turn once. During backoff an owner turn can still clear the retry.
+  if (retry.awaitingTurn) {
+    retry.awaitingTurn = false;
+    retry.failedTurns = (retry.failedTurns ?? 0) + 1;
+    const at = retry.failedTurns < MAX_FAILED_TURNS ? nextAttempt(now, retry.failedTurns - 1) : null;
+    return failed(at, 'resumed turn failed');
   }
-  if (active) return;
+  if (now < retry.at) return;
+  // Bind the judgment and all retries in this window to the first verified session.
+  if (!retry.sessionId) {
+    ev({ type: 'coordinator-reset', account: alias, session, detail: { selection: retry.selection, reset }, judgment: true },
+      `coordinator ${session} usage limit reset at ${reset}`);
+    retry.sessionId = listed.sessionId;
+    retry.id = listed.id;
+  }
+  const safe = sessions.canStopCoordinator(retry.source, listed.sessionId, ctx.dir, ctx.procRoot);
+  if (safe === null) return clear(unreadable);
+  if (!safe) return clear();
   const accountCli = { ...cli(alias), cwd: settings.cwd };
   // The stop can remove the live record before the process exits. Resuming then starts a copy.
-  const live = sessions.liveSession(retry.source, listed.sessionId);
-  if (live && sessions.stop(accountCli, listed.id)
-    && (live.pid === null || sessions.waitForExit(live.pid, ctx.resumeWait))
+  if (sessions.stop(accountCli, listed.id)
+    && (safe.pid === null || sessions.waitForExit(safe.pid, ctx.resumeWait))
     && sessions.resume(accountCli, listed)) {
+    Object.assign(retry, { resumedAt: now, awaitingTurn: true, failures: 0 });
     const line = `resumed ${detail}`;
     ev({ type: 'coordinator-resumed', account: alias, session, detail: line }, line);
     return;
   }
   const at = nextAttempt(now, retry.failures);
-  st.failover.retry = { ...retry, at, failures: retry.failures + 1 };
-  const line = `resume failed for ${detail}, retry at ${new Date(at).toISOString()}`;
-  ev({ type: 'coordinator-resume-failed', account: alias, session, detail: line }, line);
+  retry.failures++;
+  failed(at);
 }
 
 function targetChoice({ settings: s, now, st, accountStatus, failedWorkers }, sourceAlias) {
@@ -125,6 +152,7 @@ function stopRetired({ settings, cli, ev }, state, current) {
 // belongs to the registered thread and is consumed under the wake lock only on a successful launch.
 export function automaticHandover(ctx) {
   const { dir, settings, route, display, agents, accountStatus, cli, now, st, ev } = ctx;
+  const failover = settings.coordinator_failover === 'on';
   const claude = display.identity?.agent === 'claude';
   const alias = claude ? route.alias : null;
   const account = settings.accounts.find(a => a.alias === alias);
@@ -144,16 +172,22 @@ export function automaticHandover(ctx) {
 
   function transfer(source, windowEnd) {
     const state = st.failover ??= { windows: {}, retired: [] };
-    if (state.windows[source] > now || (state.retry?.source === source && state.retry.at > now)) return false;
+    if (state.windows[source] > now) return false;
     const previous = state.retry?.source === source ? state.retry : null;
+    if (previous?.at > now && !(failover && previous.resetOnly && now < previous.windowEnd)) return false;
     if (resumable && previous && !ctx.lineOk) return false;
     const failures = previous?.failures ?? 0;
+    const window = resumable ? { windowEnd, name, selection: display.selection } : {};
+    if (!failover) {
+      state.retry = { source, ...window, at: windowEnd, failures, resetOnly: true };
+      return false;
+    }
     const choice = targetChoice(ctx, alias);
     if (!choice.alias) {
       let retry = { source, at: choice.waitUntil ?? now + HOUR, failures };
       if (resumable) {
         const at = settings.accounts.length === 1 ? windowEnd : Math.min(retry.at, windowEnd);
-        retry = { ...retry, at, windowEnd, name, selection: display.selection };
+        retry = { ...retry, at, ...window };
       }
       state.retry = retry;
       const detail = `coordinator handover: no eligible Claude account, retry at ${new Date(retry.at).toISOString()}`;
@@ -163,7 +197,7 @@ export function automaticHandover(ctx) {
     const target = settings.accounts.find(a => a.alias === choice.alias);
     const launch = launchSuccessor({ dir, settings, route, display, agents, target, metered: false, cli: cli(target.alias), automatic: true });
     if (launch.error) {
-      state.retry = { ...previous, source, failures: failures + 1, at: Math.min(nextAttempt(now, failures), previous?.windowEnd ?? Infinity) };
+      state.retry = { ...window, source, failures: failures + 1, at: Math.min(nextAttempt(now, failures), window.windowEnd ?? Infinity) };
       const line = `coordinator handover to ${publicName(target.alias) ?? 'unknown'} failed, retry at ${new Date(state.retry.at).toISOString()}`;
       ev({ type: 'coordinator-launch-failed', account: target.alias, detail: launch.error }, line);
       return false;
@@ -177,19 +211,18 @@ export function automaticHandover(ctx) {
   }
 
   if (retry?.windowEnd != null && now >= retry.windowEnd) {
-    if (now >= retry.at && ctx.lineOk) {
-      const later = Math.max(st.cooling[alias] ?? 0, saturatedUntil(retry.source, now));
-      if (later > now) {
-        retry.windowEnd = later; // A failed target launch caps its backoff at the stored end.
-        transfer(account.dir, later);
-      } else retryAfterReset(ctx, retry, alias, listed);
+    if (ctx.lineOk && (now >= retry.at || retry.resumedAt != null)) {
+      // Finish observing a confirmed turn even if it has already hit a new limit.
+      const later = retry.awaitingTurn ? 0 : Math.max(st.cooling[alias] ?? 0, saturatedUntil(retry.source, now));
+      if (later > now) transfer(account.dir, later);
+      else retryAfterReset(ctx, retry, alias, listed);
     }
-  } else if (claude) {
+  } else if (claude && (failover || resumable)) {
     const until = sourceWindow({ alias, account, now, st, cli, listed, accountStatus });
     if (until) transfer(account.dir, until);
-  } else if (display.identity?.agent === 'codex') {
+  } else if (failover && display.identity?.agent === 'codex') {
     withLimitedWake(dir, (binding) => transfer(binding.threadId, null));
   }
-  if (st.failover?.retired.length) stopRetired(ctx, st.failover, current);
+  if (failover && st.failover?.retired.length) stopRetired(ctx, st.failover, current);
   return current;
 }

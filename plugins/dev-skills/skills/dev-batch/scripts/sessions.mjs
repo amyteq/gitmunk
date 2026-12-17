@@ -1,15 +1,13 @@
 // The adapter for background Claude Code sessions: launch, list, stop, logs, login check, transcript lookup.
 // One account (config directory) per call; spawns argument arrays, never a shell.
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 
 import { backgroundArgs, callClaude, launchClaude, launchReceipt } from '../../../scripts/session.mjs';
 import { limitCooling, statedReset } from './accounts.mjs';
 import { pidAlive } from './events.mjs';
 export { listAgents } from '../../../scripts/session.mjs';
-
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // C29, §14: a session listed under a batch's name is the batch's only when it runs in the batch's checkout (or a worktree
 // under it): names alone collide across repositories that share an account and an abbreviation.
@@ -35,26 +33,6 @@ export function launch(ctx, options) {
 export const stop = (ctx, id) => callClaude(ctx, ['stop', id]).code === 0;
 export const readLogs = (ctx, id) => callClaude(ctx, ['logs', id]);
 export const logs = (ctx, id) => readLogs(ctx, id).stdout ?? '';
-
-// A missing record needs no wait. An unreadable or ambiguous scan blocks the stop.
-export function liveSession(configDir, sessionId) {
-  const dir = join(configDir, 'sessions');
-  let files;
-  try { files = readdirSync(dir); }
-  catch (e) { return e.code === 'ENOENT' ? { pid: null } : null; }
-  let pid = null;
-  for (const file of files) {
-    if (!file.endsWith('.json')) continue;
-    let record;
-    try { record = JSON.parse(utf8.decode(readFileSync(join(dir, file)))); }
-    catch { return null; }
-    if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
-    if (record.sessionId !== sessionId) continue;
-    if (pid !== null || !Number.isSafeInteger(record.pid) || record.pid <= 0) return null;
-    pid = record.pid;
-  }
-  return { pid };
-}
 
 export function waitForExit(pid, { timeoutMs = 30_000, intervalMs = 100, alive = pidAlive } = {}) {
   const deadline = performance.now() + timeoutMs;
@@ -101,6 +79,7 @@ export function transcriptPath(configDir, sessionId) {
   return null;
 }
 
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 function textLines(value) {
   if (typeof value === 'string') return value.split(/\r\n|\r|\n/);
   return value && typeof value === 'object' ? Object.values(value).flatMap(textLines) : [];
@@ -216,16 +195,90 @@ export function transcriptIdentity(configDir, sessionId) {
   } catch { return {}; }
 }
 
-// A missing or unreadable entry cannot establish that it is safe to interrupt the coordinator.
-export function activeSince(configDir, agent, since) {
+// Before the first resume, even an API error is activity. After a confirmed resume
+// only an assistant response proves the turn got past the limit.
+export function activeSince(configDir, agent, since, assistantOnly = false) {
   if (typeof agent?.id !== 'string' || !/^[a-f0-9]{8}$/.test(agent.id)) return null;
   if (typeof agent.sessionId !== 'string' || !/^\w[\w-]*$/.test(agent.sessionId)) return null;
   if (!['working', 'done', 'idle', 'blocked', 'failed', 'stopped'].includes(agent.state)) return null;
   try {
     const path = transcriptPath(configDir, agent.sessionId);
     if (!path) return null;
-    const lines = readFileSync(path, 'utf8').split('\n');
-    return lines.some(line => line.trim() && Date.parse(JSON.parse(line).timestamp) >= since) || agent.state === 'working';
+    const lines = utf8.decode(readFileSync(path)).split('\n');
+    return lines.some(line => {
+      if (!line.trim()) return false;
+      const entry = JSON.parse(line);
+      return Date.parse(entry.timestamp) >= since && (!assistantOnly || (entry.type === 'assistant' && entry.isApiErrorMessage !== true));
+    }) || (!assistantOnly && agent.state === 'working');
+  } catch {
+    return null;
+  }
+}
+
+const vanished = (err, entry) => err.code === 'ENOENT' || (entry === 'stat' && err.code === 'ESRCH');
+
+function liveSession(configDir, sessionId) {
+  const dir = join(configDir, 'sessions');
+  let files;
+  try { files = readdirSync(dir, { withFileTypes: true }); } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  let live = null;
+  for (const file of files) {
+    if (!file.name.endsWith('.json')) continue;
+    if (!file.isFile()) throw new Error('invalid live record');
+    let data;
+    try { data = readFileSync(join(dir, file.name)); } catch (err) { if (vanished(err, 'record')) continue; throw err; }
+    const record = JSON.parse(utf8.decode(data));
+    if (record.sessionId !== sessionId) continue;
+    const { pid, status } = record;
+    if (live || !Number.isSafeInteger(pid) || pid <= 0 || !['busy', 'idle', 'shell'].includes(status)) {
+      throw new Error('ambiguous or invalid live session');
+    }
+    live = { pid, status };
+  }
+  return live;
+}
+
+function runsWait(cmdline, dir) {
+  const args = cmdline.split('\0');
+  const script = ['node', 'nodejs'].includes(basename(args[0])) ? 1 : 0;
+  if (basename(args[script] ?? '') !== 'batch.mjs' || args[script + 1] !== 'wait') return false;
+  return isAbsolute(dir) && args.some((arg, i) => arg === '--batch=' + dir || (arg === '--batch' && args[i + 1] === dir));
+}
+
+// Keep only the parent links. Inspect arguments in memory for descendants alone.
+function armedWait(root, pid, dir) {
+  const entries = readdirSync(root);
+  if (!pid) return false;
+  const children = new Map();
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    // The parenthesized command can itself contain spaces and parentheses.
+    let stat;
+    try { stat = readFileSync(join(root, name, 'stat'), 'utf8'); } catch (err) { if (vanished(err, 'stat')) continue; throw err; }
+    const match = /^\d+ \(.*\) \S (\d+)(?:\s|$)/s.exec(stat);
+    if (!match) throw new Error('invalid process record');
+    const parent = Number(match[1]);
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(Number(name));
+  }
+  const descendants = new Set([pid]);
+  for (const parent of descendants) {
+    for (const child of children.get(parent) ?? []) {
+      if (descendants.has(child)) continue;
+      if (runsWait(readFileSync(join(root, String(child), 'cmdline'), 'utf8'), dir)) return true;
+      descendants.add(child);
+    }
+  }
+  return false;
+}
+
+export function canStopCoordinator(configDir, sessionId, dir, procRoot = '/proc') {
+  try {
+    const live = liveSession(configDir, sessionId);
+    return live?.status !== 'busy' && !armedWait(procRoot, live?.pid, dir) && { pid: live?.pid ?? null };
   } catch {
     return null;
   }
