@@ -531,7 +531,7 @@ function readTranscript(env, session) {
   const rows = [...messages.values()];
   const tokens = usageOf(malformed || rows.includes(null) ? null : rows, { source: 'claude:transcript', cost_usd: cost });
   if (tokens.usage) tokens.usage.input += tokens.usage.cached_input + tokens.usage.cache_write;
-  return { stdout, tokens, text: ending ? '' : text, model, ending };
+  return { stdout, tokens, text, model, ending };
 }
 
 async function backgroundReview(request, record, scratch, packet, env, deadline, probeSeconds, redact) {
@@ -808,7 +808,7 @@ async function runPhase(request, secrets) {
   if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
   if (request.role === 'reviewer') {
     if (statusAfter === null) record.blockers.push('read-only check: git status could not be read after the phase');
-    else if (record.head_after !== record.head_before || record.dirty_after) record.blockers.push('read-only violation: the reviewer changed the worktree');
+    if (record.head_after !== record.head_before || statusAfter) record.blockers.push('read-only violation: the reviewer changed the worktree');
   }
   return { ...finish(record.blockers.length ? 'blocked' : 'completed'), output };
 }

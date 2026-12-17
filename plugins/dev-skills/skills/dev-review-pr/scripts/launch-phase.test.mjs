@@ -1910,9 +1910,12 @@ test('preflight shares the phase deadline across Git and the foreground and back
   }
 });
 
-function postPhaseStatus(f, command) {
+function postPhaseStatus(f, command, headAfter = '') {
   writeFileSync(join(f.bin, 'git'), `#!/bin/sh
-if [ "$3" = status ] && [ -f "$STUB_LOG.packet" ]; then ${command}; fi
+if [ -f "$STUB_LOG.packet" ]; then
+  if [ "$3" = status ]; then ${command}; fi
+  if [ "$3" = rev-parse ] && [ "$4" = HEAD ] && [ -n "${headAfter}" ]; then echo "${headAfter}"; exit 0; fi
+fi
 exec "${GIT}" "$@"
 `, { mode: 0o755 });
 }
@@ -1940,6 +1943,19 @@ for (const [command, status] of [['exit 1', 'blocked'], ['sleep 10', 'timeout']]
     assert.equal(existsSync(join(f.root, 'report.md')), false);
   });
 }
+
+test('a changed reviewer HEAD and unreadable post-phase git status produce both blockers', () => {
+  const f = fixture();
+  const headAfter = 'a'.repeat(40);
+  postPhaseStatus(f, 'exit 1', headAfter);
+  const run = background(f);
+  assert.equal(run.code, 1, run.stderr + run.recordText);
+  assert.equal(run.record.status, 'blocked');
+  assert.equal(run.record.head_after, headAfter);
+  assert.match(run.record.blockers.join('\n'), /git status.*could not be read/i);
+  assert.ok(run.record.blockers.includes('read-only violation: the reviewer changed the worktree'));
+  assert.equal(existsSync(join(f.root, 'report.md')), false);
+});
 
 test('a terminal transcript failure survives a post-phase Git timeout', () => {
   const f = fixture();
@@ -2178,6 +2194,19 @@ for (const state of ['done', 'failed', 'idle', 'blocked']) {
     });
   }
 }
+
+test('an idle background session waits until the deadline for a new user turn after an API error', () => {
+  const f = fixture();
+  const transcript = [question, answer('Checking progress.'), apiError, question];
+  const run = background(f, { flags: { timeout: '2' }, bg: { states: ['idle'], transcript } });
+  assert.equal(run.code, 1, run.stderr + run.recordText);
+  assert.equal(run.record.background.state, 'idle');
+  assert.equal(run.record.status, 'timeout');
+  assert.doesNotMatch(run.record.transport_failure, /API error/i);
+  assert.deepEqual(bgCalls(run, 'stop'), [['stop', bgId]]);
+  assert.ok(Number(readFileSync(join(f.root, 'stub.log.stop'))) >= Date.parse(run.record.started_at) + 2000);
+  assert.equal(existsSync(join(f.root, 'report.md')), false);
+});
 
 test('background errors without progress end an active turn even when bookkeeping follows', () => {
   for (const [state, entry, cause] of [['idle', { ...synthetic, isApiErrorMessage: true }, /API error/i], ['blocked', synthetic, /synthetic/i]]) {
