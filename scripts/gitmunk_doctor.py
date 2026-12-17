@@ -1517,10 +1517,8 @@ def doctor_self_test():
                 code = main(list(argv))
             shown = [c.args for c in said.call_args_list]  # each problem and warning reaches the operator as a print (AC-2)
             assert all((f"    ⛔ {p}",) in shown for p in problems) and all((f"    ⚠️ {w}",) in shown for w in warnings), shown
-            if reads_only:
-                assert all(is_read(cmd) for cmd, _, _ in calls), calls
-            if not writes:
-                assert tree() == before, "the fixture changed"
+            assert not reads_only or all(is_read(cmd) for cmd, _, _ in calls), calls
+            assert writes or tree() == before, "the fixture changed"
             return code, out.getvalue(), err.getvalue(), problems, warnings
 
         def actions():
@@ -1915,6 +1913,8 @@ def self_test():
             known = os.path.isabs(name) or args[1:2] != (None,) or sys._getframe(1).f_globals.get("__name__") == "shutil"  # working directory, but
             if not (known and all(w.is_relative_to(top) or w in readers or w.is_relative_to(library) for w in where)):  # os.open's (mode None) may use
                 outer.append(str(args[0]))  # a dir_fd the event omits: outside, but for shutil.rmtree's walk
+            elif event.startswith("os.") and where[0].is_relative_to(top):  # a listing in the root shows its links: each counts where it leads
+                [audit("probe", (entry.path,)) for entry in patch.dict(gate, clear=True)(os.scandir)(name) if entry.is_symlink()]  # gate off to list
 
     def disk(real):  # the existence and type probes, which raise no audit event
         return lambda path, *args, **kwargs: (audit("probe", (path,)), real(path, *args, **kwargs))[1]
@@ -1929,18 +1929,18 @@ def self_test():
         readers = {(folder / name).resolve() for name in ("settings.mjs", "codex-profiles.mjs")}  # exempt: the base check's fixture readers
         probes = ("stat", "lstat", "is_file", "is_dir", "is_symlink", "is_mount", "readlink", "resolve")  # direct disk probes, 3.11-3.14
         info = {"info": property(disk(Path.info.fget))} if hasattr(Path, "info") else {}  # Path.info's type queries, from 3.14
-        with patch.dict(gate, on=True), patch("tempfile.tempdir", str(top)), patch.object(Path, "exists", exists), \
-                patch.multiple(Path, **{name: disk(getattr(Path, name)) for name in probes}, **info):
+        with patch.dict(gate, on=True), patch.dict(os.environ, PYTHON_COLORS="0", NO_COLOR="1"), patch("tempfile.tempdir", str(top)), \
+                patch.object(Path, "exists", exists), patch.multiple(Path, **{name: disk(getattr(Path, name)) for name in probes}, **info):
             with tempfile.TemporaryDirectory() as empty, patch(f"{__name__}.PROC", empty):
                 check_self_test()  # the base check's cases, with no process in the fixture /proc
             usage_self_test()
             doctor_self_test()
             os.listdir(folder), os.scandir(folder).close(), open(SELF).close(), os.close(os.open(".", os.O_RDONLY))  # each seen
-            routes = ("stat", "lstat", "is_file", "is_dir", "is_symlink", "is_mount", "readlink", "resolve", "exists", "glob")  # each
-            for name in (names := routes + ("info",) * hasattr(Path, "info")):  # route once, listed apart from probes, on its own link
+            (link := top / "in/out").parent.mkdir(), link.symlink_to(SELF), open(link).close(), os.listdir(link.parent)  # a link in the root out
+            for name in (names := probes + ("exists", "glob", *info)):  # each probe, exists, glob and Path.info once, on its own link
                 (path := top.with_name(f"{top.name}-{name}")).symlink_to(top)  # beside the root, named after it and into it: outside only as an entry
                 list(top.parent.glob(path.name)) if name == "glob" else path.info if name == "info" else getattr(path, name)(), path.unlink()
-    assert outer[:4] == [str(folder), str(folder), str(SELF), "."] and set(outer[4:]) - {str(top.parent)} == {  # 3.11, 3.12 read it
+    assert outer[:6] == [str(folder), str(folder), str(SELF), ".", str(link), str(link)] and set(outer[6:]) - {str(top.parent)} == {  # 3.11, 3.12 read it
         str(top.with_name(f"{top.name}-{name}")) for name in names}, outer  # the recorder's own check, and nothing from the cases
     print("self-test OK")
     return 0
