@@ -71,13 +71,26 @@ const stat = (xs) => ({ mean: mean(xs), median: median(xs) });
 // names no repository belongs to the source's.
 const taskKey = (r, source) => (source ? `${r.repo ?? source}#${r.task}` : r.task);
 
-// #58: the rows not in `alerted` (task keys) whose recorded cost (the sum of their records' costUsd) is greater than
+// Older journals can repeat a session. Keep its last line in file order and give anonymous lines their own keys.
+function lastSessionRecords(records) {
+  const latest = new Map();
+  for (const [index, record] of records.entries()) {
+    const { sessionId, name } = record;
+    let key = index;
+    if (typeof sessionId === 'string' && sessionId) key = `id:${sessionId}`;
+    else if (typeof name === 'string' && name) key = `name:${name}`;
+    latest.set(key, record);
+  }
+  return [...latest.values()];
+}
+
+// #58: the rows not in `alerted` (task keys) whose recorded cost (the sum of their sessions' costUsd) is greater than
 // `multiple` times the median recorded cost of every row with one. A row without a cost, a median of 0 or a multiple of
 // `off` alerts nothing. With `source`, rows are told apart by repository and each result also names its `repo`.
 export function costAlerts(records, multiple, alerted = [], source = null) {
   if (typeof multiple !== 'number') return [];
   const costs = new Map();
-  for (const r of records) {
+  for (const r of lastSessionRecords(records)) {
     const k = taskKey(r, source);
     if (typeof r.costUsd === 'number') costs.set(k, { task: r.task, ...(source && { repo: r.repo ?? source }), cost: (costs.get(k)?.cost ?? 0) + r.costUsd });
   }
@@ -89,7 +102,8 @@ const by = (xs, f) => xs.reduce((m, x) => ((m[f(x)] ??= []).push(x), m), {});
 // Durations are in seconds. Events: { at, type: 'launch'|'stage-done', task, stage, repo? }; with `source` (a `v=2` batch)
 // tasks are keyed `owner/repo#N`.
 // Not computable from events and records alone: task -> dispatch (needs the task's creation time) and hours idle on a usage limit (needs usage windows).
-export function batchSummary(events, records, source = null) {
+export function batchSummary(events, journal, source = null) {
+  const records = lastSessionRecords(journal);
   const t = (e) => Date.parse(e.at);
   const perTask = {}; // task -> stage -> { launch, done[] }
   for (const e of [...events].sort((a, b) => t(a) - t(b))) {
