@@ -2,7 +2,10 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.45 makes `dev-review-pr` reject partial background reports after API errors or synthetic responses, gives Git time to finish after every phase and identifies unreadable worktree status. In `dev-batch`, an older grace note can no longer restore a cleared input wait (#245).
+
 - `dev-skills` 0.10.44 wakes a Claude `dev-batch` coordinator when its usage limit resets, even with `coordinator_failover=off`. An idle session without an armed wait resumes in the same account. Retries stop after five failed turns in one window (#252).
+
 
 - `dev-skills` 0.10.43 makes `dev-track` write ledger row summaries and other free text in each discussion's language. New meeting TODOs use their digest row's language, and merged TODOs keep the existing item's language (#246).
 

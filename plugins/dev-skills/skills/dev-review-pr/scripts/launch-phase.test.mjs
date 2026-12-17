@@ -79,7 +79,9 @@ if (env.STUB_BG) {
       : bg.states[Math.min(n, bg.states.length) - 1];
     if (state === 'hang') { process.on('SIGTERM', () => {}); setInterval(() => {}, 10000); return; }
     if (state === 'error') { console.error('listing unavailable'); process.exitCode = 1; return; }
-    console.log(JSON.stringify(state === 'missing' ? [] : [{ id, state, sessionId }]));
+    const listing = JSON.stringify(state === 'missing' ? [] : [{ id, state, sessionId }]);
+    if (bg.listDelayMs) setTimeout(() => console.log(listing), bg.listDelayMs);
+    else console.log(listing);
     return;
   }
   if (argv[0] === 'stop') {
@@ -1908,9 +1910,40 @@ test('preflight shares the phase deadline across Git and the foreground and back
   }
 });
 
+function postPhaseStatus(f, command) {
+  writeFileSync(join(f.bin, 'git'), `#!/bin/sh
+if [ "$3" = status ] && [ -f "$STUB_LOG.packet" ]; then ${command}; fi
+exec "${GIT}" "$@"
+`, { mode: 0o755 });
+}
+
+test('post-phase git status can finish in the closing grace after an in-time background answer', () => {
+  const f = fixture();
+  postPhaseStatus(f, 'sleep 1.2');
+  const run = background(f, { flags: { timeout: '2' }, bg: { listDelayMs: 1200 } });
+  assert.equal(run.code, 0, run.stderr + run.recordText);
+  assert.equal(run.record.background.state, 'done');
+  assert.equal(run.record.status, 'completed');
+  assert.equal(run.record.timeouts, undefined);
+  assert.equal(run.report, 'Review complete.');
+});
+
+for (const [command, status] of [['exit 1', 'blocked'], ['sleep 10', 'timeout']]) {
+  test(`unreadable post-phase git status leaves the background review ${status} without alleging a change`, () => {
+    const f = fixture();
+    postPhaseStatus(f, command);
+    const run = background(f, { flags: { timeout: '2' } });
+    assert.equal(run.code, 1, run.stderr + run.recordText);
+    assert.equal(run.record.status, status);
+    assert.match(run.record.blockers.join('\n'), /git status.*could not be read/i);
+    assert.doesNotMatch(run.record.blockers.join('\n'), /read-only violation/);
+    assert.equal(existsSync(join(f.root, 'report.md')), false);
+  });
+}
+
 test('a terminal transcript failure survives a post-phase Git timeout', () => {
   const f = fixture();
-  writeFileSync(join(f.bin, 'git'), '#!/bin/sh\nif [ "$3" = status ] && [ -f "$STUB_LOG.packet" ]; then sleep 10; fi\nexec ' + GIT + ' "$@"\n', { mode: 0o755 });
+  postPhaseStatus(f, 'sleep 10');
   const run = background(f, { flags: { timeout: '2' }, bg: { transcript: null } });
   assert.equal(run.record?.status, 'failed', run.stderr);
   assert.match(run.record.transport_failure, /transcript/);
@@ -2127,6 +2160,48 @@ test('AC-5: terminal transcript discovery, read and final-turn failures are fina
     assert.equal(existsSync(join(f.root, 'report.md')), false);
   }
 });
+
+const apiError = { ...answer('Request failed.', 'error'), isApiErrorMessage: true };
+const synthetic = { type: 'assistant', message: { ...answer('No response requested.', 'synthetic').message, model: '<synthetic>' } };
+for (const state of ['done', 'failed', 'idle', 'blocked']) {
+  for (const [ending, entry] of [['API error', apiError], ['synthetic', synthetic]]) {
+    test(`background ${state} rejects progress before a final ${ending} and counts only model usage`, () => {
+      const f = fixture();
+      const transcript = [question, answer('Checking progress.'), entry];
+      const run = background(f, { flags: { timeout: '3' }, bg: { states: [state], transcript } });
+      assert.equal(run.code, 1, run.stderr + run.recordText);
+      assert.equal(run.record.status, 'failed');
+      assert.match(run.record.transport_failure, new RegExp(ending, 'i'));
+      assert.equal(run.record.usage.output, counts.output_tokens);
+      assert.deepEqual(bgCalls(run, 'stop'), ['idle', 'blocked'].includes(state) ? [['stop', bgId]] : []);
+      assert.equal(existsSync(join(f.root, 'report.md')), false);
+    });
+  }
+}
+
+test('background errors without progress end an active turn even when bookkeeping follows', () => {
+  for (const [state, entry, cause] of [['idle', { ...synthetic, isApiErrorMessage: true }, /API error/i], ['blocked', synthetic, /synthetic/i]]) {
+    const f = fixture();
+    const transcript = [question, entry, { type: 'system' }, { type: 'cost-state', totalCostUSD: 0 }];
+    const run = background(f, { flags: { timeout: '3' }, bg: { states: [state], transcript } });
+    assert.equal(run.code, 1, run.stderr);
+    assert.equal(run.record.status, 'failed');
+    assert.match(run.record.transport_failure, cause);
+    assert.deepEqual(bgCalls(run, 'stop'), [['stop', bgId]]);
+    assert.equal(existsSync(join(f.root, 'report.md')), false);
+  }
+});
+
+for (const state of ['done', 'failed']) {
+  test(`background ${state} accepts the later model answer after an API error`, () => {
+    const transcript = [question, answer('Checking progress.'), apiError, answer('Final report.', 'report')];
+    const run = background(fixture(), { bg: { states: [state], transcript } });
+    assert.equal(run.code, 0, run.stderr + run.recordText);
+    assert.equal(run.record.status, 'completed');
+    assert.equal(run.report, 'Final report.');
+    assert.equal(run.record.usage.output, 10);
+  });
+}
 
 test('AC-5: after stopping an answered active session the last turn determines the report and usage', () => {
   for (const answered of [false, true]) {
