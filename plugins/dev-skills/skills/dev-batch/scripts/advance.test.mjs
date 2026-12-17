@@ -84,7 +84,8 @@ const READY = { ...verdict('ready'), goal: GOAL };
 const prFacts = (over = {}) => ({ ...READY, pr: { number: 55, state: 'OPEN', merged: false, head: `9b0e7d3${'a'.repeat(33)}`, checks: 'done',
   evidence: { ok: false }, round: null, phase: null, reviewEnded: null, lastActivity: T(11), ...over } });
 const APPROVED = prFacts({ evidence: { ok: true } });
-const MERGED = prFacts({ state: 'MERGED', merged: true, evidence: { ok: true } });
+const MERGED = prFacts({ state: 'MERGED', merged: true, closesIssue: true, evidence: { ok: true } });
+const MERGED_MENTION = prFacts({ state: 'MERGED', merged: true, closesIssue: false });
 const ses = (name, stage, state, over = {}) => ({ name, id: `id-${name}`, stage, state, startedAt: T(10), endedAt: null, attempt: 1, ...over });
 const launch = (stage, attempt = 1) => ({ type: 'launch', stage, attempt });
 const stop = (session) => ({ type: 'stop', session });
@@ -129,6 +130,15 @@ const heldRow = { ...at('hold'), pr: 55 };
 const heldReview = { ...at('reviewing', 'round 1 of 10'), held: true, pr: 55, head: 'aaaaaaa' };
 const heldProgress = (status, next = '') => ({ status, held: true, pr: 55, head: 'c0ffee1', next });
 const mergedRecorded = recorded({ state: 'MERGED', merged: true });
+
+test('advance: a merged mention waits for issue closure on successive calls', () => {
+  const before = row(1, 41, { status: 'merging', pr: 55 });
+  const step = row => advance({ row, facts: MERGED_MENTION, settings: { merge: 'auto' }, authorized: true, sessions: [], mergeLock: 'free', now: T(12) });
+  const first = step(before);
+  for (const result of [first, step({ ...before, ...first })]) {
+    assert.deepEqual([result.status, result.next, result.actions], ['merging', 'merged; waiting for the issue to close', []]);
+  }
+});
 
 // [name, input, expected]. Input defaults: issue #41, merge=auto, rounds=10, authorized, lock free, now 12:00.
 // Expected `next` defaults to '' and `actions` to []; an event's free-text detail is checked apart.
@@ -198,6 +208,9 @@ const cases = [
     { status: 'merging', actions: [launch('merge')] }],
   ['merged → ✅, unlock, stop the merge session', { row: at('merging'), facts: MERGED, sessions: [ses('er-pr55', 'review', 'stopped'), ses('er-pr55m', 'merge', 'done')], mergeLock: 'mine' },
     { status: 'merged', actions: [stop('er-pr55m'), UNLOCK] }],
+  ['a merged mention finishes the merge stage while the issue stays open',
+    { row: at('merging'), facts: MERGED_MENTION, sessions: [ses('er-pr55m', 'merge', 'limited')], mergeLock: 'mine' },
+    { status: 'merging', next: 'merged; waiting for the issue to close', actions: [stop('er-pr55m'), UNLOCK] }],
   ['merge session blocked → ⛔, judgment, the lock stays with the live session', { row: at('merging'), facts: APPROVED, sessions: [ses('er-pr55m', 'merge', 'blocked')], mergeLock: 'mine' },
     { status: 'blocked', next: 'er-pr55m needs input', actions: [event('session-blocked', true)] }],
   ['merge session limited → relaunch the merge, keep the lock', { row: at('merging'), facts: APPROVED, sessions: [ses('er-pr55m', 'merge', 'limited')], mergeLock: 'mine' },
@@ -240,6 +253,9 @@ const cases = [
     { status: 'merging', actions: [launch('merge')] }],
   ['session unknown → no launch, no stop, status kept (Review Focus 3)', { row: at('implementing'), facts: READY, sessions: [ses('er-i41r', 'refine', 'done'), ses('er-i41a', 'implement', 'unknown')] },
     { status: 'implementing' }],
+  ['an unknown review session keeps the status but clears a dropped PR and head',
+    { row: { ...at('reviewing'), pr: 55, head: 'aaaaaaa' }, facts: { ...READY, droppedPr: 55 }, sessions: [ses('er-pr55', 'review', 'unknown')] },
+    { status: 'reviewing', pr: null, head: null }],
   ['queued, the stage session unknown → stays queued', { row: at('queued'), facts: READY, sessions: [ses('er-i41a', 'implement', 'unknown')] }, { status: 'queued' }],
   ['⛔ stays until the coordinator decides', { row: at('blocked', 'implement failed 2 attempts (er-i41a2)'), facts: READY, sessions: [ses('er-i41a2', 'implement', 'done', { attempt: 2 })] },
     { status: 'blocked', next: 'implement failed 2 attempts (er-i41a2)' }],
