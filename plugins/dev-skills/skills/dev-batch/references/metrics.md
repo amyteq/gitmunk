@@ -66,7 +66,7 @@ A judgment is an event that the coordinator must handle. Its record goes to `eve
 
 ## metrics.jsonl
 
-The loop writes a record from a session's transcript and its subagents' transcripts when it stops the session or the session ends by itself.
+One record per session, written from its transcript and its subagents' transcripts when the loop stops the session or the session ends by itself.
 
 Older journals can contain duplicate lines. Cost alerts and all session measures in the batch summary count one record per session. They use the last line in file order for each non-empty string `sessionId`. If the ID is missing or invalid, they use the last line for each non-empty string `name`. A line with neither counts on its own.
 
@@ -102,7 +102,7 @@ Written once, when every row is ✅ or ⏭️. Durations are in seconds.
 |---|---|
 | `tasks` | Per task and stage: from the stage's first `launch` to its first `stage-done`. A `v=2` batch keys each task as `owner/repo#N` |
 | `stages` | Per stage: `{ mean, median }` of those durations |
-| `costPerMergedPr` | Total `costUsd` divided by the number of merged PRs. Count the last line per `sessionId`, otherwise the last per `name`, and each line with neither separately |
+| `costPerMergedPr` | Total `costUsd` divided by the number of merged PRs, counting the last line per `sessionId`, otherwise the last per `name`, and each line with neither separately |
 | `measures.mergedPrs` | PRs merged |
 | `measures.implementSessions`, `measures.implementSessionsGoalMet` | Implement sessions, and those with at least one met `/goal` check |
 | `measures.goalNotMetContinuations` | Unmet `/goal` checks, summed over implement sessions |

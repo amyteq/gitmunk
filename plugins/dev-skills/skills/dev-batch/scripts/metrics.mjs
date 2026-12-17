@@ -79,7 +79,6 @@ function lastSessionRecords(records) {
     let key = index;
     if (typeof sessionId === 'string' && sessionId) key = `id:${sessionId}`;
     else if (typeof name === 'string' && name) key = `name:${name}`;
-    latest.delete(key); // Reinsertion moves a repeated key to its last position.
     latest.set(key, record);
   }
   return [...latest.values()];

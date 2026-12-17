@@ -118,6 +118,10 @@ test('cost alert uses the last cost for a session ID even if its name changed', 
   const first = { ...cost(45, 4, 's45a'), sessionId: 'a' };
   const last = { ...cost(45, 9, 's45b'), sessionId: 'a' };
   assert.deepEqual(costAlerts([cost(41, 3), cost(43, 3), cost(44, 3), first, last], 2), [{ task: 45, cost: 9, median: 3 }]);
+  const x = { ...cost(50, 31, 's50a'), sessionId: 'x' };
+  const y = { ...cost(51, 32), sessionId: 'y' };
+  const interleaved = [...ABC, x, y, { ...x, name: 's50b', costUsd: 33 }];
+  assert.deepEqual(costAlerts(interleaved, 3), [{ task: 50, cost: 33, median: 10 }, { task: 51, cost: 32, median: 10 }]);
 });
 
 test('cost alert counts each line without a usable session ID or name separately', () => {
