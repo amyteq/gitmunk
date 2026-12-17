@@ -195,6 +195,26 @@ export function transcriptIdentity(configDir, sessionId) {
   } catch { return {}; }
 }
 
+// Read backward so a partial tail can never expose an older error as the latest turn.
+export function lastMainEntry(configDir, sessionId) {
+  if (typeof sessionId !== 'string' || !/^\w[\w-]*$/.test(sessionId)) return null;
+  try {
+    const path = transcriptPath(configDir, sessionId);
+    if (!path) return null;
+    const bytes = readFileSync(path);
+    for (let end = bytes.at(-1) === 10 ? bytes.length - 1 : bytes.length; end > 0;) {
+      const start = bytes.lastIndexOf(10, end - 1) + 1;
+      const entry = JSON.parse(utf8.decode(bytes.subarray(start, end)));
+      end = start - 1;
+      if (typeof entry?.type !== 'string') return null;
+      if (!['user', 'assistant'].includes(entry.type) || entry.isSidechain === true || entry.agentId != null) continue;
+      if ((entry.sessionId ?? sessionId) !== sessionId) return null;
+      return { ...entry, key: entry.uuid || entry.timestamp || start };
+    }
+  } catch { /* Missing or unreadable activity prevents a stop. */ }
+  return null;
+}
+
 // Before the first resume, even an API error is activity. After a confirmed resume
 // only an assistant response proves the turn got past the limit.
 export function activeSince(configDir, agent, since, assistantOnly = false) {

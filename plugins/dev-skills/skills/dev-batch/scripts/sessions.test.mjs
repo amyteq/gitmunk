@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { launch, launchArgs, listAgents, authStatus, blockedUntil, transcriptIdentity, transcriptPath, waitForExit } from './sessions.mjs';
+import { launch, launchArgs, listAgents, authStatus, blockedUntil, lastMainEntry, transcriptIdentity, transcriptPath, waitForExit } from './sessions.mjs';
 import { stubBin, tempDir, withPath } from './test-helpers.mjs';
 
 const base = { name: 'repo-i1a', model: 'opus', effort: 'xhigh', autocompact: '300k', mcp: 'none', scope: 'scope text', prompt: '/dev-refine-issue 1' };
@@ -91,6 +91,27 @@ test('transcriptPath searches projects/*/<sessionId>.jsonl', () => {
   assert.equal(transcriptPath(cfg, 's1'), join(cfg, 'projects', 'b', 's1.jsonl'));
   assert.equal(transcriptPath(cfg, 'zz'), null);
   assert.equal(transcriptPath(join(cfg, 'none'), 's1'), null);
+});
+
+test('#259 AC-2: read the last main-chain entry past bookkeeping and subagents, fail closed on damaged tails', () => {
+  const dir = tempDir();
+  const project = join(dir, 'projects', 'checkout');
+  mkdirSync(project, { recursive: true });
+  const path = join(project, 's1.jsonl');
+  assert.equal(lastMainEntry(dir, 's1'), null);
+  for (const type of ['user', 'assistant']) {
+    const main = { type, uuid: 'entry', sessionId: 's1' };
+    const records = [{ type: 'assistant', uuid: 'older' }, main, { type: 'user', isSidechain: true },
+      { type: 'assistant', agentId: 'worker' }, { type: 'system' }].map(e => JSON.stringify(e)).join('\n');
+    for (const tail of ['', '\n', '\n{', '\n{"type":"user","text":"\xff"}']) {
+      writeFileSync(path, records + tail, 'latin1');
+      const last = lastMainEntry(dir, 's1');
+      if (tail.length > 1) assert.equal(last, null);
+      else assert.equal(last.uuid, 'entry');
+    }
+  }
+  writeFileSync(path, '{"type":"assistant","isSidechain":true}');
+  assert.equal(lastMainEntry(dir, 's1'), null);
 });
 
 test('a limit returned by a tool keeps its timestamp when a later user message quotes it', () => {
