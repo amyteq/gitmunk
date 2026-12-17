@@ -98,15 +98,16 @@ function cancelErrorRetry(state) {
 }
 
 function retryAfterError(ctx, account, listed) {
-  if (!['idle', 'done', 'blocked'].includes(listed?.state)
-    || typeof listed.id !== 'string' || !/^[a-f0-9]{8}$/.test(listed.id)) return;
+  const state = ctx.st.failover;
+  let retry = state?.errorRetry;
+  const stoppedByLoop = listed?.state === 'stopped' && retry?.stopped;
+  if (!stoppedByLoop && !['idle', 'done', 'blocked'].includes(listed?.state)) return;
+  if (typeof listed.id !== 'string' || !/^[a-f0-9]{8}$/.test(listed.id)) return;
   const auth = ctx.accountStatus(account.alias, true);
   if (!auth.loggedIn || auth.metered) return;
   const entry = sessions.lastMainEntry(account.dir, listed.sessionId);
   if (!entry) return;
-  const state = ctx.st.failover;
   const kind = errorKind(entry);
-  let retry = state?.errorRetry;
   if (retry?.awaitingTurn) {
     // A lone continue prompt is a failed turn. Other replies end this episode.
     if (!kind && entry.type !== 'user') {
@@ -116,8 +117,9 @@ function retryAfterError(ctx, account, listed) {
     retry.kind = kind ?? retry.kind;
     retry.key = entry.key;
   } else if (retry && retry.key !== entry.key) {
-    // Owner activity supersedes the backoff. A fresh error can act immediately.
+    // Owner activity ends the backoff. A fresh error cannot inherit the previous stop.
     delete state.errorRetry;
+    if (stoppedByLoop) return;
     retry = null;
   }
   if (!retry) {
@@ -173,10 +175,12 @@ function resumeCoordinator(ctx, retry, alias, listed) {
   if (now > deadline) return failed('resume deadline passed');
   const accountCli = { ...cli(alias), cwd: settings.cwd };
   // The stop can remove the live record before the process exits. Resuming then starts a copy.
-  if (sessions.stop(accountCli, listed.id)
-    && (safe.pid === null || sessions.waitForExit(safe.pid, ctx.resumeWait))
+  const stopped = sessions.stop(accountCli, listed.id);
+  if (stopped && !reset) retry.stopped = true;
+  if (stopped && (safe.pid === null || sessions.waitForExit(safe.pid, ctx.resumeWait))
     && sessions.resume(accountCli, listed)) {
-    Object.assign(retry, { resumedAt: now, awaitingTurn: true });
+    delete retry.stopped;
+    Object.assign(retry, { resumedAt: now, awaitingTurn: true, failures: 0 });
     const line = `resumed ${detail}`;
     ev({ type: 'coordinator-resumed', account: alias, session, detail: line }, line);
     return;

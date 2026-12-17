@@ -5753,6 +5753,7 @@ for (const trigger of ['reset', 'error']) {
       const w = retryWorld(trigger);
       w.stopFails = true;
       w.tick(reset);
+      assert.equal(w.loop().failover.errorRetry?.stopped, undefined);
       w.stopFails = false;
       w.tick(T(12, 5));
       endResume(w, T(12, 6), false);
@@ -5772,23 +5773,51 @@ for (const trigger of ['reset', 'error']) {
   });
 }
 
-test('#259 AC-5: a failed exit wait or missing resume receipt backs off without waking a stopped listing', () => {
-  for (const timeout of [true, false]) {
+for (const failure of ['an exit timeout', 'a missing resume receipt']) {
+  test(`#259 AC-5: five minutes after ${failure}, retry the session the loop stopped`, () => {
+    const timeout = failure === 'an exit timeout';
     const w = timeout ? liveResumeWorld(Infinity, 1, true) : errorWorld();
     if (!timeout) w.onResume = () => ({ code: 0, stdout: '' });
     w.tick(reset);
+    assert.equal(w.agents[w.accts[0].dir][0].state, 'stopped');
     const calls = w.actions();
     assert.deepEqual(calls, timeout ? w.resumeCalls.slice(0, 1) : w.resumeCalls);
     assert.equal(resumeFailures(w).length, 1);
     assert.match(resumeFailures(w)[0].detail, /connection_failed.*12:05:00/);
     w.onResume = null;
     w.running = false;
-    w.tick(T(12, 5));
+    w.tick(T(12, 5) - 1);
     assert.deepEqual(w.actions(), calls);
-    w.set('er-i40c', 'done');
-    w.tick(T(12, 6));
+    w.tick(T(12, 5));
     assert.deepEqual(w.actions().slice(calls.length), w.resumeCalls);
-  }
+    assert.deepEqual(w.changes().map(e => e.type), ['coordinator-resume-failed', 'coordinator-resumed']);
+  });
+}
+
+test('#259 AC-5: respect an owner stop during backoff after a confirmed resume', () => {
+  const w = errorWorld();
+  w.tick(reset);
+  checkErrorResume(w);
+  endResume(w, reset + 1, false);
+  apiError(w, reset + 2);
+  w.tick(T(12, 1));
+  assert.match(resumeFailures(w)[0].detail, /resumed turn failed.*12:06:00/);
+  const log = w.ledger().log;
+  w.set('er-i40c', 'stopped');
+  w.tick(T(12, 6));
+  assert.deepEqual(w.actions(), w.resumeCalls);
+  assert.equal(resumeFailures(w).length, 1);
+  assert.deepEqual(w.ledger().log, log);
+});
+
+test('#259 AC-5: a fresh error cannot inherit the previous stop while the session is still stopped', () => {
+  const w = liveResumeWorld(Infinity, 1, true);
+  w.tick(reset);
+  w.entry(reset + 1, 'user');
+  apiError(w, reset + 2);
+  w.tick(T(12, 5));
+  assert.deepEqual(w.actions(), [w.resumeCalls[0]]);
+  assert.equal(w.loop().failover.errorRetry, undefined);
 });
 
 test('#259 AC-5: a model reply or a different failure ends the API error episode silently', () => {
@@ -5849,8 +5878,18 @@ function assertResumed(w, now) {
   const retry = w.loop().failover.retry;
   assert.equal(retry.resumedAt, now);
   assert.equal(retry.awaitingTurn, true);
+  assert.equal(retry.failures, 0);
   assert.equal(retry.resumeFailures ?? 0, resumeFailures(w).length);
 }
+
+test('#259 AC-5: a confirmed reset resume clears the failed successor launch count', () => {
+  const w = resetWorld('on');
+  w.launchFails = true;
+  w.tick(T(10));
+  assert.equal(w.loop().failover.retry.failures, 1);
+  w.tick(reset);
+  assertResumed(w, reset);
+});
 
 test('#251 AC-1: resume the original session after a delayed exit or an already stale PID', () => {
   for (const [now, runningProbes] of [[reset, 2], [T(14), 2], [reset, 0]]) {
