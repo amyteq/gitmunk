@@ -1495,6 +1495,63 @@ test('after an interrupted stop the same grace note returns an input row to its 
   assert.deepEqual([current.status, current.session, replacement.account, replacement.attempt], ['implementing', 'er-i41a2', 'A2', 1]);
 });
 
+function interruptedGraceStop() {
+  const w = graceWorld({ accounts: ['A1', 'A2'], entries: null });
+  w.listed.state = 'blocked';
+  w.logs[w.id] = 'Which format should I use?';
+  w.tick(T(13, 40));
+  assert.equal(w.ledger().rows[0].next, inputWait.next);
+
+  w.listed.state = 'working';
+  w.transcript({ ...graceNote, timestamp: new Date(T(13, 44)).toISOString() }, ...graceTurn.slice(1));
+  const ctx = w.ctx(T(13, 45));
+  ctx.claude = (cmd, args, opts) => {
+    if (args[0] === 'stop') throw new Error('interrupted before stop');
+    return w.claude(cmd, args, opts);
+  };
+  assert.throws(() => tick(ctx), /interrupted before stop/);
+  assert.deepEqual([w.sessions()[0].limited, w.ledger().rows[0].next], ['grace', inputWait.next]);
+
+  // Only A1 can take the retry now. Its worker may list a different native session.
+  w.unreadable.add(w.accts[1].dir);
+  return w;
+}
+
+test('an older grace note from another native session cannot restore a cleared input wait after an interrupted stop', () => {
+  for (const olderNote of [false, true]) {
+    const w = interruptedGraceStop();
+    if (olderNote) {
+      w.listed.sessionId = 'native-B';
+      w.transcript({ ...graceNote, timestamp: new Date(T(13, 35)).toISOString() }, ...graceTurn.slice(1));
+    }
+    assert.deepEqual(w.tick(T(13, 50)).launched, []);
+    const [worker] = w.sessions();
+    assert.equal(worker.graceNotes.length, olderNote ? 2 : 1);
+    assert.equal(worker.limited, 'grace');
+    assert.deepEqual(w.tick(T(15, 10)).launched, ['er-i41a2']);
+    assert.equal(w.status()[41], 'implementing');
+    assert.deepEqual(w.sessions().map(s => [s.account, s.attempt]), [['A1', 1], ['A1', 1]]);
+  }
+});
+
+test('an older grace note from another native session keeps a new prompt after an interrupted stop', () => {
+  const w = interruptedGraceStop();
+  w.listed.state = 'blocked';
+  w.logs[w.id] = 'Which version should I use?';
+  w.tick(T(13, 50));
+  const [asking] = w.sessions();
+  assert.deepEqual([asking.promptAt, asking.limited], [new Date(T(13, 50)).toISOString(), true]);
+
+  Object.assign(w.listed, { state: 'working', sessionId: 'native-B' });
+  w.transcript({ ...graceNote, timestamp: new Date(T(13, 47)).toISOString() }, ...graceTurn.slice(1));
+  assert.deepEqual(w.tick(T(13, 55)).launched, []);
+  const [worker] = w.sessions();
+  assert.deepEqual([worker.graceNotes.length, worker.limited], [2, true]);
+  assert.deepEqual(w.tick(T(15, 10)).launched, []);
+  const [current] = w.ledger().rows;
+  assert.deepEqual([current.status, current.next], ['blocked', inputWait.next]);
+});
+
 test('a grace stop keeps the owner-answer window open until the observed end', () => {
   const w = graceWorld();
   const comments = w.issues[41].comments = [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', new Date(T(13, 30)).toISOString())];
