@@ -775,6 +775,36 @@ test('a merged PR that only mentions the issue never marks its row merged (C1)',
   assert.deepEqual(r.launched, ['er-i41a2']); // the session ended without its PR: the stage is retried, not marked done
 });
 
+test('C1: a merged mention after implementation starts cannot release a dependent or finish a batch', () => {
+  const task = row(1, 41, { status: 'reviewing', pr: 50 });
+  const dependent = row(2, 42, { deps: [41], batch: 2, status: 'waiting' });
+  for (const rows of [[task, dependent], [task]]) {
+    const w = world({ rows });
+    w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'stopped' });
+    w.issues[41] = { mention: { number: 50, merged: true } };
+    const tick = w.tick(T(11));
+    assert.deepEqual(tick.launched, []);
+    assert.equal(w.status()[42], rows.length === 2 ? 'waiting' : undefined);
+    assert.ok(!w.events().some(e => e.type === 'batch-complete'));
+    const { status, next, pr } = w.ledger().rows[0];
+    assert.deepEqual([status, next, pr], ['merging', 'merged; waiting for the issue to close', 50]);
+  }
+});
+
+test('C1: a body edit drops the PR from review without launching another review or merge', () => {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' })] });
+  w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50, state: 'working' });
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  w.tick(T(11));
+  assert.equal(w.ledger().rows[0].pr, 50);
+
+  w.set('er-pr50', 'done');
+  w.issues[41] = { refined: true, mention: { number: 50 } };
+  const tick = w.tick(T(11, 5));
+  const { pr, head } = w.ledger().rows[0];
+  assert.deepEqual([pr, head, tick.launched], [null, null, ['er-i41a']]);
+});
+
 test('a never-launched row whose issue our merged PR closed turns merged without a launch, and its dependent dispatches (NB1)', () => {
   const w = world({ rows: [row(1, 41), row(2, 42, { deps: [41], batch: 2 })] });
   w.issues[41] = { closed: 'COMPLETED', pr: { number: 50, merged: true, mergedAt: '2026-11-18T09:00:00Z' } };
@@ -1951,6 +1981,21 @@ test('owner edits: order, hold and a deleted row', () => {
   assert.deepEqual(w.tick(T(10)).launched, ['er-i45r']);
   assert.deepEqual(w.ledger().rows.map((r) => [r.n, r.issue, r.status]), [[1, 45, 'refining'], [2, 43, 'removed'], [3, 41, 'queued'], [4, 44, 'hold']]);
   assert.deepEqual(w.events().filter((e) => e.type === 'owner-edit').map((e) => e.detail.split(' ')[0]).sort(), ['deleted', 'hold', 'order']);
+});
+
+test('C1: releasing a held row after a mention-only merge refines the issue again', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold', pr: 50 })] });
+  w.issues[41] = { refined: true, verdict: 'not-ready', mention: { number: 50, merged: true } };
+  w.tick(T(11));
+  assert.match(w.body, /\| 🔀 ⏸️ \|/);
+  w.body = w.body.replace('| 🔀 ⏸️ |', '| 🆕 |');
+
+  const tick = w.tick(T(11, 5));
+  const { status, pr, head } = w.ledger().rows[0];
+  assert.deepEqual([status, pr, head, tick.launched], ['refining', null, null, ['er-i41r']]);
+  w.tick(T(11, 10));
+  const next = w.ledger().rows[0];
+  assert.deepEqual([next.pr, next.head], [null, null]);
 });
 
 test('the owner releases a held row', () => {
