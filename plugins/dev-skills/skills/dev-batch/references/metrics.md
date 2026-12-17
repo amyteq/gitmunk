@@ -65,14 +65,16 @@ A judgment is an event that the coordinator must handle. Its record goes to `eve
 
 ## metrics.jsonl
 
-One record per session that the loop launched, written when the loop stops the session or the session ends by itself. It is read from the session's transcript and its subagents' transcripts.
+The loop writes a record from a session's transcript and its subagents' transcripts when it stops the session or the session ends by itself.
 
-If the loop sees a stopped Claude session working again, its first record stays in the journal until the next stop or end. The loop then replaces the row for that native session ID with a summary of the full transcript, including work before and after the resume. Repeated `done` listings keep the last stop receipt and its metrics.
+Older journals can contain duplicate lines. Cost alerts and all session measures in the batch summary count one record per session. They use the last line in file order for each non-empty string `sessionId`. If the ID is missing or invalid, they use the last line for each non-empty string `name`. A line with neither counts on its own.
+
+If the loop sees a stopped Claude session working again, its record stays in the journal until the next stop or end. The loop then replaces the last line for that native session ID with a summary of the full transcript, including work before and after the resume. Repeated `done` listings keep the last stop receipt and its metrics.
 
 | Field | Content |
 |---|---|
 | `name`, `stage`, `task`, `pr`, `account`, `sessionId` | The session, its row and its account alias |
-| `repo` | In a `v=2` batch, the row's repository, as in `events.jsonl`. The cost alert sums a row's `costUsd` by repository and issue, and the median spans every row of every repository |
+| `repo` | In a `v=2` batch, the row's repository, as in `events.jsonl`. The cost alert sums `costUsd` by repository and issue using the last line per `sessionId`, falling back to the last per `name` and counting each line with neither separately. The median spans all rows with a cost across repositories |
 | `models` | The model ids seen in the transcript |
 | `effort`, `autocompact` | The settings it launched with, from its session record (`autocompact` is the Claude window flag, or null when omitted); null for a session the batch adopted rather than launched |
 | `startedAt`, `endedAt` | The first and last transcript timestamps |
@@ -99,7 +101,7 @@ Written once, when every row is ✅ or ⏭️. Durations are in seconds.
 |---|---|
 | `tasks` | Per task and stage: from the stage's first `launch` to its first `stage-done`. A `v=2` batch keys each task as `owner/repo#N` |
 | `stages` | Per stage: `{ mean, median }` of those durations |
-| `costPerMergedPr` | The sum of `costUsd` over every record, divided by the merged PRs |
+| `costPerMergedPr` | Total `costUsd` divided by the number of merged PRs. Count the last line per `sessionId`, otherwise the last per `name`, and each line with neither separately |
 | `measures.mergedPrs` | PRs merged |
 | `measures.implementSessions`, `measures.implementSessionsGoalMet` | Implement sessions, and those with at least one met `/goal` check |
 | `measures.goalNotMetContinuations` | Unmet `/goal` checks, summed over implement sessions |
