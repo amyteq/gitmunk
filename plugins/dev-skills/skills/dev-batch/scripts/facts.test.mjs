@@ -281,7 +281,11 @@ test('C1: a recorded cross-reference needs a closing link or creation since the 
     const selected = facts(raw, { pr: 51, sessions }).pr;
     assert.deepEqual([selected.number, selected.closesIssue], [51, false]);
     source.createdAt = LAUNCHED[1].startedAt;
-    assert.equal(facts(raw, { pr: 51, sessions }).pr.number, 51);
+    refs.push(xref(prNode(52, { createdAt: '2026-01-02T10:00:00Z' })));
+    assert.equal(facts(raw, { sessions }).pr.number, 52);
+    const kept = facts(raw, { pr: 51, sessions });
+    assert.deepEqual([kept.pr.number, kept.droppedPr], [51, undefined]);
+    refs.pop();
     source.createdAt = '2026-01-01T23:59:59Z';
     assert.equal(facts(raw, { pr: 51, sessions }).pr, null);
     refs[0].willCloseTarget = true;
@@ -367,6 +371,11 @@ test('NB1: a closed issue keeps its own merged closing PR, whenever it merged; o
     n.timelineItems.nodes = [xref(prNode(30, { state: 'MERGED', merged: true, createdAt: '2025-12-01T00:00:00Z', mergedAt: '2025-12-02T00:00:00Z' }))];
   });
   assert.equal(facts(mention).pr, null);
+  const row = { issue: 41, status: 'merging', pr: 30, head: 'aaaaaaa', next: '' };
+  const recorded = facts(mention, { pr: row.pr });
+  const result = advance({ row, facts: recorded, sessions: [], settings: {}, authorized: true });
+  assert.deepEqual([recorded.droppedPr, result.status, result.actions[0].kind], [undefined, 'blocked', 'issue-closed']);
+  assert.deepEqual([result.pr, result.head], [30, 'aaaaaaa']);
   // An open issue: a never-launched row still takes no merged PR.
   assert.deepEqual([facts(build((n) => { Object.assign(pr(n), { state: 'MERGED', merged: true, mergedAt: '2026-01-03T00:00:00Z' }); })).pr, facts(build()).closedAs], [null, null]);
 });
