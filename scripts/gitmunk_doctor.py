@@ -1542,8 +1542,7 @@ def doctor_self_test():
 
         host["plugins"][str(a1)] = [entry("dev-skills", "0.10.23")]
         code, _, _, problems, _ = doctor("check", "-n", env={"CODEX_HOME": str(codex("0.10.23")[0])})
-        assert code == 1 and problems == ["dev-skills versions differ: A1 0.10.23, A2 0.10.24, Codex 0.10.23 "
-                                          "(gitmunk_doctor.py upgrade)"], problems
+        assert code == 1 and problems == ["dev-skills versions differ: A1 0.10.23, A2 0.10.24, Codex 0.10.23 (gitmunk_doctor.py upgrade)"], problems
 
         reset()
         host["plugins"][str(a1)] = []  # without the active account's dev-skills, Codex's reader names the accounts (D1)
@@ -1635,8 +1634,7 @@ def doctor_self_test():
         steps = [(market, env1, None), ([*update, "dev-skills@gitmunk-beta", "--scope", "user"], env1, None),
                  ([*update, "dev-hooks@gitmunk-beta", "--scope", "user"], env1, None),
                  (market, env2, None), ([*update, "dev-skills@gitmunk-beta", "--scope", "user"], env2, None),
-                 (["codex", "plugin", "marketplace", "upgrade", "gitmunk"], None, None),
-                 (["npm", "ci", "--prefix", str(codex("0.10.24")[1])], None, None)]
+                 (["codex", "plugin", "marketplace", "upgrade", "gitmunk"], None, None), (["npm", "ci", "--prefix", str(codex("0.10.24")[1])], None, None)]
         e1, e2 = f"CLAUDE_CONFIG_DIR={q(str(a1))}", f"CLAUDE_CONFIG_DIR={q(str(a2))}"
         plan = [f"{e1} claude plugin marketplace update gitmunk-beta", f"{e1} claude plugin update dev-skills@gitmunk-beta --scope user",
                 f"{e1} claude plugin update dev-hooks@gitmunk-beta --scope user", f"{e2} claude plugin marketplace update gitmunk-beta",
@@ -1853,8 +1851,7 @@ def doctor_self_test():
                     ((0, json.dumps({"changes": []}), ""), (0, f"Nothing would change in {batch_dir}.")),
                     ((1, json.dumps({"error": "no-batch"}), ""), (1, "⛔ ask config (exit 1): no-batch")),
                     ((1, json.dumps({"error": "lease-held", "changes": []}), ""), (1, "⛔ ask config (exit 1): lease-held")),
-                    ((2, json.dumps({"error": "usage", "detail": "unexpected argument"}), ""),
-                     (1, "⛔ ask config (exit 2): usage: unexpected argument"))):
+                    ((2, json.dumps({"error": "usage", "detail": "unexpected argument"}), ""), (1, "⛔ ask config (exit 2): usage: unexpected argument"))):
                 host["results"][(*ask, None)] = reply
                 code, out, *_ = doctor("config-diff", "state/b1", file, reads_only=False)
                 assert (calls, code, out) == ([(ask, None, None)], expected[0], expected[1] + "\n"), out
@@ -1882,10 +1879,8 @@ def doctor_self_test():
         assert asked(deeper) == [str(root / "claude/0.10.24" / HELPER)] and asked() == [str(root / "claude/0.10.23" / HELPER)]
         git.write_text("gitdir: /srv/example-repo/.git/worktrees/root\n")  # a worktree's .git file
         assert asked(deeper) == [str(root / "claude/0.10.23" / HELPER)]
-        git.unlink()
-        git.mkdir()
-        (shared.parent / "settings.local.json").write_text(json.dumps({"enabledPlugins": {
-            "dev-skills@gitmunk": False, "dev-skills@gitmunk-beta": True}}))
+        git.unlink(), git.mkdir()
+        (shared.parent / "settings.local.json").write_text(json.dumps({"enabledPlugins": {"dev-skills@gitmunk": False, "dev-skills@gitmunk-beta": True}}))
         assert asked() == [str(root / "claude/0.10.24" / HELPER)]
 
         # D8: an enabled Claude install without the helper passes to Codex's copy in check, upgrade, fix and config-diff.
@@ -1907,17 +1902,19 @@ def doctor_self_test():
 
 
 def self_test():
-    from contextlib import chdir, suppress
+    from contextlib import chdir
     from unittest.mock import patch
 
-    outer, gate = [], {}  # each open, listing or probe at a resolved location outside the fixture root and the exemptions
+    outer, gate = [], {}  # each open, listing, glob or probe whose resolved path or entry is outside the fixture root and the exemptions
 
-    def audit(event, args):  # every open and listing by any route (Path methods, builtin and io open(), os.open), and probes
+    def audit(event, args):  # every open and listing by any route (Path methods, builtin and io open(), os.open), probes and globs
+        event, args = ("probe", (Path(*args),)) if event in ("pathlib.Path.glob", "pathlib.Path.rglob") else (event, args)  # (root, pattern)
         if gate and event in ("open", "os.listdir", "os.scandir", "probe") and isinstance(args[0], (str, bytes, os.PathLike)):
-            where = Path(os.path.realpath(name := os.fsdecode(args[0])))  # a relative name resolves in the working directory,
-            known = os.path.isabs(name) or args[1:2] != (None,) or sys._getframe(1).f_globals.get("__name__") == "shutil"
-            if not (known and (where.is_relative_to(top) or where in readers or where.is_relative_to(library))):  # but os.open's
-                outer.append(str(args[0]))  # (mode None) may use a dir_fd the event omits: outside, but for shutil.rmtree's walk
+            name = os.fsdecode(args[0])  # the entry is the resolved folder and the final name: a link counts, followed or not
+            where = Path(os.path.realpath(name)), Path(os.path.realpath(os.path.dirname(name)), os.path.basename(name))  # a relative name resolves in the
+            known = os.path.isabs(name) or args[1:2] != (None,) or sys._getframe(1).f_globals.get("__name__") == "shutil"  # working directory, but
+            if not (known and all(w.is_relative_to(top) or w in readers or w.is_relative_to(library) for w in where)):  # os.open's (mode None) may use
+                outer.append(str(args[0]))  # a dir_fd the event omits: outside, but for shutil.rmtree's walk
 
     def disk(real):  # the existence and type probes, which raise no audit event
         return lambda path, *args, **kwargs: (audit("probe", (path,)), real(path, *args, **kwargs))[1]
@@ -1931,17 +1928,20 @@ def self_test():
         top, library = Path(scratch).resolve(), Path(os.__file__).resolve().parent  # exempt: Python's standard library, for imports
         readers = {(folder / name).resolve() for name in ("settings.mjs", "codex-profiles.mjs")}  # exempt: the base check's fixture readers
         probes = ("stat", "lstat", "is_file", "is_dir", "is_symlink", "is_mount", "readlink", "resolve")  # direct disk probes, 3.11-3.14
+        info = {"info": property(disk(Path.info.fget))} if hasattr(Path, "info") else {}  # Path.info's type queries, from 3.14
         with patch.dict(gate, on=True), patch("tempfile.tempdir", str(top)), patch.object(Path, "exists", exists), \
-                patch.multiple(Path, **{name: disk(getattr(Path, name)) for name in probes}):
+                patch.multiple(Path, **{name: disk(getattr(Path, name)) for name in probes}, **info):
             with tempfile.TemporaryDirectory() as empty, patch(f"{__name__}.PROC", empty):
                 check_self_test()  # the base check's cases, with no process in the fixture /proc
             usage_self_test()
             doctor_self_test()
             os.listdir(folder), os.scandir(folder).close(), open(SELF).close(), os.close(os.open(".", os.O_RDONLY))  # each seen
-            for name in (added := ("lstat", "is_symlink", "is_mount", "readlink")):  # outside the root, recorded before the call fails
-                with suppress(OSError): getattr(SELF.with_name(name), name)()  # a path each: 3.11 and 3.12 record some twice, via stat
-    assert outer[:4] == [str(folder), str(folder), str(SELF), "."] and list(dict.fromkeys(outer[4:])) == [
-        str(SELF.with_name(name)) for name in added], outer  # the recorder's own check, and nothing from the cases
+            routes = ("stat", "lstat", "is_file", "is_dir", "is_symlink", "is_mount", "readlink", "resolve", "exists", "glob")  # each
+            for name in (names := routes + ("info",) * hasattr(Path, "info")):  # route once, listed apart from probes, on its own link
+                (path := top.with_name(f"{top.name}-{name}")).symlink_to(top)  # beside the root, named after it and into it: outside only as an entry
+                list(top.parent.glob(path.name)) if name == "glob" else path.info if name == "info" else getattr(path, name)(), path.unlink()
+    assert outer[:4] == [str(folder), str(folder), str(SELF), "."] and set(outer[4:]) - {str(top.parent)} == {  # 3.11, 3.12 read it
+        str(top.with_name(f"{top.name}-{name}")) for name in names}, outer  # the recorder's own check, and nothing from the cases
     print("self-test OK")
     return 0
 
