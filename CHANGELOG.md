@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.49 lets `dev-batch` resume the same Claude coordinator after a connection failure, stream idle timeout or HTTP 5xx error. Retries after these errors and usage resets wait 5, 10, 15 and then 20 minutes, with a six-hour limit from the first failure (#259).
+
 - `dev-skills` 0.10.48 makes `dev-batch` wait up to 30 seconds for a stopped coordinator's process to exit before resuming the original session. If the process is still running, the loop backs off to avoid starting a copy (#251).
 
 - `dev-skills` 0.10.47 makes `dev-batch` drop a recorded PR that only mentions the issue unless it opened at or after the first implement session started. If a qualifying mention merges while the issue stays open, the row and its dependents wait for the issue to close (#253).
