@@ -352,7 +352,72 @@ test('C1: a closing PR merged before the row\'s first launch is never taken; the
   assert.equal(facts(later, { sessions: LAUNCHED, pr: 57 }).pr.number, 50);
 });
 
-test('NB1: a closed issue keeps its own merged closing PR, whenever it merged; otherwise it has no PR', () => {
+const mergedPr = (number, over = {}) => prNode(number, { state: 'MERGED', merged: true, mergedAt: '2026-01-03T00:00:00Z', ...over });
+const closedIssue = ({ source = mergedPr(51), willCloseTarget = false, links = [], stateReason = 'COMPLETED' } = {}) => build(n => {
+  Object.assign(n, { state: 'CLOSED', stateReason });
+  n.closedByPullRequestsReferences.nodes = links;
+  n.timelineItems.nodes = [xref(source, willCloseTarget)];
+});
+
+for (const [name, status, next] of [['A', 'merging', 'merged; waiting for the issue to close'], ['B', 'reviewing', '']]) {
+  test(`#261 AC-1 case ${name}: a completed issue keeps the recorded merged mention from ${status}`, () => {
+    const row = { issue: 41, status, next, pr: 51, head: 'bbbbbbb' };
+    const f = facts(closedIssue(), { pr: row.pr, sessions: LAUNCHED });
+    const result = advance({ row, facts: f, sessions: LAUNCHED, settings: {}, authorized: true });
+    assert.deepEqual([f.pr && f.pr.number, result.status, result.next, result.actions.map(a => a.kind)], [51, 'merged', '', []]);
+    assert.equal(f.pr.closesIssue, false);
+  });
+}
+
+test('#261 AC-3 case 1: a recorded mention opened at implement start counts even with no closure reason', () => {
+  const raw = closedIssue({ stateReason: null, source: mergedPr(51, { createdAt: LAUNCHED[1].startedAt }) });
+  const f = facts(raw, { pr: 51, sessions: LAUNCHED });
+  assert.deepEqual([f.pr?.number, f.pr?.closesIssue], [51, false]);
+});
+
+test('#261 AC-3 case 1: a closing PR that never merged does not displace the recorded merge', () => {
+  const raw = closedIssue({ links: [prNode(50, { state: 'CLOSED' })] });
+  assert.equal(facts(raw, { pr: 51, sessions: LAUNCHED }).pr?.number, 51);
+});
+
+test('#261 AC-3 case 2: a recorded closing cross-reference counts without an implement session', () => {
+  const f = facts(closedIssue({ willCloseTarget: true }), { pr: 51 });
+  assert.deepEqual([f.pr?.number, f.pr?.closesIssue], [51, true]);
+});
+
+for (const [name, issue, options, reason = 'completed'] of [
+  ['AC-3 case 3: unrecorded mention', {}, { pr: null }],
+  ['AC-3 case 4: another login', { source: mergedPr(51, { author: { login: 'someone-else' } }) }],
+  ['AC-3 case 5: same number in another repository', { source: mergedPr(51, { baseRepository: { nameWithOwner: 'example-org/other-repo' } }) }],
+  ['AC-3 case 6: mention before implementation', { source: mergedPr(51, { createdAt: '2026-01-01T23:59:59Z' }) }],
+  ['AC-4 case 1: not planned', { stateReason: 'NOT_PLANNED' }, {}, 'not planned'],
+  ['AC-4 case 1: duplicate', { stateReason: 'DUPLICATE' }, {}, 'duplicate'],
+  ['AC-4 case 2: open PR', { source: prNode(51) }],
+  ['AC-4 case 3: closed unmerged PR', { source: prNode(51, { state: 'CLOSED' }) }],
+  ['AC-4 case 4: another login’s merged closing PR', { links: [mergedPr(50, { author: { login: 'someone-else' } })] }],
+  ['AC-4 case 5: no implement session', {}, { sessions: [] }],
+]) {
+  test(`#261 ${name} raises issue-closed`, () => {
+    const { pr, sessions } = { pr: 51, sessions: LAUNCHED, ...options };
+    const f = facts(closedIssue(issue), { pr, sessions });
+    assert.equal(f.pr, null);
+    const row = { issue: 41, status: 'reviewing', pr, next: '' };
+    const result = advance({ row, facts: f, sessions, settings: {}, authorized: true });
+    assert.equal(result.status, 'blocked');
+    assert.equal(result.next, `issue closed (${reason}) without a merged PR of this batch`);
+    assert.deepEqual(result.actions.map(a => [a.kind, a.judgment]), [['issue-closed', true]]);
+  });
+}
+
+test('#261 AC-4 case 6: our merged closing PR takes precedence over a different recorded merge', () => {
+  const row = { issue: 41, status: 'reviewing', pr: 51, next: '' };
+  const f = facts(closedIssue({ links: [mergedPr(50)] }), { pr: row.pr, sessions: LAUNCHED });
+  assert.deepEqual([f.pr?.number, f.pr?.closesIssue], [50, true]);
+  const result = advance({ row, facts: f, sessions: LAUNCHED, settings: {}, authorized: true });
+  assert.deepEqual([result.status, result.pr, result.next, result.actions], ['merged', 50, '', []]);
+});
+
+test('NB1: a completed issue keeps its own merged closing PR whenever it merged', () => {
   const closedBy = (over = {}) => build((n) => {
     Object.assign(n, { state: 'CLOSED', stateReason: 'COMPLETED' });
     Object.assign(pr(n), { state: 'MERGED', merged: true, mergedAt: '2025-12-31T00:00:00Z', ...over });

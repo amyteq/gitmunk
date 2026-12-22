@@ -376,7 +376,11 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const candidate = rowPr && [...links, ...(closing.length ? [] : timeline.map(t => t.source))]
     .find((p) => ours(p) && p.number === rowPr && p.state !== 'CLOSED');
   const kept = candidate && (closingNumbers.has(rowPr) || after(candidate.createdAt, implementStart)) ? candidate : null;
-  const best = closedAs ? completed && closing.find((p) => p.merged) : kept || (closing.length ? closing : refs).sort((x, y) => y.number - x.number)[0];
+  // A merged closing PR by any login rules out falling back to the recorded PR.
+  const fallback = !held && kept?.merged && !links.some(p => p.merged) ? kept : null;
+  const best = closedAs
+    ? completed && (closing.find(p => p.merged) ?? fallback)
+    : kept || (closing.length ? closing : refs).sort((x, y) => y.number - x.number)[0];
   // A held row reads its recorded PR for display only. It never selects the task's PR.
   const recorded = raw.repository[`pr_${rowPr}`] ?? (held && [...links, ...timeline.map(t => t.source)].find(p => inRepo(p) && p.number === rowPr));
   if (best && gh) completeLabels(gh, repo, best.number, best);

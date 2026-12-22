@@ -800,6 +800,50 @@ test('C1: a merged mention after implementation starts cannot release a dependen
   }
 });
 
+for (const [name, status, next] of [['A', 'merging', 'merged; waiting for the issue to close'], ['B', 'reviewing', '']]) {
+  test(`#261 AC-1 case ${name}: completing the issue from ${status} releases the dependent in the same tick`, () => {
+    const task = row(1, 41, { status, next, pr: 50, head: 'bbbbbbb' });
+    const dependent = row(2, 42, { deps: [41], batch: 2, status: 'waiting' });
+    const w = world({ rows: [task, dependent] });
+    w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'stopped' });
+    if (status === 'reviewing') w.agent('er-pr50m', { stage: 'merge', issue: 41, pr: 50, state: 'done' });
+    w.issues[41] = { closed: 'COMPLETED', mention: { number: 50, merged: true } };
+    const tick = w.tick(T(11));
+    const [done, dispatched] = w.ledger().rows;
+    assert.deepEqual([done.status, done.pr, done.head, done.next, w.pending().map(e => e.type)], ['merged', 50, 'aaaaaaa', '', []]);
+    assert.deepEqual([dispatched.status, tick.launched], ['refining', ['er-i42r']]);
+    assert.deepEqual(tick.stopped, status === 'reviewing' ? ['er-pr50m'] : []);
+  });
+}
+
+test('#261 AC-2 case 4: a row blocked at issue-closed recovers without an owner edit', () => {
+  const next = 'issue closed (completed) without a merged PR of this batch';
+  const w = world({ rows: [row(1, 41, { status: 'blocked', next, pr: 50, head: 'bbbbbbb' })] });
+  w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'stopped' });
+  w.issues[41] = { closed: 'COMPLETED', mention: { number: 50, merged: true } };
+  w.tick(T(11));
+  const [done] = w.ledger().rows;
+  assert.deepEqual([done.status, done.pr, done.head, done.next], ['merged', 50, 'aaaaaaa', '']);
+  assert.ok(!w.pending().some(e => e.type === 'issue-closed'));
+});
+
+for (const [name, closed, merged, pr, reason] of [
+  ['case 1: not planned', 'NOT_PLANNED', true, null, 'not planned'],
+  ['case 1: duplicate', 'DUPLICATE', true, null, 'duplicate'],
+  ['case 2: open PR', 'COMPLETED', false, null, 'completed'],
+  ['case 4: another login’s merged closing PR', 'COMPLETED', true, { number: 51, author: 'someone-else', merged: true }, 'completed'],
+]) {
+  test(`#261 AC-4 ${name} blocks the row and keeps its dependent waiting`, () => {
+    const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50 }), row(2, 42, { deps: [41], batch: 2 })] });
+    w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'stopped' });
+    w.issues[41] = { closed, mention: { number: 50, merged }, pr };
+    assert.deepEqual(w.tick(T(11)).launched, []);
+    assert.deepEqual(w.status(), { 41: 'blocked', 42: 'waiting' });
+    assert.equal(w.ledger().rows[0].next, `issue closed (${reason}) without a merged PR of this batch`);
+    assert.deepEqual(w.pending().map(e => [e.type, e.task]), [['issue-closed', 41]]);
+  });
+}
+
 test('C1: a body edit drops the PR from review without launching another review or merge', () => {
   const w = world({ rows: [row(1, 41, { status: 'reviewing', pr: 50, session: 'er-pr50' })] });
   w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50, state: 'working' });
@@ -1847,7 +1891,7 @@ test('a usage-limited merge session is not replaced once merge is no longer auth
   }
 });
 
-test('a closed issue is done only through its own merged closing PR, closed as completed (C30)', () => {
+test('without a recorded PR, a closed issue needs its own merged closing PR and completed closure (C30)', () => {
   // Closed as completed while our merged PR only mentions it; closed as not planned although our closing PR merged.
   for (const issue of [{ closed: 'COMPLETED', mention: { number: 50, merged: true } }, { closed: 'NOT_PLANNED', pr: { number: 50, merged: true } }]) {
     const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 42, { deps: [41], batch: 2 })] });

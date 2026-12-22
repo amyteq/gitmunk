@@ -61,11 +61,12 @@ const WAITING = {
   closure: 'merged; waiting for the issue to close',
 };
 
-export const mergedClosingPr = (pr) => pr?.merged && pr.closesIssue;
+// For a closed issue, issueFacts selects a PR only when the issue was completed.
+export const mergeCompletesRow = (f) => f?.pr?.merged && (f.pr.closesIssue || !!f.closedAs);
 
 // A merge finishes the worker's stage even when the row must wait for the issue to close.
 function wanted(f) {
-  if (mergedClosingPr(f.pr)) return 'merged';
+  if (mergeCompletesRow(f)) return 'merged';
   if (f.pr?.merged) return 'await-close';
   if (f.closedAs) return 'closed';
   if (f.pr) return !f.pr.evidence.ok ? 'review' : f.pr.checks === 'pending' ? 'checks' : 'merge';
