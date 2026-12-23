@@ -547,6 +547,45 @@ for (const [verdict, status] of [['owner', 'owner'], ['not-ready', 'blocked']]) 
   });
 }
 
+test('#263 AC-2 requeuing after a failed stop releases the finished refiner before relaunch', () => {
+  const w = refiningWorker('idle');
+  w.issues[41] = { refined: true, comments: [verdict41('owner', T(10, 1))] };
+  w.stopFails = true;
+  const failed = w.tick(T(10, 5));
+  assert.deepEqual([failed.launched, w.status()[41], w.sessions()[0].state], [[], 'owner', 'working']);
+  assert.deepEqual(failed.events.filter(e => e.type === 'stop-failed').map(e => e.session), ['er-i41r']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')), []);
+
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.stopFails = false;
+  const { stopped, launched } = w.tick(T(10, 10));
+  assert.deepEqual([stopped, launched, w.ledger().rows[0].session], [['er-i41r'], ['er-i41r2'], 'er-i41r2']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => [m.name, m.outcome]), [['er-i41r', 'fact reached']]);
+});
+
+test('#263 AC-2 releasing a hold stops a finished refiner at most once per tick after a usage limit', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold', session: 'er-i41r' })], cap: 1, accounts: ['A1', 'A2'] });
+  w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'working', status: 'idle' });
+  writeTranscript(w.accts[0], w.records[0].sessionId, [graceNote, turnEnd]);
+  w.issues[41] = { refined: true, comments: [verdict41('not-ready', T(10, 1))] };
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.stopFails = true;
+  const failed = w.tick(T(10, 5));
+  assert.deepEqual(failed.events.filter(e => e.type === 'stop-failed').map(e => e.session), ['er-i41r']);
+  assert.deepEqual(failed.launched, []);
+  w.stopFails = false;
+  const { stopped, launched } = w.tick(T(10, 10));
+  assert.deepEqual([stopped, launched], [['er-i41r'], ['er-i41r2']]);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
+});
+
+test('#263 AC-2 an open task PR releases an idle refiner without a verdict', () => {
+  const w = refiningWorker('idle');
+  w.issues[41] = { pr: { number: 50 } };
+  const { stopped, launched } = w.tick(T(10, 10));
+  assert.deepEqual([stopped, launched, w.status()[41]], [['er-i41r'], ['er-pr50'], 'reviewing']);
+});
+
 for (const verdict of ['owner', 'not-ready', 'ready']) {
   test(`#263 AC-2 a relaunched idle refiner waits past an older ${verdict} verdict on the same revision`, () => {
     const w = world({ rows: [row(1, 41)], cap: 1 });
