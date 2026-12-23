@@ -45,9 +45,9 @@ export function waitForExit(pid, { timeoutMs = 30_000, intervalMs = 100, alive =
   return true;
 }
 
-export function resume(ctx, { id, sessionId }) {
+export function resume(ctx, { id, sessionId }, message) {
   // Any extra option asks Claude to start a copy instead of waking the stopped session.
-  const result = callClaude(ctx, ['--bg', '--resume', sessionId, '--', 'continue']);
+  const result = callClaude(ctx, ['--bg', '--resume', sessionId, '--', message]);
   if (result.error || result.code !== 0) return false;
   const out = stripVTControlCharacters(result.stdout ?? '');
   const receipts = [...out.matchAll(/^backgrounded · ([a-f0-9]{8})(?: · [^\r\n]*)?\r?$/gm)];

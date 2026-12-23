@@ -516,6 +516,135 @@ function writeTranscript(account, sessionId, entries) {
   writeFileSync(join(project, `${sessionId}.jsonl`), entries.map(entry => JSON.stringify({ sessionId, ...entry })).join('\n'));
 }
 
+function refiningWorker(status) {
+  const name = 'er-i41r';
+  const w = world({ rows: [row(1, 41, { status: 'refining', session: name })], cap: 1 });
+  w.agent(name, { stage: 'refine', issue: 41, state: 'working', status });
+  return w;
+}
+
+const verdict41 = (state, at, revision = 1) => ask(`<!-- dev-batch:verdict issue=41 revision=${revision} state=${state} -->`, new Date(at).toISOString());
+
+test('#263 AC-1 AC-2 idle refine with a ready verdict releases its slot before stall', () => {
+  const w = refiningWorker('idle');
+  w.issues[41] = { refined: true, comments: [verdict41('ready', T(10, 1))] };
+  const { stopped, launched } = w.tick(T(10, 5));
+  const status = w.status()[41];
+  w.tick(T(14, 1)); // Four hours after the last GitHub activity.
+  assert.deepEqual({ stopped, launched, status, atFourHours: w.status()[41], judgments: w.pending().map(e => e.type) }, {
+    stopped: ['er-i41r'], launched: ['er-i41a'], status: 'implementing', atFourHours: 'implementing', judgments: [],
+  });
+  assert.deepEqual(w.events().filter(e => e.type === 'stop').map(e => e.session), ['er-i41r']);
+});
+
+for (const [verdict, status] of [['owner', 'owner'], ['not-ready', 'blocked']]) {
+  test(`#263 AC-2 idle refine stops on a current ${verdict} verdict`, () => {
+    const w = refiningWorker('idle');
+    w.issues[41] = { refined: true, comments: [verdict41(verdict, T(10, 1))] };
+    const { stopped, launched } = w.tick(T(10, 5));
+    assert.deepEqual([stopped, launched, w.status()[41]], [['er-i41r'], [], status]);
+    if (verdict === 'not-ready') assert.deepEqual(w.pending().map(e => e.type), ['refine-not-ready']);
+  });
+}
+
+for (const [verdict, expected, actions] of [
+  ['ready', { status: 'implementing', session: 'er-i41a' }, { launched: ['er-i41a'], events: ['stop', 'launch', 'stage-done'] }],
+  ['owner', { status: 'owner', next: 'decision needed on #41' }, { events: ['stop', 'owner-question'] }],
+  ['not-ready', { status: 'blocked', next: 'refine: not ready' }, { events: ['stop', 'refine-not-ready'], judgments: ['refine-not-ready'] }],
+]) {
+  test(`#263 AC-2 a refiner that needed input returns idle with the ${verdict} verdict`, () => {
+    const w = refiningWorker();
+    w.set('er-i41r', 'blocked');
+    checkTick(w, T(10, 1), [row(1, 41, { status: 'blocked', session: 'er-i41r', next: 'er-i41r needs input' })],
+      { events: ['session-blocked'], judgments: ['session-blocked'] });
+
+    Object.assign(w.agents[w.accts[0].dir][0], { state: 'working', status: 'idle' });
+    w.issues[41] = { refined: true, comments: [verdict41(verdict, T(10, 2))] };
+    checkTick(w, T(10, 5), [row(1, 41, { session: 'er-i41r', ...expected })], { stopped: ['er-i41r'], ...actions });
+    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
+  });
+}
+
+test('#263 AC-2 requeuing after a failed stop releases the finished refiner before relaunch', () => {
+  const w = refiningWorker('idle');
+  w.issues[41] = { refined: true, comments: [verdict41('owner', T(10, 1))] };
+  w.stopFails = true;
+  const failed = w.tick(T(10, 5));
+  assert.deepEqual([failed.launched, w.status()[41], w.sessions()[0].state], [[], 'owner', 'working']);
+  assert.deepEqual(failed.events.filter(e => e.type === 'stop-failed').map(e => e.session), ['er-i41r']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')), []);
+
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.stopFails = false;
+  const { stopped, launched } = w.tick(T(10, 10));
+  assert.deepEqual([stopped, launched, w.ledger().rows[0].session], [['er-i41r'], ['er-i41r2'], 'er-i41r2']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => [m.name, m.outcome]), [['er-i41r', 'fact reached']]);
+});
+
+test('#263 AC-2 releasing a hold stops a finished refiner at most once per tick after a usage limit', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold', session: 'er-i41r' })], cap: 1, accounts: ['A1', 'A2'] });
+  w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'working', status: 'idle' });
+  writeTranscript(w.accts[0], w.records[0].sessionId, [graceNote, turnEnd]);
+  w.issues[41] = { refined: true, comments: [verdict41('not-ready', T(10, 1))] };
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.stopFails = true;
+  const failed = w.tick(T(10, 5));
+  assert.deepEqual(failed.events.filter(e => e.type === 'stop-failed').map(e => e.session), ['er-i41r']);
+  assert.deepEqual(failed.launched, []);
+  w.stopFails = false;
+  const { stopped, launched } = w.tick(T(10, 10));
+  assert.deepEqual([stopped, launched], [['er-i41r'], ['er-i41r2']]);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
+});
+
+test('#263 AC-2 an open task PR releases an idle refiner without a verdict', () => {
+  const w = refiningWorker('idle');
+  w.issues[41] = { pr: { number: 50 } };
+  const { stopped, launched } = w.tick(T(10, 10));
+  assert.deepEqual([stopped, launched, w.status()[41]], [['er-i41r'], ['er-pr50'], 'reviewing']);
+});
+
+for (const verdict of ['owner', 'not-ready', 'ready']) {
+  test(`#263 AC-2 a relaunched idle refiner waits past an older ${verdict} verdict on the same revision`, () => {
+    const w = world({ rows: [row(1, 41)], cap: 1 });
+    w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'stopped' });
+    w.issues[41] = { refined: true, verdict };
+    assert.deepEqual(tick({ ...w.ctx(T(11)), refine: 41 }).launched, ['er-i41r2']);
+    w.agents[w.accts[0].dir].at(-1).status = 'idle';
+    const waiting = w.tick(T(11, 5));
+    assert.deepEqual([waiting.stopped, waiting.launched, w.status()[41]], [[], [], 'refining']);
+
+    w.issues[41].comments = [verdict41('ready', T(11, 6))];
+    const done = w.tick(T(11, 10));
+    assert.deepEqual([done.stopped, done.launched, w.status()[41]], [['er-i41r2'], ['er-i41a'], 'implementing']);
+  });
+}
+
+for (const [name, revision, minute] of [
+  ['#263 AC-1 AC-2 a ready verdict timestamped at launch keeps the slot until stall', 1, 0],
+  ['#263 AC-2 an idle refiner with only a stale verdict holds its slot until stall', 2, 1],
+]) {
+  test(name, () => {
+    const w = refiningWorker('idle');
+    const node = issueNode(41, { refined: true });
+    node.comments.nodes[1] = verdict41('ready', T(10, minute), revision);
+    w.targets[REPO + '#41'] = node;
+    const stall = T(14, minute);
+    for (const [at, status] of [[T(10, 5), 'refining'], [stall - 60_000, 'refining'], [stall, 'blocked']]) {
+      const { stopped, launched } = w.tick(at);
+      assert.deepEqual([stopped, launched, w.status()[41]], [[], [], status]);
+    }
+    assert.deepEqual(w.pending().map(e => e.type), ['stall']);
+  });
+}
+
+test('#263 AC-2 a ready verdict leaves a working refiner alone without idle status', () => {
+  const w = refiningWorker();
+  w.issues[41] = { refined: true, comments: [verdict41('ready', T(10, 1))] };
+  const { stopped, launched } = w.tick(T(10, 5));
+  assert.deepEqual([stopped, launched, w.status()[41]], [[], [], 'refining']);
+});
+
 for (const [stage, name, status, next, successor] of [
   ['implement', 'er-i41a', 'implementing', 'reviewing', 'er-pr50'],
   ['review', 'er-pr50', 'reviewing', 'merging', 'er-pr50m'],
@@ -5012,7 +5141,8 @@ function codexProfileWorld(count = 1) {
     try {
       process.env.CODEX_HOME = home;
       return tick({ ...ctx, readCodexUsage: () => { calls++; return { at: new Date(now).toISOString(), ...usage }; },
-        launchCodex: (dir, checkout, rec) => {
+        launchCodex: (dir, checkout, rec, opts) => {
+          w.lastScope = opts.scope;
           mkdirSync(join(dir, 'codex'), { recursive: true });
           writeFileSync(join(dir, 'codex', rec.id + '.json'), JSON.stringify({ id: rec.id, attempt: rec, endedAt: new Date(now).toISOString(), exitCode: 1 }));
           return { id: rec.id };
@@ -5023,6 +5153,103 @@ function codexProfileWorld(count = 1) {
     state: () => JSON.parse(readFileSync(join(w.dir, 'loop.json'))) };
 }
 const codexReading = (percent, at = T(13)) => ({ windows: [{ name: 'primary', usedPercent: percent, resetsAt: at / 1000 }] });
+
+function checkRelaunch(scope, earlier) {
+  const lines = scope.split('\n').filter(line => /check the issue, branches, PRs and worktrees.*before starting/i.test(line));
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0].includes(earlier));
+}
+
+test('#263 AC-5 Claude relaunch after failure names only the latest worker of this row and stage', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a2' })] });
+  w.issues[41] = { refined: true };
+  w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'stopped' });
+  w.agent('er-i41a2', { stage: 'implement', issue: 41, state: 'failed' });
+  w.agent('er-i42a', { stage: 'implement', issue: 42, state: 'stopped' });
+  assert.deepEqual(w.tick(T(11)).launched, ['er-i41a3']);
+  assert.equal(w.sessions().at(-1).attempt, 2);
+  const { args } = w.launches()[0];
+  checkRelaunch(args.at(-2), 'er-i41a2');
+  assert.doesNotMatch(args.at(-2), /er-i41a\b|er-i42a/);
+  assert.equal(args.at(-1), '/goal Execute from https://github.com/example-org/example-repo/issues/41#issuecomment-1. Deliver the change. Continue until done.');
+});
+
+test('#263 AC-5 a Claude usage limit names the previous worker on the same attempt', () => {
+  const w = graceWorld({ accounts: ['A1', 'A2'] });
+  assert.deepEqual(w.tick(T(13, 45)).launched, ['er-i41a2']);
+  assert.equal(w.sessions().at(-1).attempt, 1);
+  checkRelaunch(w.launches()[0].args.at(-2), 'er-i41a');
+});
+
+test('#263 AC-5 first launch ignores other rows and stages, Codex retry names its predecessor', () => {
+  const { w, run } = codexProfileWorld();
+  w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'stopped' });
+  w.agent('er-i42a', { stage: 'implement', issue: 42, state: 'stopped' });
+  assert.deepEqual(run(T(10), null, 'azure').launched, ['er-i41a']);
+  assert.doesNotMatch(w.lastScope, /er-i41r|er-i42a|worktrees/);
+  assert.deepEqual(run(T(10, 5), null, 'azure').launched, ['er-i41a2']);
+  checkRelaunch(w.lastScope, 'er-i41a');
+});
+
+function markCodexLimit(w) {
+  const file = join(w.dir, 'codex', w.sessions().at(-1).id + '.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), rateLimitSign: true }));
+}
+
+test('#263 AC-1 AC-3 two rate limits on fixed azure preserve attempt 1', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), null, 'azure');
+  markCodexLimit(w);
+  run(T(11, 1), null, 'azure');
+  markCodexLimit(w);
+  run(T(11, 2), null, 'azure');
+  const [{ status, next }] = w.ledger().rows;
+  const limits = w.events().filter(e => e.type === 'limit').length;
+  const failures = w.pending().filter(e => e.type === 'stage-failed').length;
+  assert.deepEqual({ status, limits, failures, attempts: w.sessions().map(r => r.attempt) },
+    { status: 'implementing', limits: 2, failures: 0, attempts: [1, 1] }, next);
+});
+
+for (const profile of ['azure', 'chatgpt', null]) {
+  const label = profile ?? 'default Codex profile';
+  test(`#263 AC-3 ${label} waits one hour from a limit without reading usage`, () => {
+    const { w, run, calls } = codexProfileWorld();
+    run(T(10), null, profile);
+    markCodexLimit(w);
+    for (const now of [T(10, 5), T(10, 59)]) {
+      assert.deepEqual(run(now, null, profile).launched, []);
+      assert.equal(w.status()[41], 'implementing');
+    }
+    const until = '2026-11-19T11:00:00.000Z';
+    assert.deepEqual(w.events().filter(e => e.type === 'limit').map(e => e.detail), [{ profile, until }]);
+    assert.deepEqual(w.pending().map(e => e.type), ['accounts-at-cap']);
+    assert.deepEqual(w.loop().codexCooling, { [profile ?? '(default)']: T(11) });
+    const { rows, log } = w.ledger();
+    assert.match(rows[0].next, /rate limit/);
+    assert.ok(rows[0].next.includes(label) && rows[0].next.includes(until));
+    assert.equal(log.filter(entry => entry.event === rows[0].next).length, 1);
+    assert.deepEqual(run(T(11, 1), null, profile).launched, ['er-i41a2']);
+    assert.deepEqual(w.sessions().map(r => r.attempt), [1, 1]);
+    assert.equal(calls(), 0);
+  });
+}
+
+test('#263 AC-3 two ordinary fixed profile failures exhaust the attempts', () => {
+  const { w, run } = codexProfileWorld();
+  for (const now of [T(10), T(10, 5), T(10, 10)]) run(now, null, 'azure');
+  assert.equal(w.status()[41], 'blocked');
+  assert.match(w.ledger().rows[0].next, /implement failed 2 attempts/);
+  assert.deepEqual(w.pending().map(e => e.type), ['stage-failed']);
+});
+
+test('#263 AC-3 switching fixed profiles during cooldown keeps the attempt', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), null, 'azure');
+  markCodexLimit(w);
+  assert.deepEqual(run(T(10, 5), null, 'azure').launched, []);
+  assert.deepEqual(run(T(10, 6), null, 'azure2').launched, ['er-i41a2']);
+  assert.deepEqual(w.sessions().map(r => [r.profile, r.attempt]), [['azure', 1], ['azure2', 1]]);
+});
 
 test('a missing implementation profile keeps its path in the local refusal', () => {
   const { w, run } = codexProfileWorld();
@@ -5499,10 +5726,12 @@ function resumeWorld(options = {}) {
   w.usage(0, 100, 10, reset);
   w.actions = () => w.claudeCalls.filter(c => c.args[0] === 'stop' || c.args[0] === '--bg');
   w.coordinatorFiles = () => coordinatorFiles.map(file => readFileSync(join(w.dir, file), 'utf8'));
-  w.resumeCalls = [
+  w.callsAfter = trigger => [
     { cfg, cwd: '/w', args: ['stop', id] },
-    { cfg, cwd: '/w', args: ['--bg', '--resume', agent.sessionId, '--', 'continue'] },
+    { cfg, cwd: '/w', args: ['--bg', '--resume', agent.sessionId, '--',
+      `The dev-batch loop resumed this session after ${trigger}. Check delivered/ and the ledger rows for unfinished judgments, then re-arm your background wait.`] },
   ];
+  w.resumeCalls = w.callsAfter(`the usage limit reset at ${resetIso}`);
   w.changes = () => w.events().filter(e => e.type !== 'ledger-write');
   w.entry = (at, type, extra) => fs.appendFileSync(w.transcript, JSON.stringify({ timestamp: new Date(at).toISOString(), type, ...extra }) + '\n');
   w.live = (status, pid = 100) => {
@@ -5562,8 +5791,16 @@ function errorWorld(fields = connection, options = {}) {
   const w = resumeWorld({ setting: 'off', ...options });
   w.usage(0, 10, 10);
   apiError(w, reset - 1, fields);
+  w.resumeCalls = w.callsAfter(`API error ${fields.apiError ?? fields.apiErrorStatus}`);
   return w;
 }
+
+test('#263 AC-5 coordinator resumes with the reset time or API error and recovery instructions', () => {
+  for (const w of [retryWorld('reset'), retryWorld('error')]) {
+    w.tick(reset);
+    assert.deepEqual(w.actions(), w.resumeCalls);
+  }
+});
 
 function checkErrorResume(w, kind = 'connection_failed') {
   assert.deepEqual(w.actions(), w.resumeCalls);
@@ -5692,7 +5929,7 @@ test('#259 AC-3: a reset takes priority during error backoff and a takeover canc
     if (takeover) w.put('coordinator-display.json', { ...w.get('coordinator-display.json'), selection: 'new' });
     w.tick(T(12, 3));
     w.tick(T(12, 5));
-    assert.deepEqual(w.actions().slice(1), takeover ? [] : w.resumeCalls);
+    assert.deepEqual(w.actions().slice(1), takeover ? [] : w.callsAfter('the usage limit reset at 2026-11-19T12:03:00.000Z'));
     assert.equal(w.pending().length, takeover ? 0 : 1);
   }
 });
@@ -6056,7 +6293,7 @@ test('#252 AC-1: off tracks the later reset without choosing a target or stoppin
   assert.deepEqual(w.ledger().log, []);
   w.entry(reset, 'assistant');
   w.tick(T(14));
-  assert.deepEqual(w.actions(), w.resumeCalls);
+  assert.deepEqual(w.actions(), w.callsAfter('the usage limit reset at 2026-11-19T14:00:00.000Z'));
   checkReset(w, '2026-11-19T14:00:00.000Z');
   assert.deepEqual(w.changes().map(e => e.type), ['coordinator-reset', 'coordinator-resumed']);
   assert.ok(!w.claudeCalls.some(c => c.cfg === w.accts[1].dir && c.args[0] === 'auth'));
@@ -6306,7 +6543,7 @@ test('#252 AC-4: classify the resumed turn before moving to a new usage window',
   w.tick(T(12, 7));
   assert.deepEqual(w.actions(), w.resumeCalls);
   w.tick(T(14));
-  assert.deepEqual(w.actions(), [...w.resumeCalls, ...w.resumeCalls]);
+  assert.deepEqual(w.actions(), [...w.resumeCalls, ...w.callsAfter('the usage limit reset at 2026-11-19T14:00:00.000Z')]);
   assert.deepEqual(w.pending().map(e => e.detail.reset), [resetIso, '2026-11-19T14:00:00.000Z']);
 });
 
@@ -6569,7 +6806,7 @@ test('#203 AC-7g: a later saturated window defers once and moves the activity cu
     assert.equal(w.ledger().log.filter(l => l.event.includes('2026-11-19T14:00:00.000Z')).length, 1);
   }
   w.tick(T(14));
-  assert.deepEqual(w.actions(), w.resumeCalls);
+  assert.deepEqual(w.actions(), w.callsAfter('the usage limit reset at 2026-11-19T14:00:00.000Z'));
   assert.ok(w.events().find(e => e.type === 'coordinator-resumed').detail.includes('2026-11-19T14:00:00.000Z'));
 });
 

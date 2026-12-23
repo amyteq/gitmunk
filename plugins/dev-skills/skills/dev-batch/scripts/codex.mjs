@@ -5,9 +5,10 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, isAbsolute, join, sep } from 'node:path';
 import { addIssueWorktree, issueWorktree } from '../../../scripts/worktree.mjs';
-import { LIMIT_DIAGNOSTIC, RATE_LIMIT, codexHome, profileRoutes, readCodexUsage, resolveCodex, selectProfile } from '../../../scripts/codex-profiles.mjs';
+import { LIMIT_DIAGNOSTIC, RATE_LIMIT, codexHome, profileRoutes, profileWait, readCodexUsage, resolveCodex, selectProfile } from '../../../scripts/codex-profiles.mjs';
 import { fileURLToPath } from 'node:url';
 import { batchDirectories, batchStateRoot } from './config.mjs';
+import { publicProfileNames } from './summary.mjs';
 import { isUuid } from './wake-server.mjs';
 
 const worker = fileURLToPath(new URL('./codex-worker.py', import.meta.url));
@@ -32,9 +33,22 @@ export function records(dir) {
   return restored.length ? [...rows, ...restored].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt)) : rows;
 }
 
+// Parentheses cannot occur in a profile name, so a named profile never shares the default's cooldown.
+export const coolingKey = profile => profile ?? '(default)';
+
+export function implementationWait({ impl_profile: profile, codex_usage_cap: cap }, until) {
+  if (Array.isArray(profile)) return profileWait(publicProfileNames(profile), cap, until);
+  const label = profile == null ? 'default Codex profile' : `Codex profile ${publicProfileNames([profile])[0]}`;
+  return `The ${label} hit a rate limit. Retry at ${new Date(until).toISOString()}`;
+}
+
 export function chooseImplementation(settings, read, cooling, now) {
   const profile = settings.impl_profile;
-  if (!Array.isArray(profile)) return { profile: profile ?? null };
+  if (!Array.isArray(profile)) {
+    const key = coolingKey(profile);
+    if (Object.hasOwn(cooling, key) && cooling[key] > now) return { waitUntil: cooling[key] };
+    return { profile: profile ?? null };
+  }
   const routes = profileRoutes(profile, codexHome(process.env), { batch: true });
   const { usage, reason, ...choice } = selectProfile(routes, settings.codex_usage_cap, read, cooling, now);
   return { ...choice, codex_usage: { ...usage, reason } };
@@ -86,7 +100,7 @@ export function launch(dir, checkout, rec, opts, facts) {
     rec.revision = facts.task.revision;
     const r = spawnSync('python3', ['-I', worker], { cwd: checkout, env, encoding: 'utf8',
       input: JSON.stringify({ ...opts, node: process.execPath,
-        ...(rec.codex_usage && { limitPatterns: { event: RATE_LIMIT.source, stderr: LIMIT_DIAGNOSTIC.source } }),
+        limitPatterns: { event: RATE_LIMIT.source, stderr: LIMIT_DIAGNOSTIC.source },
         taskBody: facts.taskBody, attempt: rec, journal: journal(dir, rec.id) }) });
     if (r.error) return { error: r.error.message };
     if (r.status !== 0) return { error: 'Codex launcher requires Linux and Python 3.11 or newer' };

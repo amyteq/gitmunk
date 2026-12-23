@@ -4370,14 +4370,14 @@ processTest('subscription implement sizing follows the selected child model afte
   assert.deepEqual(attempt.compaction, { requested: 320000, contextWindow: 128000, nativeLimit: 115200 });
 });
 
-function reviewInterview(askingStage = 'review') {
+function reviewInterview(askingStage = 'review', options) {
   const node = json(fileURLToPath(new URL('./fixtures/facts-base.json', import.meta.url))).data.repository.issue_41;
   if (askingStage === 'merge') {
     const [pr] = node.closedByPullRequestsReferences.nodes;
     const commit = `https://github.com/${REPO}/commit/`;
     pr.comments.nodes.push(decisionComment(9, `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](${commit}${pr.headRefOid})\nBase: [y](${commit}${'b'.repeat(40)})\nVerdict: approval-eligible`));
   }
-  const w = decisionBatch('native', node);
+  const w = decisionBatch('native', node, options);
   if (askingStage === 'merge') w.set(v => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(/(\| #42 Import \| #41 \| B2 \| )[^|]+( \|)/, '$1⏸️$2'); });
   const q = decisionComment(10, '<!-- dev-batch:owner issue=41 -->\nF004: Format?\nF005: Encoding?');
   w.comments(q);
@@ -4399,6 +4399,53 @@ function reviewInterview(askingStage = 'review') {
   assert.equal(w.decision('confirm', '--fingerprint', check.fingerprint).status, 'verified');
   return { w, pick, q, launches };
 }
+
+test('#263 AC-5 explicit review relaunch names the earlier review in scope', () => {
+  const { w, pick } = reviewInterview();
+  assert.equal(pick().launched, 'er-pr502');
+  const args = w.calls('claude', '--bg').at(-1).argv;
+  assert.match(args.at(-2), /er-pr50\b.*check the issue, branches, PRs and worktrees.*before starting/i);
+  assert.match(args.at(-1), /^\/dev-review-pr pr=50 /);
+});
+
+function refusedPickup(w, stage, error, detail) {
+  const { code, out, text } = w.cli('launch', '--task', '41', '--stage', stage, '--comment', '10', '--selection', w.selection);
+  assert.deepEqual([code, out?.error], [1, error], text);
+  assert.match(out.detail, detail);
+}
+
+test('#263 AC-6 interview pickup identifies unreadable accounts, working sessions and unconfirmed launches', () => {
+  const { w, pick } = reviewInterview('review', { accounts: ['A1', 'A2'] });
+  w.set(v => { v.agentsFail = [w.accts[1].dir]; });
+  refusedPickup(w, 'review', 'session-unknown', /session list.*A2/);
+  const [old] = json(w.file('sessions.json'));
+  w.set(v => {
+    delete v.agentsFail;
+    v.agents[w.accts[0].dir] = [{ ...old, cwd: w.checkout, state: 'working' }];
+  });
+  refusedPickup(w, 'review', 'session-working', /er-pr50 is still working/);
+  w.set(v => { delete v.agents[w.accts[0].dir][0].name; });
+  refusedPickup(w, 'review', 'session-working', /er-pr50 is still working/);
+  w.set(v => { v.agents[w.accts[0].dir][0].state = 'blocked'; });
+  refusedPickup(w, 'review', 'session-working', /er-pr50 is still blocked on #41/);
+  w.set(v => { v.agents[w.accts[0].dir] = []; });
+  assert.equal(preventSpawn(w, pick).retryable, true);
+  w.set(v => { v.agents[w.accts[0].dir] = [{ name: old.name + '2', state: 'done' }]; });
+  refusedPickup(w, 'review', 'session-unknown', /unconfirmed.*er-pr502.*listed/);
+});
+
+test('#263 AC-6 interview pickup explains unreadable decision receipts', () => {
+  const w = decisionBatch();
+  w.set(v => { v.sources[ISSUE].body = w.body().replace(w.ledger().decisions, '<!-- dev-batch:decisions broken -->'); });
+  refusedPickup(w, 'refine', 'decision-deferred', /cannot read.*ledger.*decision receipts/i);
+});
+
+test('#263 AC-6 interview pickup explains an outstanding coordinator refinement', () => {
+  const w = world();
+  w.selection = w.init('40', '--refine-owner', 'coordinator').out.selection;
+  assert.equal(w.cli('launch', '--task', '41', '--stage', 'refine').out.assignment, 'coordinator-refine');
+  refusedPickup(w, 'refine', 'decision-deferred', /coordinator refinement.*already requested/i);
+});
 
 test('merge lock contention leaves the pickup available and a refused claim drops only a fresh lock', () => {
   const { w, pick, launches } = reviewInterview('merge');
@@ -4718,21 +4765,34 @@ processTest('failed usage readings appear in status and the worker recognizes JS
     waitForAttempt(w, next.id, 'endedAt');
   }
 });
-processTest('a fixed subscription ignores a terminal limit message on both attempts', () => {
-  const w = implementationRoutes('chatgpt', 100);
-  w.cli('tick');
-  for (const attempt of [1, 2]) {
-    const rec = json(w.file('sessions.json')).at(-1);
-    assert.deepEqual([rec.attempt, rec.profile, rec.codex_usage], [attempt, 'chatgpt', undefined]);
+for (const profile of ['chatgpt', 'azure']) {
+  processTest(`#263 AC-3 fixed ${profile} worker waits on a limit and refuses explicit launch`, () => {
+    const w = implementationRoutes(profile, 100);
+    assert.equal(w.cli('tick').code, 0);
+    const [rec] = json(w.file('sessions.json'));
+    assert.deepEqual([rec.attempt, rec.profile, rec.codex_usage], [1, profile, undefined]);
     const running = waitForAttempt(w, rec.id, 'sessionId');
-    w.set(v => { v.finish = [running.sessionId]; v.exitCode = 1; v.limitMessage = "You've hit your usage limit"; });
-    waitForAttempt(w, rec.id, 'endedAt');
-    w.cli('tick');
-  }
-  assert.equal(w.readCount(), 0);
-  assert.deepEqual(w.cli('status').out.codexCooling, {});
-  assert.equal(lines(w.file('events.jsonl')).filter(e => e.type === 'stage-failed').length, 1);
-});
+    w.set(v => {
+      v.finish = [running.sessionId];
+      v.exitCode = 1;
+      if (profile === 'chatgpt') v.limitMessage = "You've hit your usage limit";
+      else v.limitStderr = 'HTTP 429 Too Many Requests';
+    });
+    const end = waitForAttempt(w, rec.id, 'endedAt');
+    assert.equal(end.rateLimitSign, true);
+    const until = Date.parse(end.endedAt) + 3600000;
+    assert.deepEqual(w.cli('tick').out.launched, []);
+    assert.deepEqual(w.cli('status').out.codexCooling, { [profile]: until });
+    const { code, out } = w.cli('launch', '--task', '41', '--stage', 'implement');
+    assert.deepEqual([code, out.error], [1, 'no-account']);
+    assert.match(out.detail, /rate limit/);
+    assert.ok(out.detail.includes(profile) && out.detail.includes(new Date(until).toISOString()));
+    assert.equal(w.readCount(), 0);
+    assert.equal(w.calls('codex', 'exec').length, 1);
+    assert.equal(w.ledger().rows[0].status, 'implementing');
+    assert.deepEqual(lines(w.file('events.jsonl')).filter(e => ['limit', 'stage-failed'].includes(e.type)).map(e => e.type), ['limit']);
+  });
+}
 
 test('config persists coordinator_failover and refuses invalid values without changing settings', () => {
   const w = world();
