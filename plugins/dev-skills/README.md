@@ -137,6 +137,8 @@ The session or phase record distinguishes the requested ceiling from the calcula
 
 ## Role worktrees
 
+Add `.claude/worktrees/` to your repository’s `.gitignore` and exclude it from linters that do not read `.gitignore`. This keeps the linter from checking a second copy of the repository.
+
 Run the installed helper from the repository checkout. Give each independent PR review a unique run ID and pass its verified head.
 
 ```bash

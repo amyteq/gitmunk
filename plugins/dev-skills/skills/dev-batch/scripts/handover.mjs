@@ -109,7 +109,7 @@ function retryAfterError(ctx, account, listed) {
   if (!entry) return;
   const kind = errorKind(entry);
   if (retry?.awaitingTurn) {
-    // A lone continue prompt is a failed turn. Other replies end this episode.
+    // A lone resume prompt is a failed turn. Other replies end this episode.
     if (!kind && entry.type !== 'user') {
       delete state.errorRetry;
       return;
@@ -134,8 +134,11 @@ function resumeCoordinator(ctx, retry, alias, listed) {
   const { cli, now, settings, st, ev } = ctx;
   const session = publicLocator(retry.name, settings.src) ?? 'unknown';
   const reset = retry.windowEnd != null;
-  const trigger = reset ? `the limit reset at ${new Date(retry.windowEnd).toISOString()}` : `API error ${retry.kind}`;
+  const resetAt = reset && new Date(retry.windowEnd).toISOString();
+  const trigger = reset ? `the limit reset at ${resetAt}` : `API error ${retry.kind}`;
   const detail = `coordinator ${session} after ${trigger}`;
+  const reason = reset ? `the usage limit reset at ${resetAt}` : trigger;
+  const message = `The dev-batch loop resumed this session after ${reason}. Check delivered/ and the ledger rows for unfinished judgments, then re-arm your background wait.`;
   const deadline = (retry.firstFailureAt ?? now) + 6 * HOUR;
 
   function failed(cause) {
@@ -178,7 +181,7 @@ function resumeCoordinator(ctx, retry, alias, listed) {
   const stopped = sessions.stop(accountCli, listed.id);
   if (stopped && !reset) retry.stopped = true;
   if (stopped && (safe.pid === null || sessions.waitForExit(safe.pid, ctx.resumeWait))
-    && sessions.resume(accountCli, listed)) {
+    && sessions.resume(accountCli, listed, message)) {
     delete retry.stopped;
     Object.assign(retry, { resumedAt: now, awaitingTurn: true, failures: 0 });
     const line = `resumed ${detail}`;

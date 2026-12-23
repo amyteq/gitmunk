@@ -128,7 +128,7 @@ export function reviewRun(stage, settings, previous, { fresh = false, dir } = {}
   return { runId, rounds, reviewConfig };
 }
 
-export function appendedScope({ stage, issue, settings = {}, authorization, extra, coordinator = false, runId }) {
+export function appendedScope({ stage, issue, settings = {}, authorization, extra, coordinator = false, runId, previous }) {
   const parts = [];
   if (authorization) parts.push(`Owner authorization, quoted verbatim: "${authorization}". It covers every action of this stage and no other.`);
   else parts.push('No owner authorization is recorded: take no action that needs one.');
@@ -136,7 +136,10 @@ export function appendedScope({ stage, issue, settings = {}, authorization, extr
   parts.push(coordinator
     ? 'Never block on an owner question. Handle other judgments first. Reuse a worker’s marked question in chat under Asking the owner. Use numbered text if waiting could delay work. Post only new batch-wide questions on the source.'
     : `To ask the owner a question, post it on the issue with the first line <!-- dev-batch:owner issue=${issue} --> and end your session; do not wait for an answer.`);
-  if (stage === 'refine') parts.push(`As your last step post exactly one verdict comment whose first line is <!-- dev-batch:verdict issue=${issue} revision=<R> state=ready|owner|not-ready --> (R is the revision of the task comment you refined), followed by one plain sentence.`);
+  if (stage === 'refine') {
+    if (settings.impl === 'codex') parts.push('The implement worker runs in Codex and may have no network access. In the work order and its /goal line, ask it only to edit files and run checks that work offline, ending with READY FOR PR. The coordinator commits, pushes, opens the PR and runs checks that need the network.');
+    parts.push(`As your last step post exactly one verdict comment whose first line is <!-- dev-batch:verdict issue=${issue} revision=<R> state=ready|owner|not-ready --> (R is the revision of the task comment you refined), followed by one plain sentence.`);
+  }
   if (stage === 'review') {
     if (runId) parts.push(`Use ${runId} as the run ID for this review and its published report markers.`);
     const c = (role) => ['profile', 'model', 'effort'].map(field => {
@@ -145,6 +148,7 @@ export function appendedScope({ stage, issue, settings = {}, authorization, extr
     }).filter(Boolean).join(', ') || 'the CLI defaults';
     parts.push(`The owner's choice for the review phases: reviewer ${settings.reviewer}: ${c('reviewer')}; fixer ${settings.fixer}: ${c('fixer')}.`);
   }
+  if (previous) parts.push(`The previous session for this stage was ${previous}. Check the issue, branches, PRs and worktrees for its work before starting.`);
   if (extra) parts.push(extra);
   return parts.join('\n\n');
 }

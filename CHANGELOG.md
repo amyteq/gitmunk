@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.51 lets `dev-batch` release idle refiners after a verdict and retry fixed or default Codex profiles after a rate limit without spending an attempt. Refinement now specifies offline work for Codex, resumed coordinators and relaunched workers get recovery instructions, and interview pickup refusals explain the cause (#263)
+
 - `dev-skills` 0.10.50 lets `dev-batch` finish an unheld row and release its dependents when the recorded task PR merged and the issue closed as completed, even if the PR only mentioned the issue (#261).
 
 - `dev-skills` 0.10.49 lets `dev-batch` resume the same Claude coordinator after a connection failure, stream idle timeout or HTTP 5xx error. Retries after these errors and usage resets wait 5, 10, 15 and then 20 minutes, with a six-hour limit from the first failure (#259).

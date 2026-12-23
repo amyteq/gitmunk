@@ -1,7 +1,7 @@
 import { automaticHandover } from './handover.mjs';
 import { read, readJson, recordRoute, writeAtomic, writeJson, saveCoordinator } from './state.mjs';
 import { savedSettings, stageAccounts, reviewEnvironment, stageCompaction, stageModels } from './config.mjs';
-import { activeCooling, coolUntil, profileWait } from '../../../scripts/codex-profiles.mjs';
+import { activeCooling, coolUntil } from '../../../scripts/codex-profiles.mjs';
 // The batch loop (spec §7, §9–§13, §16). `tick` reads the source and GitHub's facts and every account's sessions,
 // advances each row, stops and launches sessions, writes events and metrics, and splices the ledger back. `run`
 // repeats it under the lease; `reconcile` prepares a takeover. Every decision lives in the pure modules.
@@ -17,7 +17,7 @@ import { appendEvent, judgments as readJudgments, pendingCount, pidAlive, queueJ
 import { GithubUnavailable, fetchFacts, fetchFactsByRepo, issueFacts, launchHolds, readSource, sourceUrl, writeSource } from './facts.mjs';
 import { findRegion, isHeld, ownerEdits, parseLedger, renderLedger, reviewProgressText, spliceLedger, upgradeLedger } from './ledger.mjs';
 import { batchSummary, costAlerts, sessionRecord, summarizeTranscript } from './metrics.mjs';
-import { generatedLocator, publicAccount, publicLocator, publicProfileNames, stageSummary } from './summary.mjs';
+import { generatedLocator, publicAccount, publicLocator, stageSummary } from './summary.mjs';
 import { attemptName, nextFreeName, sessionName } from '../../../scripts/session.mjs';
 import { appendedScope, coveredRepos, grantsMerge, reviewRun, stagePrompt } from './prompts.mjs';
 import { reviewItemKey } from '../../../scripts/review-items.mjs';
@@ -377,10 +377,10 @@ export function tick(ctx) {
     if (rec.transport === 'codex') {
       const was = rec.state;
       Object.assign(rec, codex.observe(dir, rec));
-      if (rec.endedAt && rec.exitCode > 0 && rec.codex_usage && !rec.limitChecked) {
-        const metered = rec.codex_usage.reason === 'metered';
-        const after = metered ? null : usage(home(repoOf(rec)));
-        const until = coolUntil(rec.rateLimitSign, metered, after, s.codex_usage_cap, Date.parse(rec.endedAt));
+      if (rec.endedAt && rec.exitCode > 0 && !rec.limitChecked) {
+        const skipUsage = !rec.codex_usage || rec.codex_usage.reason === 'metered';
+        const after = skipUsage ? null : usage(home(repoOf(rec)));
+        const until = coolUntil(rec.rateLimitSign, skipUsage, after, s.codex_usage_cap, Date.parse(rec.endedAt));
         if (until !== null) {
           rec.limited = true;
           rec.coolUntil = until;
@@ -389,8 +389,9 @@ export function tick(ctx) {
         rec.limitChecked = true;
       }
       // The session index may have reached disk before loop.json on an interrupted tick.
-      if (rec.coolUntil > now && (!Object.hasOwn(st.codexCooling, rec.profile) || st.codexCooling[rec.profile] < rec.coolUntil)) {
-        st.codexCooling = { ...st.codexCooling, [rec.profile]: rec.coolUntil };
+      const key = codex.coolingKey(rec.profile);
+      if (rec.coolUntil > now && (!Object.hasOwn(st.codexCooling, key) || st.codexCooling[key] < rec.coolUntil)) {
+        st.codexCooling = { ...st.codexCooling, [key]: rec.coolUntil };
       }
       if (ENDED.has(rec.state) && !rec.metrics) ended.push(rec);
       if (rec.state === 'unknown' && was !== 'unknown') ev({ type: 'session-unknown', ...tag(rec), stage: rec.stage,
@@ -415,7 +416,7 @@ export function tick(ctx) {
       continue;
     }
     const was = rec.state;
-    const idle = agent?.status === 'idle' && ['implement', 'review', 'merge'].includes(rec.stage);
+    const idle = agent?.status === 'idle' && ['refine', 'implement', 'review', 'merge'].includes(rec.stage);
     // A stopped agent can still be listed as done or waiting at its prompt.
     if (was === 'stopped' && rec.endedAt && rec.metrics && (agent?.state === 'done' || idle)
         && rec.id === agent.id && rec.sessionId && rec.sessionId === agent.sessionId) continue;
@@ -760,7 +761,7 @@ export function tick(ctx) {
         continue;
       }
       if (selection.waitUntil !== undefined) {
-        const detail = profileWait(publicProfileNames(s.impl_profile), s.codex_usage_cap, selection.waitUntil);
+        const detail = codex.implementationWait(s, selection.waitUntil);
         const status = d.row.status === 'refining' ? 'refining'
           : d.row.status === 'implementing' || attempt > 1 ? 'implementing' : 'queued';
         Object.assign(d.next, { status, next: detail });
@@ -794,7 +795,8 @@ export function tick(ctx) {
     const name = nextFreeName(baseName, taken, attempt);
     const compaction = stageCompaction(s, onCodex);
     const opts = { name, ...stageModels(s, stage), compaction, mcp: s.mcp ?? 'none', // missing fails closed
-      scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId }), prompt };
+      scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId,
+        previous: records.findLast(r => keyOf(r) === keyOf(d.row) && r.stage === stage)?.name }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
       ...run, effort: opts.effort, autocompact: compaction.window ?? null, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, selection));

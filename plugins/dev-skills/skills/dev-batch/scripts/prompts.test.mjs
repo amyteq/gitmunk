@@ -54,6 +54,19 @@ test('refine prompt and scope', () => {
   assert.ok(s.includes('<!-- dev-batch:owner issue=41 -->') && s.includes('"go"') && s.includes('default in use until the owner changes it'));
 });
 
+test('#263 AC-4 only refinement for Codex requests an offline work order and Goal', () => {
+  const scope = (stage, options = {}) => appendedScope({ stage, issue: 41, settings: { ...settings, ...options } });
+  const paragraphs = scope('refine', { impl: 'codex' }).split('\n\n').filter(p => p.includes('READY FOR PR'));
+  assert.equal(paragraphs.length, 1);
+  assert.match(paragraphs[0], /implement worker runs in Codex.*may have no network/i);
+  assert.match(paragraphs[0], /work order.*\/goal.*only.*edit.*checks.*offline.*READY FOR PR/i);
+  assert.match(paragraphs[0], /coordinator.*commit.*push.*PR.*checks.*network/i);
+  for (const other of [scope('refine'), scope('refine', { impl: 'claude' }),
+    ...['implement', 'review', 'merge'].map(stage => scope(stage, { impl: 'codex' }))]) {
+    assert.doesNotMatch(other, /READY FOR PR|offline/);
+  }
+});
+
 test('review scope names each role\'s Codex profile; without one it carries the PR default policy (#103 AC3, F010)', () => {
   const before = appendedScope({ stage: 'review', issue: 41, settings, authorization: 'go' });
   // F010: the expected review scope, byte for byte and independent of this renderer; change it only with a deliberate prompt change.
