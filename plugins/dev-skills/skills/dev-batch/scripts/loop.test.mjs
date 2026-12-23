@@ -547,6 +547,24 @@ for (const [verdict, status] of [['owner', 'owner'], ['not-ready', 'blocked']]) 
   });
 }
 
+for (const [verdict, expected, actions] of [
+  ['ready', { status: 'implementing', session: 'er-i41a' }, { launched: ['er-i41a'], events: ['stop', 'launch', 'stage-done'] }],
+  ['owner', { status: 'owner', next: 'decision needed on #41' }, { events: ['stop', 'owner-question'] }],
+  ['not-ready', { status: 'blocked', next: 'refine: not ready' }, { events: ['stop', 'refine-not-ready'], judgments: ['refine-not-ready'] }],
+]) {
+  test(`#263 AC-2 a refiner that needed input returns idle with the ${verdict} verdict`, () => {
+    const w = refiningWorker();
+    w.set('er-i41r', 'blocked');
+    checkTick(w, T(10, 1), [row(1, 41, { status: 'blocked', session: 'er-i41r', next: 'er-i41r needs input' })],
+      { events: ['session-blocked'], judgments: ['session-blocked'] });
+
+    Object.assign(w.agents[w.accts[0].dir][0], { state: 'working', status: 'idle' });
+    w.issues[41] = { refined: true, comments: [verdict41(verdict, T(10, 2))] };
+    checkTick(w, T(10, 5), [row(1, 41, { session: 'er-i41r', ...expected })], { stopped: ['er-i41r'], ...actions });
+    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
+  });
+}
+
 test('#263 AC-2 requeuing after a failed stop releases the finished refiner before relaunch', () => {
   const w = refiningWorker('idle');
   w.issues[41] = { refined: true, comments: [verdict41('owner', T(10, 1))] };

@@ -521,11 +521,13 @@ export function tick(ctx) {
     // Only the stage decision sees a finished prompt as done. Its native record still holds capacity until stop succeeds.
     const promptFinished = x => atPrompt.has(x) && stageReached(x.stage, f)
       && (x.stage !== 'refine' || f.pr || Date.parse(f.verdict?.at) > Date.parse(x.startedAt));
+    const finishedRefiners = workers.filter(x => x.stage === 'refine' && promptFinished(x));
+    if (row.status === 'blocked' && row.next === `${row.session} needs input` && !f.pr?.merged
+        && finishedRefiners.some(x => x.name === row.session && x.state === 'working')) row = { ...row, status: 'refining', next: '' };
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // The owner can queue another refinement before the previous refiner stops.
-    const finishedRefiners = workers.filter(x => x.stage === 'refine' && promptFinished(x));
     for (const x of finishedRefiners) if (!r.actions.some(a => a.type === 'stop' && a.session === x.name)) r.actions.push({ type: 'stop', session: x.name });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
     if ((assignment || prior || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
