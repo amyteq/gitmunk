@@ -519,7 +519,9 @@ export function tick(ctx) {
     const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(recheckName(f.ownerQuestion.url));
     if (retry && existsSync(retry)) row.recheck = retry;
     // Only the stage decision sees a finished prompt as done. Its native record still holds capacity until stop succeeds.
-    const rowSessions = workers.map(x => atPrompt.has(x) && stageReached(x.stage, f) ? { ...x, state: 'done' } : x);
+    const promptFinished = x => atPrompt.has(x) && stageReached(x.stage, f)
+      && (x.stage !== 'refine' || f.pr || Date.parse(f.verdict?.at) > Date.parse(x.startedAt));
+    const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.

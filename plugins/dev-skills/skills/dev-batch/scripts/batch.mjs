@@ -675,7 +675,7 @@ function launchStage(dir, flags) {
           if (!loop.RUNNING.has(agent.state) || stopping(agent)) continue;
           const record = records.find(r => same(r) && r.account === account.alias && r.id && r.id === agent.id);
           if (record || (agent.name === row.session && sessions.inCheckout(checkout, agent))) {
-            refuse('session-working', { detail: `${agent.name ?? record?.name ?? agent.id} is still working on ${ref}` });
+            refuse('session-working', { detail: `${agent.name ?? record?.name ?? agent.id} is still ${agent.state} on ${ref}` });
           }
         }
       }

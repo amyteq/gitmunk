@@ -4426,6 +4426,8 @@ test('#263 AC-6 interview pickup identifies unreadable accounts, working session
   refusedPickup(w, 'review', 'session-working', /er-pr50 is still working/);
   w.set(v => { delete v.agents[w.accts[0].dir][0].name; });
   refusedPickup(w, 'review', 'session-working', /er-pr50 is still working/);
+  w.set(v => { v.agents[w.accts[0].dir][0].state = 'blocked'; });
+  refusedPickup(w, 'review', 'session-working', /er-pr50 is still blocked on #41/);
   w.set(v => { v.agents[w.accts[0].dir] = []; });
   assert.equal(preventSpawn(w, pick).retryable, true);
   w.set(v => { v.agents[w.accts[0].dir] = [{ name: old.name + '2', state: 'done' }]; });

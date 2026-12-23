@@ -523,12 +523,14 @@ function refiningWorker(status) {
   return w;
 }
 
+const verdict41 = (state, at, revision = 1) => ask(`<!-- dev-batch:verdict issue=41 revision=${revision} state=${state} -->`, new Date(at).toISOString());
+
 test('#263 AC-1 AC-2 idle refine with a ready verdict releases its slot before stall', () => {
   const w = refiningWorker('idle');
-  w.issues[41] = { refined: true };
+  w.issues[41] = { refined: true, comments: [verdict41('ready', T(10, 1))] };
   const { stopped, launched } = w.tick(T(10, 5));
   const status = w.status()[41];
-  w.tick(T(14));
+  w.tick(T(14, 1)); // Four hours after the last GitHub activity.
   assert.deepEqual({ stopped, launched, status, atFourHours: w.status()[41], judgments: w.pending().map(e => e.type) }, {
     stopped: ['er-i41r'], launched: ['er-i41a'], status: 'implementing', atFourHours: 'implementing', judgments: [],
   });
@@ -538,28 +540,50 @@ test('#263 AC-1 AC-2 idle refine with a ready verdict releases its slot before s
 for (const [verdict, status] of [['owner', 'owner'], ['not-ready', 'blocked']]) {
   test(`#263 AC-2 idle refine stops on a current ${verdict} verdict`, () => {
     const w = refiningWorker('idle');
-    w.issues[41] = { refined: true, verdict };
+    w.issues[41] = { refined: true, comments: [verdict41(verdict, T(10, 1))] };
     const { stopped, launched } = w.tick(T(10, 5));
     assert.deepEqual([stopped, launched, w.status()[41]], [['er-i41r'], [], status]);
     if (verdict === 'not-ready') assert.deepEqual(w.pending().map(e => e.type), ['refine-not-ready']);
   });
 }
 
-test('#263 AC-2 an idle refiner with only a stale verdict holds its slot until stall', () => {
-  const w = refiningWorker('idle');
-  const node = issueNode(41, { refined: true });
-  node.comments.nodes[1].body = node.comments.nodes[1].body.replace('revision=1', 'revision=2');
-  w.targets[REPO + '#41'] = node;
-  for (const [at, status] of [[T(13, 59), 'refining'], [T(14), 'blocked']]) {
-    const { stopped, launched } = w.tick(at);
-    assert.deepEqual([stopped, launched, w.status()[41]], [[], [], status]);
-  }
-  assert.deepEqual(w.pending().map(e => e.type), ['stall']);
-});
+for (const verdict of ['owner', 'not-ready', 'ready']) {
+  test(`#263 AC-2 a relaunched idle refiner waits past an older ${verdict} verdict on the same revision`, () => {
+    const w = world({ rows: [row(1, 41)], cap: 1 });
+    w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'stopped' });
+    w.issues[41] = { refined: true, verdict };
+    assert.deepEqual(tick({ ...w.ctx(T(11)), refine: 41 }).launched, ['er-i41r2']);
+    w.agents[w.accts[0].dir].at(-1).status = 'idle';
+    const waiting = w.tick(T(11, 5));
+    assert.deepEqual([waiting.stopped, waiting.launched, w.status()[41]], [[], [], 'refining']);
+
+    w.issues[41].comments = [verdict41('ready', T(11, 6))];
+    const done = w.tick(T(11, 10));
+    assert.deepEqual([done.stopped, done.launched, w.status()[41]], [['er-i41r2'], ['er-i41a'], 'implementing']);
+  });
+}
+
+for (const [name, revision, minute] of [
+  ['#263 AC-1 AC-2 a ready verdict timestamped at launch keeps the slot until stall', 1, 0],
+  ['#263 AC-2 an idle refiner with only a stale verdict holds its slot until stall', 2, 1],
+]) {
+  test(name, () => {
+    const w = refiningWorker('idle');
+    const node = issueNode(41, { refined: true });
+    node.comments.nodes[1] = verdict41('ready', T(10, minute), revision);
+    w.targets[REPO + '#41'] = node;
+    const stall = T(14, minute);
+    for (const [at, status] of [[T(10, 5), 'refining'], [stall - 60_000, 'refining'], [stall, 'blocked']]) {
+      const { stopped, launched } = w.tick(at);
+      assert.deepEqual([stopped, launched, w.status()[41]], [[], [], status]);
+    }
+    assert.deepEqual(w.pending().map(e => e.type), ['stall']);
+  });
+}
 
 test('#263 AC-2 a ready verdict leaves a working refiner alone without idle status', () => {
   const w = refiningWorker();
-  w.issues[41] = { refined: true };
+  w.issues[41] = { refined: true, comments: [verdict41('ready', T(10, 1))] };
   const { stopped, launched } = w.tick(T(10, 5));
   assert.deepEqual([stopped, launched, w.status()[41]], [[], [], 'refining']);
 });
