@@ -359,6 +359,26 @@ const closedIssue = ({ source = mergedPr(51), willCloseTarget = false, links = [
   n.timelineItems.nodes = [xref(source, willCloseTarget)];
 });
 
+for (const [name, state, status, next] of [
+  ['1 completed', 'CLOSED', 'merged', ''],
+  ['2 open', 'OPEN', 'merging', 'merged; waiting for the issue to close'],
+]) {
+  test(`#265 AC-2 case ${name} issue keeps the recorded merge with a null closing PR`, () => {
+    const raw = closedIssue({ links: [null] });
+    raw.repository.issue_41.state = state;
+    const row = { issue: 41, status: 'reviewing', next: '', pr: 51 };
+    const f = facts(raw, { pr: row.pr, sessions: LAUNCHED });
+    const result = advance({ row, facts: f, sessions: LAUNCHED, settings: {}, authorized: true });
+    assert.equal(f.pr?.number, 51);
+    assert.deepEqual([result.status, result.pr, result.next], [status, 51, next]);
+  });
+}
+
+test('#265 AC-2 case 3 a null entry cannot hide another login’s merged closing PR', () => {
+  const raw = closedIssue({ links: [null, mergedPr(50, { author: { login: 'someone-else' } })] });
+  assert.equal(facts(raw, { pr: 51, sessions: LAUNCHED }).pr, null);
+});
+
 for (const [name, status, next] of [['A', 'merging', 'merged; waiting for the issue to close'], ['B', 'reviewing', '']]) {
   test(`#261 AC-1 case ${name}: a completed issue keeps the recorded merged mention from ${status}`, () => {
     const row = { issue: 41, status, next, pr: 51, head: 'bbbbbbb' };

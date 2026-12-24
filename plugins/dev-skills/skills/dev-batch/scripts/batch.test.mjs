@@ -2230,6 +2230,23 @@ test('launch refuses a closed issue and launches nothing (NB1 follow-up)', () =>
   assert.deepEqual(w.calls('claude', '--bg'), []);
 });
 
+test('#265 AC-3 case 3 launch --stage refine retries past the old ready verdict', () => {
+  const w = world();
+  const init = w.init();
+  assert.equal(init.code, 0, init.text);
+  saveJson(w.file('sessions.json'), [{ name: 'er-i41r', stage: 'refine', issue: 41, attempt: 1, account: 'A1',
+    startedAt: '2026-01-01T09:00:00Z', endedAt: '2026-01-01T11:01:00Z', state: 'stopped' }]);
+  w.set(v => { v.node = refinedNode(REPO, 41); v.node.closedByPullRequestsReferences.nodes = []; });
+  const launch = w.cli('launch', '--task', '41', '--stage', 'refine');
+  assert.equal(launch.out?.launched, 'er-i41r2', launch.text);
+  w.set(v => { v.agents[w.accts[0].dir] = [{ name: 'er-i41r2', id: 'c0ffee01', state: 'done', cwd: w.checkout }]; });
+  const tick = w.cli('tick');
+  assert.equal(tick.code, 0, tick.text);
+  assert.deepEqual(tick.out.launched, ['er-i41r3']);
+  assert.equal(json(w.file('sessions.json')).at(-1).attempt, 2);
+  assert.equal(w.ledger().rows[0].status, 'refining');
+});
+
 test('launch replaces a stuck unknown session record and relaunches the stage', () => {
   const w = world();
   w.init();

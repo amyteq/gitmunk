@@ -224,7 +224,7 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `ledger.last.md` | The last region written to GitHub, with each verified takeover or owner-decision save recording its published header and receipt alongside the existing task rows, or the full published region if the file is missing. |
 | `ledger.next.md` | Decided changes whose GitHub write was skipped or failed. While it is pending, the next tick writes it |
 | `ledger.seen.md` | The region that `ledger.next.md` was decided from. Owner edits are compared with it, so each applies once |
-| `sessions.json` | One record per session the batch launched: name, stage, issue, PR, attempt, account alias, ids, start, end, when it last left `working` (`idleAt`), and state. In a `v=2` batch each record also names its row's `repo`; one without it is the source's |
+| `sessions.json` | Each session record includes the name, stage, issue, PR, attempt, account alias, IDs, start, end, when it last left `working` (`idleAt`), and state. Native refine launches also save `launchVerdict`, the key of the verdict at launch or `null` if none existed. Adopted sessions and older records omit it. In a `v=2` batch each record also names its row's `repo`. A record without it belongs to the source repository |
 | `loop.json` | The loop's counters: failed GitHub ticks and launches, cooling accounts, hourly login checks |
 | `events.jsonl` | Every event ([metrics.md](metrics.md#eventsjsonl)) |
 | `pending/` | Judgments not yet delivered to the coordinator |
