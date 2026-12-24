@@ -170,7 +170,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   } else if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
   // A native refiner must produce its own result. Adopted and older records have no launch verdict.
   if (!baseline && !facts.pr && !facts.closedAs && nativeRefiner?.launchVerdict
-      && (row.status === 'refining' || (row.status === 'blocked' && row.next === `${nativeRefiner.name} needs input`))
       && nativeRefiner.launchVerdict === verdictKey(facts)) want = 'refine';
   const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);
   const liveRefiner = sessions.findLast(s => s.stage === 'refine' && LIVE.has(s.state));

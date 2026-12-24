@@ -180,7 +180,7 @@ The loop reads the region at every tick. The owner and the workers usually share
 
 - **Row order**, **Deps** and **Batch**.
 - **⏸️ holds any row**, alone or beside its progress emoji. Deleting only the ⏸️ beside a progress emoji does not release the row. The loop puts it back at the next write.
-- **👤 or ⛔ back to 🆕** on a row without a hold means answered or unblocked. The loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine. Only a row that its refine verdict stopped is refined again, now with the answer.
+- **👤 or ⛔ back to 🆕** on a row without a hold means answered or unblocked. The loop rechecks GitHub and redoes only the missing step. If a refine verdict stopped the row, the loop refines again with the answer. On an open issue without a task PR, 🆕 also continues refinement if Session names a [relaunched refiner](prompts.md#stages) with only its old verdict.
 - **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. After release the normal dispatch rules apply again, including any remaining GitHub `hold` label.
 - **Deleting a row**: the same as `rm`; a running session finishes.
 - **Editing or deleting the authorization line**: nothing new launches until it is restored or the owner runs `config` again.
