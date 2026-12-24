@@ -4276,6 +4276,46 @@ function adoptedReviewerAtLimit({ input = false } = {}) {
   return w;
 }
 
+for (const [n, input] of [[1, false], [2, true]]) {
+  test(`#269 AC-3 case ${n} limited reviewer announces a run first reported at or after adoption`, async () => {
+    const w = adoptedReviewerAtLimit({ input });
+    if (input) assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events.map(e => e.type), ['session-blocked']);
+    const first = input ? T(10, 35) : T(10, 15);
+    w.issues[41].pr.reports.push(
+      { ...publishedRound('adopted', 1), createdAt: new Date(first).toISOString() },
+      { ...publishedRound('adopted', 2, 'budget-exhausted'), createdAt: new Date(T(10, 45)).toISOString() });
+    checkReviewEnd(w, 'budget-exhausted', T(11), ['er-pr50']);
+    checkReviewEnd(w, 'budget-exhausted', T(11, 5), []);
+    checkReviewEnd(w, 'budget-exhausted', T(17), []);
+  });
+
+  for (const later of ['blocked', 'budget-exhausted', 'continue']) {
+    test(`#269 AC-3 case ${n} limited reviewer announces its own blocked run despite a later ${later} report`, () => {
+      const w = reviewerAtLimit({ verdict: 'blocked', input });
+      w.issues[41].pr.reports.push({ ...publishedRound('later', 1, later), createdAt: new Date(T(10, 15)).toISOString() });
+      checkReviewEnd(w, 'blocked', T(11), ['er-pr50']);
+      checkReviewEnd(w, 'blocked', T(11, 5), []);
+      checkReviewEnd(w, 'blocked', T(17), []);
+    });
+  }
+}
+
+test('#269 AC-3 case 5 an adopted limited reviewer with no published run starts a fresh run', () => {
+  const w = world({ accounts: ['A1', 'A2'], rows: [row(1, 41)] });
+  w.issues[41] = { pr: { number: 50 } };
+  const id = w.agent('er-pr50', { state: 'working', record: false });
+  assert.ok(w.tick(T(10, 15)).events.some(e => e.type === 'adopt'));
+  w.set('er-pr50', 'blocked');
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  const { stopped, launched } = w.tick(T(11));
+  assert.deepEqual([stopped, launched], [['er-pr50'], ['er-pr502']]);
+  const replacement = w.sessions().at(-1);
+  assert.ok(replacement.runId);
+  assert.equal(replacement.attempt, 1);
+  assert.deepEqual(w.pending(), []);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['retried']);
+});
+
 test('#269 AC-3 case 5 an adopted limited reviewer without a run ID ignores an earlier blocked run', () => {
   const w = adoptedReviewerAtLimit();
   const { stopped, launched } = w.tick(T(11));

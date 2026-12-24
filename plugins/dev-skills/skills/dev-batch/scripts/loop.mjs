@@ -8,7 +8,7 @@ import { activeCooling, coolUntil } from '../../../scripts/codex-profiles.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, limitedInRun, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
+import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -526,8 +526,7 @@ export function tick(ctx) {
     if (row.status === 'blocked' && !f.pr?.merged) {
       const waiting = workers.findLast(x => row.next === `${x.name} needs input`);
       // A terminal report can precede the end of a background review phase.
-      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded
-        && (waiting.state === 'done' || limitedInRun(waiting, f.pr) || ENDED.has(waiting.state));
+      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded && ['done', 'limited', ...ENDED].includes(waiting.state);
       if (waiting && waiting.state !== 'unknown' && (hasResult(waiting) || reviewEnded)) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
@@ -587,7 +586,7 @@ export function tick(ctx) {
     }
     for (const a of d.actions) {
       const rec = a.type === 'stop' && records.findLast((x) => x.name === a.session);
-      const reviewEnded = rec && rec.stage === 'review' && limitedInRun(rec, d.facts.pr) && d.next.next.startsWith('review ended ');
+      const reviewEnded = rec?.stage === 'review' && rec.state === 'limited' && d.next.next.startsWith('review ended ');
       if (rec) stopSession(rec, reviewEnded ? 'judgment' : 'fact reached', d.next);
     }
   }
@@ -771,7 +770,8 @@ export function tick(ctx) {
     let run = {};
     if (stage === 'review') {
       try {
-        run = reviewRun(stage, s, d.facts.pr.interruptedReview ?? d.facts.pr.previousReview, { dir });
+        const previous = d.facts.pr.interruptedReview ?? d.facts.pr.previousReview;
+        run = reviewRun(stage, s, previous, { dir, fresh: !previous?.runId && limited.some(x => x.stage === 'review') });
         prompt = stagePrompt({ stage, pr, settings: s, rounds: run.rounds });
       } catch (e) { refusePrompt(e); continue; }
     }

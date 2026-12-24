@@ -75,7 +75,6 @@ function wanted(f) {
   return state ?? 'refine';
 }
 
-export const limitedInRun = (s, pr) => s.state === 'limited' && s.runId && s.runId === pr?.run;
 export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
 
 export const checkpoint = (at) => `awaiting coordinator refinement requested ${at}`;
@@ -211,9 +210,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       return halt('implementing', `coordinator PR handoff for ${s.name}`, 'implement-handoff');
     }
     if (s.state === 'blocked') return halt('blocked', `${s.name} needs input`, 'session-blocked');
-    if (stage === 'review' && s.id && (!LIVE.has(s.state) || limitedInRun(s, facts.pr)) && facts.pr.reviewEnded) {
-      return halt('blocked', `review ended ${facts.pr.reviewEnded}`, `review-${facts.pr.reviewEnded}`);
-    }
+    const ended = stage === 'review' && s.id && facts.pr.reviewEnded;
+    if (ended) return halt('blocked', `review ended ${ended}`, `review-${ended}`);
     // §12: a usage limit, even once stopped, is not a failed attempt; nor is a record that never got a session id
     // (recorded before its launch, then never launched or listed: a crash in between).
     if (s.state === 'limited' || s.limited || !s.id) return launch(stage, s.attempt);
@@ -281,6 +279,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const asked = status === 'owner' && next === decision;
   // Retry a failed reviewer stop even after the row has announced the result.
   const stops = sessions.filter(s => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked
-    || (s.stage === 'review' && limitedInRun(s, facts.pr) && facts.pr.reviewEnded))).map(s => ({ type: 'stop', session: s.name }));
+    || (s.stage === 'review' && s.state === 'limited' && facts.pr?.reviewEnded))).map(s => ({ type: 'stop', session: s.name }));
   return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
 }

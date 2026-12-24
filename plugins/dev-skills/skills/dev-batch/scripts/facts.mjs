@@ -302,15 +302,17 @@ function reviewProgress(pr, login, sessions, gh) {
     observations.push({ round, phase, budget, reopens, url, publishedRounds: published.size });
   }
   const last = observations.at(-1);
-  const reviewEnded = ['blocked', 'budget-exhausted'].includes(verdict) ? verdict : null;
-  // Keep the PR's progress on the latest run, but resume a limited reviewer with its own history.
-  const interrupted = reviewEnded && launch?.state === 'limited' && launch.runId && launch.runId !== run;
-  const history = interrupted ? reports.filter(r => r.run === launch.runId) : null;
+  // Progress follows the newest run. A limited reviewer can only finish its own run.
+  const ownRun = launch?.runId ?? (Date.parse(latest?.at) >= Date.parse(launch?.startedAt) ? run : null);
+  const history = launch?.state === 'limited' && ownRun !== run ? reports.filter(r => r.run === ownRun) : null;
+  const result = history ? history.findLast(r => r.reviewer)?.verdict : verdict;
+  const ended = v => ['blocked', 'budget-exhausted'].includes(v) ? v : null;
+  const reviewEnded = sessions.some(s => s.stage === 'review' && s.state === 'limited' && s.pr !== pr.number) ? null : ended(result);
   return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, observations,
     defaults: comments.filter(c => trustedPublication(c, login)).flatMap(markedDefaults),
     reviewItems: reviewItems(items),
-    interruptedReview: history && { runId: launch.runId, rounds: launch.rounds, config: launch.reviewConfig,
-      session: launch.name, verdict: history.findLast(r => r.reviewer)?.verdict, reports: history },
+    interruptedReview: history && launch.runId && ended(verdict) ? { runId: launch.runId, rounds: launch.rounds, config: launch.reviewConfig,
+      session: launch.name, verdict: result, reports: history } : null,
     previousReview: launch || run ? { runId: run ?? record?.runId, rounds: record?.rounds ?? budget,
       config: record?.reviewConfig, session: record?.name, verdict, reports: reports.filter(r => r.run === run) } : null };
 }
