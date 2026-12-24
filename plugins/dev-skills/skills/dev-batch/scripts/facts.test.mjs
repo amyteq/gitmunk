@@ -359,6 +359,21 @@ const closedIssue = ({ source = mergedPr(51), willCloseTarget = false, links = [
   n.timelineItems.nodes = [xref(source, willCloseTarget)];
 });
 
+for (const [n, state] of [[1, 'OPEN'], [2, 'CLOSED']]) {
+  for (const recorded of [51, null]) {
+    test(`#267 AC-5 case ${n} null timeline entry on ${state} issue, recorded PR=${recorded}`, () => {
+      const raw = closedIssue();
+      const issue = raw.repository.issue_41;
+      if (state === 'OPEN') Object.assign(issue, { state, stateReason: null });
+      const options = { pr: recorded, sessions: LAUNCHED };
+      const expected = facts(raw, options);
+      assert.equal(expected.pr?.number ?? null, state === 'OPEN' ? 51 : recorded);
+      issue.timelineItems.nodes.unshift(null);
+      assert.deepEqual(facts(raw, options), expected);
+    });
+  }
+}
+
 for (const [name, state, status, next] of [
   ['1 completed', 'CLOSED', 'merged', ''],
   ['2 open', 'OPEN', 'merging', 'merged; waiting for the issue to close'],

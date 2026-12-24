@@ -182,7 +182,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (step === 'not-ready') return halt('blocked', 'refine: not ready', 'refine-not-ready');
     if (step === 'no-goal') return halt('blocked', 'ready verdict without a /goal line', 'stage-failed');
     const s = step === 'refine' ? liveRefiner ?? (baseline ? null : nativeRefiner) : latest(step);
-    if (s && (LIVE.has(s.state) || s.handoff || (row.status === 'waiting' && s.name === row.session))) {
+    // A held retry keeps its attempt across a dependency wait. An owner reset starts at attempt 1.
+    if (s && (LIVE.has(s.state) || s.handoff || (row.status === 'waiting' && s.name === row.session && !s.requeued))) {
       const adopted = inStage(step, s);
       return step === 'refine' && adopted ? { ...adopted, session: s.name } : adopted;
     }
