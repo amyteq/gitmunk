@@ -847,6 +847,18 @@ for (const state of ['blocked', 'stopped', 'failed']) {
   }
 }
 
+test('#267 AC-2 a limited implementer with an open PR leaves the input wait for review', () => {
+  const w = world({ rows: [row(1, 41, inputWait)], accounts: ['A1', 'A2'], cap: 1 });
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  const id = w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'blocked' });
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  const { stopped, launched } = w.tick(T(11));
+  assert.equal(w.sessions()[0].limited, true);
+  assert.deepEqual([stopped, launched], [['er-i41a'], ['er-pr50']]);
+  assert.deepEqual(rowOf(w, 41), ['reviewing', '', 'er-pr50']);
+  assert.deepEqual(w.pending(), []);
+});
+
 for (const state of ['blocked', 'stopped', 'failed', 'done', 'unknown', 'working']) {
   test(`#267 AC-2 case 5 ${state} implementer ${state === 'working' ? 'returns to work' : 'keeps the input wait'}`, () => {
     const w = world({ rows: [row(1, 41, inputWait)] });
@@ -4091,7 +4103,9 @@ function reviewInputWait(verdict, state, stage = 'review') {
   const w = world({ rows: [row(1, 41, { status: 'blocked', session, pr: 50, next: `${session} needs input` })] });
   w.agent(session, { stage, issue: 41, pr: 50, state });
   const run = w.records[0].runId ?? 'previous';
-  w.issues[41] = { pr: { number: 50, reports: [publishedRound(run, 1), publishedRound(run, 2, verdict)] } };
+  const reports = verdict ? [publishedRound(run, 1)] : [];
+  if (verdict && verdict !== 'continue') reports.push(publishedRound(run, 2, verdict));
+  w.issues[41] = { pr: { number: 50, reports } };
   return w;
 }
 
@@ -4117,6 +4131,55 @@ for (const [n, verdict] of [[1, 'blocked'], [2, 'budget-exhausted']]) {
     });
   }
 }
+
+for (const state of ['done', 'stopped', 'failed']) {
+  for (const verdict of ['continue', null]) {
+    test(`#267 AC-3 ${state} reviewer keeps the input wait with ${verdict ?? 'no report'}`, () => {
+      const w = reviewInputWait(verdict, state);
+      assert.deepEqual(w.tick(T(11)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+      assert.deepEqual(w.pending(), []);
+    });
+  }
+}
+
+function limitedReviewer() {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', session: 'er-pr50', pr: 50 })] });
+  w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50, state: 'working' });
+  w.issues[41] = { pr: { number: 50, reports: [publishedRound(w.records[0].runId, 1)] } };
+  writeTranscript(w.accts[0], w.records[0].sessionId, [graceNote, turnEnd]);
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  assert.deepEqual([w.status()[41], w.sessions()[0].state], ['reviewing', 'limited']);
+  return w;
+}
+
+for (const [from, state, verdict] of [['the input wait', 'done', 'blocked'], ['reviewing', 'stopped', 'budget-exhausted']]) {
+  test(`#267 AC-3 ${state} reviewer announces ${verdict} once from ${from} after a usage limit`, () => {
+    const w = limitedReviewer();
+    if (from === 'the input wait') {
+      w.set('er-pr50', 'blocked');
+      w.logs[w.records[0].id] = 'Which option should I use?';
+      assert.deepEqual(w.tick(T(11, 5)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+    }
+    const before = w.pending().length;
+    w.set('er-pr50', state);
+    w.issues[41].pr.reports.push(publishedRound(w.records[0].runId, 2, verdict));
+    for (const now of [T(11, 10), T(12)]) {
+      assert.deepEqual(w.tick(now).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', `review ended ${verdict}`, 'er-pr50']);
+      assert.deepEqual(w.pending().slice(before).map(e => e.type), [`review-${verdict}`]);
+    }
+  });
+}
+
+test('#267 AC-3 a usage limit after continue preserves the review run and attempt', () => {
+  const w = limitedReviewer();
+  w.set('er-pr50', 'stopped');
+  assert.deepEqual(w.tick(T(12)).launched, ['er-pr502']);
+  const retry = w.sessions().at(-1);
+  assert.deepEqual([retry.attempt, retry.runId], [1, w.records[0].runId]);
+});
 
 test('automatic review relaunch passes the unfinished ID and original budget, and rotates after a terminal review', () => {
   for (const [verdict, legacy] of [['continue', false], ['continue', true], ['approval-eligible', false]]) {

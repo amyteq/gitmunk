@@ -208,12 +208,12 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       return halt('implementing', `coordinator PR handoff for ${s.name}`, 'implement-handoff');
     }
     if (s.state === 'blocked') return halt('blocked', `${s.name} needs input`, 'session-blocked');
+    if (stage === 'review' && s.id && !LIVE.has(s.state) && facts.pr.reviewEnded) return halt('blocked', `review ended ${facts.pr.reviewEnded}`, `review-${facts.pr.reviewEnded}`);
     // §12: a usage limit, even once stopped, is not a failed attempt; nor is a record that never got a session id
     // (recorded before its launch, then never launched or listed: a crash in between).
     if (s.state === 'limited' || s.limited || !s.id) return launch(stage, s.attempt);
     // Idle or ended without the stage's fact.
     if (stage === 'merge') return halt('merging', `merge stopped: ${s.name} ended without merging`, 'merge-stopped'); // no retry without a new fact
-    if (stage === 'review' && facts.pr.reviewEnded) return halt('blocked', `review ended ${facts.pr.reviewEnded}`, `review-${facts.pr.reviewEnded}`);
     if (s.attempt >= ATTEMPTS) return halt('blocked', `${stage} failed ${s.attempt} attempts (${s.name})`, 'stage-failed');
     return launch(stage, s.attempt + 1);
   }
