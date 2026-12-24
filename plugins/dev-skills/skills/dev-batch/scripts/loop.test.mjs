@@ -616,6 +616,22 @@ function relaunchedRefiner(verdict, cap = 1) {
   return w;
 }
 
+test('#267 AC-6 a new question takes precedence over the native launch verdict during owner selection', () => {
+  const w = relaunchedRefiner('ready');
+  w.set('er-i41r2', 'done');
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'unknown' }));
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['waiting', 'select --refine-owner coordinator or native at takeover', 'er-i41r2']);
+  assert.deepEqual(w.pending().map(e => e.type), ['refine-owner-unknown']);
+
+  const question = ask(question41().body, new Date(T(11, 6)).toISOString());
+  w.issues[41].comments = [question];
+  assert.deepEqual(w.tick(T(11, 10)).launched, []);
+  assert.equal(w.status()[41], 'owner');
+  assert.equal(w.ledger().rows[0].next, `[decision on #41](${question.url})`);
+  assert.deepEqual(w.pending().map(e => e.type), ['refine-owner-unknown', 'owner-question']);
+});
+
 for (const verdict of ['owner', 'not-ready', 'ready']) {
   test(`#265 AC-3 case 1 done refiner retries past the old ${verdict} verdict`, () => {
     const w = relaunchedRefiner(verdict);
@@ -807,6 +823,52 @@ for (const [stage, name, status, next, successor] of [
     w.set(name, 'working'); // The CLI can still show the same idle prompt after a successful stop.
     w.tick(T(14, 6));
     assert.equal(w.events().filter(e => e.type === 'stop' && e.session === name).length, 1);
+  });
+}
+
+for (const state of ['blocked', 'stopped', 'failed']) {
+  for (const [n, stage, session, issue, status, launches] of [
+    [1, 'implement', 'er-i41a', () => ({ pr: { number: 50 } }), 'reviewing', ['er-pr50']],
+    [2, 'review', 'er-pr50', () => ({ pr: { number: 50, approved: true } }), 'merging', ['er-pr50m']],
+    [3, 'refine', 'er-i41r', () => ({ comments: [verdict41('ready', T(10, 1))] }), 'implementing', ['er-i41a']],
+    [4, 'implement', 'er-i41a', () => ({ pr: { number: 50 }, comments: [question41()] }), 'owner', []],
+  ]) {
+    test(`#267 AC-2 case ${n} ${state} ${stage} leaves the input wait for ${status}`, () => {
+      const pr = stage === 'review' ? 50 : null;
+      const w = world({ rows: [row(1, 41, { status: 'blocked', session, pr, next: `${session} needs input` })], cap: 1 });
+      w.issues[41] = { refined: true, ...issue() };
+      w.agent(session, { stage, issue: 41, pr, state });
+      const { stopped, launched } = w.tick(T(11));
+      assert.equal(w.status()[41], status);
+      assert.deepEqual(launched, launches);
+      assert.deepEqual(stopped, state === 'blocked' ? [session] : []);
+      assert.deepEqual(w.pending().map(e => e.type), status === 'owner' ? ['owner-question'] : []);
+    });
+  }
+}
+
+test('#267 AC-2 a limited implementer with an open PR leaves the input wait for review', () => {
+  const w = world({ rows: [row(1, 41, inputWait)], accounts: ['A1', 'A2'], cap: 1 });
+  w.issues[41] = { refined: true, pr: { number: 50 } };
+  const id = w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'blocked' });
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  const { stopped, launched } = w.tick(T(11));
+  assert.equal(w.sessions()[0].limited, true);
+  assert.deepEqual([stopped, launched], [['er-i41a'], ['er-pr50']]);
+  assert.deepEqual(rowOf(w, 41), ['reviewing', '', 'er-pr50']);
+  assert.deepEqual(w.pending(), []);
+});
+
+for (const state of ['blocked', 'stopped', 'failed', 'done', 'unknown', 'working']) {
+  test(`#267 AC-2 case 5 ${state} implementer ${state === 'working' ? 'returns to work' : 'keeps the input wait'}`, () => {
+    const w = world({ rows: [row(1, 41, inputWait)] });
+    const hasPr = state === 'unknown' || state === 'working';
+    w.issues[41] = { refined: true, pr: hasPr ? { number: 50 } : null };
+    w.agent('er-i41a', { stage: 'implement', issue: 41, state: state === 'unknown' ? 'blocked' : state });
+    if (state === 'unknown') w.unreadable.add(w.accts[0].dir);
+    const { launched, stopped } = w.tick(T(11));
+    assert.deepEqual([launched, stopped], [[], []]);
+    assert.deepEqual(rowOf(w, 41).slice(0, 2), state === 'working' ? ['implementing', ''] : ['blocked', inputWait.next]);
   });
 }
 
@@ -4036,6 +4098,89 @@ Verdict: ${verdict}`;
   return report;
 }
 
+function reviewInputWait(verdict, state, stage = 'review') {
+  const session = stage === 'review' ? 'er-pr50' : 'er-pr50m';
+  const w = world({ rows: [row(1, 41, { status: 'blocked', session, pr: 50, next: `${session} needs input` })] });
+  w.agent(session, { stage, issue: 41, pr: 50, state });
+  const run = w.records[0].runId ?? 'previous';
+  const reports = verdict ? [publishedRound(run, 1)] : [];
+  if (verdict && verdict !== 'continue') reports.push(publishedRound(run, 2, verdict));
+  w.issues[41] = { pr: { number: 50, reports } };
+  return w;
+}
+
+for (const [n, verdict] of [[1, 'blocked'], [2, 'budget-exhausted']]) {
+  for (const state of ['done', 'stopped', 'failed']) {
+    test(`#267 AC-3 case ${n} ${state} reviewer announces ${verdict} once from the input wait`, () => {
+      const w = reviewInputWait(verdict, state);
+      for (const now of [T(11), T(11, 5)]) {
+        assert.deepEqual(w.tick(now).launched, []);
+        assert.deepEqual(rowOf(w, 41).slice(0, 2), ['blocked', `review ended ${verdict}`]);
+        assert.deepEqual(w.pending().map(e => e.type), [`review-${verdict}`]);
+      }
+    });
+  }
+
+  for (const [stage, state] of [['review', 'blocked'], ['merge', 'done'], ['merge', 'stopped']]) {
+    test(`#267 AC-3 case 3 ${state} ${stage} keeps the input wait after ${verdict}`, () => {
+      const w = reviewInputWait(verdict, state, stage);
+      const before = rowOf(w, 41);
+      assert.deepEqual(w.tick(T(11)).launched, []);
+      assert.deepEqual(rowOf(w, 41), before);
+      assert.deepEqual(w.pending(), []);
+    });
+  }
+}
+
+for (const state of ['done', 'stopped', 'failed']) {
+  for (const verdict of ['continue', null]) {
+    test(`#267 AC-3 ${state} reviewer keeps the input wait with ${verdict ?? 'no report'}`, () => {
+      const w = reviewInputWait(verdict, state);
+      assert.deepEqual(w.tick(T(11)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+      assert.deepEqual(w.pending(), []);
+    });
+  }
+}
+
+function limitedReviewer() {
+  const w = world({ rows: [row(1, 41, { status: 'reviewing', session: 'er-pr50', pr: 50 })] });
+  w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50, state: 'working' });
+  w.issues[41] = { pr: { number: 50, reports: [publishedRound(w.records[0].runId, 1)] } };
+  writeTranscript(w.accts[0], w.records[0].sessionId, [graceNote, turnEnd]);
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  assert.deepEqual([w.status()[41], w.sessions()[0].state], ['reviewing', 'limited']);
+  return w;
+}
+
+for (const [from, state, verdict] of [['the input wait', 'done', 'blocked'], ['reviewing', 'stopped', 'budget-exhausted']]) {
+  test(`#267 AC-3 ${state} reviewer announces ${verdict} once from ${from} after a usage limit`, () => {
+    const w = limitedReviewer();
+    if (from === 'the input wait') {
+      w.set('er-pr50', 'blocked');
+      w.logs[w.records[0].id] = 'Which option should I use?';
+      assert.deepEqual(w.tick(T(11, 5)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+    }
+    const before = w.pending().length;
+    w.set('er-pr50', state);
+    w.issues[41].pr.reports.push(publishedRound(w.records[0].runId, 2, verdict));
+    for (const now of [T(11, 10), T(12)]) {
+      assert.deepEqual(w.tick(now).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', `review ended ${verdict}`, 'er-pr50']);
+      assert.deepEqual(w.pending().slice(before).map(e => e.type), [`review-${verdict}`]);
+    }
+  });
+}
+
+test('#267 AC-3 a usage limit after continue preserves the review run and attempt', () => {
+  const w = limitedReviewer();
+  w.set('er-pr50', 'stopped');
+  assert.deepEqual(w.tick(T(12)).launched, ['er-pr502']);
+  const retry = w.sessions().at(-1);
+  assert.deepEqual([retry.attempt, retry.runId], [1, w.records[0].runId]);
+});
+
 test('automatic review relaunch passes the unfinished ID and original budget, and rotates after a terminal review', () => {
   for (const [verdict, legacy] of [['continue', false], ['continue', true], ['approval-eligible', false]]) {
     const w = world({ rows: [row(1, 41)] });
@@ -4915,6 +5060,66 @@ test('#74 AC-3 the owner can set and release a manual hold in either order with 
     two(false);
     assert.deepEqual(w.tick(T(13)).launched, ['er-i41r']);
   }
+});
+
+function dependencyWorld(issue) {
+  const w = world({ rows: [row(1, 41), row(2, 42, { status: 'blocked', pr: 51, next: 'review ended blocked' })] });
+  w.issues[41] = issue;
+  w.issues[42] = { pr: { number: 51 } };
+  return w;
+}
+
+function checkDependencyWait(w, stage, attempt, judgments) {
+  const before = w.pending().length;
+  for (const now of [T(11), T(11, 5), T(11, 10)]) {
+    assert.deepEqual(w.tick(now).launched, []);
+    assert.equal(w.status()[41], 'waiting');
+    assert.deepEqual(w.pending().slice(before).map(e => e.type), judgments);
+  }
+  w.issues[42].pr.merged = true;
+  const { launched } = w.tick(T(11, 15));
+  const worker = w.sessions().at(-1);
+  assert.deepEqual(launched, [worker.name]);
+  assert.deepEqual([worker.issue, worker.stage, worker.attempt], [41, stage, attempt]);
+}
+
+for (const [n, stage, issue, first, retry] of [
+  [1, 'refine', {}, 'er-i41r', 'er-i41r2'],
+  [2, 'implement', { refined: true }, 'er-i41a', 'er-i41a2'],
+  [3, 'refine', { refined: true }, 'er-i41r2', 'er-i41r3'],
+  [4, 'review', { pr: { number: 50 } }, 'er-pr50', null],
+]) {
+  test(`#267 AC-4 case ${n} requeuing ${stage} keeps attempt 1 across a dependency wait`, () => {
+    const w = dependencyWorld(issue);
+    if (n === 3) w.agent('er-i41r', { stage, issue: 41, state: 'stopped' });
+    const start = n === 3 ? tick({ ...w.ctx(T(10)), refine: 41 }) : w.tick(T(10));
+    assert.deepEqual(start.launched, [first]);
+    w.set(first, 'done');
+    if (retry) {
+      assert.deepEqual(w.tick(T(10, 5)).launched, [retry]);
+      w.set(retry, 'done');
+    } else {
+      issue.pr.reports = [publishedRound(w.sessions()[0].runId, 1, 'blocked')];
+    }
+    w.edit(l => { l.rows[0].deps = [42]; });
+    w.tick(T(10, 10));
+    const reason = retry ? `${stage} failed 2 attempts (${retry})` : 'review ended blocked';
+    assert.deepEqual(rowOf(w, 41), ['blocked', reason, retry ?? first]);
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    checkDependencyWait(w, stage, 1, ['owner-reply']);
+  });
+}
+
+test('#267 AC-4 case 5 lifting a label hold keeps attempt 2 across a dependency wait', () => {
+  const w = dependencyWorld({ refined: true });
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41a']);
+  w.issues[41].labels = ['hold'];
+  w.set('er-i41a', 'stopped');
+  w.edit(l => { l.rows[0].deps = [42]; });
+  assert.deepEqual(w.tick(T(10, 5)).launched, []);
+  assert.deepEqual(w.ledger().rows[0].labelHolds, [issueHold(41)]);
+  w.issues[41].labels = [];
+  checkDependencyWait(w, 'implement', 2, []);
 });
 
 test('#74 AC-4 a held retry preserves the ended attempt across ticks and takeover', () => {

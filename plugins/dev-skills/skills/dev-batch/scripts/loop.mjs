@@ -525,7 +525,9 @@ export function tick(ctx) {
     const finishedRefiners = workers.filter(x => x.stage === 'refine' && promptFinished(x));
     if (row.status === 'blocked' && !f.pr?.merged) {
       const waiting = workers.findLast(x => row.next === `${x.name} needs input`);
-      if (waiting && (waiting.state === 'done' || (waiting.state === 'working' && atPrompt.has(waiting))) && hasResult(waiting)) {
+      // A terminal report can precede the end of a background review phase.
+      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded && (waiting.state === 'done' || ENDED.has(waiting.state));
+      if (waiting && waiting.state !== 'unknown' && (hasResult(waiting) || reviewEnded)) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
@@ -537,6 +539,11 @@ export function tick(ctx) {
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
     if ((assignment || prior || requestRefine || row.status === 'queued' || row.status === 'waiting' || row.labelHolds?.length) && !dependenciesMet(row, byKey, merged) && r.status !== 'merged'
       && r.actions.some((a) => a.type === 'launch' || a.kind === 'authorization-missing' || a.kind === 'refine-owner-unknown' || a.kind === 'implement-handoff')) {
+      // Keep Session for its launch verdict, but remember that the owner reset the attempt count.
+      if (row.status === 'queued') {
+        const previous = workers.findLast(x => x.name === row.session);
+        if (previous) previous.requeued = true;
+      }
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
     }
     // #58: a merge that waits for a full slot leaves the lock, free or its own, to a later row, unless a merge session of its row may still merge (live, or listed for step 7 to adopt).

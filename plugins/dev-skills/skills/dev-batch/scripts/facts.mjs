@@ -368,7 +368,7 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const closedAs = node.state === 'CLOSED' ? (node.stateReason ?? 'closed').toLowerCase().replace(/_/g, ' ') : null;
   const completed = node.state === 'CLOSED' && (node.stateReason ?? 'COMPLETED') === 'COMPLETED'; // older data has no reason
   const links = node.closedByPullRequestsReferences.nodes;
-  const timeline = node.timelineItems.nodes;
+  const timeline = node.timelineItems.nodes.filter(Boolean);
   const closingNumbers = new Set([...links, ...timeline.filter(t => t.willCloseTarget).map(t => t.source)].filter(inRepo).map(p => p.number));
   const closing = links.filter((p) => ours(p) && (live(p) || (completed && p.merged)));
   const refs = timeline.filter(({ source: p, willCloseTarget }) => ours(p) && live(p)

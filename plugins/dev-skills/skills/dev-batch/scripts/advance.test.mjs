@@ -197,6 +197,12 @@ const cases = [
     { status: 'blocked', next: 'review ended blocked', actions: [event('review-blocked', true)] }],
   ['review ended budget-exhausted → ⛔, judgment', { row: at('reviewing'), facts: prFacts({ reviewEnded: 'budget-exhausted' }), sessions: [ses('er-pr55', 'review', 'done')] },
     { status: 'blocked', next: 'review ended budget-exhausted', actions: [event('review-budget-exhausted', true)] }],
+  ['#267 AC-3 a reviewer still limited retries at the same attempt despite a blocked report',
+    { row: at('reviewing'), facts: prFacts({ reviewEnded: 'blocked' }), sessions: [ses('er-pr55', 'review', 'limited', { attempt: 2, limited: true })] },
+    { status: 'reviewing', actions: [launch('review', 2)] }],
+  ['#267 AC-3 a review recorded without an ID retries at the same attempt despite a blocked report',
+    { row: at('reviewing'), facts: prFacts({ reviewEnded: 'blocked' }), sessions: [ses('er-pr55', 'review', 'stopped', { attempt: 2, id: null })] },
+    { status: 'reviewing', actions: [launch('review', 2)] }],
   // a new head after approval (§9)
   ['a new head after approval → back to review, attempts start over', { row: at('reviewing', 'waiting for checks to finish'), facts: prFacts(), sessions: [ses('er-pr552', 'review', 'stopped', { attempt: 2 })] },
     { status: 'reviewing', actions: [launch('review')] }],
