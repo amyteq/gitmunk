@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.52 lets `dev-batch` skip null closing PRs, ignore the previous verdict when relaunching a refiner, clear input waits when workers deliver their results and announce later Codex retry times. The design now links to the current PR selection and issue completion rules (#265)
+
 - `dev-skills` 0.10.51 lets `dev-batch` release idle refiners after a verdict and retry fixed or default Codex profiles after a rate limit without spending an attempt. Refinement now specifies offline work for Codex, resumed coordinators and relaunched workers get recovery instructions, and interview pickup refusals explain the cause (#263)
 
 - `dev-skills` 0.10.50 lets `dev-batch` finish an unheld row and release its dependents when the recorded task PR merged and the issue closed as completed, even if the PR only mentioned the issue (#261).

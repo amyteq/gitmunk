@@ -547,22 +547,26 @@ for (const [verdict, status] of [['owner', 'owner'], ['not-ready', 'blocked']]) 
   });
 }
 
+const promptOrDone = [['idle', { state: 'working', status: 'idle' }], ['done', { state: 'done' }]];
 for (const [verdict, expected, actions] of [
   ['ready', { status: 'implementing', session: 'er-i41a' }, { launched: ['er-i41a'], events: ['stop', 'launch', 'stage-done'] }],
   ['owner', { status: 'owner', next: 'decision needed on #41' }, { events: ['stop', 'owner-question'] }],
   ['not-ready', { status: 'blocked', next: 'refine: not ready' }, { events: ['stop', 'refine-not-ready'], judgments: ['refine-not-ready'] }],
 ]) {
-  test(`#263 AC-2 a refiner that needed input returns idle with the ${verdict} verdict`, () => {
-    const w = refiningWorker();
-    w.set('er-i41r', 'blocked');
-    checkTick(w, T(10, 1), [row(1, 41, { status: 'blocked', session: 'er-i41r', next: 'er-i41r needs input' })],
-      { events: ['session-blocked'], judgments: ['session-blocked'] });
+  for (const [state, listing] of promptOrDone) {
+    const tag = state === 'idle' ? '#263 AC-2' : '#265 AC-4 case 3';
+    test(`${tag} a refiner that needed input returns ${state} with the ${verdict} verdict`, () => {
+      const w = refiningWorker();
+      w.set('er-i41r', 'blocked');
+      checkTick(w, T(10, 1), [row(1, 41, { status: 'blocked', session: 'er-i41r', next: 'er-i41r needs input' })],
+        { events: ['session-blocked'], judgments: ['session-blocked'] });
 
-    Object.assign(w.agents[w.accts[0].dir][0], { state: 'working', status: 'idle' });
-    w.issues[41] = { refined: true, comments: [verdict41(verdict, T(10, 2))] };
-    checkTick(w, T(10, 5), [row(1, 41, { session: 'er-i41r', ...expected })], { stopped: ['er-i41r'], ...actions });
-    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
-  });
+      Object.assign(w.agents[w.accts[0].dir][0], listing);
+      w.issues[41] = { refined: true, comments: [verdict41(verdict, T(10, 2))] };
+      checkTick(w, T(10, 5), [row(1, 41, { session: 'er-i41r', ...expected })], { stopped: ['er-i41r'], ...actions });
+      assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
+    });
+  }
 }
 
 test('#263 AC-2 requeuing after a failed stop releases the finished refiner before relaunch', () => {
@@ -604,12 +608,37 @@ test('#263 AC-2 an open task PR releases an idle refiner without a verdict', () 
   assert.deepEqual([stopped, launched, w.status()[41]], [['er-i41r'], ['er-pr50'], 'reviewing']);
 });
 
+function relaunchedRefiner(verdict, cap = 1) {
+  const w = world({ rows: [row(1, 41)], cap });
+  w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'stopped' });
+  w.issues[41] = { refined: true, verdict };
+  assert.deepEqual(tick({ ...w.ctx(T(11)), refine: 41 }).launched, ['er-i41r2']);
+  return w;
+}
+
 for (const verdict of ['owner', 'not-ready', 'ready']) {
+  test(`#265 AC-3 case 1 done refiner retries past the old ${verdict} verdict`, () => {
+    const w = relaunchedRefiner(verdict);
+    w.set('er-i41r2', 'done');
+    assert.deepEqual(w.tick(T(11, 5)).launched, ['er-i41r3']);
+    assert.equal(w.sessions().at(-1).attempt, 2);
+    assert.equal(w.status()[41], 'refining');
+    assert.deepEqual(w.pending(), []);
+  });
+
+  test(`#265 AC-3 case 2 blocked refiner needs input despite the old ${verdict} verdict`, () => {
+    const w = relaunchedRefiner(verdict);
+    w.set('er-i41r2', 'blocked');
+    const { launched, stopped } = w.tick(T(11, 5));
+    const [r] = w.ledger().rows;
+    assert.deepEqual([r.status, r.next], ['blocked', 'er-i41r2 needs input']);
+    assert.deepEqual([launched, stopped], [[], []]);
+    assert.deepEqual(w.tick(T(11, 10)).stopped, []);
+    assert.deepEqual(w.pending().map(e => e.type), ['session-blocked']);
+  });
+
   test(`#263 AC-2 a relaunched idle refiner waits past an older ${verdict} verdict on the same revision`, () => {
-    const w = world({ rows: [row(1, 41)], cap: 1 });
-    w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'stopped' });
-    w.issues[41] = { refined: true, verdict };
-    assert.deepEqual(tick({ ...w.ctx(T(11)), refine: 41 }).launched, ['er-i41r2']);
+    const w = relaunchedRefiner(verdict);
     w.agents[w.accts[0].dir].at(-1).status = 'idle';
     const waiting = w.tick(T(11, 5));
     assert.deepEqual([waiting.stopped, waiting.launched, w.status()[41]], [[], [], 'refining']);
@@ -619,6 +648,116 @@ for (const verdict of ['owner', 'not-ready', 'ready']) {
     assert.deepEqual([done.stopped, done.launched, w.status()[41]], [['er-i41r2'], ['er-i41a'], 'implementing']);
   });
 }
+
+test('#265 AC-3 requeuing after an owner reply launches a refiner despite the old ready verdict', () => {
+  const w = relaunchedRefiner('ready');
+  w.issues[41].comments = [ask(question41().body, new Date(T(11, 1)).toISOString())];
+  w.set('er-i41r2', 'done');
+  assert.deepEqual(w.tick(T(11, 5)).stopped, ['er-i41r2']);
+  assert.equal(w.status()[41], 'owner');
+
+  w.issues[41].comments.push(ask('Use CSV.', new Date(T(11, 6)).toISOString()));
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(11, 10)).launched, ['er-i41r3']);
+  assert.equal(w.status()[41], 'refining');
+});
+
+test('#265 AC-3 requeuing after input keeps the working refiner despite the old ready verdict', () => {
+  const w = relaunchedRefiner('ready', 2);
+  w.set('er-i41r2', 'blocked');
+  w.tick(T(11, 5));
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'er-i41r2 needs input', 'er-i41r2']);
+
+  w.set('er-i41r2', 'working');
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  const { launched, stopped } = w.tick(T(11, 10));
+  assert.deepEqual([launched, stopped], [[], []]);
+  assert.deepEqual(rowOf(w, 41), ['refining', '', 'er-i41r2']);
+});
+
+test('#265 AC-3 restoring authorization retries refinement despite the old ready verdict', () => {
+  const w = relaunchedRefiner('ready');
+  w.set('er-i41r2', 'done');
+  w.edit(l => { l.authorization = null; });
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['owner', "waiting for the owner's authorization", 'er-i41r2']);
+  w.edit(l => { l.authorization = AUTH; });
+  assert.deepEqual(w.tick(T(11, 10)).launched, ['er-i41r3']);
+});
+
+test('#265 AC-3 case 4 two ended refiners without a new verdict exhaust the attempts', () => {
+  const w = relaunchedRefiner('ready');
+  w.set('er-i41r2', 'done');
+  assert.deepEqual(w.tick(T(11, 5)).launched, ['er-i41r3']);
+  w.set('er-i41r3', 'done');
+  assert.deepEqual(w.tick(T(11, 10)).launched, []);
+  const [r] = w.ledger().rows;
+  assert.deepEqual([r.status, r.next], ['blocked', 'refine failed 2 attempts (er-i41r3)']);
+  assert.deepEqual(w.pending().map(e => e.type), ['stage-failed']);
+});
+
+test('#265 AC-3 requeuing after two failed attempts starts refinement despite the old ready verdict', () => {
+  const w = relaunchedRefiner('ready');
+  w.set('er-i41r2', 'done');
+  assert.deepEqual(w.tick(T(11, 5)).launched, ['er-i41r3']);
+  w.set('er-i41r3', 'done');
+  w.tick(T(11, 10));
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'refine failed 2 attempts (er-i41r3)', 'er-i41r3']);
+  assert.deepEqual(w.tick(T(11, 12)).stopped, []);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(11, 15)).launched, ['er-i41r4']);
+  assert.equal(w.sessions().at(-1).attempt, 1);
+});
+
+for (const state of ['done', 'blocked']) {
+  for (const [verdict, status] of [['ready', 'implementing'], ['owner', 'owner'], ['not-ready', 'blocked']]) {
+    test(`#265 AC-3 case 5 a new ${verdict} verdict decides a ${state} refiner`, () => {
+      const w = relaunchedRefiner(verdict); // Same revision and state, different comment.
+      w.issues[41].comments = [verdict41(verdict, T(11, 1))];
+      w.set('er-i41r2', state);
+      const { stopped, launched } = w.tick(T(11, 5));
+      assert.deepEqual([stopped, launched, w.status()[41]], [['er-i41r2'], verdict === 'ready' ? ['er-i41a'] : [], status]);
+      if (verdict === 'not-ready') assert.equal(w.ledger().rows[0].next, 'refine: not ready');
+    });
+  }
+}
+
+for (const method of ['takeover', 'tick']) {
+  test(`#265 AC-3 case 6 a refiner adopted by ${method} accepts a verdict predating adoption`, () => {
+    const name = 'er-i41r';
+    const w = world({ rows: [row(1, 41, method === 'takeover' ? { status: 'refining', session: name } : {})] });
+    w.issues[41] = { refined: true };
+    w.agent(name, { record: false, state: 'working' });
+    if (method === 'takeover') assert.deepEqual(reconcile(w.ctx(T(11))).adopted, [name]);
+    else assert.deepEqual(tick({ ...w.ctx(T(11)), refine: 41 }).events.filter(e => e.type === 'adopt').map(e => e.session), [name]);
+    w.set(name, 'done');
+    assert.deepEqual(w.tick(T(11, 5)).launched, ['er-i41a']);
+  });
+}
+
+test('#265 AC-3 case 7 a legacy refine record still accepts the current verdict', () => {
+  const w = refiningWorker();
+  w.issues[41] = { refined: true };
+  w.set('er-i41r', 'done');
+  assert.deepEqual(w.tick(T(11)).launched, ['er-i41a']);
+});
+
+test('#265 AC-3 case 8 the task PR takes precedence over the launch verdict', () => {
+  const w = relaunchedRefiner('owner');
+  w.issues[41].pr = { number: 50 };
+  w.set('er-i41r2', 'done');
+  assert.deepEqual(w.tick(T(11, 5)).launched, ['er-pr50']);
+  assert.equal(w.status()[41], 'reviewing');
+});
+
+test('#265 AC-3 a closed issue stops refinement despite the unchanged launch verdict', () => {
+  const w = relaunchedRefiner('ready');
+  w.issues[41].closed = 'NOT_PLANNED';
+  w.set('er-i41r2', 'done');
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'issue closed (not planned) without a merged PR of this batch', 'er-i41r2']);
+  assert.deepEqual(w.pending().map(e => e.type), ['issue-closed']);
+});
 
 for (const [name, revision, minute] of [
   ['#263 AC-1 AC-2 a ready verdict timestamped at launch keeps the slot until stall', 1, 0],
@@ -668,6 +807,60 @@ for (const [stage, name, status, next, successor] of [
     w.set(name, 'working'); // The CLI can still show the same idle prompt after a successful stop.
     w.tick(T(14, 6));
     assert.equal(w.events().filter(e => e.type === 'stop' && e.session === name).length, 1);
+  });
+}
+
+for (const [state, listing] of promptOrDone) {
+  for (const [n, stage, session, next, successor] of [
+    [1, 'implement', 'er-i41a', 'reviewing', 'er-pr50'],
+    [2, 'review', 'er-pr50', 'merging', 'er-pr50m'],
+  ]) {
+    test(`#265 AC-4 case ${n} ${state} ${stage} worker clears the input wait and launches ${successor}`, () => {
+      const pr = stage === 'review' ? 50 : null;
+      const w = world({ rows: [row(1, 41, { status: 'blocked', session, pr, next: `${session} needs input` })], cap: 1 });
+      w.issues[41] = { refined: true, pr: { number: 50, approved: stage === 'review' } };
+      w.agent(session, { stage, issue: 41, pr, ...listing });
+      const { stopped, launched } = w.tick(T(11));
+      assert.deepEqual([stopped, launched, w.status()[41]], [[session], [successor], next]);
+      assert.deepEqual(w.pending(), []);
+    });
+  }
+
+  for (const reason of ['cap', 'hold']) {
+    test(`#265 AC-4 case 4 ${reason} defers review after the ${state} implementer clears the input wait`, () => {
+      const rows = [row(1, 41, inputWait)];
+      if (reason === 'cap') rows.push(row(2, 42, { status: 'refining', session: 'er-i42r' }));
+      const w = world({ rows, cap: 1 });
+      w.issues[41] = { refined: true, pr: { number: 50 }, labels: reason === 'hold' ? ['hold'] : [] };
+      w.agent('er-i41a', { stage: 'implement', issue: 41, ...listing });
+      if (reason === 'cap') w.agent('er-i42r', { stage: 'refine', issue: 42, state: 'working' });
+      const { stopped, launched } = w.tick(T(11));
+      assert.deepEqual([stopped, launched, w.status()[41]], [['er-i41a'], [], 'implementing']);
+      assert.doesNotMatch(w.ledger().rows[0].next, /needs input/);
+    });
+  }
+}
+
+for (const state of ['done', 'blocked']) {
+  test(`#265 AC-4 case 5 a ${state} implementer without a PR keeps the input wait`, () => {
+    const w = world({ rows: [row(1, 41, inputWait)] });
+    w.issues[41] = { refined: true };
+    w.agent('er-i41a', { stage: 'implement', issue: 41, state });
+    const { stopped, launched } = w.tick(T(11));
+    const [r] = w.ledger().rows;
+    assert.deepEqual([stopped, launched, r.status, r.next], [[], [], 'blocked', 'er-i41a needs input']);
+  });
+}
+
+for (const merged of [false, true]) {
+  test(`#265 AC-4 case 5 a merge worker at its prompt leaves the input wait, merged=${merged}`, () => {
+    const session = 'er-pr50m';
+    const w = world({ rows: [row(1, 41, { status: 'blocked', session, pr: 50, next: `${session} needs input` })] });
+    w.issues[41] = { refined: true, pr: { number: 50, approved: true, merged } };
+    w.agent(session, { stage: 'merge', issue: 41, pr: 50, state: 'working', status: 'idle' });
+    const { stopped, launched } = w.tick(T(11));
+    const [r] = w.ledger().rows;
+    assert.deepEqual([stopped, launched, r.status, r.next], [merged ? [session] : [], [], merged ? 'merged' : 'merging', '']);
   });
 }
 
@@ -5195,6 +5388,91 @@ function markCodexLimit(w) {
   const file = join(w.dir, 'codex', w.sessions().at(-1).id + '.json');
   writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file)), rateLimitSign: true }));
 }
+
+function checkCodexWaits(w, ...times) {
+  const waits = w.pending().filter(e => e.type === 'accounts-at-cap').map(e => e.detail);
+  assert.deepEqual(waits.map(detail => detail.match(/\d{4}-\d\d-\d\dT\S+/)?.[0]), times.map(t => new Date(t).toISOString()));
+  assert.deepEqual(w.ledger().log.map(entry => entry.event).filter(line => waits.includes(line)), waits);
+}
+
+test('#265 AC-5 case 1 a second fixed profile limit after the first wait is announced once', { skip: process.platform !== 'linux' }, () => {
+  const { w, run } = codexProfileWorld(2);
+  const poll = now => run(now, null, 'azure');
+  assert.deepEqual(poll(T(10)).launched, ['er-i41a', 'er-i42a']);
+  const [a, b] = w.sessions().map(rec => join(w.dir, 'codex', rec.id + '.json'));
+  writeFileSync(a, JSON.stringify({ ...JSON.parse(readFileSync(a)), rateLimitSign: true }));
+  // Keep the second journal live until its own exit at 13:00.
+  const second = JSON.parse(readFileSync(b));
+  const birth = readFileSync('/proc/self/stat', 'utf8').split(') ').at(-1).split(' ')[19];
+  writeFileSync(b, JSON.stringify({ id: second.id, attempt: second.attempt, pid: process.pid, birth,
+    supervisor: process.pid, supervisorBirth: birth, namespace: fs.readlinkSync('/proc/self/ns/pid'),
+    boot: readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() }));
+  poll(T(10, 5));
+  checkCodexWaits(w, T(11));
+  w.edit(l => { l.rows[0].status = 'hold'; });
+  writeFileSync(b, JSON.stringify({ ...second, endedAt: new Date(T(13)).toISOString(), rateLimitSign: true }));
+  poll(T(13));
+  checkCodexWaits(w, T(11), T(14));
+  poll(T(13, 5));
+  checkCodexWaits(w, T(11), T(14));
+});
+
+test('#265 AC-5 case 2 a later subscription reset after the announced wait is announced once', () => {
+  const { w, run } = codexProfileWorld();
+  const poll = (now, reset) => run(now, codexReading(70, reset), ['chatgpt']);
+  poll(T(10), T(11));
+  checkCodexWaits(w, T(11));
+  poll(T(11, 1), T(16));
+  checkCodexWaits(w, T(11), T(16));
+  poll(T(11, 6), T(16));
+  poll(T(15, 59), T(16));
+  checkCodexWaits(w, T(11), T(16));
+});
+
+for (const profile of ['azure', null, ['chatgpt']]) {
+  test(`#265 AC-5 case 3 repeated ticks before reset stay quiet for ${JSON.stringify(profile)}`, () => {
+    const { w, run } = codexProfileWorld();
+    if (!Array.isArray(profile)) {
+      run(T(10), null, profile);
+      markCodexLimit(w);
+    }
+    for (const now of [T(10, 1), T(10, 5), T(10, 59)]) run(now, codexReading(70, T(11)), profile);
+    checkCodexWaits(w, T(11));
+  });
+}
+
+test('#265 AC-5 case 4 a past reset is announced only once', () => {
+  const { w, run } = codexProfileWorld();
+  for (const now of [T(10), T(10, 5), T(10, 10)]) run(now, codexReading(70, T(9)), ['chatgpt']);
+  checkCodexWaits(w, T(9));
+});
+
+test('#265 AC-5 case 5 a legacy cap flag stays quiet after at most one notice during cooldown', () => {
+  const { w, run } = codexProfileWorld();
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ codexAtCap: true, codexCooling: { azure: T(11) } }));
+  for (const now of [T(10), T(10, 5), T(10, 10)]) assert.deepEqual(run(now, null, 'azure').launched, []);
+  assert.ok(w.pending().filter(e => e.type === 'accounts-at-cap').length <= 1);
+});
+
+test('#265 AC-5 switching to an eligible profile announces its limit before the previous wait expires', () => {
+  const { w, run } = codexProfileWorld();
+  run(T(10), null, 'azure');
+  markCodexLimit(w);
+  run(T(10, 5), null, 'azure');
+  checkCodexWaits(w, T(11));
+  assert.deepEqual(run(T(10, 10), null, 'azure2').launched, ['er-i41a2']);
+  markCodexLimit(w);
+  run(T(10, 15), null, 'azure2');
+  checkCodexWaits(w, T(11), T(11, 10));
+});
+
+test('#265 AC-5 a missing reset time renews the estimate at most once an hour', () => {
+  const { w, run } = codexProfileWorld();
+  for (const now of [T(10), T(10, 5), T(10, 59), T(11), T(11, 5)]) {
+    run(now, { windows: [{ name: 'primary', usedPercent: 70, resetsAt: null }] }, ['chatgpt']);
+  }
+  checkCodexWaits(w, T(11), T(12));
+});
 
 test('#263 AC-1 AC-3 two rate limits on fixed azure preserve attempt 1', () => {
   const { w, run } = codexProfileWorld();

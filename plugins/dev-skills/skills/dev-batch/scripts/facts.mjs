@@ -377,7 +377,7 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
     .find((p) => ours(p) && p.number === rowPr && p.state !== 'CLOSED');
   const kept = candidate && (closingNumbers.has(rowPr) || after(candidate.createdAt, implementStart)) ? candidate : null;
   // A merged closing PR by any login rules out falling back to the recorded PR.
-  const fallback = !held && kept?.merged && !links.some(p => p.merged) ? kept : null;
+  const fallback = !held && kept?.merged && !links.some(p => p?.merged) ? kept : null;
   const best = closedAs
     ? completed && (closing.find(p => p.merged) ?? fallback)
     : kept || (closing.length ? closing : refs).sort((x, y) => y.number - x.number)[0];

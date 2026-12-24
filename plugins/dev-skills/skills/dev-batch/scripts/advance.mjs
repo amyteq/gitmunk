@@ -162,13 +162,16 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   }
 
   const answered = row.status === 'queued' || (row.status === 'waiting' && row.next !== selectOwner);
+  const nativeRefiner = sessions.findLast(s => s.stage === 'refine' && s.name === row.session);
   let want = wanted(facts);
   // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
   if (baseline && !facts.pr && !facts.closedAs) {
     if (want === 'refine' || baseline.verdict === verdictKey(facts)) want = q && q.url !== baseline.question ? 'owner' : 'refine';
   } else if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
+  // A native refiner must produce its own result. Adopted and older records have no launch verdict.
+  if (!baseline && !facts.pr && !facts.closedAs && nativeRefiner?.launchVerdict
+      && nativeRefiner.launchVerdict === verdictKey(facts)) want = 'refine';
   const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);
-  const nativeRefiner = sessions.findLast(s => s.stage === 'refine' && s.name === row.session);
   const liveRefiner = sessions.findLast(s => s.stage === 'refine' && LIVE.has(s.state));
   const launch = (stage, attempt) => to(STATUS_OF[stage], '', { type: 'launch', stage, attempt });
 

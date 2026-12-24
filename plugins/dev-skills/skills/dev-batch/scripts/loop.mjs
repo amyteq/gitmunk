@@ -8,7 +8,7 @@ import { activeCooling, coolUntil } from '../../../scripts/codex-profiles.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached } from './advance.mjs';
+import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -519,11 +519,16 @@ export function tick(ctx) {
     const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(recheckName(f.ownerQuestion.url));
     if (retry && existsSync(retry)) row.recheck = retry;
     // Only the stage decision sees a finished prompt as done. Its native record still holds capacity until stop succeeds.
-    const promptFinished = x => atPrompt.has(x) && stageReached(x.stage, f)
+    const hasResult = x => stageReached(x.stage, f)
       && (x.stage !== 'refine' || f.pr || Date.parse(f.verdict?.at) > Date.parse(x.startedAt));
+    const promptFinished = x => atPrompt.has(x) && hasResult(x);
     const finishedRefiners = workers.filter(x => x.stage === 'refine' && promptFinished(x));
-    if (row.status === 'blocked' && row.next === `${row.session} needs input` && !f.pr?.merged
-        && finishedRefiners.some(x => x.name === row.session && x.state === 'working')) row = { ...row, status: 'refining', next: '' };
+    if (row.status === 'blocked' && !f.pr?.merged) {
+      const waiting = workers.findLast(x => row.next === `${x.name} needs input`);
+      if (waiting && (waiting.state === 'done' || (waiting.state === 'working' && atPrompt.has(waiting))) && hasResult(waiting)) {
+        row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
+      }
+    }
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
@@ -772,8 +777,11 @@ export function tick(ctx) {
         const status = d.row.status === 'refining' ? 'refining'
           : d.row.status === 'implementing' || attempt > 1 ? 'implementing' : 'queued';
         Object.assign(d.next, { status, next: detail });
-        if (!st.codexAtCap) ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
-        st.codexAtCap = true;
+        const announced = st.codexAtCap; // Older loops stored a boolean instead of the announced retry time.
+        if (!Number.isFinite(announced) || (now >= announced && selection.waitUntil > announced)) {
+          ev({ type: 'accounts-at-cap', stage, detail, judgment: true }, detail);
+          st.codexAtCap = selection.waitUntil;
+        }
         continue;
       }
       st.codexAtCap = false;
@@ -806,6 +814,7 @@ export function tick(ctx) {
         previous: records.findLast(r => keyOf(r) === keyOf(d.row) && r.stage === stage)?.name }), prompt };
     const rec = { name, stage, issue, ...(v2 && { repo }), pr, attempt, account: choice.alias, id: null, sessionId: null, startedAt: iso(now), endedAt: null, state: 'working',
       ...run, effort: opts.effort, autocompact: compaction.window ?? null, ...(slots.length && { slots }) }; // §16: its metrics report the settings it launched with
+    if (stage === 'refine') rec.launchVerdict = verdictKey(d.facts);
     if (onCodex) Object.assign(rec, codex.attempt(dir, repo, issue, selection));
     records.push(rec);
     writeJson(at('sessions.json'), records); // R9: recorded before it launches, so a crash never leaves a merge session unrecorded

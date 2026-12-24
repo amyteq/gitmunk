@@ -180,7 +180,7 @@ The loop reads the region at every tick. The owner and the workers usually share
 
 - **Row order**, **Deps** and **Batch**.
 - **⏸️ holds any row**, alone or beside its progress emoji. Deleting only the ⏸️ beside a progress emoji does not release the row. The loop puts it back at the next write.
-- **👤 or ⛔ back to 🆕** on a row without a hold means answered or unblocked. The loop re-checks the GitHub facts and redoes only the missing step, never restarting from refine. Only a row that its refine verdict stopped is refined again, now with the answer.
+- **👤 or ⛔ back to 🆕** on a row without a hold means answered or unblocked. The loop rechecks GitHub and redoes only the missing step. If a refine verdict stopped the row, the loop refines again with the answer. On an open issue without a task PR, 🆕 also continues refinement if Session names a [relaunched refiner](prompts.md#stages) with only its old verdict.
 - **🆕 releases any held row** (`⏸️`, `🔄 ⏸️`, `👤 ⏸️` or `🔀 ⏸️`). Follow-ups added with `add --hold` start on hold. After release the normal dispatch rules apply again, including any remaining GitHub `hold` label.
 - **Deleting a row**: the same as `rm`; a running session finishes.
 - **Editing or deleting the authorization line**: nothing new launches until it is restored or the owner runs `config` again.
@@ -224,7 +224,7 @@ Each batch has a state directory, `${XDG_STATE_HOME:-~/.local/state}/dev-batch/<
 | `ledger.last.md` | The last region written to GitHub, with each verified takeover or owner-decision save recording its published header and receipt alongside the existing task rows, or the full published region if the file is missing. |
 | `ledger.next.md` | Decided changes whose GitHub write was skipped or failed. While it is pending, the next tick writes it |
 | `ledger.seen.md` | The region that `ledger.next.md` was decided from. Owner edits are compared with it, so each applies once |
-| `sessions.json` | One record per session the batch launched: name, stage, issue, PR, attempt, account alias, ids, start, end, when it last left `working` (`idleAt`), and state. In a `v=2` batch each record also names its row's `repo`; one without it is the source's |
+| `sessions.json` | Each session record includes the name, stage, issue, PR, attempt, account alias, IDs, start, end, when it last left `working` (`idleAt`), and state. Native refine launches also save `launchVerdict`, the key of the verdict at launch or `null` if none existed. Adopted sessions and older records omit it. In a `v=2` batch each record also names its row's `repo`. A record without it belongs to the source repository |
 | `loop.json` | The loop's counters: failed GitHub ticks and launches, cooling accounts, hourly login checks |
 | `events.jsonl` | Every event ([metrics.md](metrics.md#eventsjsonl)) |
 | `pending/` | Judgments not yet delivered to the coordinator |
