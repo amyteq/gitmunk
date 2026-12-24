@@ -526,7 +526,8 @@ export function tick(ctx) {
     if (row.status === 'blocked' && !f.pr?.merged) {
       const waiting = workers.findLast(x => row.next === `${x.name} needs input`);
       // A terminal report can precede the end of a background review phase.
-      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded && (waiting.state === 'done' || ENDED.has(waiting.state));
+      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded
+        && (waiting.state === 'done' || waiting.state === 'limited' || ENDED.has(waiting.state));
       if (waiting && waiting.state !== 'unknown' && (hasResult(waiting) || reviewEnded)) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
@@ -679,12 +680,16 @@ export function tick(ctx) {
     if (!a) continue;
     const issue = d.row.issue;
     const repo = repoOf(d.row);
-    const keep = () => { d.next = { ...d.next, status: d.row.status === 'waiting' ? 'queued' : d.row.status, next: d.row.next }; };
+    const { stage, attempt } = a;
+    const keep = () => {
+      // A waiting retry still needs the previous session's attempt number on the next tick.
+      const status = d.row.status === 'waiting' && attempt === 1 ? 'queued' : d.row.status;
+      d.next = { ...d.next, status, next: d.row.next };
+    };
     const limited = records.filter((x) => keyOf(x) === keyOf(d.row) && x.state === 'limited'); // stopped below; the launch takes its slot
     // AC1.h: a repository without its checkout launches nothing; its rows keep their status and GitHub's facts still apply.
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
     if (launchReadError || paused || free + limited.length <= 0) { keep(); continue; }
-    const { stage, attempt } = a;
     const coordinatorRefines = stage === 'refine' && display.refineOwner === 'coordinator';
     const onCodex = codex.usesCodex(s, stage);
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs

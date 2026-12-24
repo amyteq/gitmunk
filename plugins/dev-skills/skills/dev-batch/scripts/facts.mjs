@@ -346,12 +346,12 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const verdict = vm ? { revision: Number(vm[1]), state: vm[2], at: v.createdAt, id: v.id } : null;
 
   const q = mine.filter((c) => firstLine(c.body) === `<!-- dev-batch:owner issue=${issue} -->`).at(-1);
-  // §11: after the question, no agent marker, posted while no session of the row ran. A session runs from its start
-  // until it ended, or until it left `working` (I4: an idle session that was not stopped); an open window has neither.
-  const during = (t) => sessions.some(({ startedAt: from, endedAt, idleAt }) => {
-    const to = endedAt ?? idleAt;
-    return Date.parse(t) >= Date.parse(from) && (!to || Date.parse(t) <= Date.parse(to));
-  });
+  // §11: the first idle observation and the recorded end can arrive in either order. The earlier one closes the window.
+  const during = (t) => {
+    const at = Date.parse(t);
+    return sessions.some(({ startedAt, idleAt, endedAt }) => at >= Date.parse(startedAt)
+      && (!idleAt || at <= Date.parse(idleAt)) && (!endedAt || at <= Date.parse(endedAt)));
+  };
   const replies = q && mine.filter((c) => time(c.createdAt) > time(q.createdAt) && unmarked(c.body) && !during(c.createdAt));
   const ownerQuestion = q ? { url: q.url, at: q.createdAt, editedAt: q.editedAt, editor: q.editor, body: q.body, replies, beforeVerdict: mine.indexOf(q) < mine.indexOf(v) } : null;
   const ownerAnswer = replies?.length ? { at: replies[0].createdAt } : null;

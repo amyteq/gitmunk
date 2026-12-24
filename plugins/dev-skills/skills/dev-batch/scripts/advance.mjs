@@ -131,13 +131,14 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const pendingQuestion = !!q?.url && !facts.ownerAnswer && !isHeld(row) && !facts.labelHolds?.length;
   const judgment = kind => kind === 'owner-question' ? pendingQuestion : JUDGMENT.has(kind);
   const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: judgment(kind), detail: `${ref}: ${next}` });
+  const currentHandoff = s => s.handoff && s.commentId === facts.task?.commentId && s.revision === facts.task?.revision;
   // The owner's manual pause retains the legacy progress display for its recorded PR.
   function manualProgress() {
     const implement = sessions.findLast((s) => s.stage === 'implement');
     let recorded = row.pr == null ? null : facts.recorded;
     if (row.pr == null && implement && implement.name === row.session && !['working', 'unknown'].includes(implement.state)) {
       recorded = facts.pr;
-      if (!recorded && implement.handoff && implement.commentId === facts.task?.commentId && implement.revision === facts.task?.revision) {
+      if (!recorded && currentHandoff(implement)) {
         return { ...keep(row), next: `coordinator PR handoff for ${implement.name}` };
       }
     }
@@ -183,7 +184,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (step === 'no-goal') return halt('blocked', 'ready verdict without a /goal line', 'stage-failed');
     const s = step === 'refine' ? liveRefiner ?? (baseline ? null : nativeRefiner) : latest(step);
     // A held retry keeps its attempt across a dependency wait. An owner reset starts at attempt 1.
-    if (s && (LIVE.has(s.state) || s.handoff || (row.status === 'waiting' && s.name === row.session && !s.requeued))) {
+    const retry = s && !s.handoff && row.status === 'waiting' && s.name === row.session && !s.requeued;
+    if (s && (LIVE.has(s.state) || currentHandoff(s) || retry)) {
       const adopted = inStage(step, s);
       return step === 'refine' && adopted ? { ...adopted, session: s.name } : adopted;
     }
@@ -204,11 +206,11 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     // §11: a worker that needs the owner posts its question and ends.
     if (s && !answered && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
     if (want !== stage || !s) return goTo(want);
-    if (stage === 'implement' && s.handoff && s.commentId === facts.task.commentId && s.revision === facts.task.revision) {
+    if (stage === 'implement' && currentHandoff(s)) {
       return halt('implementing', `coordinator PR handoff for ${s.name}`, 'implement-handoff');
     }
     if (s.state === 'blocked') return halt('blocked', `${s.name} needs input`, 'session-blocked');
-    if (stage === 'review' && s.id && !LIVE.has(s.state) && facts.pr.reviewEnded) return halt('blocked', `review ended ${facts.pr.reviewEnded}`, `review-${facts.pr.reviewEnded}`);
+    if (stage === 'review' && s.id && facts.pr.reviewEnded) return halt('blocked', `review ended ${facts.pr.reviewEnded}`, `review-${facts.pr.reviewEnded}`);
     // §12: a usage limit, even once stopped, is not a failed attempt; nor is a record that never got a session id
     // (recorded before its launch, then never launched or listed: a crash in between).
     if (s.state === 'limited' || s.limited || !s.id) return launch(stage, s.attempt);
@@ -272,8 +274,9 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
   const needsLock = !facts.pr?.merged && (actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
   const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
-  // §11, I4: a worker that asked the owner ends; stopping it once idle closes its window, so a later comment is the answer.
+  // A failed stop is retried even after the row has announced the review result.
   const asked = status === 'owner' && next === decision;
-  const stops = sessions.filter((s) => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked)).map((s) => ({ type: 'stop', session: s.name }));
+  const stops = sessions.filter(s => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked
+    || (s.stage === 'review' && s.state === 'limited' && facts.pr?.reviewEnded))).map(s => ({ type: 'stop', session: s.name }));
   return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
 }

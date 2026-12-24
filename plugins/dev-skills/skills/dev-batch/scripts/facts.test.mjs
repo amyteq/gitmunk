@@ -568,6 +568,23 @@ test('owner answer: only an unmarked comment outside every session window counts
   assert.deepEqual(idle.ownerAnswer, { at: '2026-01-02T05:00:00Z' });
 });
 
+for (const [n, times, counts] of [
+  [4, { endedAt: '2026-01-02T04:30:00Z', idleAt: '2026-01-02T06:00:00Z' }, true],
+  [5, { endedAt: '2026-01-02T06:00:00Z' }, false],
+]) {
+  test(`#269 AC-2 case ${n} a reply ${counts ? 'after' : 'before'} the session end with no earlier idle observation`, () => {
+    const at = '2026-01-02T05:00:00Z';
+    const raw = build(node => {
+      node.comments.nodes.push(
+        comment('<!-- dev-batch:owner issue=41 -->\nWhich one?', { databaseId: 10, createdAt: '2026-01-02T04:15:00Z' }),
+        comment('Take option B.', { databaseId: 11, createdAt: at }));
+      node.comments.totalCount = node.comments.nodes.length;
+    });
+    const sessions = [{ stage: 'implement', startedAt: '2026-01-02T04:00:00Z', ...times }];
+    assert.deepEqual(facts(raw, { sessions }).ownerAnswer, counts ? { at } : null);
+  });
+}
+
 test('lastActivity is the newest of issue comments, PR comments, reviews and the head commit', () => {
   assert.equal(facts(build()).lastActivity, '2026-01-02T09:00:00Z');
   const f = facts(build((n) => { pr(n).reviews.nodes.push({ state: 'COMMENTED', submittedAt: '2026-01-05T00:00:00Z', authorAssociation: 'OWNER', author: { login: 'r' }, commit: { oid: SHA1 } }); }));
