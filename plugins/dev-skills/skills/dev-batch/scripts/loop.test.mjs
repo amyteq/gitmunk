@@ -4354,6 +4354,68 @@ for (const report of ['no report', 'continue', 'earlier run blocked', 'continue 
   });
 }
 
+function replacedReview(over = {}) {
+  const w = world({ accounts: ['A1', 'A2'], rows: [row(1, 41, { status: 'reviewing', session: 'er-pr49', pr: 49, ...over })] });
+  const id = w.agent('er-pr49', { stage: 'review', issue: 41, pr: 49, state: 'blocked' });
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  w.issues[41] = { pr: { number: 50 }, mention: { number: 49, closed: true } };
+  return w;
+}
+
+for (const from of ['reviewing', 'the input wait']) {
+  for (const verdict of ['blocked', 'budget-exhausted']) {
+    test(`#269 AC-3 done reviewer announces ${verdict} from ${from} despite a limited reviewer of the replaced PR`, () => {
+      const w = replacedReview();
+      w.unreadable.add(w.accts[0].dir);
+      assert.deepEqual(w.tick(T(10, 10)).launched, []);
+      w.unreadable.clear();
+      assert.deepEqual(w.tick(T(10, 15)).launched, ['er-pr50']);
+      w.set('er-pr49', 'blocked'); // The old account lists the retired reviewer at its limit again.
+      if (from === 'the input wait') {
+        w.set('er-pr50', 'blocked');
+        w.tick(T(10, 20));
+        assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+      }
+      const before = w.pending().length;
+      w.set('er-pr50', 'done');
+      const report = publishedRound(w.sessions().at(-1).runId, 1, verdict);
+      w.issues[41].pr.reports = [{ ...report, createdAt: new Date(T(10, 25)).toISOString() }];
+      for (const now of [T(11), T(11, 5)]) {
+        const { launched, stopped } = w.tick(now);
+        assert.deepEqual(rowOf(w, 41), ['blocked', `review ended ${verdict}`, 'er-pr50']);
+        assert.deepEqual([launched, stopped], [[], []]);
+        assert.equal(w.sessions()[0].state, 'limited');
+        assert.deepEqual(w.pending().slice(before).map(e => e.type), [`review-${verdict}`]);
+      }
+    });
+  }
+}
+
+for (const state of ['done', 'limited']) {
+  test(`#269 AC-3 a ${state} reviewer’s result keeps the input wait naming the limited reviewer of the replaced PR`, () => {
+    const w = replacedReview({ status: 'blocked', next: 'er-pr49 needs input', session: 'er-pr50', pr: 50 });
+    const id = w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50, alias: 'A2', state: state === 'limited' ? 'blocked' : state });
+    if (state === 'limited') w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+    w.issues[41].pr.reports = [publishedRound(w.records[1].runId, 1, 'blocked')];
+    const { stopped, launched } = w.tick(T(11));
+    assert.deepEqual([stopped, launched], [[], []]);
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr49 needs input', 'er-pr50']);
+    assert.deepEqual(w.pending(), []);
+  });
+}
+
+test('#269 AC-3 case 5 a limited reviewer of the replaced PR ignores the new PR’s blocked run', () => {
+  const w = replacedReview();
+  w.issues[41].pr.reports = [publishedRound('other', 1, 'blocked')];
+  const { stopped, launched } = w.tick(T(11));
+  assert.deepEqual([stopped, launched], [['er-pr49'], ['er-pr50']]);
+  const replacement = w.sessions().at(-1);
+  assert.deepEqual([replacement.pr, replacement.attempt], [50, 1]);
+  assert.ok(replacement.runId && replacement.runId !== 'other');
+  assert.deepEqual(w.pending(), []);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['retried']);
+});
+
 test('#269 AC-3 case 6 an unanswered owner question precedes a limited reviewer’s blocked report', () => {
   const w = reviewerAtLimit({ verdict: 'blocked' });
   w.issues[41].comments = [question41()];

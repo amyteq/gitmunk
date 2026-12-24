@@ -526,7 +526,8 @@ export function tick(ctx) {
     if (row.status === 'blocked' && !f.pr?.merged) {
       const waiting = workers.findLast(x => row.next === `${x.name} needs input`);
       // A terminal report can precede the end of a background review phase.
-      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded && ['done', 'limited', ...ENDED].includes(waiting.state);
+      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded && (waiting.state === 'done' || ENDED.has(waiting.state)
+        || (waiting.state === 'limited' && waiting === workers.findLast(x => x.stage === 'review')));
       if (waiting && waiting.state !== 'unknown' && (hasResult(waiting) || reviewEnded)) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
@@ -571,6 +572,7 @@ export function tick(ctx) {
       ev({ type: 'stop-failed', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
       return;
     }
+    if (outcome === 'fact reached' && rec.stage === 'review' && rec.state === 'limited' && row.next.startsWith('review ended ')) outcome = 'judgment';
     Object.assign(rec, { state: 'stopped', endedAt: iso(now) });
     out.stopped.push(rec.name);
     ev({ type: 'stop', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
@@ -586,8 +588,7 @@ export function tick(ctx) {
     }
     for (const a of d.actions) {
       const rec = a.type === 'stop' && records.findLast((x) => x.name === a.session);
-      const reviewEnded = rec?.stage === 'review' && rec.state === 'limited' && d.next.next.startsWith('review ended ');
-      if (rec) stopSession(rec, reviewEnded ? 'judgment' : 'fact reached', d.next);
+      if (rec) stopSession(rec, 'fact reached', d.next);
     }
   }
   for (const rec of ended) {

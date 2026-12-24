@@ -279,6 +279,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const asked = status === 'owner' && next === decision;
   // Retry a failed reviewer stop even after the row has announced the result.
   const stops = sessions.filter(s => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked
-    || (s.stage === 'review' && s.state === 'limited' && facts.pr?.reviewEnded))).map(s => ({ type: 'stop', session: s.name }));
+    || (s.stage === 'review' && s.state === 'limited' && facts.pr?.reviewEnded && s === latest(s.stage) && !row.next?.endsWith(' needs input')))).map(s => ({ type: 'stop', session: s.name }));
   return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
 }
