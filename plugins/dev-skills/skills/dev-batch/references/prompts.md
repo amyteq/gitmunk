@@ -135,7 +135,7 @@ The loop counts a marker only in a comment by the signed-in account or by an `OW
 
 A review comment keeps its first-line report marker. For each new default the review coordinator adds `<!-- dev-review-pr:default Fnnn -->` on its own line, using the finding ID, and states the choice on the next line. The loop announces these choices in the ledger and through a `review-default` event. The owner can follow the comment link without replying.
 
-**Owner answers on rows without a hold.** The owner answers a question by setting the row back to 🆕, the reliable signal, or by commenting on the issue. A comment counts as the answer when it comes after the question, carries no `dev-` marker, and was posted while no session of that row was running. A session counts as running until the loop first sees it leave `working` or the session ends, whichever comes first. Stopping the asking session later leaves that cutoff unchanged. Resets and ordinary replies raise `owner-reply`. Linked interview rows raise `owner-interview` for reconciliation.
+**Owner answers on rows without a hold.** The owner answers a question by setting the row back to 🆕, the reliable signal, or by commenting on the issue. A comment counts as the answer when it comes after the question, carries no `dev-` marker, and was posted while no session of that row was running. A session counts as running until the loop sees it leave `working` or the session ends, whichever comes first. If the loop sees it working again, it counts as running through the earlier idle period. Stopping the asking session later leaves that cutoff unchanged. Resets and ordinary replies raise `owner-reply`. Linked interview rows raise `owner-interview` for reconciliation.
 
 ### Worked prompts
 

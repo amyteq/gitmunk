@@ -303,9 +303,14 @@ function reviewProgress(pr, login, sessions, gh) {
   }
   const last = observations.at(-1);
   const reviewEnded = ['blocked', 'budget-exhausted'].includes(verdict) ? verdict : null;
+  // Keep the PR's progress on the latest run, but resume a limited reviewer with its own history.
+  const interrupted = reviewEnded && launch?.state === 'limited' && launch.runId && launch.runId !== run;
+  const history = interrupted ? reports.filter(r => r.run === launch.runId) : null;
   return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, observations,
     defaults: comments.filter(c => trustedPublication(c, login)).flatMap(markedDefaults),
     reviewItems: reviewItems(items),
+    interruptedReview: history && { runId: launch.runId, rounds: launch.rounds, config: launch.reviewConfig,
+      session: launch.name, verdict: history.findLast(r => r.reviewer)?.verdict, reports: history },
     previousReview: launch || run ? { runId: run ?? record?.runId, rounds: record?.rounds ?? budget,
       config: record?.reviewConfig, session: record?.name, verdict, reports: reports.filter(r => r.run === run) } : null };
 }
@@ -346,12 +351,11 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const verdict = vm ? { revision: Number(vm[1]), state: vm[2], at: v.createdAt, id: v.id } : null;
 
   const q = mine.filter((c) => firstLine(c.body) === `<!-- dev-batch:owner issue=${issue} -->`).at(-1);
-  // §11: the first idle observation and the recorded end can arrive in either order. The earlier one closes the window.
-  const during = (t) => {
+  // §11: resuming work clears idleAt. A later stop cannot extend the window past the last observed exit from working.
+  const during = (t) => sessions.some(({ startedAt: from, endedAt, idleAt }) => {
     const at = Date.parse(t);
-    return sessions.some(({ startedAt, idleAt, endedAt }) => at >= Date.parse(startedAt)
-      && (!idleAt || at <= Date.parse(idleAt)) && (!endedAt || at <= Date.parse(endedAt)));
-  };
+    return at >= Date.parse(from) && (!idleAt || at <= Date.parse(idleAt)) && (!endedAt || at <= Date.parse(endedAt));
+  });
   const replies = q && mine.filter((c) => time(c.createdAt) > time(q.createdAt) && unmarked(c.body) && !during(c.createdAt));
   const ownerQuestion = q ? { url: q.url, at: q.createdAt, editedAt: q.editedAt, editor: q.editor, body: q.body, replies, beforeVerdict: mine.indexOf(q) < mine.indexOf(v) } : null;
   const ownerAnswer = replies?.length ? { at: replies[0].createdAt } : null;

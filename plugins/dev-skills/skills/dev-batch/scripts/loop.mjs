@@ -8,7 +8,7 @@ import { activeCooling, coolUntil } from '../../../scripts/codex-profiles.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
+import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, limitedInRun, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -527,7 +527,7 @@ export function tick(ctx) {
       const waiting = workers.findLast(x => row.next === `${x.name} needs input`);
       // A terminal report can precede the end of a background review phase.
       const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded
-        && (waiting.state === 'done' || waiting.state === 'limited' || ENDED.has(waiting.state));
+        && (waiting.state === 'done' || limitedInRun(waiting, f.pr) || ENDED.has(waiting.state));
       if (waiting && waiting.state !== 'unknown' && (hasResult(waiting) || reviewEnded)) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
@@ -587,7 +587,8 @@ export function tick(ctx) {
     }
     for (const a of d.actions) {
       const rec = a.type === 'stop' && records.findLast((x) => x.name === a.session);
-      if (rec) stopSession(rec, 'fact reached', d.next);
+      const reviewEnded = rec && rec.stage === 'review' && limitedInRun(rec, d.facts.pr) && d.next.next.startsWith('review ended ');
+      if (rec) stopSession(rec, reviewEnded ? 'judgment' : 'fact reached', d.next);
     }
   }
   for (const rec of ended) {
@@ -680,16 +681,14 @@ export function tick(ctx) {
     if (!a) continue;
     const issue = d.row.issue;
     const repo = repoOf(d.row);
-    const { stage, attempt } = a;
-    const keep = () => {
-      // A waiting retry still needs the previous session's attempt number on the next tick.
-      const status = d.row.status === 'waiting' && attempt === 1 ? 'queued' : d.row.status;
-      d.next = { ...d.next, status, next: d.row.next };
-    };
+    // A waiting retry still needs the previous session's attempt number on the next tick.
+    const waitStatus = d.row.status === 'waiting' && a.attempt === 1 ? 'queued' : d.row.status;
+    const keep = () => { d.next = { ...d.next, status: waitStatus, next: d.row.next }; };
     const limited = records.filter((x) => keyOf(x) === keyOf(d.row) && x.state === 'limited'); // stopped below; the launch takes its slot
     // AC1.h: a repository without its checkout launches nothing; its rows keep their status and GitHub's facts still apply.
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
     if (launchReadError || paused || free + limited.length <= 0) { keep(); continue; }
+    const { stage, attempt } = a;
     const coordinatorRefines = stage === 'refine' && display.refineOwner === 'coordinator';
     const onCodex = codex.usesCodex(s, stage);
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
@@ -772,7 +771,7 @@ export function tick(ctx) {
     let run = {};
     if (stage === 'review') {
       try {
-        run = reviewRun(stage, s, d.facts.pr.previousReview, { dir });
+        run = reviewRun(stage, s, d.facts.pr.interruptedReview ?? d.facts.pr.previousReview, { dir });
         prompt = stagePrompt({ stage, pr, settings: s, rounds: run.rounds });
       } catch (e) { refusePrompt(e); continue; }
     }

@@ -2134,6 +2134,19 @@ function limitedMerge(over = {}) {
   return w;
 }
 
+test('#269 AC-6 a blocked review report leaves a limited merge running until an account is free', () => {
+  const w = limitedMerge({ accounts: ['A1'] });
+  const node = issueNode(41, w.issues[41]);
+  const report = publishedRound('later', 1, 'blocked');
+  node.closedByPullRequestsReferences.nodes[0].reviews.nodes.push({ ...report, state: 'COMMENTED', submittedAt: report.createdAt });
+  w.targets[`${REPO}#41`] = node;
+  w.records[0].runId = 'later'; // Match the report to isolate the stage check.
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  const { stopped, launched } = w.tick(T(11));
+  assert.deepEqual([stopped, launched], [[], []]);
+  assert.deepEqual([w.status()[41], w.sessions()[0].state], ['merging', 'limited']);
+});
+
 test('a limited session is stopped before its replacement launches; while the stop fails nothing launches (§12, R9)', () => {
   const w = limitedMerge();
   w.stopFails = true;
@@ -4202,6 +4215,7 @@ function checkReviewEnd(w, verdict, now, stopped) {
   assert.deepEqual(result.stopped, stopped);
   assert.deepEqual(result.launched, []);
   assert.deepEqual(w.pending().map(e => e.type), [`review-${verdict}`]);
+  if (stopped.length) assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['judgment']);
 }
 
 for (const verdict of ['blocked', 'budget-exhausted']) {
@@ -4229,6 +4243,7 @@ test('#269 AC-3 case 3 retry a failed reviewer stop without repeating the judgme
   const w = reviewerAtLimit({ verdict: 'blocked' });
   w.stopFails = true;
   checkReviewEnd(w, 'blocked', T(11), []);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')), []);
   assert.equal(w.sessions()[0].state, 'limited');
   assert.ok(w.events().some(e => e.type === 'stop-failed'));
   w.stopFails = false;
@@ -4245,19 +4260,57 @@ test('#269 AC-3 case 4 requeuing after a limited reviewer starts a new run at at
   assert.ok(reviewer.runId && reviewer.runId !== w.records[0].runId);
 });
 
-for (const report of ['no report', 'continue', 'earlier run blocked']) {
+function adoptedReviewerAtLimit({ input = false } = {}) {
+  const w = world({ accounts: ['A1', 'A2'], rows: [row(1, 41)] });
+  w.issues[41] = { pr: { number: 50, reports: [publishedRound('previous', 1, 'blocked')] } };
+  const id = w.agent('er-pr50', { state: 'working', record: false });
+  assert.ok(w.tick(T(10, 15)).events.some(e => e.type === 'adopt' && e.session === 'er-pr50'));
+  assert.equal(w.sessions()[0].runId, undefined);
+  w.set('er-pr50', 'blocked');
+  if (input) {
+    w.logs[id] = 'Which option should I use?';
+    w.tick(T(10, 30));
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+  }
+  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+  return w;
+}
+
+test('#269 AC-3 case 5 an adopted limited reviewer without a run ID ignores an earlier blocked run', () => {
+  const w = adoptedReviewerAtLimit();
+  const { stopped, launched } = w.tick(T(11));
+  assert.deepEqual([stopped, launched], [['er-pr50'], ['er-pr502']]);
+  const replacement = w.sessions().at(-1);
+  assert.deepEqual([replacement.stage, replacement.attempt], ['review', 1]);
+  assert.ok(replacement.runId && replacement.runId !== 'previous');
+  assert.deepEqual(w.pending(), []);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['retried']);
+});
+
+test('#269 AC-3 an earlier blocked run cannot clear an adopted reviewer’s input wait at its limit', () => {
+  const w = adoptedReviewerAtLimit({ input: true });
+  const { stopped, launched } = w.tick(T(11));
+  assert.deepEqual([stopped, launched], [[], []]);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+  assert.deepEqual(w.pending().map(e => e.type), ['session-blocked']);
+});
+
+for (const report of ['no report', 'continue', 'earlier run blocked', 'continue before a later blocked run']) {
   test(`#269 AC-3 case 5 limited reviewer resumes the same run and attempt (${report})`, () => {
-    const w = reviewerAtLimit({ verdict: report === 'continue' ? 'continue' : null, attempt: 2 });
+    const w = reviewerAtLimit({ verdict: report.startsWith('continue') ? 'continue' : null, attempt: 2 });
     if (report === 'earlier run blocked') {
       const older = publishedRound('previous', 1, 'blocked');
       older.createdAt = new Date(T(9)).toISOString();
       w.issues[41].pr.reports.push(older);
+    } else if (report === 'continue before a later blocked run') {
+      w.issues[41].pr.reports.push({ ...publishedRound('later', 1, 'blocked'), createdAt: new Date(T(10, 15)).toISOString() });
     }
     const { stopped, launched } = w.tick(T(11));
     assert.deepEqual([stopped, launched], [['er-pr50'], ['er-pr502']]);
     const replacement = w.sessions().at(-1);
     assert.deepEqual([replacement.runId, replacement.attempt], [w.records[0].runId, 2]);
     assert.deepEqual(w.pending(), []);
+    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['retried']);
   });
 }
 
@@ -4267,6 +4320,7 @@ test('#269 AC-3 case 6 an unanswered owner question precedes a limited reviewer�
   assert.deepEqual(w.tick(T(11)).launched, []);
   assert.equal(w.status()[41], 'owner');
   assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
 });
 
 function limitedReviewer() {
