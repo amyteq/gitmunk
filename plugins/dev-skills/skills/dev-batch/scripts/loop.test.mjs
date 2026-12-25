@@ -4289,6 +4289,38 @@ for (const [n, input] of [[1, false], [2, true]]) {
     checkReviewEnd(w, 'budget-exhausted', T(17), []);
   });
 
+  for (const verdict of ['blocked', 'budget-exhausted']) {
+    test(`#269 AC-3 case ${n} resumed reviewer announces ${verdict} once at its next usage limit`, async () => {
+      const w = reviewerAtLimit({ attempt: 2, accounts: ['A1', 'A2', 'A3'] });
+      const first = w.records[0];
+      const reports = w.issues[41].pr.reports;
+      reports.push({ ...publishedRound(first.runId, 1, 'continue'), createdAt: new Date(T(10, 30)).toISOString() });
+      const { stopped, launched } = w.tick(T(11));
+      assert.deepEqual([stopped, launched], [['er-pr50'], ['er-pr502']]);
+      const resumed = w.sessions().at(-1);
+      assert.deepEqual([resumed.runId, resumed.attempt], [first.runId, 2]);
+      assert.ok(Date.parse(reports[0].createdAt) < Date.parse(resumed.startedAt));
+      assert.deepEqual(rowOf(w, 41), ['reviewing', '', 'er-pr502']);
+
+      w.set('er-pr502', 'blocked');
+      if (input) {
+        assert.deepEqual(w.tick(T(11, 5)).launched, []);
+        assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr502 needs input', 'er-pr502']);
+        assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events.map(e => e.type), ['session-blocked']);
+      }
+      reports.push({ ...publishedRound(resumed.runId, 2, verdict), createdAt: new Date(T(11, 10)).toISOString() });
+      w.logs[resumed.id] = "You've hit your session limit · resets 4pm (UTC)";
+      for (const [now, stops] of [[T(11, 15), ['er-pr502']], [T(11, 20), []], [T(17), []]]) {
+        const result = w.tick(now);
+        assert.deepEqual(rowOf(w, 41), ['blocked', `review ended ${verdict}`, 'er-pr502']);
+        assert.deepEqual([result.stopped, result.launched], [stops, []]);
+        assert.deepEqual(w.pending().map(e => [e.task, e.type]), [[41, `review-${verdict}`]]);
+      }
+      assert.equal(w.sessions().at(-1).limited, true);
+      assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => [m.name, m.outcome]), [['er-pr50', 'retried'], ['er-pr502', 'judgment']]);
+    });
+  }
+
   for (const later of ['blocked', 'budget-exhausted', 'continue']) {
     test(`#269 AC-3 case ${n} limited reviewer announces its own blocked run despite a later ${later} report`, () => {
       const w = reviewerAtLimit({ verdict: 'blocked', input });
