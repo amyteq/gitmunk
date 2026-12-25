@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.56 lets `dev-review-pr` find background reviewers by receipt ID even below `.claude/worktrees/`. When Claude Code refuses an untrusted scratch directory, the helper reports that no session started and explains how to set `TMPDIR` (#273)
+
 - `dev-skills` 0.10.55 lets `dev-review-pr` collect an idle reviewer’s answer even while the session is listed as working. It stops background reviewers and removes their entries only after a completed phase, keeping the conversation on disk (#272)
 
 - `dev-skills` 0.10.54 keeps owner replies in `dev-batch` when the loop stops an idle worker. If a review ends blocked or runs out of rounds, the loop announces the result even when the reviewer hits a usage limit. Retries keep their attempt numbers while waiting, and implementation can restart after an outdated Codex handoff (#269)
