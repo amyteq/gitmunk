@@ -49,8 +49,11 @@ export function fullSlot(settings, records, need, except = []) {
   }
   return null;
 }
-// Adoption starts the stall clock. The listing dates work done before adoption.
-const listedStart = agent => Number.isFinite(Date.parse(agent?.startedAt)) ? { listedStart: agent.startedAt } : {};
+// Adoption starts the stall clock. The listing dates work done before adoption, in epoch milliseconds.
+const listedStart = agent => {
+  const at = new Date(agent?.startedAt || NaN);
+  return Number.isNaN(+at) ? {} : { listedStart: at.toISOString() };
+};
 const ENDED = new Set(['stopped', 'failed']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable; never working or unknown
 const FINISHED = new Set(['merged', 'removed']);

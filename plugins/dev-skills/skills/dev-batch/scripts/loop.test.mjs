@@ -2397,6 +2397,28 @@ test('#271 AC-3 separate bursts of unseen work leave an idle gap for an owner re
   assert.deepEqual(w.pending().map(e => e.type), ['owner-question', 'owner-reply']);
 });
 
+test('#271 AC-3 a tick that sees the session working starts a new idle window', () => {
+  const w = asked({ stopFails: true });
+  w.issues[41].comments = [ask(question41().body, '2026-11-19T10:10:00Z')];
+  pausedTick(w, T(10, 15));
+  const entries = [];
+  const worked = minute => {
+    entries.push({ type: 'assistant', timestamp: new Date(T(10, minute)).toISOString() });
+    writeTranscript(w.accts[0], w.records[0].sessionId, entries);
+  };
+  worked(25);
+  pausedTick(w, T(10, 30));
+  worked(40);
+  w.set('er-i41a', 'working');
+  pausedTick(w, T(10, 42));
+  w.set('er-i41a', 'done');
+  pausedTick(w, T(10, 45));
+  w.issues[41].comments.push(ask('Use CSV.', '2026-11-19T10:50:00Z'));
+  worked(55);
+  pausedTick(w, T(11));
+  assert.equal(w.pending().at(-1).type, 'owner-reply');
+});
+
 test('a worker question wakes an armed wait once per source while another row proceeds', async () => {
   const w = asked({ other: [row(2, 42)] });
   const armed = wait(w.dir, { timeoutSeconds: 1, pollMs: 5 });
@@ -4421,7 +4443,7 @@ for (const listedStart of [true, false]) {
     const w = world({ rows: [row(1, 41)] });
     w.issues[41] = { pr: { number: 50, reports: [publishedRound('previous', 1, 'blocked')] } };
     w.agent('er-pr50', { state: 'working', record: false });
-    if (listedStart) w.agents[w.accts[0].dir][0].startedAt = new Date(T(10, 5)).toISOString();
+    if (listedStart) w.agents[w.accts[0].dir][0].startedAt = T(10, 5);
     assert.ok(w.tick(T(10, 15)).events.some(e => e.type === 'adopt'));
     w.set('er-pr50', 'done');
     assert.deepEqual(w.tick(T(11)).launched, ['er-pr502']);
@@ -4441,7 +4463,7 @@ for (const takeover of [false, true]) {
       if (before) reports.push(end);
       w.issues[41] = { pr: { number: 50, reports } };
       const id = w.agent('er-pr50', { state: 'working', record: false });
-      w.agents[w.accts[0].dir][0].startedAt = new Date(T(10, 5)).toISOString();
+      w.agents[w.accts[0].dir][0].startedAt = T(10, 5);
       if (takeover) assert.deepEqual(reconcile(w.ctx(T(10, 15))).adopted, ['er-pr50']);
       else assert.ok(w.tick(T(10, 15)).events.some(e => e.type === 'adopt'));
       assert.equal(w.sessions()[0].startedAt, new Date(T(10, 15)).toISOString());
@@ -4452,6 +4474,30 @@ for (const takeover of [false, true]) {
     });
   }
 }
+
+for (const limited of [true, false]) {
+  test(`#271 AC-4 an adopted ${limited ? 'limited' : 'done'} reviewer that resumed an older run announces its own result`, () => {
+    const w = world({ accounts: ['A1', 'A2'], rows: [row(1, 41)] });
+    w.issues[41] = { pr: { number: 50, reports: [
+      { ...publishedRound('resumed', 1), createdAt: new Date(T(9)).toISOString() },
+      { ...publishedRound('resumed', 2, 'blocked'), createdAt: new Date(T(10, 12)).toISOString() }] } };
+    const id = w.agent('er-pr50', { state: 'working', record: false });
+    w.agents[w.accts[0].dir][0].startedAt = T(10, 5);
+    assert.ok(w.tick(T(10, 15)).events.some(e => e.type === 'adopt'));
+    w.set('er-pr50', limited ? 'blocked' : 'done');
+    if (limited) w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+    checkReviewEnd(w, 'blocked', T(11), limited ? ['er-pr50'] : []);
+  });
+}
+
+test('#271 AC-4 after an owner reset the ended own run gives way to a later unfinished run', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked' });
+  w.issues[41].pr.reports.push({ ...publishedRound('later', 1), createdAt: new Date(T(10, 20)).toISOString() });
+  checkReviewEnd(w, 'blocked', T(11), ['er-pr50']);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.match(JSON.stringify(w.pending().find(e => e.type === 'launch-refused')?.detail), /later/); // its roles are not on record
+});
 
 for (const [n, later] of [['3', 'blocked'], ['4', null], ['5a', 'continue'], ['5b', 'approval-eligible'], ['8', 'blocked']]) {
   test(`#271 AC-4 case ${n} replace a limited reviewer with ${later ? `a later ${later} run` : 'no published run'}`, () => {

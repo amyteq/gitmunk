@@ -307,10 +307,12 @@ function reviewProgress(pr, login, sessions, gh) {
   const reviewer = sessions.findLast(s => s.stage === 'review');
   const limited = reviewer && (reviewer.state === 'limited' || reviewer.limited);
   const ownRun = limited && reviewer === launch ? launch.runId : null;
-  const ownVerdict = ownRun ? reports.findLast(r => r.run === ownRun && r.reviewer)?.verdict : verdict;
+  const result = reports.findLast(r => r.run === (ownRun ?? run) && r.reviewer);
+  const ownVerdict = result?.verdict;
   const started = launch?.listedStart ?? launch?.startedAt;
+  // An adopted reviewer can have resumed an older run, so the result's own time decides, not the run's first report.
   const attributable = (!limited || reviewer === launch)
-    && (!launch || launch.runId || Date.parse(latest?.at) >= Date.parse(started));
+    && (!launch || launch.runId || Date.parse(result?.at) >= Date.parse(started));
   const reviewEnded = attributable && ['blocked', 'budget-exhausted'].includes(ownVerdict) ? ownVerdict : null;
 
   const resumeOwn = ownRun && !['approval-eligible', 'blocked', 'budget-exhausted'].includes(ownVerdict);
