@@ -83,20 +83,24 @@ function runBounded(command, args, { cwd, env, input, timeoutSeconds, deadline =
     let timedOut = false;
     let settled = false;
     const lines = onLine && lineReader(onLine);
-    const child = spawn(command, args, { cwd, env, detached: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
-    groups.add(child.pid);
-    const signalGroup = (signal) => killGroup(child.pid, signal);
+    let child, timer;
     const finish = (fields) => {
       if (settled) return;
       settled = true;
       lines?.end();
-      clearTimeout(timer); groups.delete(child.pid);
+      if (child) { clearTimeout(timer); groups.delete(child.pid); }
       const elapsedMs = Date.now() - started;
       if (Date.now() >= bound) timedOut = true;
       resolve({ stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'),
         timedOut, elapsedMs, truncated, timeout: timedOut ? `${label} timed out after ${Math.round(elapsedMs / 1000)}s` : null, ...fields });
     };
-    const timer = setTimeout(() => {
+    const spawnFailed = (error) => finish({ code: null, signal: null, spawnError: error.code ?? error.message });
+    try {
+      child = spawn(command, args, { cwd, env, detached: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    } catch (error) { return spawnFailed(error); }
+    groups.add(child.pid);
+    const signalGroup = (signal) => killGroup(child.pid, signal);
+    timer = setTimeout(() => {
       timedOut = true;
       signalGroup('SIGKILL');
       child.stdout.destroy();
@@ -109,7 +113,7 @@ function runBounded(command, args, { cwd, env, input, timeoutSeconds, deadline =
     const keep = capture(out);
     child.stdout.on('data', (chunk) => { lines?.write(chunk); keep(chunk); });
     child.stderr.on('data', capture(err));
-    child.on('error', (error) => finish({ code: null, signal: null, spawnError: error.code ?? error.message }));
+    child.on('error', spawnFailed);
     // An acknowledged background launch can leave its session daemon in this group.
     if (!keepSession) child.on('exit', () => signalGroup('SIGKILL'));
     child.on('close', (code, signal) => finish({ code, signal }));
@@ -543,7 +547,8 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
     '--append-system-prompt-file', packet);
   const probe = (args, options = {}) => runBounded('claude', args, { cwd: scratch, env, deadline, timeoutSeconds: probeSeconds,
     label: 'claude ' + args[0], ...options });
-  const recovery = () => 'background: session ' + name + ' (' + (bg.id || 'no receipt') + ') may still be running. Stop it, then remove ' + scratch;
+  const session = () => `background: session ${name} (${bg.id || 'no receipt'})`;
+  const recovery = () => `${session()} may still be running. Stop it, then remove ${scratch}`;
   backgroundRecovery = () => redact(recovery());
   const launch = await probe(args, { keepSession: true });
   if (launch.code === 1 && launch.stdout === '' && launch.stderr.startsWith('Workspace not trusted.')) {
@@ -564,7 +569,8 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
       if (list.timedOut) (record.timeouts ??= []).push(list.timeout);
       break;
     }
-    const entries = list.timedOut ? { error: list.timeout } : parseAgentListing(list);
+    const listError = list.timeout || list.spawnError;
+    const entries = listError ? { error: listError } : parseAgentListing(list);
     if (entries.error) bg.listing_error = entries.error;
     const entry = Array.isArray(entries) && entries.find(e => e.id === bg.id);
     if (entry) {
@@ -597,7 +603,7 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   }
   const retain = !terminal && !stopped;
   if (retain) record.blockers.push(recovery());
-  else backgroundRecovery = undefined;
+  else backgroundRecovery = () => redact(`${session()} has ended. Stop and remove it if it is still listed, then remove ${scratch}`);
   transcript ??= { stdout: '', text: '', model: null, tokens: usageOf([], {}) };
   if (!timedOut && !failure && !retain) {
     const report = unwrapReport(transcript.text);
