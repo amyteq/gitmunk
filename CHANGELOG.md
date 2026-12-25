@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.55 makes `dev-batch` announce a limited reviewer’s result on blocked rows and after an owner reply. A reset survives failed stops. The loop and `B launch` resume the same interrupted review run, and transcript activity between ticks keeps worker comments from counting as owner replies (#271).
+- `dev-skills` 0.10.56 makes `dev-batch` announce a limited reviewer’s result on blocked rows and after an owner reply. A reset survives failed stops. The loop and `B launch` resume the same interrupted review run, and transcript activity between ticks keeps worker comments from counting as owner replies (#271).
+
+- `dev-skills` 0.10.55 lets `dev-review-pr` collect an idle reviewer’s answer even while the session is listed as working. It stops background reviewers and removes their entries only after a completed phase, keeping the conversation on disk (#272)
 
 - `dev-skills` 0.10.54 keeps owner replies in `dev-batch` when the loop stops an idle worker. If a review ends blocked or runs out of rounds, the loop announces the result even when the reviewer hits a usage limit. Retries keep their attempt numbers while waiting, and implementation can restart after an outdated Codex handoff (#269)
 
