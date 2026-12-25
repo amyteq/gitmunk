@@ -546,6 +546,12 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   const recovery = () => 'background: session ' + name + ' (' + (bg.id || 'no receipt') + ') may still be running. Stop it, then remove ' + scratch;
   backgroundRecovery = () => redact(recovery());
   const launch = await probe(args, { keepSession: true });
+  if (launch.code === 1 && launch.stdout === '' && launch.stderr.startsWith('Workspace not trusted.')) {
+    backgroundRecovery = undefined;
+    record.blockers.push(`background: Claude Code refused an untrusted scratch directory under ${dirname(scratch)}. No session was started. `
+      + 'Set TMPDIR to a private folder outside the PR worktree and below a directory this account has trusted.');
+    return { refused: true };
+  }
   const receipt = launchReceipt(launch, { allowFailedExit: true });
   if (receipt.id) bg.id = receipt.id;
   if (launch.timedOut) (record.timeouts ??= []).push(launch.timeout);
@@ -553,7 +559,7 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   let failure = launch.code !== 0 || receipt.error ? 'claude --bg: ' + (launch.stderr.trim() || receipt.error || launch.spawnError || 'exit ' + launch.code) : null;
   let terminal = false, stopped = false, transcript;
   while (!timedOut && !failure && Date.now() < deadline) {
-    const list = await probe(['agents', '--json', '--all', '--cwd', scratch]);
+    const list = await probe(['agents', '--json', '--all']);
     if (Date.now() >= deadline) {
       if (list.timedOut) (record.timeouts ??= []).push(list.timeout);
       break;
@@ -726,6 +732,7 @@ async function runPhase(request, secrets) {
     catch (error) { record.blockers.push('packet: ' + error.message); return finish('refused'); }
     const phaseEnv = claudeEnvironment({ ...env, CLAUDE_CONFIG_DIR: currentAccountDir(env) }, request.compaction);
     phase = await backgroundReview(request, record, scratch, packet, phaseEnv, deadline, probeSeconds, redactor(secrets));
+    if (phase.refused) return finish('refused');
     if (phase.retain) scratch = undefined;
   } else {
     const gitDirs = await gitIn(['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']);
