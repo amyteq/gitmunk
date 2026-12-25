@@ -60,26 +60,35 @@ if (env.STUB_BG) {
     const path = after('--append-system-prompt-file');
     fs.copyFileSync(path, env.STUB_LOG + '.packet');
     writeFileSync(env.STUB_LOG + '.cwd', JSON.stringify({ cwd: process.cwd(), mode: fs.statSync(process.cwd()).mode & 511,
-      packetMode: fs.statSync(path).mode & 511, path }));
+      packetMode: fs.statSync(path).mode & 511, name: after('--name'), path }));
     if (bg.transcript !== null) {
       fs.mkdirSync(dir, { recursive: true });
       if (bg.unreadable) fs.mkdirSync(transcript);
       else writeFileSync(transcript, lines(bg.transcript));
     }
-    console.log(bg.receipt ?? ('backgrounded · ' + id + ' · review'));
+    if (bg.receipt !== null) console.log(bg.receipt ?? ('backgrounded · ' + id + ' · review'));
     if (bg.oversizedReceipt) process.stdout.write('x'.repeat(4 << 20) + '\\nbackgrounded · 0123abcd\\n');
     if (bg.stderr) console.error(bg.stderr);
+    if (bg.untrusted) console.error('Workspace not trusted. Run \`claude\` in ' + process.cwd() + ' once and accept the trust prompt, then retry.');
     if (bg.hangLaunch) { process.on('SIGTERM', () => {}); setInterval(() => {}, 10000); }
     process.exitCode = bg.exit ?? 0;
     return;
   }
   if (argv[0] === 'agents') {
+    // Claude Code can omit a session below .claude/worktrees/ even when filtered by its own directory.
+    if (after('--cwd')?.includes('/.claude/worktrees/')) { console.log('[]'); return; }
     const n = readFileSync(env.STUB_LOG, 'utf8').split('\\n').filter(l => l && JSON.parse(l).argv[0] === 'agents').length;
     const state = bg.finishAfterMs ? (Date.now() >= fs.statSync(env.STUB_LOG + '.cwd').mtimeMs + bg.finishAfterMs ? 'done' : 'working')
       : bg.states[Math.min(n, bg.states.length) - 1];
     if (state === 'hang') { process.on('SIGTERM', () => {}); setInterval(() => {}, 10000); return; }
     if (state === 'error') { console.error('listing unavailable'); process.exitCode = 1; return; }
-    const listing = JSON.stringify(state === 'missing' ? [] : [{ id, state, status: bg.status, sessionId }]);
+    const { name, cwd } = JSON.parse(readFileSync(env.STUB_LOG + '.cwd'));
+    const entries = Array.from({ length: bg.otherSessions ?? 0 }, (_, i) => {
+      const other = i.toString(16).padStart(8, '0');
+      return { name, cwd, id: other, sessionId: other + sessionId.slice(8), state: 'failed' };
+    });
+    if (state !== 'missing') entries.push({ name, cwd, id, state, status: bg.status, sessionId });
+    const listing = JSON.stringify(entries);
     if (bg.listDelayMs) setTimeout(() => console.log(listing), bg.listDelayMs);
     else console.log(listing);
     return;
@@ -2100,7 +2109,7 @@ test('AC-1/3/6: 307200 bytes travel in a private file in order, with a fixed fir
   assert.equal(capture.mode, 0o700);
   assert.equal(capture.packetMode, 0o600);
   assert.equal(dirname(capture.path), capture.cwd);
-  assert.ok(hasPair(bgCalls(run, 'agents')[0], '--cwd', capture.cwd));
+  assert.deepEqual(bgCalls(run, 'agents')[0], ['agents', '--json', '--all']);
   assert.ok(!capture.cwd.startsWith(f.repo + '/') && !existsSync(capture.cwd));
   for (const [key, val] of [['--name', run.record.background.name], ['--remote-control', run.record.background.name],
     ['--tools', ''], ['--setting-sources', 'user'], ['--mcp-config', '{"mcpServers":{}}']]) assert.ok(hasPair(argv, key, val), key);
@@ -2199,6 +2208,80 @@ function assertAccepted(run, report = 'Review complete.') {
   assert.deepEqual(run.record.blockers, []);
   assert.equal(run.record.timeouts, undefined);
 }
+
+for (const [item, otherSessions] of [[1, 0], [2, 2000]]) {
+  test(`#273 AC-2.${item} finds the reviewer below .claude/worktrees/ after ${otherSessions} other sessions`, () => {
+    const f = fixture();
+    const tmp = join(f.root, '.claude', 'worktrees', 'outside-pr', 'tmp');
+    mkdirSync(tmp, { recursive: true, mode: 0o700 });
+    const run = background(f, { env: { TMPDIR: tmp }, flags: { timeout: '10' }, bg: { otherSessions } });
+    assertAccepted(run);
+    const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+    assert.equal(dirname(cwd), realpathSync(tmp));
+    assert.equal(existsSync(cwd), false);
+    assert.equal(run.record.background.state, 'done');
+    assert.equal(run.record.background.session, bgSession);
+    assert.equal(run.record.background.listing_error, undefined);
+    assert.deepEqual(bgCalls(run, 'agents'), [['agents', '--json', '--all']]);
+    assert.deepEqual(cleanupCalls(run), [stopCall, removeCall]);
+  });
+}
+
+test('#273 AC-2.3 waits until the deadline when the receipt ID never appears', () => {
+  const f = fixture();
+  const run = background(f, { flags: { timeout: '2' }, bg: { states: ['missing'], otherSessions: 1 } });
+  assert.deepEqual([run.code, run.record.status, run.report], [1, 'timeout', '']);
+  assert.deepEqual(cleanupCalls(run), [stopCall]);
+  assert.ok(Number(readFileSync(join(f.root, 'stub.log.stop'))) >= Date.parse(run.record.started_at) + 2000);
+});
+
+const untrusted = { untrusted: true, exit: 1, receipt: null, transcript: null };
+
+test('#273 AC-3.1 refuses an untrusted scratch directory without starting a session', () => {
+  const f = fixture();
+  const run = background(f, { bg: untrusted });
+  assert.equal(run.code, 1, run.stderr);
+  assert.equal(run.record.status, 'refused');
+  assert.equal(run.record.usage_reason, 'not-run');
+  assert.equal(run.record.blockers.length, 1);
+  const [blocker] = run.record.blockers;
+  const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+  assert.ok(blocker.includes(dirname(cwd)));
+  assert.match(blocker, /no session was started/i);
+  assert.match(blocker, /set TMPDIR to a private folder outside the PR worktree and below a directory this account has trusted/i);
+  assert.ok(!run.recordText.includes(cwd));
+  assert.doesNotMatch(run.recordText, /may still be running/);
+  assert.equal(existsSync(cwd), false);
+  for (const file of ['out.txt', 'meta.txt', 'report.md']) assert.equal(existsSync(join(f.root, file)), false, file);
+  assert.deepEqual(run.log.map(({ argv }) => argv[0]), ['--version', '--bg']);
+});
+
+for (const [problem, overrides] of [
+  ['exit 0', { exit: 0 }],
+  ['exit 6', { exit: 6 }],
+  ['two receipts', { receipt: 'backgrounded · ' + bgId + '\nbackgrounded · 0123abcd' }],
+  ['another message', { untrusted: false, stderr: 'launch interrupted' }],
+  ['the refusal on the second line', { stderr: 'launch interrupted' }],
+]) {
+  test(`#273 AC-3.2 keeps recovery instructions with ${problem}`, () => {
+    const f = fixture();
+    const run = background(f, { bg: { ...untrusted, ...overrides } });
+    const { cwd, name } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+    assert.deepEqual([run.code, run.record.status], [1, 'failed']);
+    assert.ok(run.record.blockers.includes(`background: session ${name} (no receipt) may still be running. Stop it, then remove ${cwd}`));
+    assert.ok(existsSync(cwd));
+    assert.deepEqual(cleanupCalls(run), []);
+  });
+}
+
+test('#273 AC-3.3 stops the session when a trust refusal comes with one receipt', () => {
+  const f = fixture();
+  const run = background(f, { bg: { ...untrusted, receipt: 'backgrounded · ' + bgId } });
+  assert.deepEqual([run.code, run.record.status], [1, 'failed']);
+  assert.deepEqual(cleanupCalls(run), [stopCall]);
+  const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+  assert.equal(existsSync(cwd), false);
+});
 
 for (const [item, state, calls] of [
   [1, 'done', [stopCall, removeCall]], [2, 'blocked', [stopCall, removeCall]],
