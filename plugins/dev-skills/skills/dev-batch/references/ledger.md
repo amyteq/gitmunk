@@ -141,7 +141,7 @@ The loop keeps each row's extra cells and never fills them, and a row `add` adds
 | Status | Meaning | Set by |
 |---|---|---|
 | 🆕 queued | Waiting for a slot | `init`, `add`, the owner |
-| ⏳ waiting | A dependency in the ledger is not merged yet | The loop |
+| ⏳ waiting | A dependency has yet to merge, or all dependencies are met and a retry is waiting to launch. To reset the attempt count, set the row to ⏸️ and then to 🆕 after the loop records the hold. | The loop |
 | 🔍 refining | `/dev-refine-issue` session | The loop |
 | 🛠️ implementing | `/goal` session | The loop |
 | 🔄 in review | `/dev-review-pr` session, or waiting for checks or the merge lock | The loop |

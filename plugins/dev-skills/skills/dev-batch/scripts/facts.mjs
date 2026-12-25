@@ -302,10 +302,17 @@ function reviewProgress(pr, login, sessions, gh) {
     observations.push({ round, phase, budget, reopens, url, publishedRounds: published.size });
   }
   const last = observations.at(-1);
-  const reviewEnded = ['blocked', 'budget-exhausted'].includes(verdict) ? verdict : null;
+  // Progress follows the newest run. A limited reviewer can only finish its own run.
+  const reviewer = sessions.findLast(s => s.stage === 'review');
+  const history = reviewer === launch && launch?.state === 'limited' && launch.runId && launch.runId !== run ? reports.filter(r => r.run === launch.runId) : null;
+  const result = history ? history.findLast(r => r.reviewer)?.verdict : verdict;
+  const ended = v => ['blocked', 'budget-exhausted'].includes(v) ? v : null;
+  const reviewEnded = reviewer?.state !== 'limited' || (reviewer === launch && (reviewer.runId || Date.parse(latest?.at) >= Date.parse(reviewer.startedAt))) ? ended(result) : null;
   return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, observations,
     defaults: comments.filter(c => trustedPublication(c, login)).flatMap(markedDefaults),
     reviewItems: reviewItems(items),
+    interruptedReview: history && ended(verdict) ? { runId: launch.runId, rounds: launch.rounds, config: launch.reviewConfig,
+      session: launch.name, verdict: result, reports: history } : null,
     previousReview: launch || run ? { runId: run ?? record?.runId, rounds: record?.rounds ?? budget,
       config: record?.reviewConfig, session: record?.name, verdict, reports: reports.filter(r => r.run === run) } : null };
 }
@@ -346,11 +353,10 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const verdict = vm ? { revision: Number(vm[1]), state: vm[2], at: v.createdAt, id: v.id } : null;
 
   const q = mine.filter((c) => firstLine(c.body) === `<!-- dev-batch:owner issue=${issue} -->`).at(-1);
-  // §11: after the question, no agent marker, posted while no session of the row ran. A session runs from its start
-  // until it ended, or until it left `working` (I4: an idle session that was not stopped); an open window has neither.
+  // §11: resuming work clears idleAt. A later stop cannot extend the window past the last observed exit from working.
   const during = (t) => sessions.some(({ startedAt: from, endedAt, idleAt }) => {
-    const to = endedAt ?? idleAt;
-    return Date.parse(t) >= Date.parse(from) && (!to || Date.parse(t) <= Date.parse(to));
+    const at = Date.parse(t);
+    return at >= Date.parse(from) && (!idleAt || at <= Date.parse(idleAt)) && (!endedAt || at <= Date.parse(endedAt));
   });
   const replies = q && mine.filter((c) => time(c.createdAt) > time(q.createdAt) && unmarked(c.body) && !during(c.createdAt));
   const ownerQuestion = q ? { url: q.url, at: q.createdAt, editedAt: q.editedAt, editor: q.editor, body: q.body, replies, beforeVerdict: mine.indexOf(q) < mine.indexOf(v) } : null;

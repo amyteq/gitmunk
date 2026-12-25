@@ -526,7 +526,8 @@ export function tick(ctx) {
     if (row.status === 'blocked' && !f.pr?.merged) {
       const waiting = workers.findLast(x => row.next === `${x.name} needs input`);
       // A terminal report can precede the end of a background review phase.
-      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded && (waiting.state === 'done' || ENDED.has(waiting.state));
+      const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded && (waiting.state === 'done' || ENDED.has(waiting.state)
+        || (waiting.state === 'limited' && waiting === workers.findLast(x => x.stage === 'review')));
       if (waiting && waiting.state !== 'unknown' && (hasResult(waiting) || reviewEnded)) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
@@ -571,6 +572,7 @@ export function tick(ctx) {
       ev({ type: 'stop-failed', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
       return;
     }
+    if (outcome === 'fact reached' && rec.stage === 'review' && rec.state === 'limited' && row.next.startsWith('review ended ')) outcome = 'judgment';
     Object.assign(rec, { state: 'stopped', endedAt: iso(now) });
     out.stopped.push(rec.name);
     ev({ type: 'stop', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
@@ -679,7 +681,9 @@ export function tick(ctx) {
     if (!a) continue;
     const issue = d.row.issue;
     const repo = repoOf(d.row);
-    const keep = () => { d.next = { ...d.next, status: d.row.status === 'waiting' ? 'queued' : d.row.status, next: d.row.next }; };
+    // A waiting retry still needs the previous session's attempt number on the next tick.
+    const waitStatus = d.row.status === 'waiting' && a.attempt === 1 ? 'queued' : d.row.status;
+    const keep = () => { d.next = { ...d.next, status: waitStatus, next: d.row.next }; };
     const limited = records.filter((x) => keyOf(x) === keyOf(d.row) && x.state === 'limited'); // stopped below; the launch takes its slot
     // AC1.h: a repository without its checkout launches nothing; its rows keep their status and GitHub's facts still apply.
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
@@ -767,7 +771,8 @@ export function tick(ctx) {
     let run = {};
     if (stage === 'review') {
       try {
-        run = reviewRun(stage, s, d.facts.pr.previousReview, { dir });
+        const previous = d.facts.pr.interruptedReview ?? d.facts.pr.previousReview;
+        run = reviewRun(stage, s, previous, { dir, fresh: !previous?.runId && limited.some(x => x.stage === 'review') });
         prompt = stagePrompt({ stage, pr, settings: s, rounds: run.rounds });
       } catch (e) { refusePrompt(e); continue; }
     }

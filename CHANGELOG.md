@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.54 keeps owner replies in `dev-batch` when the loop stops an idle worker. If a review ends blocked or runs out of rounds, the loop announces the result even when the reviewer hits a usage limit. Retries keep their attempt numbers while waiting, and implementation can restart after an outdated Codex handoff (#269)
+
 - `dev-skills` 0.10.53 lets `dev-batch` clear input waits when blocked or ended workers deliver results and announce reviews that ended blocked or ran out of rounds. It preserves the owner's attempt reset while dependencies are pending and skips null entries in issue timelines (#267)
 
 - `dev-skills` 0.10.52 lets `dev-batch` skip null closing PRs, ignore the previous verdict when relaunching a refiner, clear input waits when workers deliver their results and announce later Codex retry times. The design now links to the current PR selection and issue completion rules (#265)
