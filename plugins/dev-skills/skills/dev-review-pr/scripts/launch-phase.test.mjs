@@ -48,6 +48,17 @@ appendFileSync(env.STUB_LOG, JSON.stringify({ cli, bin: process.argv[1], argv, m
     .map((n) => [n, env[n] === 'sentinel:' + n])) }) + '\\n');
 const after = (flag) => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : undefined;
 if (argv.includes('--version') && env.STUB_REWRITE) writeFileSync(env.STUB_REWRITE, 'changed after preparation');
+if (env.STUB_BREAK_AFTER && argv[0] === env.STUB_BREAK_AFTER) {
+  // A self-link makes the next spawn throw ELOOP. Restore the executable before the next poll if requested.
+  const fs = require('node:fs');
+  const self = process.argv[1];
+  fs.renameSync(self, self + '.saved');
+  fs.symlinkSync(self, self);
+  if (env.STUB_RESTORE_MS) {
+    const restore = 'setTimeout(() => require("node:fs").renameSync(process.argv[1] + ".saved", process.argv[1]), Number(process.env.STUB_RESTORE_MS))';
+    spawn(process.execPath, ['-e', restore, self], { detached: true, stdio: 'ignore' }).unref();
+  }
+}
 if (env.STUB_BG) {
   const bg = JSON.parse(env.STUB_BG);
   const fs = require('node:fs');
@@ -93,15 +104,19 @@ if (env.STUB_BG) {
     else console.log(listing);
     return;
   }
+  const hangCleanup = () => {
+    setTimeout(() => {}, 10000);
+    if (bg.signal) process.kill(process.ppid, bg.signal);
+  };
   if (argv[0] === 'stop') {
     writeFileSync(env.STUB_LOG + '.stop', String(Date.now()));
     if (bg.append) appendFileSync(transcript, lines(bg.append));
-    if (bg.hangStop) setTimeout(() => {}, 10000);
+    if (bg.hangStop) hangCleanup();
     process.exitCode = bg.stopExit ?? 0;
     return;
   }
   if (argv[0] === 'rm') {
-    if (bg.hangRemove) setTimeout(() => {}, 10000);
+    if (bg.hangRemove) hangCleanup();
     if (bg.removeExit) { console.error('cannot remove session'); process.exitCode = bg.removeExit; }
     return;
   }
@@ -1841,7 +1856,7 @@ function background(f, { flags = {}, bg = {}, env = {}, ...options } = {}) {
 }
 const bgCalls = (run, arg) => run.log.filter(({ argv }) => argv[0] === arg).map(({ argv }) => argv);
 
-test('a signal during background launch or polling names the session and retained scratch', async () => {
+test('#277 AC-3.4 a signal during background launch or polling names the session and retained scratch', async () => {
   for (const [hangLaunch, signal, code, receipt] of [[false, 'SIGTERM', 143, bgId], [true, 'SIGINT', 130, 'no receipt']]) {
     const f = fixture();
     const env = { TMPDIR: f.root, STUB_BG: JSON.stringify({ states: ['working'], transcript: null, hangLaunch }), SYNTHETIC_SECRET: KEY };
@@ -1866,15 +1881,51 @@ test('a signal during background launch or polling names the session and retaine
   }
 });
 
-test('a signal during post-phase Git reports only a background session still needing recovery', () => {
-  for (const receipt of [undefined, 'ambiguous']) {
-    const f = fixture();
-    writeFileSync(join(f.bin, 'git'), '#!/bin/sh\nif [ "$3" = status ] && [ -f "$STUB_LOG.packet" ]; then kill -TERM "$PPID"; fi\nexec ' + GIT + ' "$@"\n', { mode: 0o755 });
-    const run = background(f, { bg: { receipt } });
-    const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
-    assert.equal(run.code, 143);
-    assert.equal(run.stderr.trimEnd(), receipt ? 'background: session run-1-r1-review-1 (no receipt) may still be running. Stop it, then remove ' + cwd : '');
+function assertEndedSignal(f, run, code, runId = 'run-1') {
+  const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+  assert.equal(run.code, code);
+  assert.ok(existsSync(cwd));
+  assert.equal(existsSync(join(f.root, 'record.json')), false);
+  assert.equal(existsSync(join(f.root, 'report.md')), false);
+  assert.equal(run.stderr, `background: session ${runId}-r1-review-1 (${bgId}) has ended. Stop and remove it if it is still listed, then remove ${cwd}\n`);
+}
+
+for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]]) {
+  for (const [command, hang] of [['stop', 'hangStop'], ['rm', 'hangRemove']]) {
+    test(`#277 AC-3.1 ${signal} during a hanging ${command} reports the ended session`, () => {
+      const f = fixture();
+      const run = background(f, { bg: { [hang]: true, signal } });
+      assert.deepEqual(bgCalls(run, command), [[command, bgId]]);
+      assertEndedSignal(f, run, code);
+    });
   }
+}
+
+test('#277 AC-3.2 SIGTERM during post-phase Git reports the ended session', () => {
+  const f = fixture();
+  postPhaseStatus(f, 'kill -TERM "$PPID"');
+  assertEndedSignal(f, background(f), 143);
+});
+
+test('#277 AC-3.3 SIGTERM during stop redacts the run ID in the ended line', () => {
+  const f = fixture();
+  const run = background(f, { bg: { hangStop: true, signal: 'SIGTERM' }, flags: { 'run-id': 'run-' + KEY }, env: { SYNTHETIC_SECRET: KEY } });
+  assertEndedSignal(f, run, 143, 'run-<redacted>');
+});
+
+test('#277 AC-3.4 SIGTERM during post-phase Git keeps recovery instructions for an ambiguous receipt', () => {
+  const f = fixture();
+  postPhaseStatus(f, 'kill -TERM "$PPID"');
+  const run = background(f, { bg: { receipt: 'ambiguous' } });
+  const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+  assert.equal(run.code, 143);
+  assert.equal(run.stderr, `background: session run-1-r1-review-1 (no receipt) may still be running. Stop it, then remove ${cwd}\n`);
+});
+
+test('#277 AC-3.5 an accepted background review prints no recovery instructions', () => {
+  const run = background(fixture());
+  assertAccepted(run);
+  assert.equal(run.stderr, '');
 });
 
 test('a working listing before expiry decides the outcome, including when the next poll would be done', () => {
@@ -2293,6 +2344,45 @@ for (const [item, state, calls] of [
     assert.deepEqual(cleanupCalls(run), calls);
   });
 }
+
+for (const [item, command, after, field, calls] of [
+  [1, 'stop', 'agents', 'stop_error', []],
+  [2, 'rm', 'stop', 'remove_error', [stopCall]],
+  [3, 'the first agents call', '--bg', 'listing_error', [stopCall, removeCall]],
+]) {
+  test(`#277 AC-2.${item} keeps the answer when ${command} cannot start`, () => {
+    const f = fixture();
+    const env = { STUB_BREAK_AFTER: after };
+    if (after === '--bg') env.STUB_RESTORE_MS = '1500';
+    const run = background(f, { env });
+    assertAccepted(run);
+    assert.equal(run.record.background[field], 'ELOOP');
+    assert.deepEqual(cleanupCalls(run), calls);
+    if (command === 'stop') assert.equal(run.record.background.remove_error, undefined);
+    const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+    assert.equal(existsSync(cwd), false);
+  });
+}
+
+test('#277 AC-2.4 keeps a blocked session for recovery when stop cannot start', () => {
+  const f = fixture();
+  const run = background(f, { bg: { states: ['blocked'] }, env: { STUB_BREAK_AFTER: 'agents' } });
+  assert.equal(run.code, 1, run.stderr);
+  assert.equal(run.record.status, 'blocked');
+  assert.equal(run.report, '');
+  assert.equal(run.record.background.stop_error, 'ELOOP');
+  const { cwd } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+  assert.ok(existsSync(cwd));
+  assert.ok(run.record.blockers.includes(`background: session run-1-r1-review-1 (${bgId}) may still be running. Stop it, then remove ${cwd}`));
+});
+
+test('#277 AC-2.5 records a foreground Claude model call that cannot start', () => {
+  const run = launch(fixture(), { provider: 'claude', env: { STUB_BREAK_AFTER: '--version' } });
+  assert.equal(run.code, 1, run.stderr);
+  assert.equal(run.record.cli_version, 'claude 9.9.9');
+  assert.equal(run.record.status, 'failed');
+  assert.equal(run.record.transport_failure, 'ELOOP');
+});
 
 for (const [item, problem, bg, field, cause, calls] of [
   [4, 'stop exits 7', { stopExit: 7 }, 'stop_error', /exit 7/, [stopCall]],
