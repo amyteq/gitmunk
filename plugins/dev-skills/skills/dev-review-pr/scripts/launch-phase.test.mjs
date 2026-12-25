@@ -79,7 +79,7 @@ if (env.STUB_BG) {
       : bg.states[Math.min(n, bg.states.length) - 1];
     if (state === 'hang') { process.on('SIGTERM', () => {}); setInterval(() => {}, 10000); return; }
     if (state === 'error') { console.error('listing unavailable'); process.exitCode = 1; return; }
-    const listing = JSON.stringify(state === 'missing' ? [] : [{ id, state, sessionId }]);
+    const listing = JSON.stringify(state === 'missing' ? [] : [{ id, state, status: bg.status, sessionId }]);
     if (bg.listDelayMs) setTimeout(() => console.log(listing), bg.listDelayMs);
     else console.log(listing);
     return;
@@ -87,7 +87,13 @@ if (env.STUB_BG) {
   if (argv[0] === 'stop') {
     writeFileSync(env.STUB_LOG + '.stop', String(Date.now()));
     if (bg.append) appendFileSync(transcript, lines(bg.append));
+    if (bg.hangStop) setTimeout(() => {}, 10000);
     process.exitCode = bg.stopExit ?? 0;
+    return;
+  }
+  if (argv[0] === 'rm') {
+    if (bg.hangRemove) setTimeout(() => {}, 10000);
+    if (bg.removeExit) { console.error('cannot remove session'); process.exitCode = bg.removeExit; }
     return;
   }
 }
@@ -2153,12 +2159,13 @@ test('AC-5: terminal listing yields the final model answer, its model and distin
   for (const state of ['done', 'stopped', 'failed']) {
     const transcript = [question, answer('Earlier reply', 'earlier'), question, answer('~~~md\nReview '), answer('complete.\n~~~\n'),
       { type: 'cost-state', totalCostUSD: 0.25 }];
-    const run = background(fixture(), { bg: { states: [state], transcript } });
+    // Unlike an active session, a terminal listing fixes the turn even if stop appends another question.
+    const run = background(fixture(), { bg: { states: [state], transcript, append: [question] } });
     assert.equal(run.code, 0, run.stderr + run.recordText);
     assert.deepEqual([run.record.status, run.record.observed.session, run.record.observed.model, run.report],
       ['completed', bgSession, bgModel, 'Review complete.\n']);
     assert.deepEqual(run.record.usage, { input: 24, cached_input: 4, cache_write: 6, output: 10, source: 'claude:transcript', cost_usd: 0.25 });
-    assert.equal(bgCalls(run, 'stop').length, 0);
+    assert.deepEqual(bgCalls(run, 'stop'), state === 'done' ? [['stop', bgId]] : []);
   }
 });
 
@@ -2179,6 +2186,116 @@ test('AC-5: terminal transcript discovery, read and final-turn failures are fina
 
 const apiError = { ...answer('Request failed.', 'error'), isApiErrorMessage: true };
 const synthetic = { type: 'assistant', message: { ...answer('No response requested.', 'synthetic').message, model: '<synthetic>' } };
+
+const cleanupCalls = run => run.log.map(({ argv }) => argv).filter(([command]) => command === 'stop' || command === 'rm');
+const stopCall = ['stop', bgId];
+const removeCall = ['rm', bgId];
+const workingIdle = { states: ['working'], status: 'idle' };
+
+function assertAccepted(run, report = 'Review complete.') {
+  assert.equal(run.record?.status, 'completed', run.stderr || run.recordText);
+  assert.equal(run.code, 0);
+  assert.equal(run.report, report);
+  assert.deepEqual(run.record.blockers, []);
+  assert.equal(run.record.timeouts, undefined);
+}
+
+for (const [item, state, calls] of [
+  [1, 'done', [stopCall, removeCall]], [2, 'blocked', [stopCall, removeCall]],
+  [3, 'stopped', [removeCall]], [3, 'failed', [removeCall]],
+]) {
+  test(`#272 AC-2.${item} removes an answered ${state} session`, () => {
+    const run = background(fixture(), { flags: { timeout: '2' }, bg: { states: [state] } });
+    assertAccepted(run);
+    assert.deepEqual(cleanupCalls(run), calls);
+  });
+}
+
+for (const [item, problem, bg, field, cause, calls] of [
+  [4, 'stop exits 7', { stopExit: 7 }, 'stop_error', /exit 7/, [stopCall]],
+  [5, 'rm exits 7', { removeExit: 7 }, 'remove_error', /cannot remove session/, [stopCall, removeCall]],
+  [6, 'stop hangs', { hangStop: true }, 'stop_error', /claude stop timed out/, [stopCall]],
+  [6, 'rm hangs', { hangRemove: true }, 'remove_error', /claude rm timed out/, [stopCall, removeCall]],
+]) {
+  test(`#272 AC-2.${item} keeps the done answer when ${problem}`, () => {
+    const run = background(fixture(), { flags: { timeout: '2' }, bg });
+    assertAccepted(run);
+    assert.deepEqual(cleanupCalls(run), calls);
+    assert.match(run.record.background[field], cause);
+  });
+}
+
+test('#272 AC-2.6 a hanging done stop leaves Git its closing grace', () => {
+  const f = fixture();
+  postPhaseStatus(f, 'sleep 1.2');
+  const run = background(f, { flags: { timeout: '2' }, bg: { listDelayMs: 1200, hangStop: true } });
+  assertAccepted(run);
+  assert.deepEqual(cleanupCalls(run), [stopCall]);
+  assert.match(run.record.background.stop_error, /claude stop timed out/);
+});
+
+test('#272 AC-3.1 keeps done after a model mismatch', () => {
+  const run = background(fixture(), { flags: { model: 'other-model', timeout: '2' } });
+  assert.deepEqual([run.code, run.record.status, run.report], [1, 'blocked', '']);
+  assert.match(run.record.blockers.join('\n'), /model mismatch/);
+  assert.deepEqual(cleanupCalls(run), [stopCall]);
+});
+
+for (const [item, listing, bg] of [['AC-3.2', 'done', {}], ['AC-4.3', 'working idle', workingIdle]]) {
+  for (const [cause, entry] of [['API error', apiError], ['synthetic entry', synthetic]]) {
+    test(`#272 ${item} keeps ${listing} after a final ${cause}`, () => {
+      const transcript = [question, answer('Checking progress.'), entry];
+      const run = background(fixture(), { flags: { timeout: '2' }, bg: { ...bg, transcript } });
+      assert.equal(run.record.status, 'failed');
+      assert.match(run.record.transport_failure, new RegExp(cause));
+      assert.deepEqual([run.code, run.report], [1, '']);
+      assert.deepEqual(cleanupCalls(run), [stopCall]);
+    });
+  }
+}
+
+test('#272 AC-3.3 keeps done after git status times out', () => {
+  const f = fixture();
+  postPhaseStatus(f, 'sleep 10');
+  const run = background(f, { flags: { timeout: '2' } });
+  assert.deepEqual([run.code, run.record.status, run.report], [1, 'timeout', '']);
+  assert.match(run.record.timeouts[0], /git status timed out/);
+  assert.deepEqual(cleanupCalls(run), [stopCall]);
+});
+
+test('#272 AC-4.1 accepts the first working idle answer', () => {
+  const run = background(fixture(), { flags: { timeout: '2' }, bg: workingIdle });
+  assertAccepted(run);
+  assert.equal(bgCalls(run, 'agents').length, 1);
+  assert.deepEqual(cleanupCalls(run), [stopCall, removeCall]);
+});
+
+test('#272 AC-4.2 rejects an unanswered follow-up during stop', () => {
+  const run = background(fixture(), { flags: { timeout: '2' }, bg: { ...workingIdle, append: [question] } });
+  assert.equal(run.record.status, 'failed');
+  assert.deepEqual([run.code, run.report], [1, '']);
+  assert.deepEqual(cleanupCalls(run), [stopCall]);
+});
+
+test('#272 AC-4.2 accepts the follow-up answer during stop', () => {
+  const append = [question, answer('Updated.', 'message-2')];
+  const run = background(fixture(), { flags: { timeout: '2' }, bg: { ...workingIdle, append } });
+  assertAccepted(run, 'Updated.');
+  assert.deepEqual(cleanupCalls(run), [stopCall, removeCall]);
+});
+
+for (const [item, status, transcript] of [
+  ['AC-4.4', 'idle', [question]], ['AC-3.4 AC-4.5', 'busy', [question, answer('Review complete.')]],
+]) {
+  test(`#272 ${item} waits until the deadline for working ${status}`, () => {
+    const f = fixture();
+    const run = background(f, { flags: { timeout: '2' }, bg: { states: ['working'], status, transcript } });
+    assert.deepEqual([run.code, run.record.status, run.report], [1, 'timeout', '']);
+    assert.deepEqual(cleanupCalls(run), [stopCall]);
+    assert.ok(Number(readFileSync(join(f.root, 'stub.log.stop'))) >= Date.parse(run.record.started_at) + 2000);
+  });
+}
+
 for (const state of ['done', 'failed', 'idle', 'blocked']) {
   for (const [ending, entry] of [['API error', apiError], ['synthetic', synthetic]]) {
     test(`background ${state} rejects progress before a final ${ending} and counts only model usage`, () => {
@@ -2189,7 +2306,7 @@ for (const state of ['done', 'failed', 'idle', 'blocked']) {
       assert.equal(run.record.status, 'failed');
       assert.match(run.record.transport_failure, new RegExp(ending, 'i'));
       assert.equal(run.record.usage.output, counts.output_tokens);
-      assert.deepEqual(bgCalls(run, 'stop'), ['idle', 'blocked'].includes(state) ? [['stop', bgId]] : []);
+      assert.deepEqual(bgCalls(run, 'stop'), state === 'failed' ? [] : [['stop', bgId]]);
       assert.equal(existsSync(join(f.root, 'report.md')), false);
     });
   }

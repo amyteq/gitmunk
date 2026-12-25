@@ -565,7 +565,7 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
       bg.state = entry.state;
       if (entry.sessionId) bg.session = entry.sessionId;
       terminal = ['done', 'stopped', 'failed'].includes(entry.state);
-      if (terminal || ['idle', 'blocked'].includes(entry.state)) {
+      if (terminal || ['idle', 'blocked'].includes(entry.state) || entry.status === 'idle') {
         transcript = readTranscript(env, bg.session);
         const report = unwrapReport(transcript.text);
         if (terminal || transcript.ending || report.blocker || report.text.trim()) break;
@@ -575,11 +575,18 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   }
   // A late transcript can supply usage, but only a listing received in time can authorize a report.
   if (!failure && !terminal && Date.now() >= deadline) timedOut = true;
+  const closingDeadline = deadline + probeSeconds * 1000;
+  const cleanupCall = async (command, field, bound = closingDeadline) => {
+    const result = await probe([command, bg.id], { deadline: bound });
+    if (result.timedOut || result.code !== 0) {
+      bg[field] = result.timeout || result.stderr.trim() || result.spawnError || 'exit ' + result.code;
+    }
+    return result;
+  };
   if (bg.id && !terminal) {
-    const stop = await probe(['stop', bg.id], { deadline: timedOut || Date.now() >= deadline ? deadline + probeSeconds * 1000 : deadline });
-    stopped = stop.code === 0 && !stop.timedOut;
+    const stop = await cleanupCall('stop', 'stop_error', timedOut || Date.now() >= deadline ? closingDeadline : deadline);
+    stopped = !bg.stop_error;
     if (stopped) transcript = readTranscript(env, bg.session);
-    else bg.stop_error = stop.timeout || stop.stderr.trim() || stop.spawnError || 'exit ' + stop.code;
     if (stop.timedOut) (record.timeouts ??= []).push(stop.timeout);
   }
   const retain = !terminal && !stopped;
@@ -597,7 +604,13 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   const observed = { provider: 'claude', session: bg.session ?? null, model: transcript.model, reported_model: transcript.model,
     effort: /Unknown --effort value/.test(launch.stderr) ? 'rejected' : null, context: 'N/A (not emitted)', completed: !failure && !timedOut,
     text: transcript.text, tokens: transcript.tokens };
-  return { ...launch, timedOut, failure, retain, stdout: transcript.stdout, observed };
+  // A done listing already fixed the final turn. Stop alongside the Git checks so a slow stop cannot use up their grace.
+  const doneStop = bg.state === 'done' ? cleanupCall('stop', 'stop_error') : null;
+  const cleanup = async status => {
+    await doneStop;
+    if (status === 'completed' && bg.id && !bg.stop_error) await cleanupCall('rm', 'remove_error');
+  };
+  return { ...launch, timedOut, failure, retain, stdout: transcript.stdout, observed, cleanup };
 }
 
 
@@ -622,16 +635,17 @@ async function runPhase(request, secrets) {
     requested: { model: request.model ?? null, effort: request.effort ?? null, profile: request.profile ?? null },
     started_at: new Date(started).toISOString(), blockers: [], coordinator: [], usage: null, usage_reason: 'not-run' };
   if (request.background) record.route = 'background';
-  let scratch;
-  let lastDir;
-  const finish = (status, fields = {}) => {
-    for (const dir of [scratch, lastDir]) if (dir) rmSync(dir, { recursive: true, force: true });
+  let scratch, lastDir, phase, output;
+  const finish = async (status, fields = {}) => {
     if (timeouts.length || record.timeouts?.length) {
       record.timeouts = [...(record.timeouts ?? []), ...timeouts];
       if (status !== 'failed') { status = 'timeout'; fields = { transport_failure: record.timeouts[0], ...fields }; }
     }
+    if (phase?.cleanup) await phase.cleanup(status);
+    for (const dir of [scratch, lastDir]) if (dir) rmSync(dir, { recursive: true, force: true });
     Object.assign(record, fields, { status, ended_at: record.ended_at ?? new Date().toISOString() });
-    return { status, record }; };
+    return { status, record, output };
+  };
 
   let input;
   try { input = preparePacket(request, record); } catch (error) {
@@ -705,7 +719,7 @@ async function runPhase(request, secrets) {
   const link = gitLink(request.worktree);
   const isCodex = route.cli === 'codex';
   const events = isCodex ? codexEvents() : claudeEvents();
-  let phase, lastPath;
+  let lastPath;
   if (request.background) {
     const packet = join(scratch, 'packet.md');
     try { writeFileSync(packet, input, { mode: 0o600, flag: 'wx' }); }
@@ -775,9 +789,10 @@ async function runPhase(request, secrets) {
   Object.assign(record, tokens);
   // A failed --json run reports its cause as events and may leave stderr empty.
   record.errors = [...(events.errors ?? []), ...errorLines(phase.stderr)].slice(0, 3);
+  output = { output: phase.stdout, meta: phase.stderr };
   if (gitLink(request.worktree) !== link) {
     record.blockers.push('git-metadata: the phase changed the worktree\'s .git entry, so no Git command runs in it; inspect it before any commit');
-    return { ...finish('blocked'), output: { output: phase.stdout, meta: phase.stderr } };
+    return finish('blocked');
   }
   record.head_after = await gitIn(['rev-parse', 'HEAD']);
   const statusAfter = await gitIn(['status', '--porcelain']);
@@ -786,9 +801,7 @@ async function runPhase(request, secrets) {
     ? ((await gitIn(['log', '--format=%H%x09%an <%ae>%x09%cn <%ce>', `${record.head_before}..${record.head_after}`])) ?? '')
       .split('\n').filter(Boolean).map((line) => { const [sha, author, committer] = line.split('\t'); return { sha, author, committer }; }) : [];
   record.denied = denied;
-  const output = { output: phase.stdout, meta: phase.stderr };
-
-  if (phase.timedOut) return { ...finish('timeout', { transport_failure: `timeout after ${record.elapsed_seconds}s` }), output };
+  if (phase.timedOut) return finish('timeout', { transport_failure: `timeout after ${record.elapsed_seconds}s` });
   if (phase.spawnError || phase.code !== 0 || !observed.completed) {
     if (cooling && phase.code > 0) {
       const reading = metered ? null : readUsage();
@@ -800,7 +813,7 @@ async function runPhase(request, secrets) {
         renameSync(temp, coolingFile);
       }
     }
-    return { ...finish('failed', { transport_failure: phase.failure ?? record.errors[0] ?? phase.spawnError ?? `exit ${phase.code}${phase.signal ? ` (${phase.signal})` : ''}` }), output };
+    return finish('failed', { transport_failure: phase.failure ?? record.errors[0] ?? phase.spawnError ?? `exit ${phase.code}${phase.signal ? ` (${phase.signal})` : ''}` });
   }
   record.blockers.push(...verify(request, record.requested, observed));
   if (toolBlocker) record.blockers.push(toolBlocker);
@@ -810,7 +823,7 @@ async function runPhase(request, secrets) {
     if (statusAfter === null) record.blockers.push('read-only check: git status could not be read after the phase');
     if (record.head_after !== record.head_before || statusAfter) record.blockers.push('read-only violation: the reviewer changed the worktree');
   }
-  return { ...finish(record.blockers.length ? 'blocked' : 'completed'), output };
+  return finish(record.blockers.length ? 'blocked' : 'completed');
 }
 
 // A coordinator commit or push is recorded against the writer phase, so the ledger never
