@@ -186,7 +186,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     const s = step === 'refine' ? liveRefiner ?? (baseline ? null : nativeRefiner) : latest(step);
     // A held retry keeps its attempt across a dependency wait. An owner reset starts at attempt 1.
     const retry = s && !s.handoff && row.status === 'waiting' && s.name === row.session && !s.requeued;
-    if (s && (LIVE.has(s.state) || currentHandoff(s) || retry)) {
+    if (s && (LIVE.has(s.state) || currentHandoff(s) || retry || (s.announcedReview && facts.pr?.reviewEnded))) {
       const adopted = inStage(step, s);
       return step === 'refine' && adopted ? { ...adopted, session: s.name } : adopted;
     }
@@ -212,7 +212,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     }
     if (s.state === 'blocked') return halt('blocked', `${s.name} needs input`, 'session-blocked');
     const ended = stage === 'review' && s.id && facts.pr.reviewEnded;
-    if (ended && answered && s.reviewReset) return launch(stage, 1);
+    if (ended && announced) return launch(stage, 1);
     if (ended) return halt('blocked', `review ended ${ended}`, `review-${ended}`);
     // §12: a usage limit, even once stopped, is not a failed attempt; nor is a record that never got a session id
     // (recorded before its launch, then never launched or listed: a crash in between).
@@ -225,9 +225,11 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
 
   // A limit can arrive while the row is waiting on an earlier judgment.
   const reviewer = latest('review');
-  const standing = replied || (row.status === 'blocked' && !row.next.startsWith('review ended ') && !row.next.endsWith(' needs input'));
+  const announced = reviewer?.announcedReview && reviewer.announcedReview === facts.pr?.reviewUrl;
+  const stopped = replied && reviewer?.state === 'stopped' && reviewer.limited;
+  const standing = replied || (row.status === 'blocked' && !announced && !row.next.startsWith('review ended ') && !row.next.endsWith(' needs input'));
   let out;
-  if (want === 'review' && standing && reviewer?.state === 'limited' && reviewer.id && facts.pr.reviewEnded) out = inStage('review', reviewer);
+  if (want === 'review' && standing && (reviewer?.state === 'limited' || stopped) && reviewer.id && facts.pr.reviewEnded) out = inStage('review', reviewer);
   else if (want === 'merged') out = to('merged');
   else if (want === 'await-close') out = to('merging', WAITING.closure);
   else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = refineWait ? goTo(want) : launch('refine', 1);
@@ -285,6 +287,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const asked = status === 'owner' && next === decision;
   // Retry an announced review's stop independently of replacement capacity, even after an owner reset.
   const stops = sessions.filter(s => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked
-    || (s === reviewer && s.state === 'limited' && facts.pr?.reviewEnded && (s.reviewReset || next.startsWith('review ended '))))).map(s => ({ type: 'stop', session: s.name }));
+    || (s === reviewer && s.state === 'limited' && facts.pr?.reviewEnded && (announced || next.startsWith('review ended '))))).map(s => ({ type: 'stop', session: s.name }));
   return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
 }

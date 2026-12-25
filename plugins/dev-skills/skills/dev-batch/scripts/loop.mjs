@@ -190,16 +190,18 @@ function recordHolds(next, row, holds, repo) {
 }
 
 // A resume or a retried tick can reach the same native session again. Keep unrelated journal lines verbatim.
-function writeClaudeRecord(file, record, hasTranscript) {
+function writeClaudeRecord(file, record, { hasTranscript, judgmentOnly }) {
   const rows = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
   const index = rows.findLastIndex(line => {
-    try { return JSON.parse(line)?.sessionId === record.sessionId; } catch { return false; }
+    try {
+      const m = JSON.parse(line);
+      return m?.sessionId === record.sessionId && (record.sessionId || m?.name === record.name);
+    } catch { return false; }
   });
-  const entry = JSON.stringify(record);
   if (index === -1) {
-    appendFileSync(file, `${rows.at(-1) ? '\n' : ''}${entry}\n`);
-  } else if (hasTranscript) {
-    rows[index] = entry;
+    if (!judgmentOnly) appendFileSync(file, `${rows.at(-1) ? '\n' : ''}${JSON.stringify(record)}\n`);
+  } else if (hasTranscript || judgmentOnly) {
+    rows[index] = JSON.stringify(judgmentOnly ? { ...JSON.parse(rows[index]), outcome: 'judgment' } : record);
     writeAtomic(file, rows.join('\n'));
   }
 }
@@ -207,6 +209,7 @@ function writeClaudeRecord(file, record, hasTranscript) {
 // §16: one metrics.jsonl line per session, read from its transcript and its subagents' when it stops or ends.
 function writeMetrics(dir, rec, account, outcome, row) {
   if (rec.metrics) return;
+  if (rec.announcedReview) outcome = 'judgment';
   const path = account && rec.sessionId ? sessions.transcriptPath(account.dir, rec.sessionId) : null;
   const lines = (file) => readFileSync(file, 'utf8').split('\n');
   const subs = path && join(path.slice(0, -'.jsonl'.length), 'subagents');
@@ -214,7 +217,7 @@ function writeMetrics(dir, rec, account, outcome, row) {
   const record = sessionRecord({ session: { ...rec, id: rec.sessionId }, row, outcome, summary: summarizeTranscript(path ? lines(path) : [], subagents),
     settings: { effort: rec.effort ?? null, autocompact: rec.autocompact ?? null } }); // as launched; null when the loop did not launch it
   const journal = join(dir, 'metrics.jsonl');
-  if (rec.transport !== 'codex' && rec.sessionId) writeClaudeRecord(journal, record, !!path);
+  if (rec.transport !== 'codex' && rec.sessionId) writeClaudeRecord(journal, record, { hasTranscript: !!path });
   else appendFileSync(journal, `${JSON.stringify(record)}\n`);
   rec.metrics = true;
 }
@@ -404,8 +407,10 @@ export function tick(ctx) {
       continue;
     }
     if (!rec.account && !ENDED.has(rec.state)) { // reconcile found it on no readable account: match it by name once one lists it
-      const alias = Object.keys(agents).find((a) => agents[a]?.some((x) => x.name === rec.name && inRepo(repoOf(rec), x)));
-      if (alias) Object.assign(rec, { account: alias, id: agents[alias].find((x) => x.name === rec.name && inRepo(repoOf(rec), x)).id });
+      for (const [alias, list] of Object.entries(agents)) {
+        const agent = list?.find(x => x.name === rec.name && inRepo(repoOf(rec), x));
+        if (agent) { Object.assign(rec, { account: alias, id: agent.id, ...listedStart(agent) }); break; }
+      }
     }
     const list = agents[rec.account];
     const agent = rec.id ? list?.find(x => x.id === rec.id) : list?.find(x => x.name === rec.name && inRepo(repoOf(rec), x));
@@ -517,12 +522,7 @@ export function tick(ctx) {
   const decideRow = (row) => {
     const k = keyOf(row);
     const workers = records.filter(r => keyOf(r) === k);
-    const previousRow = base.rows.find(r => keyOf(r) === k);
-    row = recoverInputRow(row, workers, previousRow, prompts);
-    if (row.status === 'queued' && previousRow?.next.startsWith('review ended ')) {
-      const reviewer = workers.findLast(x => x.stage === 'review');
-      if (reviewer?.state === 'limited') reviewer.reviewReset = true;
-    }
+    row = recoverInputRow(row, workers, base.rows.find(r => keyOf(r) === k), prompts);
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
@@ -551,6 +551,12 @@ export function tick(ctx) {
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
+    if (r.actions.some(a => a.kind === `review-${f.pr?.reviewEnded}`)) {
+      const reviewer = workers.findLast(x => x.stage === 'review');
+      reviewer.announcedReview = f.pr.reviewUrl;
+      // A question can stop the reviewer before its result is announced.
+      writeClaudeRecord(at('metrics.jsonl'), reviewer, { judgmentOnly: true });
+    }
     // The owner can queue another refinement before the previous refiner stops.
     for (const x of finishedRefiners) if (!r.actions.some(a => a.type === 'stop' && a.session === x.name)) r.actions.push({ type: 'stop', session: x.name });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
@@ -588,7 +594,7 @@ export function tick(ctx) {
       ev({ type: 'stop-failed', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
       return;
     }
-    if (rec.stage === 'review' && rec.state === 'limited' && (rec.reviewReset || row.next.startsWith('review ended '))) outcome = 'judgment';
+    if (outcome === 'fact reached' && rec.stage === 'review' && rec.state === 'limited' && row.next.startsWith('review ended ')) outcome = 'judgment';
     Object.assign(rec, { state: 'stopped', endedAt: iso(now) });
     out.stopped.push(rec.name);
     ev({ type: 'stop', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });

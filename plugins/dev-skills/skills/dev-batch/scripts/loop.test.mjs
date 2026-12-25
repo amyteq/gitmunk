@@ -2397,6 +2397,21 @@ test('#271 AC-3 separate bursts of unseen work leave an idle gap for an owner re
   assert.deepEqual(w.pending().map(e => e.type), ['owner-question', 'owner-reply']);
 });
 
+test('#271 AC-3 comments in both unseen bursts stay inside the worker’s intervals', () => {
+  const w = asked({ stopFails: true });
+  w.issues[41].comments = [ask(question41().body, '2026-11-19T10:10:00Z')];
+  pausedTick(w, T(10, 15));
+  const entries = [];
+  for (const start of [25, 45]) {
+    const time = delta => new Date(T(10, start + delta)).toISOString();
+    entries.push({ type: 'user', timestamp: time(0) }, { type: 'assistant', timestamp: time(5) });
+    writeTranscript(w.accts[0], w.records[0].sessionId, entries);
+    w.issues[41].comments.push(ask('Working on it.', time(3)));
+    pausedTick(w, T(10, start + 10));
+    assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+  }
+});
+
 test('#271 AC-3 a tick that sees the session working starts a new idle window', () => {
   const w = asked({ stopFails: true });
   w.issues[41].comments = [ask(question41().body, '2026-11-19T10:10:00Z')];
@@ -4397,6 +4412,210 @@ test('#271 AC-2 case 5 the unanswered question takes precedence over the review 
   }
 });
 
+function checkFreshReview(w, now, judgments) {
+  assert.deepEqual(w.tick(now).launched, ['er-pr502']);
+  const replacement = w.sessions().at(-1);
+  assert.deepEqual([replacement.stage, replacement.attempt], ['review', 1]);
+  assert.ok(replacement.runId && replacement.runId !== w.records[0].runId);
+  assert.deepEqual(w.tick(now + 300000).launched, []);
+  assert.deepEqual(w.pending().map(e => e.type), judgments);
+}
+
+for (const start of ['unanswered', 'stalled', 'reviewing', 'failed stop']) {
+  test(`#271 AC-2 the reply precedes the review judgment after a question (${start})`, () => {
+    const question = question41();
+    const link = `[decision on #41](${question.url})`;
+    const rowState = start === 'stalled' ? { status: 'blocked', next: 'stalled: no progress' }
+      : start === 'failed stop' ? { status: 'owner', next: link } : {};
+    const w = reviewerAtLimit({ verdict: 'blocked', rowState, grace: start === 'unanswered', attempt: 2 });
+    w.issues[41].comments = [question];
+    const expected = [];
+    if (start === 'failed stop') w.stopFails = true;
+    if (start === 'stalled' || start === 'reviewing') {
+      w.records[0].idleAt = new Date(T(10, 15)).toISOString();
+      writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+      w.issues[41].comments.push(ask('Use CSV.', '2026-11-19T10:45:00Z'));
+    } else if (start === 'unanswered') expected.push('owner-question');
+    const check = (minute, status, next, stops = []) => {
+      const { launched, stopped } = w.tick(T(11, minute));
+      assert.deepEqual([launched, stopped], [[], stops]);
+      assert.deepEqual(rowOf(w, 41), [status, next, 'er-pr50']);
+      assert.deepEqual(w.pending().map(e => e.type), expected);
+    };
+    check(0, 'owner', link, w.stopFails ? [] : ['er-pr50']);
+    if (w.stopFails) assert.ok(w.events().some(e => e.type === 'stop-failed'));
+    if (w.issues[41].comments.length === 1) w.issues[41].comments.push(ask('Use CSV.', '2026-11-19T11:02:00Z'));
+    expected.push('owner-reply');
+    check(5, 'owner', `owner replied: ${link}`);
+    w.stopFails = false;
+    expected.push('review-blocked');
+    check(10, 'blocked', 'review ended blocked', start === 'failed stop' ? ['er-pr50'] : []);
+    check(15, 'blocked', 'review ended blocked');
+    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['judgment']);
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    checkFreshReview(w, T(11, 20), [...expected, 'owner-reply']);
+  });
+}
+
+for (const nativeId of [true, false]) {
+  test(`#271 AC-2 a late judgment updates only the stopped reviewer’s metrics (native ID=${nativeId})`, () => {
+    const w = reviewerAtLimit({ verdict: 'blocked' });
+    if (!nativeId) {
+      w.records[0].sessionId = null;
+      w.agents[w.accts[0].dir][0].sessionId = null;
+      writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+    }
+    w.issues[41].comments = [question41()];
+    assert.deepEqual(w.tick(T(11)).stopped, ['er-pr50']);
+    const journal = join(w.dir, 'metrics.jsonl');
+    const [first] = lines(journal);
+    const other = nativeId ? { ...first, sessionId: 'other-session' } : { ...first, name: 'er-pr51' };
+    if (nativeId) first.name = 'previous-name';
+    writeFileSync(journal, [first, other].map(m => JSON.stringify(m) + '\n').join(''));
+    w.issues[41].comments.push(ask('Use CSV.', '2026-11-19T11:02:00Z'));
+    w.tick(T(11, 5));
+    w.tick(T(11, 10));
+    assert.deepEqual(lines(journal), [{ ...first, outcome: 'judgment' }, other]);
+  });
+}
+
+function resetAfterFailedStop() {
+  const w = reviewerAtLimit({ verdict: 'blocked', attempt: 2 });
+  w.logs[w.records[0].id] = "You've hit your session limit · resets 12pm (UTC)";
+  w.stopFails = true;
+  checkReviewEnd(w, 'blocked', T(11), []);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  return w;
+}
+
+test('#271 AC-5 the reset survives an unreadable account and a local takeover', () => {
+  const w = resetAfterFailedStop();
+  w.unreadable.add(w.accts[0].dir);
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.equal(w.sessions()[0].state, 'unknown');
+  assert.equal(w.status()[41], 'queued');
+  w.unreadable.clear();
+  const disposition = publishedRound(w.records[0].runId, 3);
+  disposition.body = disposition.body.replace('phase=review', 'phase=writer');
+  w.issues[41].pr.reports.push(disposition);
+  const result = reconcile(w.ctx(T(11, 10)));
+  assert.deepEqual([result.adopted, result.unknown, result.launched], [[], [], []]);
+  assert.ok(result.events.some(e => e.type === 'stop-failed'));
+  assert.equal(w.status()[41], 'queued');
+  assert.deepEqual(w.pending().map(e => e.type), ['review-blocked', 'owner-reply']);
+  w.stopFails = false;
+  checkFreshReview(w, T(11, 15), ['review-blocked', 'owner-reply']);
+  assert.equal(w.sessions()[0].state, 'stopped');
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['judgment']);
+});
+
+function resumeAfterReset() {
+  const w = resetAfterFailedStop();
+  assert.ok(w.tick(T(11, 5)).events.some(e => e.type === 'stop-failed'));
+  assert.equal(w.status()[41], 'queued');
+  w.set('er-pr50', 'working');
+  assert.deepEqual(w.tick(T(12)).launched, []);
+  assert.equal(w.sessions()[0].state, 'working');
+  return w;
+}
+
+test('#271 AC-5 dismissing a report does not dismiss a later four-hour stall', () => {
+  const w = resumeAfterReset();
+  assert.deepEqual(w.tick(T(16)).launched, []);
+  const stalled = rowOf(w, 41);
+  assert.match(stalled[1], /^stalled:/);
+  w.stopFails = false;
+  w.set('er-pr50', 'blocked');
+  assert.deepEqual(w.tick(T(16, 5)).launched, []);
+  assert.deepEqual(rowOf(w, 41), stalled);
+  assert.deepEqual(w.pending().map(e => e.type), ['review-blocked', 'owner-reply', 'stall']);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  checkFreshReview(w, T(16, 10), ['review-blocked', 'owner-reply', 'stall', 'owner-reply']);
+});
+
+for (const state of ['done', 'stopped', 'blocked']) {
+  test(`#271 AC-5 a resumed reviewer with no new report ends ${state} after the reset`, () => {
+    const w = resumeAfterReset();
+    w.stopFails = false;
+    w.set('er-pr50', state);
+    checkFreshReview(w, T(12, 5), ['review-blocked', 'owner-reply']);
+    w.set('er-pr50', 'stopped');
+    w.tick(T(12, 15));
+    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['judgment']);
+  });
+}
+
+for (const state of ['done', 'blocked']) {
+  for (const timing of ['before reset', 'queued', 'resumed']) {
+    test(`#271 AC-5 a new terminal report is announced once (${timing}, ${state})`, () => {
+      const w = timing === 'resumed' ? resumeAfterReset() : resetAfterFailedStop();
+      if (timing === 'queued') assert.ok(w.tick(T(11, 5)).events.some(e => e.type === 'stop-failed'));
+      const verdict = timing === 'queued' ? 'budget-exhausted' : 'blocked';
+      const report = { ...publishedRound(w.records[0].runId, 3, verdict), createdAt: new Date(T(12, 2)).toISOString() };
+      w.issues[41].pr.reports.push(report);
+      w.set('er-pr50', state);
+      const expected = ['review-blocked', 'owner-reply', `review-${verdict}`];
+      for (const now of [T(12, 5), T(12, 10)]) {
+        assert.deepEqual(w.tick(now).launched, []);
+        assert.deepEqual(rowOf(w, 41), ['blocked', `review ended ${verdict}`, 'er-pr50']);
+        assert.deepEqual(w.pending().map(e => e.type), expected);
+      }
+      assert.equal(w.sessions()[0].announcedReview, report.url);
+      w.stopFails = false;
+      w.edit(l => { l.rows[0].status = 'queued'; });
+      checkFreshReview(w, T(12, 15), [...expected, 'owner-reply']);
+    });
+  }
+
+  for (const verdict of ['continue', 'approval-eligible']) {
+    test(`#271 AC-5 a resumed reviewer reports ${verdict} and is listed ${state}`, () => {
+      const w = resumeAfterReset();
+      w.stopFails = false;
+      w.issues[41].pr.reports.push({ ...publishedRound(w.records[0].runId, 3, verdict), createdAt: new Date(T(12, 2)).toISOString() });
+      w.set('er-pr50', state);
+      const { launched } = w.tick(T(12, 5));
+      if (verdict === 'approval-eligible') assert.deepEqual(launched, ['er-pr50m']);
+      else if (state === 'blocked') {
+        assert.deepEqual(launched, ['er-pr502']);
+        assert.equal(w.sessions().at(-1).runId, w.records[0].runId);
+        assert.equal(w.sessions().at(-1).attempt, 2);
+      } else {
+        assert.deepEqual(launched, []);
+        assert.equal(rowOf(w, 41)[1], 'review failed 2 attempts (er-pr50)');
+      }
+      assert.deepEqual(w.pending().map(e => e.type), ['review-blocked', 'owner-reply',
+        ...(!launched.length ? ['stage-failed'] : [])]);
+    });
+  }
+}
+
+test('#271 AC-5 a stopped reviewer without an announcement URL still accepts a reset', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'review ended blocked' } });
+  w.set('er-pr50', 'stopped');
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  checkFreshReview(w, T(11), ['owner-reply']);
+});
+
+test('#271 AC-5 a reset after a new continue report from a done reviewer resumes at attempt one', () => {
+  const w = resetAfterFailedStop();
+  w.set('er-pr50', 'done');
+  w.issues[41].pr.reports.push({ ...publishedRound(w.records[0].runId, 3), createdAt: new Date(T(11, 1)).toISOString() });
+  assert.deepEqual(w.tick(T(11, 5)).launched, ['er-pr502']);
+  const replacement = w.sessions().at(-1);
+  assert.deepEqual([replacement.runId, replacement.attempt], [w.records[0].runId, 1]);
+  assert.deepEqual(w.pending().map(e => e.type), ['review-blocked', 'owner-reply']);
+});
+
+test('#271 AC-5 a limited reviewer without an announcement URL shows the result on the first reset', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'review ended blocked' } });
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'review ended blocked', 'er-pr50']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'review-blocked']);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  checkFreshReview(w, T(11, 5), ['owner-reply', 'review-blocked', 'owner-reply']);
+});
+
 test('#271 AC-5 retries the stop after a reset even while the only account cools', () => {
   const w = reviewerAtLimit({ verdict: 'blocked', accounts: ['A1'] });
   w.stopFails = true;
@@ -4476,6 +4695,27 @@ for (const takeover of [false, true]) {
 }
 
 for (const limited of [true, false]) {
+  test(`#271 AC-4 match a ${limited ? 'limited' : 'done'} reviewer after a failed listing at takeover`, () => {
+    const w = world({ accounts: ['A1', 'A2'], rows: [row(1, 41, { status: 'reviewing', session: 'er-pr50', pr: 50 })] });
+    const report = { ...publishedRound('adopted', 1, 'blocked'), createdAt: new Date(T(10, 12)).toISOString() };
+    w.issues[41] = { pr: { number: 50, reports: [report] } };
+    const id = w.agent('er-pr50', { state: limited ? 'blocked' : 'done', record: false });
+    if (limited) w.logs[id] = "You've hit your session limit · resets 4pm (UTC)";
+    w.agents[w.accts[0].dir][0].startedAt = T(10, 5);
+    w.unreadable.add(w.accts[0].dir);
+    assert.deepEqual(reconcile(w.ctx(T(10, 15))).unknown, ['er-pr50']);
+    assert.equal(w.sessions()[0].state, 'unknown');
+    w.unreadable.clear();
+    w.agent('er-pr50', { alias: 'A2', state: 'working', record: false });
+    const { launched, stopped } = w.tick(T(11));
+    assert.deepEqual([launched, stopped], [[], limited ? ['er-pr50'] : []]);
+    const [adopted] = w.sessions();
+    assert.deepEqual([adopted.id, Date.parse(adopted.listedStart), Date.parse(adopted.startedAt)], [id, T(10, 5), T(10, 15)]);
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'review ended blocked', 'er-pr50']);
+    assert.deepEqual(w.tick(T(11, 5)).launched, []);
+    assert.deepEqual(w.pending().map(e => e.type), ['session-unknown', 'review-blocked']);
+  });
+
   test(`#271 AC-4 an adopted ${limited ? 'limited' : 'done'} reviewer that resumed an older run announces its own result`, () => {
     const w = world({ accounts: ['A1', 'A2'], rows: [row(1, 41)] });
     w.issues[41] = { pr: { number: 50, reports: [

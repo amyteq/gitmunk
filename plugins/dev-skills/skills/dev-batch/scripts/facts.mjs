@@ -318,7 +318,7 @@ function reviewProgress(pr, login, sessions, gh) {
   const resumeOwn = ownRun && !['approval-eligible', 'blocked', 'budget-exhausted'].includes(ownVerdict);
   const previous = resumeOwn ? launch : record;
   const runId = resumeOwn ? ownRun : run ?? previous?.runId;
-  return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, observations,
+  return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, reviewUrl: result?.url, observations,
     defaults: comments.filter(c => trustedPublication(c, login)).flatMap(markedDefaults),
     reviewItems: reviewItems(items),
     previousReview: runId ? { runId, rounds: previous?.rounds ?? budget, config: previous?.reviewConfig,
