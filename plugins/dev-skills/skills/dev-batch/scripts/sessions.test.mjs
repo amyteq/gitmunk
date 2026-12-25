@@ -114,6 +114,17 @@ test('#259 AC-2: read the last main-chain entry past bookkeeping and subagents, 
   assert.equal(lastMainEntry(dir, 's1'), null);
 });
 
+test('#271 AC-3 a missing or invalid main-chain entry returns null', () => {
+  const dir = tempDir();
+  const project = join(dir, 'projects', 'checkout');
+  mkdirSync(project, { recursive: true });
+  assert.equal(lastMainEntry(dir, null), null);
+  for (const entry of [{}, { type: 'assistant', sessionId: 'other' }]) {
+    writeFileSync(join(project, 's1.jsonl'), JSON.stringify(entry));
+    assert.equal(lastMainEntry(dir, 's1'), null);
+  }
+});
+
 test('a limit returned by a tool keeps its timestamp when a later user message quotes it', () => {
   const dir = tempDir();
   const project = join(dir, 'projects', 'fixture');

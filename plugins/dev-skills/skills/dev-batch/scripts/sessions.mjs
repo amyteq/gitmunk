@@ -196,7 +196,7 @@ export function transcriptIdentity(configDir, sessionId) {
 }
 
 // Read backward so a partial tail can never expose an older error as the latest turn.
-export function lastMainEntry(configDir, sessionId) {
+function* mainEntries(configDir, sessionId) {
   if (typeof sessionId !== 'string' || !/^\w[\w-]*$/.test(sessionId)) return null;
   try {
     const path = transcriptPath(configDir, sessionId);
@@ -209,10 +209,25 @@ export function lastMainEntry(configDir, sessionId) {
       if (typeof entry?.type !== 'string') return null;
       if (!['user', 'assistant'].includes(entry.type) || entry.isSidechain === true || entry.agentId != null) continue;
       if ((entry.sessionId ?? sessionId) !== sessionId) return null;
-      return { ...entry, key: entry.uuid || entry.timestamp || start };
+      yield { ...entry, key: entry.uuid || entry.timestamp || start };
     }
   } catch { /* Missing or unreadable activity prevents a stop. */ }
   return null;
+}
+
+export const lastMainEntry = (configDir, sessionId) => mainEntries(configDir, sessionId).next().value;
+
+// The interval of main-chain activity since the last observed idle time or span.
+export function workSpan(configDir, sessionId, since) {
+  let first, last;
+  for (const entry of mainEntries(configDir, sessionId)) {
+    const at = Date.parse(entry.timestamp);
+    if (!Number.isFinite(at)) continue;
+    if (at <= since) break;
+    last ??= at;
+    first = at;
+  }
+  return first == null ? null : [first, last];
 }
 
 // Before the first resume, even an API error is activity. After a confirmed resume

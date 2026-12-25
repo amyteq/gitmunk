@@ -33,7 +33,7 @@ Fields that do not apply are absent.
 | `adopt` | A live session already listed under the stage's name, in the batch's checkout, was adopted instead of launched |
 | `launch-failed` | `claude` refused a launch; three in a row raise `batch-paused` |
 | `stage-done` | GitHub's facts finished a stage (`merge` when the PR merged) |
-| `stop`, `stop-failed` | The loop stopped, or failed to stop, a session whose stage is finished or a limited session before its replacement launches |
+| `stop`, `stop-failed` | The loop stopped or tried to stop a session after its stage finished, a limited worker before replacement, or a limited reviewer after a `blocked` or `budget-exhausted` result. That result triggers a judgment without a replacement. The judgment links the report so a retry can recognize it in the pending or delivered queue. A reviewer stopped earlier for a question keeps the outcome of that stop |
 | `limit` | A session hit a usage limit; its account cools ([accounts.md](accounts.md#usage-limits)) |
 | `owner-edit` | An owner edit of the region: `order`, `deps`, `batch`, `hold`, `answered`, `release`, `deleted` or `authorization`, with the issue and new value |
 | `owner-question` | A 👤 decision wait. A trusted, unanswered question with a source link on an unheld row is a judgment. Generic waits without a source stay in the log |

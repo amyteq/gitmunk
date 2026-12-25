@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.57 makes `dev-batch` announce a limited reviewer’s result on blocked rows and after an owner reply. A reset survives failed stops. The loop and `B launch` resume the same interrupted review run, and transcript activity between ticks keeps worker comments from counting as owner replies (#271).
+
 - `dev-skills` 0.10.56 lets `dev-review-pr` find background reviewers by receipt ID even below `.claude/worktrees/`. When Claude Code refuses an untrusted scratch directory, the helper reports that no session started and explains how to set `TMPDIR` (#273)
 
 - `dev-skills` 0.10.55 lets `dev-review-pr` collect an idle reviewer’s answer even while the session is listed as working. It stops background reviewers and removes their entries only after a completed phase, keeping the conversation on disk (#272)

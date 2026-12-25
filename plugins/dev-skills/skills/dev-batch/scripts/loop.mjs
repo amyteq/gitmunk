@@ -49,6 +49,11 @@ export function fullSlot(settings, records, need, except = []) {
   }
   return null;
 }
+// Adoption starts the stall clock. The listing dates work done before adoption, in epoch milliseconds.
+const listedStart = agent => {
+  const at = new Date(agent?.startedAt || NaN);
+  return Number.isNaN(+at) ? {} : { listedStart: at.toISOString() };
+};
 const ENDED = new Set(['stopped', 'failed']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable; never working or unknown
 const FINISHED = new Set(['merged', 'removed']);
@@ -164,6 +169,7 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
       r.status = e.type === 'hold' ? 'hold' : 'removed';
       delete r.held;
     } else if (e.type === 'answered' || e.type === 'release') {
+      if (e.type === 'answered') r.resetFrom = r.next;
       if (e.type === 'release' && r.next.startsWith('[decision on ')) Object.assign(r, { status: 'owner', released: true });
       else Object.assign(r, { status: 'queued', next: '' });
       delete r.held;
@@ -200,8 +206,10 @@ function writeClaudeRecord(file, record, hasTranscript) {
 }
 
 // §16: one metrics.jsonl line per session, read from its transcript and its subagents' when it stops or ends.
-function writeMetrics(dir, rec, account, outcome, row) {
+function writeMetrics(dir, rec, account, outcome, row, pr) {
   if (rec.metrics) return;
+  const atResult = rec.stage === 'review' && row.next === `review ended ${pr?.reviewEnded}`;
+  if ((atResult && (!rec.announcedReview || rec.reviewStop)) || pr?.reviewJudgments.includes(rec.name)) outcome = 'judgment';
   const path = account && rec.sessionId ? sessions.transcriptPath(account.dir, rec.sessionId) : null;
   const lines = (file) => readFileSync(file, 'utf8').split('\n');
   const subs = path && join(path.slice(0, -'.jsonl'.length), 'subagents');
@@ -399,8 +407,10 @@ export function tick(ctx) {
       continue;
     }
     if (!rec.account && !ENDED.has(rec.state)) { // reconcile found it on no readable account: match it by name once one lists it
-      const alias = Object.keys(agents).find((a) => agents[a]?.some((x) => x.name === rec.name && inRepo(repoOf(rec), x)));
-      if (alias) Object.assign(rec, { account: alias, id: agents[alias].find((x) => x.name === rec.name && inRepo(repoOf(rec), x)).id });
+      for (const [alias, list] of Object.entries(agents)) {
+        const agent = list?.find(x => x.name === rec.name && inRepo(repoOf(rec), x));
+        if (agent) { Object.assign(rec, { account: alias, id: agent.id, ...listedStart(agent) }); break; }
+      }
     }
     const list = agents[rec.account];
     const agent = rec.id ? list?.find(x => x.id === rec.id) : list?.find(x => x.name === rec.name && inRepo(repoOf(rec), x));
@@ -427,6 +437,12 @@ export function tick(ctx) {
     rec.state = agent?.state ?? (ENDED.has(was) ? was : registering(rec, now) ? 'working' : 'stopped');
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
     rec.sessionId = agent?.sessionId ?? rec.sessionId;
+    if (rec.state === 'working') delete rec.workSpans;
+    else if (agent && rec.idleAt && !rec.endedAt && !ENDED.has(rec.state)) {
+      const since = rec.workSpans?.at(-1)?.[1] ?? Date.parse(rec.idleAt);
+      const span = sessions.workSpan(account.get(rec.account).dir, rec.sessionId, since);
+      if (span) (rec.workSpans ??= []).push(span);
+    }
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
     let until = log && sessions.blockedUntil(cli(rec.account), agent, now, log.stdout ?? '');
     const grace = agent?.state === 'working' && sessions.workerGraceStop(account.get(rec.account).dir, agent.sessionId, now);
@@ -503,10 +519,13 @@ export function tick(ctx) {
   // An unrecorded merge session of the row's PR in the row's checkout, named with its repository's abbreviation in `v=2` (AC3.e).
   const listedMerge = (repo, pr) => Object.values(agents).some((l) => l?.some((x) => (x.state === 'working' || x.state === 'blocked') && inRepo(repo, x)
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
+  const announcements = new Map();
   const decideRow = (row) => {
     const k = keyOf(row);
     const workers = records.filter(r => keyOf(r) === k);
     row = recoverInputRow(row, workers, base.rows.find(r => keyOf(r) === k), prompts);
+    const reviewer = workers.findLast(x => x.stage === 'review');
+    if (reviewer?.reviewStop && ['blocked', 'queued'].includes(row.status) && !(row.resetFrom ?? row.next).startsWith('review ended ')) row = { ...row, status: 'reviewing' };
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
@@ -532,9 +551,12 @@ export function tick(ctx) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
+    if (reviewer?.announcedReview && row.resetFrom !== undefined) reviewer.resetQuestion = f.ownerQuestion?.url ?? null;
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
+    if (r.actions.some(a => a.kind === `review-${f.pr?.reviewEnded}`)) announcements.set(reviewer, f.pr.reviewUrl);
+    else delete reviewer?.reviewStop;
     // The owner can queue another refinement before the previous refiner stops.
     for (const x of finishedRefiners) if (!r.actions.some(a => a.type === 'stop' && a.session === x.name)) r.actions.push({ type: 'stop', session: x.name });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
@@ -567,16 +589,16 @@ export function tick(ctx) {
 
   // 6. Stop sessions whose stage is finished; write the metrics of every session that stopped or ended.
   const stopSession = (rec, outcome, row) => {
+    if (announcements.has(rec)) rec.reviewStop = true;
     if (rec.state === 'limited') writeJson(at('sessions.json'), records);
     if (!agents[rec.account] || !sessions.stop(cli(rec.account), rec.id ?? rec.name)) {
       ev({ type: 'stop-failed', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
       return;
     }
-    if (outcome === 'fact reached' && rec.stage === 'review' && rec.state === 'limited' && row.next.startsWith('review ended ')) outcome = 'judgment';
     Object.assign(rec, { state: 'stopped', endedAt: iso(now) });
     out.stopped.push(rec.name);
     ev({ type: 'stop', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
-    writeMetrics(dir, rec, account.get(rec.account), outcome, row);
+    writeMetrics(dir, rec, account.get(rec.account), outcome, row, facts.get(keyOf(rec))?.pr);
   };
   for (const d of decided) {
     if (FINISHED.has(d.next.status)) {
@@ -595,7 +617,7 @@ export function tick(ctx) {
     const row = decided.find((d) => keyOf(d.row) === keyOf(rec))?.next ?? { issue: rec.issue, ...(v2 && { repo: repoOf(rec) }) };
     const f = facts.get(keyOf(rec));
     const checkpoint = row.labelHolds?.length && f && stageReached(rec.stage, f);
-    writeMetrics(dir, rec, account.get(rec.account), checkpoint ? 'fact reached' : outcomeOf(rec, row.status), row);
+    writeMetrics(dir, rec, account.get(rec.account), checkpoint ? 'fact reached' : outcomeOf(rec, row.status), row, f?.pr);
   }
   // An earlier implementation can retry only a handoff already confirmed for that attempt.
   let waitForArchive = false;
@@ -685,6 +707,8 @@ export function tick(ctx) {
     const waitStatus = d.row.status === 'waiting' && a.attempt === 1 ? 'queued' : d.row.status;
     const keep = () => { d.next = { ...d.next, status: waitStatus, next: d.row.next }; };
     const limited = records.filter((x) => keyOf(x) === keyOf(d.row) && x.state === 'limited'); // stopped below; the launch takes its slot
+    // A failed stop in step 6 gets one retry per tick, even if capacity is available.
+    if (limited.some(x => d.actions.some(a => a.type === 'stop' && a.session === x.name))) { keep(); continue; }
     // AC1.h: a repository without its checkout launches nothing; its rows keep their status and GitHub's facts still apply.
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
     if (launchReadError || paused || free + limited.length <= 0) { keep(); continue; }
@@ -702,7 +726,8 @@ export function tick(ctx) {
     if (orphan) {
       const { alias, agent } = orphan;
       adoptable.delete(agent.name);
-      records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId, startedAt: iso(now), endedAt: null, state: agent.state });
+      records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
+        startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state });
       if (slots.length) records.at(-1).slots = slots;
       d.next.session = agent.name;
       free--;
@@ -771,8 +796,7 @@ export function tick(ctx) {
     let run = {};
     if (stage === 'review') {
       try {
-        const previous = d.facts.pr.interruptedReview ?? d.facts.pr.previousReview;
-        run = reviewRun(stage, s, previous, { dir, fresh: !previous?.runId && limited.some(x => x.stage === 'review') });
+        run = reviewRun(stage, s, d.facts.pr.previousReview, { dir });
         prompt = stagePrompt({ stage, pr, settings: s, rounds: run.rounds });
       } catch (e) { refusePrompt(e); continue; }
     }
@@ -950,7 +974,9 @@ export function tick(ctx) {
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
       const gap = a.kind === 'authorization-missing' && lineOk;
       const detail = gap ? `${ref(d.row)}: the authorization line does not name ${repoOf(d.row)}` : a.detail;
-      ev({ type: a.kind, ...tag(d.row), detail, judgment: a.judgment || gap }, detail);
+      const message = a.kind === `review-${pr?.reviewEnded}` ? `${detail} [report](${pr.reviewUrl})` : detail;
+      const duplicate = message !== detail && judgments.some(e => e?.detail === message);
+      ev(duplicate ? null : { type: a.kind, ...tag(d.row), detail: message, judgment: a.judgment || gap }, detail);
     }
   }
   // An unassigned interview must pass pickup checks again, even after a late hold or failed read.
@@ -1026,6 +1052,9 @@ export function tick(ctx) {
     const text = renderLedger(ledger);
     writeAtomic(at('ledger.seen.md'), body.slice(found.start, found.end));
     writeAtomic(at('ledger.next.md'), text);
+    // A retry can dismiss the report only once its judgment and blocked row are durable.
+    for (const [reviewer, url] of announcements) { reviewer.announcedReview = url; delete reviewer.reviewStop; }
+    if (announcements.size) writeJson(at('sessions.json'), records);
     const written = guard(() => {
       const fresh = readSource({ repo: s.repo, src: s.src, gh }).body;
       const region = findRegion(fresh);
@@ -1164,7 +1193,7 @@ export function reconcile(ctx) {
       const [alias, list] = lists.find(([, l]) => Array.isArray(l) && l.some(named)) ?? [null, null];
       const agent = list?.find(named);
       records.push({ name: row.session, stage, issue: row.issue, ...(row.repo && { repo }), pr: row.pr, attempt: /^\d+$/.test(retry) ? Number(retry) : 1, account: alias,
-        id: agent?.id ?? null, sessionId: agent?.sessionId ?? null, startedAt: iso(now), endedAt: null, state: agent?.state ?? 'unknown', slots: null }); // #58: slots once a tick reads its labels
+        id: agent?.id ?? null, sessionId: agent?.sessionId ?? null, startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent?.state ?? 'unknown', slots: null }); // #58: slots once a tick reads its labels
       (agent ? adopted : unknown).push(row.session);
       const detail = `${row.repo ? `${repo}#${row.issue}` : `#${row.issue}`}: ${row.session} is not listed by any configured account; its stage is not relaunched until the coordinator decides`;
       if (!agent) queueJudgment(dir, { type: 'session-unknown', task: row.issue, ...(row.repo && { repo }), stage, session: row.session, detail }, now);
