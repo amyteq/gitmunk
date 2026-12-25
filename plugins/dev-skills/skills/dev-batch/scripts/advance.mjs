@@ -163,6 +163,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   }
 
   const answered = row.status === 'queued' || (row.status === 'waiting' && row.next !== selectOwner);
+  const replied = row.status === 'owner' && facts.ownerAnswer && q && row.next === `owner replied: ${decision}`;
   const nativeRefiner = sessions.findLast(s => s.stage === 'refine' && s.name === row.session);
   let want = wanted(facts);
   // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
@@ -204,13 +205,14 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       return to(STATUS_OF[stage], s === assignment ? row.next : '');
     }
     // §11: a worker that needs the owner posts its question and ends.
-    if (s && !answered && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
+    if (s && !answered && !replied && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
     if (want !== stage || !s) return goTo(want);
     if (stage === 'implement' && currentHandoff(s)) {
       return halt('implementing', `coordinator PR handoff for ${s.name}`, 'implement-handoff');
     }
     if (s.state === 'blocked') return halt('blocked', `${s.name} needs input`, 'session-blocked');
     const ended = stage === 'review' && s.id && facts.pr.reviewEnded;
+    if (ended && answered && s.reviewReset) return launch(stage, 1);
     if (ended) return halt('blocked', `review ended ${ended}`, `review-${ended}`);
     // §12: a usage limit, even once stopped, is not a failed attempt; nor is a record that never got a session id
     // (recorded before its launch, then never launched or listed: a crash in between).
@@ -221,8 +223,12 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     return launch(stage, s.attempt + 1);
   }
 
+  // A limit can arrive while the row is waiting on an earlier judgment.
+  const reviewer = latest('review');
+  const standing = replied || (row.status === 'blocked' && !row.next.startsWith('review ended ') && !row.next.endsWith(' needs input'));
   let out;
-  if (want === 'merged') out = to('merged');
+  if (want === 'review' && standing && reviewer?.state === 'limited' && reviewer.id && facts.pr.reviewEnded) out = inStage('review', reviewer);
+  else if (want === 'merged') out = to('merged');
   else if (want === 'await-close') out = to('merging', WAITING.closure);
   else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = refineWait ? goTo(want) : launch('refine', 1);
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
@@ -277,8 +283,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   // §11: without idleAt, stopping the worker that asked lets later comments count as owner replies.
   const asked = status === 'owner' && next === decision;
-  // Retry a failed reviewer stop even after the row has announced the result.
+  // Retry an announced review's stop independently of replacement capacity, even after an owner reset.
   const stops = sessions.filter(s => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked
-    || (s.stage === 'review' && s.state === 'limited' && facts.pr?.reviewEnded && s === latest(s.stage) && !row.next?.endsWith(' needs input')))).map(s => ({ type: 'stop', session: s.name }));
+    || (s === reviewer && s.state === 'limited' && facts.pr?.reviewEnded && (s.reviewReset || next.startsWith('review ended '))))).map(s => ({ type: 'stop', session: s.name }));
   return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
 }

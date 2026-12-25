@@ -3114,13 +3114,57 @@ test('explicit review checks both windows before a subscription or metered fallb
   assert.ok(rec.runId && w.calls('claude', '--bg')[0].argv.at(-2).includes(rec.runId));
 });
 
-test('coordinator launch resumes an interrupted review unless the owner requests a fresh run', () => {
+function reviewLaunchWorld() {
   const w = world();
   w.set(v => { v.node = refinedNode(REPO, 41); });
   const init = w.init();
   assert.equal(init.code, 0, init.text);
   w.cli('pause');
   reviewSnapshot(w.accts[0].dir, 10, 10);
+  return w;
+}
+
+for (const [n, later] of [['6a', 'continue'], ['6b', 'blocked'], ['7', null], ['9', 'continue']]) {
+  test(`#271 AC-4 case ${n} B launch after a stopped reviewer (${later ?? 'no published run'})`, () => {
+    const w = reviewLaunchWorld();
+    const launch = () => w.cli('launch', '--task', '41', '--stage', 'review');
+    const first = launch();
+    assert.ok(first.out?.launched, first.text);
+    const records = json(w.file('sessions.json'));
+    const reviewer = records.at(-1);
+    reviewer.state = 'stopped';
+    if (n !== '9') reviewer.limited = true;
+    if (!later) delete reviewer.runId;
+    saveJson(w.file('sessions.json'), records);
+    if (later) w.set(v => {
+      const pr = v.node.closedByPullRequestsReferences.nodes[0];
+      const report = (run, verdict, offset) => ({
+        author: { login: LOGIN }, authorAssociation: 'OWNER', createdAt: new Date(Date.parse(reviewer.startedAt) + offset).toISOString(),
+        url: `https://github.com/${REPO}/pull/50#issuecomment-${offset}`,
+        body: `<!-- dev-review-pr: ${run} round=1 phase=review -->
+## Review — 1 / 10
+Base: [base](https://github.com/${REPO}/commit/${'b'.repeat(40)}) · Reviewed head: [head](https://github.com/${REPO}/commit/${'a'.repeat(40)})
+Ledger: none
+Verdict: ${verdict}`,
+      });
+      pr.comments.nodes.push(report(reviewer.runId, 'continue', 1), report('later', later, 2));
+    });
+    const result = launch();
+    if (n === '9') {
+      assert.equal(result.out?.error, 'launch-refused', result.text);
+      assert.match(result.out.detail, /review run later/);
+      return;
+    }
+    assert.ok(result.out?.launched, result.text);
+    const replacement = json(w.file('sessions.json')).at(-1);
+    if (later) assert.equal(replacement.runId, reviewer.runId);
+    else assert.ok(replacement.runId);
+    assert.ok(w.calls('claude', '--bg').at(-1).argv.at(-2).includes(`Use ${replacement.runId} as the run ID`));
+  });
+}
+
+test('coordinator launch resumes an interrupted review unless the owner requests a fresh run', () => {
+  const w = reviewLaunchWorld();
   const launch = (...flags) => {
     const result = w.cli('launch', '--task', '41', '--stage', 'review', ...flags);
     assert.ok(result.out?.launched, result.text);
@@ -6070,7 +6114,9 @@ test('#202 F035: an Active-only header stays Active-only when the refinement own
   const started = w.cli('takeover', '--coordinator', 'claude');
   joins('loop-starting', started);
   t.after(() => { try { process.kill(started.out.loop.pid); } catch { /* already stopped */ } });
-  for (let i = 0; i < 100 && !existsSync(w.file('loop.json')); i++) await sleep(100);
+  const held = () => existsSync(w.file('lease.json')) && json(w.file('lease.json')).pid === started.out.loop.pid && existsSync(w.file('loop-generation.json'));
+  for (let i = 0; i < 100 && !held(); i++) await sleep(100);
+  assert.ok(held(), 'the first loop acquired its lease and recorded its generation');
   w.set((v) => { v.sources[ISSUE].body = activeOnly; v.writes = []; });
   const joined = w.cli('takeover', '--batch', w.dir, '--coordinator', 'claude');
   joins('joining', joined);

@@ -196,23 +196,39 @@ export function transcriptIdentity(configDir, sessionId) {
 }
 
 // Read backward so a partial tail can never expose an older error as the latest turn.
-export function lastMainEntry(configDir, sessionId) {
-  if (typeof sessionId !== 'string' || !/^\w[\w-]*$/.test(sessionId)) return null;
+function* mainEntries(configDir, sessionId) {
+  if (typeof sessionId !== 'string' || !/^\w[\w-]*$/.test(sessionId)) return;
   try {
     const path = transcriptPath(configDir, sessionId);
-    if (!path) return null;
+    if (!path) return;
     const bytes = readFileSync(path);
     for (let end = bytes.at(-1) === 10 ? bytes.length - 1 : bytes.length; end > 0;) {
       const start = bytes.lastIndexOf(10, end - 1) + 1;
       const entry = JSON.parse(utf8.decode(bytes.subarray(start, end)));
       end = start - 1;
-      if (typeof entry?.type !== 'string') return null;
+      if (typeof entry?.type !== 'string') return;
       if (!['user', 'assistant'].includes(entry.type) || entry.isSidechain === true || entry.agentId != null) continue;
-      if ((entry.sessionId ?? sessionId) !== sessionId) return null;
-      return { ...entry, key: entry.uuid || entry.timestamp || start };
+      if ((entry.sessionId ?? sessionId) !== sessionId) return;
+      yield { ...entry, key: entry.uuid || entry.timestamp || start };
     }
   } catch { /* Missing or unreadable activity prevents a stop. */ }
-  return null;
+}
+
+export function lastMainEntry(configDir, sessionId) {
+  return mainEntries(configDir, sessionId).next().value ?? null;
+}
+
+// The interval of main-chain activity since the last observed idle time or span.
+export function workSpan(configDir, sessionId, since) {
+  let first, last;
+  for (const entry of mainEntries(configDir, sessionId)) {
+    const at = Date.parse(entry.timestamp);
+    if (!Number.isFinite(at)) continue;
+    if (at <= since) break;
+    last ??= at;
+    first = at;
+  }
+  return first == null ? null : [first, last];
 }
 
 // Before the first resume, even an API error is activity. After a confirmed resume

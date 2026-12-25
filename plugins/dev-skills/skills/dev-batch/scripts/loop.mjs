@@ -49,6 +49,8 @@ export function fullSlot(settings, records, need, except = []) {
   }
   return null;
 }
+// Adoption starts the stall clock. The listing dates work done before adoption.
+const listedStart = agent => Number.isFinite(Date.parse(agent?.startedAt)) ? { listedStart: agent.startedAt } : {};
 const ENDED = new Set(['stopped', 'failed']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable; never working or unknown
 const FINISHED = new Set(['merged', 'removed']);
@@ -427,6 +429,12 @@ export function tick(ctx) {
     rec.state = agent?.state ?? (ENDED.has(was) ? was : registering(rec, now) ? 'working' : 'stopped');
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
     rec.sessionId = agent?.sessionId ?? rec.sessionId;
+    if (rec.state === 'working') delete rec.workSpans;
+    else if (agent && rec.idleAt && !rec.endedAt && !ENDED.has(rec.state)) {
+      const since = rec.workSpans?.at(-1)?.[1] ?? Date.parse(rec.idleAt);
+      const span = sessions.workSpan(account.get(rec.account).dir, rec.sessionId, since);
+      if (span) (rec.workSpans ??= []).push(span);
+    }
     rec.idleAt = rec.state === 'working' ? null : rec.idleAt ?? iso(now); // I4: when it left `working`, for owner answers
     let until = log && sessions.blockedUntil(cli(rec.account), agent, now, log.stdout ?? '');
     const grace = agent?.state === 'working' && sessions.workerGraceStop(account.get(rec.account).dir, agent.sessionId, now);
@@ -506,7 +514,12 @@ export function tick(ctx) {
   const decideRow = (row) => {
     const k = keyOf(row);
     const workers = records.filter(r => keyOf(r) === k);
-    row = recoverInputRow(row, workers, base.rows.find(r => keyOf(r) === k), prompts);
+    const previousRow = base.rows.find(r => keyOf(r) === k);
+    row = recoverInputRow(row, workers, previousRow, prompts);
+    if (row.status === 'queued' && previousRow?.next.startsWith('review ended ')) {
+      const reviewer = workers.findLast(x => x.stage === 'review');
+      if (reviewer?.state === 'limited') reviewer.reviewReset = true;
+    }
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
@@ -572,7 +585,7 @@ export function tick(ctx) {
       ev({ type: 'stop-failed', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
       return;
     }
-    if (outcome === 'fact reached' && rec.stage === 'review' && rec.state === 'limited' && row.next.startsWith('review ended ')) outcome = 'judgment';
+    if (rec.stage === 'review' && rec.state === 'limited' && (rec.reviewReset || row.next.startsWith('review ended '))) outcome = 'judgment';
     Object.assign(rec, { state: 'stopped', endedAt: iso(now) });
     out.stopped.push(rec.name);
     ev({ type: 'stop', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
@@ -685,6 +698,8 @@ export function tick(ctx) {
     const waitStatus = d.row.status === 'waiting' && a.attempt === 1 ? 'queued' : d.row.status;
     const keep = () => { d.next = { ...d.next, status: waitStatus, next: d.row.next }; };
     const limited = records.filter((x) => keyOf(x) === keyOf(d.row) && x.state === 'limited'); // stopped below; the launch takes its slot
+    // A failed stop in step 6 gets one retry per tick, even if capacity is available.
+    if (limited.some(x => d.actions.some(a => a.type === 'stop' && a.session === x.name))) { keep(); continue; }
     // AC1.h: a repository without its checkout launches nothing; its rows keep their status and GitHub's facts still apply.
     if (repo !== s.repo && !(home(repo) && existsSync(home(repo)))) { keep(); noCheckout.add(repo); continue; }
     if (launchReadError || paused || free + limited.length <= 0) { keep(); continue; }
@@ -702,7 +717,8 @@ export function tick(ctx) {
     if (orphan) {
       const { alias, agent } = orphan;
       adoptable.delete(agent.name);
-      records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId, startedAt: iso(now), endedAt: null, state: agent.state });
+      records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
+        startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state });
       if (slots.length) records.at(-1).slots = slots;
       d.next.session = agent.name;
       free--;
@@ -771,8 +787,7 @@ export function tick(ctx) {
     let run = {};
     if (stage === 'review') {
       try {
-        const previous = d.facts.pr.interruptedReview ?? d.facts.pr.previousReview;
-        run = reviewRun(stage, s, previous, { dir, fresh: !previous?.runId && limited.some(x => x.stage === 'review') });
+        run = reviewRun(stage, s, d.facts.pr.previousReview, { dir });
         prompt = stagePrompt({ stage, pr, settings: s, rounds: run.rounds });
       } catch (e) { refusePrompt(e); continue; }
     }
@@ -1164,7 +1179,7 @@ export function reconcile(ctx) {
       const [alias, list] = lists.find(([, l]) => Array.isArray(l) && l.some(named)) ?? [null, null];
       const agent = list?.find(named);
       records.push({ name: row.session, stage, issue: row.issue, ...(row.repo && { repo }), pr: row.pr, attempt: /^\d+$/.test(retry) ? Number(retry) : 1, account: alias,
-        id: agent?.id ?? null, sessionId: agent?.sessionId ?? null, startedAt: iso(now), endedAt: null, state: agent?.state ?? 'unknown', slots: null }); // #58: slots once a tick reads its labels
+        id: agent?.id ?? null, sessionId: agent?.sessionId ?? null, startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent?.state ?? 'unknown', slots: null }); // #58: slots once a tick reads its labels
       (agent ? adopted : unknown).push(row.session);
       const detail = `${row.repo ? `${repo}#${row.issue}` : `#${row.issue}`}: ${row.session} is not listed by any configured account; its stage is not relaunched until the coordinator decides`;
       if (!agent) queueJudgment(dir, { type: 'session-unknown', task: row.issue, ...(row.repo && { repo }), stage, session: row.session, detail }, now);
