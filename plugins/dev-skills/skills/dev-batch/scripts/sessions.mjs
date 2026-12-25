@@ -197,26 +197,25 @@ export function transcriptIdentity(configDir, sessionId) {
 
 // Read backward so a partial tail can never expose an older error as the latest turn.
 function* mainEntries(configDir, sessionId) {
-  if (typeof sessionId !== 'string' || !/^\w[\w-]*$/.test(sessionId)) return;
+  if (typeof sessionId !== 'string' || !/^\w[\w-]*$/.test(sessionId)) return null;
   try {
     const path = transcriptPath(configDir, sessionId);
-    if (!path) return;
+    if (!path) return null;
     const bytes = readFileSync(path);
     for (let end = bytes.at(-1) === 10 ? bytes.length - 1 : bytes.length; end > 0;) {
       const start = bytes.lastIndexOf(10, end - 1) + 1;
       const entry = JSON.parse(utf8.decode(bytes.subarray(start, end)));
       end = start - 1;
-      if (typeof entry?.type !== 'string') return;
+      if (typeof entry?.type !== 'string') return null;
       if (!['user', 'assistant'].includes(entry.type) || entry.isSidechain === true || entry.agentId != null) continue;
-      if ((entry.sessionId ?? sessionId) !== sessionId) return;
+      if ((entry.sessionId ?? sessionId) !== sessionId) return null;
       yield { ...entry, key: entry.uuid || entry.timestamp || start };
     }
   } catch { /* Missing or unreadable activity prevents a stop. */ }
+  return null;
 }
 
-export function lastMainEntry(configDir, sessionId) {
-  return mainEntries(configDir, sessionId).next().value ?? null;
-}
+export const lastMainEntry = (configDir, sessionId) => mainEntries(configDir, sessionId).next().value;
 
 // The interval of main-chain activity since the last observed idle time or span.
 export function workSpan(configDir, sessionId, since) {

@@ -4409,6 +4409,7 @@ test('#271 AC-2 case 5 the unanswered question takes precedence over the review 
     assert.deepEqual(w.tick(now).launched, []);
     assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${question.url})`, 'er-pr50']);
     assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+    assert.equal(w.pending()[0].detail, `#41: [decision on #41](${question.url})`);
   }
 });
 
@@ -4451,33 +4452,143 @@ for (const start of ['unanswered', 'stalled', 'reviewing', 'failed stop']) {
     expected.push('review-blocked');
     check(10, 'blocked', 'review ended blocked', start === 'failed stop' ? ['er-pr50'] : []);
     check(15, 'blocked', 'review ended blocked');
-    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['judgment']);
+    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), [start === 'failed stop' ? 'judgment' : 'fact reached']);
     w.edit(l => { l.rows[0].status = 'queued'; });
     checkFreshReview(w, T(11, 20), [...expected, 'owner-reply']);
   });
 }
 
-for (const nativeId of [true, false]) {
-  test(`#271 AC-2 a late judgment updates only the stopped reviewer’s metrics (native ID=${nativeId})`, () => {
+for (const point of ['stop', 'event flush', 'ledger write']) {
+  test(`#271 AC-2 an interruption during the ${point} leaves the review to announce`, () => {
     const w = reviewerAtLimit({ verdict: 'blocked' });
-    if (!nativeId) {
-      w.records[0].sessionId = null;
-      w.agents[w.accts[0].dir][0].sessionId = null;
-      writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+    if (point === 'stop') {
+      w.onStop = () => { throw new Error('interrupted'); };
+      assert.throws(() => w.tick(T(11)), /interrupted/);
+      w.onStop = null;
+    } else {
+      const path = join(w.dir, point === 'event flush' ? 'events.jsonl' : `ledger.next.md.${process.pid}.tmp`);
+      mkdirSync(path);
+      assert.throws(() => w.tick(T(11)), { code: 'EISDIR' });
+      rmSync(path, { recursive: true });
     }
-    w.issues[41].comments = [question41()];
-    assert.deepEqual(w.tick(T(11)).stopped, ['er-pr50']);
-    const journal = join(w.dir, 'metrics.jsonl');
-    const [first] = lines(journal);
-    const other = nativeId ? { ...first, sessionId: 'other-session' } : { ...first, name: 'er-pr51' };
-    if (nativeId) first.name = 'previous-name';
-    writeFileSync(journal, [first, other].map(m => JSON.stringify(m) + '\n').join(''));
-    w.issues[41].comments.push(ask('Use CSV.', '2026-11-19T11:02:00Z'));
-    w.tick(T(11, 5));
-    w.tick(T(11, 10));
-    assert.deepEqual(lines(journal), [{ ...first, outcome: 'judgment' }, other]);
+    assert.equal(w.sessions()[0].announcedReview, undefined);
+    assert.equal(existsSync(join(w.dir, 'ledger.next.md')), false);
+    assert.deepEqual(w.pending().map(e => e.type), point === 'ledger write' ? ['review-blocked'] : []);
+    checkReviewEnd(w, 'blocked', T(11, 5), []);
+    assert.equal(w.sessions()[0].announcedReview, w.issues[41].pr.reports.at(-1).url);
+    assert.equal(w.sessions()[0].reviewStop, undefined);
+    assert.equal(w.pending()[0].detail, `#41: review ended blocked [report](${w.issues[41].pr.reports.at(-1).url})`);
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    checkFreshReview(w, T(11, 10), ['review-blocked', 'owner-reply']);
   });
 }
+
+test('#271 AC-2 a delivered judgment survives an interrupted ledger write and failed stop', async () => {
+  const w = reviewerAtLimit({ verdict: 'budget-exhausted' });
+  w.stopFails = true;
+  const path = join(w.dir, `ledger.next.md.${process.pid}.tmp`);
+  mkdirSync(path);
+  assert.throws(() => w.tick(T(11)), { code: 'EISDIR' });
+  rmSync(path, { recursive: true });
+  assert.deepEqual((await wait(w.dir, { timeoutSeconds: 0 })).events.map(e => e.type), ['review-budget-exhausted']);
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'review ended budget-exhausted', 'er-pr50']);
+  assert.deepEqual(w.pending(), []);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.stopFails = false;
+  checkFreshReview(w, T(11, 10), ['owner-reply']);
+});
+
+test('#271 AC-5 a failed GitHub write keeps the staged review and its reset across a failed stop', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'stalled: no progress' } });
+  w.stopFails = w.writeFails = true;
+  assert.equal(w.tick(T(11)).githubDown, true);
+  assert.equal(w.sessions()[0].reviewStop, undefined);
+  assert.match(readFileSync(join(w.dir, 'ledger.next.md'), 'utf8'), /review ended blocked/);
+  assert.equal(w.sessions()[0].announcedReview, w.issues[41].pr.reports.at(-1).url);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.writeFails = false;
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.equal(w.status()[41], 'queued');
+  w.stopFails = false;
+  checkFreshReview(w, T(11, 10), ['review-blocked', 'owner-reply']);
+});
+
+for (const reset of [false, true]) {
+  test(`#271 AC-2 a stopped reviewer can finish announcing from a stall (reset=${reset})`, () => {
+    const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'stalled: no progress' } });
+    const path = join(w.dir, 'events.jsonl');
+    mkdirSync(path);
+    assert.throws(() => w.tick(T(11)), { code: 'EISDIR' });
+    assert.throws(() => w.tick(T(11, 2)), { code: 'EISDIR' });
+    rmSync(path, { recursive: true });
+    assert.equal(w.sessions()[0].state, 'stopped');
+    if (reset) w.edit(l => { l.rows[0].status = 'queued'; });
+    assert.deepEqual(w.tick(T(11, 5)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'review ended blocked', 'er-pr50']);
+    assert.deepEqual(w.pending().map(e => e.type), [...(reset ? ['owner-reply'] : []), 'review-blocked']);
+  });
+}
+
+for (const [failed, immediate] of [[false, false], [false, true], [true, true]]) {
+  test(`#271 AC-5 a reset after interruption between ledger and session saves (stop failed=${failed}, immediate=${immediate})`, t => {
+    const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'stalled: no progress' } });
+    w.stopFails = failed;
+    const rename = fs.renameSync;
+    const writes = t.mock.method(fs, 'renameSync', (src, dest) => {
+      if (dest === join(w.dir, 'sessions.json') && existsSync(join(w.dir, 'ledger.next.md'))) throw new Error('interrupted');
+      return rename(src, dest);
+    });
+    syncBuiltinESMExports();
+    try {
+      w.issues[41].pr.reports = [publishedRound(w.records[0].runId, 1)];
+      assert.equal(pausedTick(w, T(10, 55)).wrote, true);
+      w.issues[41].pr.reports.push(publishedRound(w.records[0].runId, 2, 'blocked'));
+      assert.throws(() => w.tick(T(11)), /interrupted/);
+    } finally { writes.mock.restore(); syncBuiltinESMExports(); }
+    assert.equal(w.sessions()[0].announcedReview, undefined);
+    assert.match(readFileSync(join(w.dir, 'ledger.next.md'), 'utf8'), /review ended blocked/);
+    assert.deepEqual(w.pending().map(e => e.type), ['review-blocked']);
+    if (!immediate) {
+      checkReviewEnd(w, 'blocked', T(11, 3), []);
+      assert.equal(w.sessions()[0].reviewStop, undefined);
+      assert.equal(w.ledger().log.filter(l => l.event.includes('review ended blocked')).length, 1);
+    }
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    const now = failed ? T(11, 10) : T(11, 5);
+    if (failed) {
+      assert.deepEqual(w.tick(T(11, 5)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', 'review ended blocked', 'er-pr50']);
+      w.edit(l => { l.rows[0].status = 'queued'; });
+    }
+    w.stopFails = false;
+    checkFreshReview(w, now, failed ? ['review-blocked', 'owner-reply', 'owner-reply'] : ['review-blocked', 'owner-reply']);
+  });
+}
+
+test('#271 AC-2 removing the row during an interrupted review stop takes precedence', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'stalled: no progress' } });
+  w.onStop = () => { throw new Error('interrupted'); };
+  assert.throws(() => w.tick(T(11)), /interrupted/);
+  w.edit(l => { l.rows = []; });
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.equal(w.status()[41], 'removed');
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['removed']);
+});
+
+test('#271 AC-2 launching a sibling before the flush cannot save a review announcement', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked' });
+  w.edit(l => { l.rows.push(row(2, 42)); });
+  const { start, end } = findRegion(w.body);
+  writeFileSync(join(w.dir, 'ledger.last.md'), w.body.slice(start, end));
+  let saved;
+  w.onLaunch = () => { saved = w.sessions(); };
+  w.onRead = n => { if (n === 2) throw new Error('interrupted'); };
+  assert.throws(() => w.tick(T(11)), /interrupted/);
+  assert.equal(saved[0].announcedReview, undefined);
+  assert.equal(w.sessions()[0].announcedReview, w.issues[41].pr.reports.at(-1).url);
+  checkReviewEnd(w, 'blocked', T(11, 5), []);
+});
 
 function resetAfterFailedStop() {
   const w = reviewerAtLimit({ verdict: 'blocked', attempt: 2 });
@@ -4487,6 +4598,104 @@ function resetAfterFailedStop() {
   w.edit(l => { l.rows[0].status = 'queued'; });
   return w;
 }
+
+function questionAfterReport(w, answered) {
+  const q = ask(question41().body, new Date(T(11, 1)).toISOString());
+  w.issues[41].comments = [q];
+  if (answered) w.issues[41].comments.push(ask('Use CSV.', new Date(T(11, 2)).toISOString()));
+  return q;
+}
+
+test('#271 AC-5 a new implementation head does not reopen the answered review question', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked' });
+  checkReviewEnd(w, 'blocked', T(11), ['er-pr50']);
+  questionAfterReport(w, true);
+  w.edit(l => { Object.assign(l.rows[0], { status: 'implementing', session: 'er-i41a' }); });
+  const { start, end } = findRegion(w.body);
+  writeFileSync(join(w.dir, 'ledger.last.md'), w.body.slice(start, end));
+  w.records = w.sessions();
+  w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'done' });
+  w.records.at(-1).startedAt = new Date(T(11, 3)).toISOString();
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  w.issues[41].pr.head = 'c'.repeat(40);
+  checkFreshReview(w, T(11, 5), ['review-blocked']);
+});
+
+test('#271 AC-5 restoring authorization does not reopen the answered review question', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked' });
+  checkReviewEnd(w, 'blocked', T(11), ['er-pr50']);
+  questionAfterReport(w, true);
+  w.edit(l => { l.rows[0].status = 'queued'; l.authorization = null; });
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  assert.equal(rowOf(w, 41)[1], "waiting for the owner's authorization");
+  w.edit(l => { l.authorization = AUTH; });
+  checkFreshReview(w, T(11, 10), ['review-blocked', 'owner-reply']);
+});
+
+for (const question of ['open', 'answered', 'new']) {
+  test(`#271 AC-5 the resumed reviewer ends with a question (${question})`, () => {
+    const w = resetAfterFailedStop();
+    const old = questionAfterReport(w, question === 'answered');
+    assert.ok(w.tick(T(11, 5)).events.some(e => e.type === 'stop-failed'));
+    assert.equal(w.status()[41], 'queued');
+    w.set('er-pr50', 'working');
+    assert.deepEqual(w.tick(T(12)).launched, []);
+    assert.equal(w.sessions()[0].resetQuestion, old.url);
+    const fresh = ask(old.body, new Date(T(12, 1)).toISOString());
+    if (question === 'new') w.issues[41].comments.push(fresh);
+    w.stopFails = false;
+    w.set('er-pr50', 'done');
+    if (question !== 'new') return checkFreshReview(w, T(12, 5), ['review-blocked', 'owner-reply']);
+    assert.deepEqual(w.tick(T(12, 5)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${fresh.url})`, 'er-pr50']);
+    assert.deepEqual(w.pending().map(e => e.type), ['review-blocked', 'owner-reply', 'owner-question']);
+  });
+}
+
+for (const prior of [false, true]) {
+  test(`#271 AC-5 a new question while the reset waits takes precedence (old question=${prior})`, () => {
+    const w = resetAfterFailedStop();
+    if (prior) questionAfterReport(w, false);
+    assert.deepEqual(w.tick(T(11, 5)).launched, []);
+    assert.equal(w.status()[41], 'queued');
+    const fresh = ask(question41().body, new Date(T(11, 6)).toISOString());
+    (w.issues[41].comments ??= []).push(fresh);
+    w.set('er-pr50', 'done');
+    w.stopFails = false;
+    assert.deepEqual(w.tick(T(11, 10)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${fresh.url})`, 'er-pr50']);
+    assert.deepEqual(w.pending().map(e => e.type), ['review-blocked', 'owner-reply', 'owner-question']);
+  });
+}
+
+test('#271 AC-5 releasing a hold does not replace the question recorded on reset', () => {
+  const w = resetAfterFailedStop();
+  const old = questionAfterReport(w, false);
+  w.tick(T(11, 5));
+  w.edit(l => { l.rows[0].status = 'hold'; });
+  w.tick(T(11, 10));
+  w.issues[41].comments.push(ask(old.body, new Date(T(11, 11)).toISOString()));
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(11, 15)).launched, []);
+  assert.equal(w.sessions()[0].resetQuestion, old.url);
+  assert.equal(w.status()[41], 'owner');
+});
+
+test('#271 AC-5 a repeated stall still gets its own judgment', () => {
+  const w = resumeAfterReset();
+  const detail = '#41: stalled: no GitHub progress for 4 h (er-pr50)';
+  queueJudgment(w.dir, { type: 'stall', task: 41, detail }, T(12, 5));
+  assert.deepEqual(w.tick(T(16)).launched, []);
+  assert.deepEqual(w.pending().filter(e => e.type === 'stall').map(e => e.detail), [detail, detail]);
+});
+
+test('#271 AC-5 removing a row after a failed reviewer stop records removal', () => {
+  const w = resetAfterFailedStop();
+  w.edit(l => { l.rows = []; });
+  w.stopFails = false;
+  assert.deepEqual(w.tick(T(11, 5)).stopped, ['er-pr50']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['removed']);
+});
 
 test('#271 AC-5 the reset survives an unreadable account and a local takeover', () => {
   const w = resetAfterFailedStop();
@@ -4517,6 +4726,52 @@ function resumeAfterReset() {
   assert.deepEqual(w.tick(T(12)).launched, []);
   assert.equal(w.sessions()[0].state, 'working');
   return w;
+}
+
+test('#271 AC-5 an edited approval at the same URL replaces the dismissed verdict in metrics', () => {
+  const w = resumeAfterReset();
+  w.stopFails = false;
+  w.issues[41].pr.reports.at(-1).body = publishedRound(w.records[0].runId, 2, 'approval-eligible').body;
+  w.set('er-pr50', 'stopped');
+  assert.deepEqual(w.tick(T(12, 5)).launched, ['er-pr50m']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
+});
+
+test('#271 AC-5 a newly stopped reviewer with a different blocked report keeps the question stop outcome', () => {
+  const w = resumeAfterReset();
+  w.stopFails = false;
+  w.issues[41].pr.reports.push({ ...publishedRound(w.records[0].runId, 3, 'blocked'), createdAt: new Date(T(12, 1)).toISOString() });
+  w.issues[41].comments = [ask(question41().body, new Date(T(12, 2)).toISOString())];
+  w.set('er-pr50', 'done');
+  assert.deepEqual(w.tick(T(12, 5)).stopped, ['er-pr50']);
+  assert.equal(w.status()[41], 'owner');
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
+});
+
+test('#271 AC-5 a resumed reviewer whose newest run reaches approval records the merge handoff', () => {
+  const w = resumeAfterReset();
+  w.stopFails = false;
+  w.issues[41].pr.reports.push({ ...publishedRound('later', 3, 'approval-eligible'), createdAt: new Date(T(12, 2)).toISOString() });
+  w.set('er-pr50', 'done');
+  assert.deepEqual(w.tick(T(12, 5)).launched, ['er-pr50m']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
+});
+
+for (const state of ['done', 'stopped']) {
+  test(`#271 AC-5 a later run also gets its own judgment with a ${state} reviewer without a usage limit`, () => {
+    const w = reviewerAtLimit({ verdict: 'blocked' });
+    w.set('er-pr50', state);
+    checkReviewEnd(w, 'blocked', T(11), []);
+    assert.equal(w.sessions()[0].limited, undefined);
+    const report = { ...publishedRound('later', 3, 'blocked'), createdAt: new Date(T(11, 1)).toISOString() };
+    w.issues[41].pr.reports.push(report);
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    assert.deepEqual(w.tick(T(11, 5)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'review ended blocked', 'er-pr50']);
+    assert.equal(w.sessions()[0].announcedReview, report.url);
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    checkFreshReview(w, T(11, 10), ['review-blocked', 'owner-reply', 'review-blocked', 'owner-reply']);
+  });
 }
 
 test('#271 AC-5 dismissing a report does not dismiss a later four-hour stall', () => {
@@ -4583,11 +4838,35 @@ for (const state of ['done', 'blocked']) {
         assert.deepEqual(launched, []);
         assert.equal(rowOf(w, 41)[1], 'review failed 2 attempts (er-pr50)');
       }
+      if (launched.length) assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome),
+        [verdict === 'approval-eligible' ? 'fact reached' : 'retried']);
       assert.deepEqual(w.pending().map(e => e.type), ['review-blocked', 'owner-reply',
         ...(!launched.length ? ['stage-failed'] : [])]);
     });
   }
 }
+
+for (const reset of [false, true]) {
+  test(`#271 AC-5 metrics follow the announcement of a second blocked report (reset=${reset})`, () => {
+    const w = reviewerAtLimit({ verdict: 'blocked' });
+    w.stopFails = true;
+    checkReviewEnd(w, 'blocked', T(11), []);
+    w.issues[41].pr.reports.push({ ...publishedRound(w.records[0].runId, 3, 'blocked'), createdAt: new Date(T(11, 1)).toISOString() });
+    if (reset) w.edit(l => { l.rows[0].status = 'queued'; });
+    w.stopFails = false;
+    assert.deepEqual(w.tick(T(11, 5)).stopped, ['er-pr50']);
+    assert.equal(w.pending().filter(e => e.type === 'review-blocked').length, reset ? 2 : 1);
+    assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), [reset ? 'judgment' : 'fact reached']);
+  });
+}
+
+test('#271 AC-5 a limited reviewer stopped on a legacy result row keeps its judgment outcome', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'review ended blocked' } });
+  w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'done' });
+  assert.deepEqual(w.tick(T(11)).stopped, ['er-pr50', 'er-i41a']);
+  assert.deepEqual(w.pending(), []);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['judgment', 'fact reached']);
+});
 
 test('#271 AC-5 a stopped reviewer without an announcement URL still accepts a reset', () => {
   const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'review ended blocked' } });
@@ -4639,6 +4918,23 @@ test('#271 AC-5 case 2 a reset before the announcement still shows the result', 
   assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'review-blocked']);
   w.edit(l => { l.rows[0].status = 'queued'; });
   assert.deepEqual(w.tick(T(11, 5)).launched, ['er-pr502']);
+});
+
+test('#271 AC-5 a reset before the first announcement does not set a reviewer question baseline', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'stalled: no progress' } });
+  w.issues[41].comments = [question41()];
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(11)).stopped, ['er-pr50']);
+  assert.equal(w.sessions()[0].resetQuestion, undefined);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'review-blocked']);
+});
+
+test('#271 AC-2 a report without a URL cannot match an unannounced reviewer at a question stop', () => {
+  const w = reviewerAtLimit({ verdict: 'blocked' });
+  delete w.issues[41].pr.reports.at(-1).url;
+  w.issues[41].comments = [question41()];
+  assert.deepEqual(w.tick(T(11)).stopped, ['er-pr50']);
+  assert.deepEqual(lines(join(w.dir, 'metrics.jsonl')).map(m => m.outcome), ['fact reached']);
 });
 
 function adoptedReviewerAtLimit({ input = false, reports = [publishedRound('previous', 1, 'blocked')] } = {}) {
@@ -4734,6 +5030,7 @@ test('#271 AC-4 after an owner reset the ended own run gives way to a later unfi
   const w = reviewerAtLimit({ verdict: 'blocked' });
   w.issues[41].pr.reports.push({ ...publishedRound('later', 1), createdAt: new Date(T(10, 20)).toISOString() });
   checkReviewEnd(w, 'blocked', T(11), ['er-pr50']);
+  assert.equal(w.pending()[0].detail, `#41: review ended blocked [report](${w.issues[41].pr.reports[1].url})`);
   w.edit(l => { l.rows[0].status = 'queued'; });
   assert.deepEqual(w.tick(T(11, 5)).launched, []);
   assert.match(JSON.stringify(w.pending().find(e => e.type === 'launch-refused')?.detail), /later/); // its roles are not on record

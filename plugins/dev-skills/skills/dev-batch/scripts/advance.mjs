@@ -186,7 +186,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     const s = step === 'refine' ? liveRefiner ?? (baseline ? null : nativeRefiner) : latest(step);
     // A held retry keeps its attempt across a dependency wait. An owner reset starts at attempt 1.
     const retry = s && !s.handoff && row.status === 'waiting' && s.name === row.session && !s.requeued;
-    if (s && (LIVE.has(s.state) || currentHandoff(s) || retry || (s.announcedReview && facts.pr?.reviewEnded))) {
+    if (s && (LIVE.has(s.state) || currentHandoff(s) || retry || (answered && s.announcedReview && facts.pr?.reviewEnded))) {
       const adopted = inStage(step, s);
       return step === 'refine' && adopted ? { ...adopted, session: s.name } : adopted;
     }
@@ -205,7 +205,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       return to(STATUS_OF[stage], s === assignment ? row.next : '');
     }
     // §11: a worker that needs the owner posts its question and ends.
-    if (s && !answered && !replied && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
+    const pending = s?.resetQuestion === undefined ? !answered : q?.url !== s.resetQuestion;
+    if (s && pending && !replied && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
     if (want !== stage || !s) return goTo(want);
     if (stage === 'implement' && currentHandoff(s)) {
       return halt('implementing', `coordinator PR handoff for ${s.name}`, 'implement-handoff');
@@ -285,7 +286,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   // §11: without idleAt, stopping the worker that asked lets later comments count as owner replies.
   const asked = status === 'owner' && next === decision;
-  // Retry an announced review's stop independently of replacement capacity, even after an owner reset.
+  // Retry a failed reviewer stop even after the row has announced the result.
   const stops = sessions.filter(s => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked
     || (s === reviewer && s.state === 'limited' && facts.pr?.reviewEnded && (announced || next.startsWith('review ended '))))).map(s => ({ type: 'stop', session: s.name }));
   return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };

@@ -302,23 +302,27 @@ function reviewProgress(pr, login, sessions, gh) {
     observations.push({ round, phase, budget, reopens, url, publishedRounds: published.size });
   }
   const last = observations.at(-1);
-  // Progress follows the newest run. A limit ties the result and the retry to
-  // the row's own run, even after a successful stop and a failed replacement.
+  // A usage limit ties the result and retry to the row's own run even after a failed replacement.
   const reviewer = sessions.findLast(s => s.stage === 'review');
   const limited = reviewer && (reviewer.state === 'limited' || reviewer.limited);
   const ownRun = limited && reviewer === launch ? launch.runId : null;
-  const result = reports.findLast(r => r.run === (ownRun ?? run) && r.reviewer);
+  const results = new Map(reports.filter(r => r.reviewer).map(r => [r.run, r]));
+  const result = results.get(ownRun ?? run);
   const ownVerdict = result?.verdict;
   const started = launch?.listedStart ?? launch?.startedAt;
   // An adopted reviewer can have resumed an older run, so the result's own time decides, not the run's first report.
   const attributable = (!limited || reviewer === launch)
     && (!launch || launch.runId || Date.parse(result?.at) >= Date.parse(started));
-  const reviewEnded = attributable && ['blocked', 'budget-exhausted'].includes(ownVerdict) ? ownVerdict : null;
+  const ended = v => ['blocked', 'budget-exhausted'].includes(v) ? v : null;
+  const reviewEnded = attributable ? ended(ownVerdict) : null;
+  // A replacement can launch before its predecessor's metrics are due.
+  const reviewJudgments = launches.filter(s => s.announcedReview && [...results.values()].some(r =>
+    (s !== reviewer || r === result) && ended(r.verdict) && r.url === s.announcedReview)).map(s => s.name);
 
   const resumeOwn = ownRun && !['approval-eligible', 'blocked', 'budget-exhausted'].includes(ownVerdict);
   const previous = resumeOwn ? launch : record;
   const runId = resumeOwn ? ownRun : run ?? previous?.runId;
-  return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, reviewUrl: result?.url, observations,
+  return { run, round: last?.round ?? null, phase: last?.phase ?? null, budget, reopens, reviewEnded, reviewUrl: result?.url, reviewJudgments, observations,
     defaults: comments.filter(c => trustedPublication(c, login)).flatMap(markedDefaults),
     reviewItems: reviewItems(items),
     previousReview: runId ? { runId, rounds: previous?.rounds ?? budget, config: previous?.reviewConfig,
@@ -361,8 +365,7 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
   const verdict = vm ? { revision: Number(vm[1]), state: vm[2], at: v.createdAt, id: v.id } : null;
 
   const q = mine.filter((c) => firstLine(c.body) === `<!-- dev-batch:owner issue=${issue} -->`).at(-1);
-  // A stop cannot extend the first working window. A transcript can show
-  // additional work between two idle observations, with gaps for owner replies.
+  // A transcript can show work between idle observations, with gaps for owner replies.
   const during = (t) => sessions.some(({ startedAt, endedAt, idleAt, workSpans }) => {
     const at = Date.parse(t);
     return at >= Date.parse(startedAt) && (!endedAt || at <= Date.parse(endedAt))

@@ -169,6 +169,7 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
       r.status = e.type === 'hold' ? 'hold' : 'removed';
       delete r.held;
     } else if (e.type === 'answered' || e.type === 'release') {
+      if (e.type === 'answered') r.resetFrom = r.next;
       if (e.type === 'release' && r.next.startsWith('[decision on ')) Object.assign(r, { status: 'owner', released: true });
       else Object.assign(r, { status: 'queued', next: '' });
       delete r.held;
@@ -190,26 +191,25 @@ function recordHolds(next, row, holds, repo) {
 }
 
 // A resume or a retried tick can reach the same native session again. Keep unrelated journal lines verbatim.
-function writeClaudeRecord(file, record, { hasTranscript, judgmentOnly }) {
+function writeClaudeRecord(file, record, hasTranscript) {
   const rows = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
   const index = rows.findLastIndex(line => {
-    try {
-      const m = JSON.parse(line);
-      return m?.sessionId === record.sessionId && (record.sessionId || m?.name === record.name);
-    } catch { return false; }
+    try { return JSON.parse(line)?.sessionId === record.sessionId; } catch { return false; }
   });
+  const entry = JSON.stringify(record);
   if (index === -1) {
-    if (!judgmentOnly) appendFileSync(file, `${rows.at(-1) ? '\n' : ''}${JSON.stringify(record)}\n`);
-  } else if (hasTranscript || judgmentOnly) {
-    rows[index] = JSON.stringify(judgmentOnly ? { ...JSON.parse(rows[index]), outcome: 'judgment' } : record);
+    appendFileSync(file, `${rows.at(-1) ? '\n' : ''}${entry}\n`);
+  } else if (hasTranscript) {
+    rows[index] = entry;
     writeAtomic(file, rows.join('\n'));
   }
 }
 
 // §16: one metrics.jsonl line per session, read from its transcript and its subagents' when it stops or ends.
-function writeMetrics(dir, rec, account, outcome, row) {
+function writeMetrics(dir, rec, account, outcome, row, pr) {
   if (rec.metrics) return;
-  if (rec.announcedReview) outcome = 'judgment';
+  const atResult = rec.stage === 'review' && row.next === `review ended ${pr?.reviewEnded}`;
+  if ((atResult && (!rec.announcedReview || rec.reviewStop)) || pr?.reviewJudgments.includes(rec.name)) outcome = 'judgment';
   const path = account && rec.sessionId ? sessions.transcriptPath(account.dir, rec.sessionId) : null;
   const lines = (file) => readFileSync(file, 'utf8').split('\n');
   const subs = path && join(path.slice(0, -'.jsonl'.length), 'subagents');
@@ -217,7 +217,7 @@ function writeMetrics(dir, rec, account, outcome, row) {
   const record = sessionRecord({ session: { ...rec, id: rec.sessionId }, row, outcome, summary: summarizeTranscript(path ? lines(path) : [], subagents),
     settings: { effort: rec.effort ?? null, autocompact: rec.autocompact ?? null } }); // as launched; null when the loop did not launch it
   const journal = join(dir, 'metrics.jsonl');
-  if (rec.transport !== 'codex' && rec.sessionId) writeClaudeRecord(journal, record, { hasTranscript: !!path });
+  if (rec.transport !== 'codex' && rec.sessionId) writeClaudeRecord(journal, record, !!path);
   else appendFileSync(journal, `${JSON.stringify(record)}\n`);
   rec.metrics = true;
 }
@@ -519,10 +519,13 @@ export function tick(ctx) {
   // An unrecorded merge session of the row's PR in the row's checkout, named with its repository's abbreviation in `v=2` (AC3.e).
   const listedMerge = (repo, pr) => Object.values(agents).some((l) => l?.some((x) => (x.state === 'working' || x.state === 'blocked') && inRepo(repo, x)
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
+  const announcements = new Map();
   const decideRow = (row) => {
     const k = keyOf(row);
     const workers = records.filter(r => keyOf(r) === k);
     row = recoverInputRow(row, workers, base.rows.find(r => keyOf(r) === k), prompts);
+    const reviewer = workers.findLast(x => x.stage === 'review');
+    if (reviewer?.reviewStop && ['blocked', 'queued'].includes(row.status) && !(row.resetFrom ?? row.next).startsWith('review ended ')) row = { ...row, status: 'reviewing' };
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
@@ -548,15 +551,12 @@ export function tick(ctx) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
+    if (reviewer?.announcedReview && row.resetFrom !== undefined) reviewer.resetQuestion = f.ownerQuestion?.url ?? null;
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
-    if (r.actions.some(a => a.kind === `review-${f.pr?.reviewEnded}`)) {
-      const reviewer = workers.findLast(x => x.stage === 'review');
-      reviewer.announcedReview = f.pr.reviewUrl;
-      // A question can stop the reviewer before its result is announced.
-      writeClaudeRecord(at('metrics.jsonl'), reviewer, { judgmentOnly: true });
-    }
+    if (r.actions.some(a => a.kind === `review-${f.pr?.reviewEnded}`)) announcements.set(reviewer, f.pr.reviewUrl);
+    else delete reviewer?.reviewStop;
     // The owner can queue another refinement before the previous refiner stops.
     for (const x of finishedRefiners) if (!r.actions.some(a => a.type === 'stop' && a.session === x.name)) r.actions.push({ type: 'stop', session: x.name });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.
@@ -589,16 +589,16 @@ export function tick(ctx) {
 
   // 6. Stop sessions whose stage is finished; write the metrics of every session that stopped or ended.
   const stopSession = (rec, outcome, row) => {
+    if (announcements.has(rec)) rec.reviewStop = true;
     if (rec.state === 'limited') writeJson(at('sessions.json'), records);
     if (!agents[rec.account] || !sessions.stop(cli(rec.account), rec.id ?? rec.name)) {
       ev({ type: 'stop-failed', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
       return;
     }
-    if (outcome === 'fact reached' && rec.stage === 'review' && rec.state === 'limited' && row.next.startsWith('review ended ')) outcome = 'judgment';
     Object.assign(rec, { state: 'stopped', endedAt: iso(now) });
     out.stopped.push(rec.name);
     ev({ type: 'stop', ...tag(rec), stage: rec.stage, session: rec.name, account: rec.account });
-    writeMetrics(dir, rec, account.get(rec.account), outcome, row);
+    writeMetrics(dir, rec, account.get(rec.account), outcome, row, facts.get(keyOf(rec))?.pr);
   };
   for (const d of decided) {
     if (FINISHED.has(d.next.status)) {
@@ -617,7 +617,7 @@ export function tick(ctx) {
     const row = decided.find((d) => keyOf(d.row) === keyOf(rec))?.next ?? { issue: rec.issue, ...(v2 && { repo: repoOf(rec) }) };
     const f = facts.get(keyOf(rec));
     const checkpoint = row.labelHolds?.length && f && stageReached(rec.stage, f);
-    writeMetrics(dir, rec, account.get(rec.account), checkpoint ? 'fact reached' : outcomeOf(rec, row.status), row);
+    writeMetrics(dir, rec, account.get(rec.account), checkpoint ? 'fact reached' : outcomeOf(rec, row.status), row, f?.pr);
   }
   // An earlier implementation can retry only a handoff already confirmed for that attempt.
   let waitForArchive = false;
@@ -974,7 +974,9 @@ export function tick(ctx) {
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
       const gap = a.kind === 'authorization-missing' && lineOk;
       const detail = gap ? `${ref(d.row)}: the authorization line does not name ${repoOf(d.row)}` : a.detail;
-      ev({ type: a.kind, ...tag(d.row), detail, judgment: a.judgment || gap }, detail);
+      const message = a.kind === `review-${pr?.reviewEnded}` ? `${detail} [report](${pr.reviewUrl})` : detail;
+      const duplicate = message !== detail && judgments.some(e => e?.detail === message);
+      ev(duplicate ? null : { type: a.kind, ...tag(d.row), detail: message, judgment: a.judgment || gap }, detail);
     }
   }
   // An unassigned interview must pass pickup checks again, even after a late hold or failed read.
@@ -1050,6 +1052,9 @@ export function tick(ctx) {
     const text = renderLedger(ledger);
     writeAtomic(at('ledger.seen.md'), body.slice(found.start, found.end));
     writeAtomic(at('ledger.next.md'), text);
+    // A retry can dismiss the report only once its judgment and blocked row are durable.
+    for (const [reviewer, url] of announcements) { reviewer.announcedReview = url; delete reviewer.reviewStop; }
+    if (announcements.size) writeJson(at('sessions.json'), records);
     const written = guard(() => {
       const fresh = readSource({ repo: s.repo, src: s.src, gh }).body;
       const region = findRegion(fresh);
