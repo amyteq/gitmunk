@@ -3048,6 +3048,60 @@ for (const status of ['queued', 'waiting']) {
   });
 }
 
+function resetAdoptedImplementer(status, { limited = false, stopFails = true } = {}) {
+  const { w, comments } = adoptWithQuestion(status, 'er-i41a', { takeover: false });
+  const second = question41();
+  comments.push(second);
+  w.set('er-i41a', 'blocked');
+  if (limited) w.logs[w.sessions()[0].id] = "You've hit your session limit · resets 4pm (UTC)";
+  w.stopFails = stopFails;
+  const tick = w.tick(T(10, 35));
+  assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${second.url})`, 'er-i41a']);
+  assert.deepEqual(tick.launched, []);
+  if (stopFails) assert.ok(tick.events.some(e => e.type === 'stop-failed'));
+  else assert.deepEqual(tick.stopped, ['er-i41a']);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  return w;
+}
+
+for (const status of ['queued', 'waiting']) {
+  test(`#281 AC-3 case 1 reset answers the second question at an input wait (adopted from ${status})`, () => {
+    const w = resetAdoptedImplementer(status);
+    for (const minute of [40, 45, 50]) {
+      assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', 'er-i41a needs input', 'er-i41a']);
+      assert.deepEqual(w.pending().map(e => e.type), ['owner-question', 'owner-reply', 'session-blocked']);
+      w.stopFails = false;
+    }
+  });
+
+  test(`#281 AC-3 cases 2 and 3 reset at a limit leaves the third question open (adopted from ${status})`, () => {
+    const w = resetAdoptedImplementer(status, { limited: true });
+    const ownerEvents = () => w.pending().map(e => e.type).filter(type => type.startsWith('owner-'));
+    for (const minute of [40, 45, 50]) {
+      assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      assert.equal(w.status()[41], 'queued');
+      assert.deepEqual(ownerEvents(), ['owner-question', 'owner-reply']);
+      w.stopFails = false;
+    }
+    const third = ask(question41().body, new Date(T(10, 51)).toISOString());
+    w.issues[41].comments.push(third);
+    assert.deepEqual(w.tick(T(10, 55)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${third.url})`, 'er-i41a']);
+    assert.deepEqual(ownerEvents(), ['owner-question', 'owner-reply', 'owner-question']);
+  });
+}
+
+test('#281 AC-3 case 4 reset relaunches after a successful stop', () => {
+  const w = resetAdoptedImplementer('queued', { stopFails: false });
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-i41a2']);
+  const native = asked();
+  assert.deepEqual(native.tick(T(11)).stopped, ['er-i41a']);
+  native.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(native.tick(T(11, 5)).launched, ['er-i41a2']);
+  assert.equal(native.sessions()[0].resetQuestion, undefined);
+});
+
 test('reconcile for takeover adopts listed sessions and keeps unlisted ones unknown', () => {
   const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43, { status: 'reviewing', pr: 51, session: 'er-pr51' })] });
   rmSync(join(w.dir, 'ledger.last.md')); // another machine: nothing local
@@ -4634,6 +4688,113 @@ for (const [n, change, next = 'stalled: no progress'] of [
     }
   });
 }
+
+function interruptedReviewer() {
+  const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'stalled: no progress' } });
+  w.onStop = () => { throw new Error('interrupted'); };
+  assert.throws(() => w.tick(T(11)), /interrupted/);
+  w.onStop = null;
+  const [saved] = w.sessions();
+  assert.deepEqual([saved.state, saved.reviewStop], ['limited', true]);
+  return w;
+}
+
+function laterReview(w, verdict, minute) {
+  w.issues[41].pr.reports.push({ ...publishedRound('later', 3, verdict), createdAt: new Date(T(11, minute)).toISOString() });
+}
+
+function checkStalledReview(w, minute) {
+  assert.deepEqual(w.tick(T(11, minute)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'stalled: no progress', 'er-pr50']);
+  assert.deepEqual(w.pending(), []);
+}
+
+test('#281 AC-2 case 1 a working reviewer leaves the stall in place', () => {
+  const w = interruptedReviewer();
+  w.set('er-pr50', 'working');
+  checkStalledReview(w, 5);
+});
+
+test('#281 AC-2 case 2 approval after resuming cannot release the stall', () => {
+  const w = interruptedReviewer();
+  w.set('er-pr50', 'working');
+  assert.deepEqual(w.tick(T(11, 5)).launched, []);
+  laterReview(w, 'approval-eligible', 7);
+  w.set('er-pr50', 'done');
+  checkStalledReview(w, 10);
+  checkStalledReview(w, 15);
+});
+
+for (const report of ['same', 'newer']) {
+  test(`#281 AC-2 case 3 the resumed reviewer announces the ${report} blocked report once`, () => {
+    const w = interruptedReviewer();
+    w.set('er-pr50', 'working');
+    checkStalledReview(w, 5);
+    if (report === 'newer') laterReview(w, 'blocked', 7);
+    w.set('er-pr50', 'done');
+    checkReviewEnd(w, 'blocked', T(11, 10), []);
+    checkReviewEnd(w, 'blocked', T(11, 15), []);
+    assert.equal(w.sessions()[0].announcedReview, w.issues[41].pr.reports.at(-1).url);
+  });
+}
+
+test('#281 AC-2 case 4 reset while working allows a later approval to launch the merge', () => {
+  const w = interruptedReviewer();
+  w.set('er-pr50', 'working');
+  checkStalledReview(w, 5);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(11, 10)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['reviewing', '', 'er-pr50']);
+  laterReview(w, 'approval-eligible', 12);
+  w.set('er-pr50', 'done');
+  assert.deepEqual(w.tick(T(11, 15)).launched, ['er-pr50m']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+});
+
+for (const [ticks, reset] of [[1, false], [2, false], [1, true], [2, true]]) {
+  test(`#281 AC-2 case ${reset ? 6 : 5} announce after unreadable listings (ticks=${ticks}, reset=${reset})`, () => {
+    const w = interruptedReviewer();
+    w.unreadable.add(w.accts[0].dir);
+    if (ticks === 2) checkStalledReview(w, 5);
+    if (reset) {
+      w.edit(l => { l.rows[0].status = 'queued'; });
+      assert.deepEqual(w.tick(T(11, 10)).launched, []);
+      assert.equal(w.status()[41], 'queued');
+      assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+    } else checkStalledReview(w, 10);
+    w.unreadable.clear();
+    for (const minute of [15, 20]) {
+      assert.deepEqual(w.tick(T(11, minute)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', 'review ended blocked', 'er-pr50']);
+      assert.deepEqual(w.pending().map(e => e.type), reset ? ['owner-reply', 'review-blocked'] : ['review-blocked']);
+    }
+  });
+}
+
+for (const change of ['approval', 'closed']) {
+  test(`#281 AC-2 case 7 ${change} during an unreadable listing leaves the stall in place`, () => {
+    const w = interruptedReviewer();
+    w.unreadable.add(w.accts[0].dir);
+    checkStalledReview(w, 5);
+    if (change === 'approval') laterReview(w, 'approval-eligible', 7);
+    else w.issues[41].pr.closed = true;
+    w.unreadable.clear();
+    checkStalledReview(w, 10);
+    checkStalledReview(w, 15);
+  });
+}
+
+test('#281 AC-2 case 8 announce after an unreadable listing and a working reviewer', () => {
+  const w = interruptedReviewer();
+  w.unreadable.add(w.accts[0].dir);
+  checkStalledReview(w, 5);
+  w.unreadable.clear();
+  w.set('er-pr50', 'working');
+  checkStalledReview(w, 10);
+  w.set('er-pr50', 'done');
+  checkReviewEnd(w, 'blocked', T(11, 15), []);
+  checkReviewEnd(w, 'blocked', T(11, 20), []);
+});
 
 for (const [failed, immediate] of [[false, false], [false, true], [true, true]]) {
   test(`#271 AC-5 a reset after interruption between ledger and session saves (stop failed=${failed}, immediate=${immediate})`, t => {

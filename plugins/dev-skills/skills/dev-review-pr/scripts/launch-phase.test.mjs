@@ -1976,11 +1976,14 @@ test('preflight shares the phase deadline across Git and the foreground and back
   }
 });
 
-// Intercept one start inside the launcher only. The first HEAD read is preflight.
+// Inject faults only in the launcher, leaving its children and fixture cleanup alone.
 function failStart(f, target, mode) {
   const path = join(f.root, 'spawn.cjs');
   writeFileSync(path, `
 if (process.argv[1] === ${JSON.stringify(HELPER)}) {
+  if (process.env.STUB_RM_ERROR) {
+    require('node:fs').rmSync = () => { throw Object.assign(new Error('cannot remove directory'), { code: 'EMFILE' }); };
+  }
   const cp = require('node:child_process');
   const spawn = cp.spawn;
   const target = ${JSON.stringify(target)};
@@ -1988,6 +1991,7 @@ if (process.argv[1] === ${JSON.stringify(HELPER)}) {
   let heads = 0;
   cp.spawn = (command, args, options) => {
     const match = target === 'HEAD' ? command === 'git' && args.slice(-2).join(' ') === 'rev-parse HEAD' && ++heads === 2
+      : command === 'git' ? args[2] === target
       : target === 'bounded-shell' ? command === ${JSON.stringify(BOUNDED_SHELL)} : args[0] === target;
     if (!match) return spawn(command, args, options);
     cp.spawn = spawn;
@@ -2309,6 +2313,88 @@ function assertAccepted(run, report = 'Review complete.') {
   assert.deepEqual(run.record.blockers, []);
   assert.equal(run.record.timeouts, undefined);
 }
+
+const scratchDirs = f => readdirSync(f.root).filter(name => name.startsWith('dev-review-pr-'));
+
+for (const [n, route, provider = 'claude'] of [
+  [1, 'foreground', 'claude'], [1, 'foreground', 'codex'], [2, 'background'], [3, 'writer'],
+  [4, 'failed model'], [4, 'refused version probe'],
+]) {
+  test(`#281 AC-4 case ${n} ${provider} ${route} keeps the phase result on removal failure`, () => {
+    const f = fixture();
+    const version = route === 'refused version probe';
+    const env = { TMPDIR: f.root, STUB_RM_ERROR: '1', ...failStart(f, version ? '--version' : null, 'EAGAIN') };
+    if (route === 'failed model') env.STUB_EXIT = '1';
+    const role = route === 'writer' ? 'writer' : 'reviewer';
+    const run = route === 'background' ? background(f, { env }) : launch(f, { provider, role, env });
+    assert.ok(run.record, run.stderr);
+    if (version) {
+      assert.deepEqual([run.code, run.record.status], [1, 'refused']);
+      assert.match(run.record.blockers[0], /version probe failed \(EAGAIN\)/);
+    } else if (route === 'failed model') {
+      assert.deepEqual([run.code, run.record.status, run.record.transport_failure], [1, 'failed', 'exit 1']);
+    } else if (role === 'writer') assert.deepEqual([run.code, run.record.status], [0, 'completed']);
+    else assertAccepted(run, route === 'background' ? 'Review complete.' : provider === 'codex' ? 'OK\n' : 'OK');
+    const dirs = scratchDirs(f);
+    assert.equal(dirs.length, provider === 'codex' ? 3 : 1);
+    if (provider === 'codex') {
+      assert.ok(dirs.some(dir => dir.startsWith('dev-review-pr-codex-home-')));
+      assert.ok(dirs.some(dir => dir.startsWith('dev-review-pr-last-')));
+    }
+    assert.deepEqual(run.record.scratch_errors.toSorted(), dirs.map(dir => `${join(f.root, dir)}: EMFILE`));
+  });
+}
+
+test('#281 AC-4 case 5 successful removal leaves no directories or errors', () => {
+  const f = fixture();
+  const run = launch(f, { provider: 'codex', env: { TMPDIR: f.root } });
+  assertAccepted(run, 'OK\n');
+  assert.deepEqual(scratchDirs(f), []);
+  assert.equal(run.record.scratch_errors, undefined);
+});
+
+for (const code of ['EAGAIN', 'EMFILE']) {
+  test(`#281 AC-5 case 1 claude --bg ${code} leaves no recovery blocker or scratch`, () => {
+    const f = fixture();
+    const run = background(f, { env: failStart(f, '--bg', code) });
+    assert.deepEqual([run.code, run.record?.status, run.record?.transport_failure], [1, 'failed', `claude --bg: ${code}`], run.stderr);
+    assert.deepEqual(run.record.blockers, []);
+    assert.deepEqual(scratchDirs(f), []);
+    assert.deepEqual(cleanupCalls(run), []);
+  });
+
+  test(`#281 AC-6 case 1 attribute reports git merge-base ${code} without changing the record`, () => {
+    const f = fixture();
+    const record = join(f.root, 'record.json');
+    const original = JSON.stringify({ role: 'writer', worktree: f.repo, head_before: f.head, coordinator: [] });
+    writeFileSync(record, original);
+    const result = spawnSync('node', [HELPER, 'attribute', '--record', record, '--operation', 'commit', '--sha', f.head],
+      { encoding: 'utf8', env: { ...CLEAN_ENV, ...failStart(f, 'merge-base', code) } });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /git merge-base/);
+    assert.ok(result.stderr.includes(code));
+    assert.doesNotMatch(result.stderr, /is not a commit descending from/);
+    assert.equal(readFileSync(record, 'utf8'), original);
+  });
+}
+
+test('#281 AC-5 case 1 SIGTERM during closing Git checks after a failed start gives no recovery advice', () => {
+  const f = fixture();
+  writeFileSync(join(f.bin, 'git'), `#!/bin/sh
+if [ -f "$STUB_LOG" ] && [ "$3" = status ]; then kill -TERM "$PPID"; fi
+exec "${GIT}" "$@"
+`, { mode: 0o755 });
+  const run = background(f, { env: failStart(f, '--bg', 'EAGAIN') });
+  assert.equal(run.code, 143);
+  assert.doesNotMatch(run.stderr, /background: session/);
+});
+
+test('#281 AC-6 case 2 an unreadable opening HEAD keeps the mismatch message', () => {
+  const f = fixture();
+  const run = launch(f, { env: failStart(f, 'rev-parse', 'EAGAIN') });
+  assert.deepEqual([run.code, run.record?.status], [1, 'refused'], run.stderr);
+  assert.deepEqual(run.record.blockers, [`head-mismatch: worktree HEAD unreadable differs from expected ${f.head}`]);
+});
 
 for (const [item, otherSessions] of [[1, 0], [2, 2000]]) {
   test(`#273 AC-2.${item} finds the reviewer below .claude/worktrees/ after ${otherSessions} other sessions`, () => {
