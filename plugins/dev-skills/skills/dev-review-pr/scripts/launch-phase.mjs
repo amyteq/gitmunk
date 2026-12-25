@@ -98,6 +98,8 @@ function runBounded(command, args, { cwd, env, input, timeoutSeconds, deadline =
     try {
       child = spawn(command, args, { cwd, env, detached: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     } catch (error) { return spawnFailed(error); }
+    child.on('error', spawnFailed);
+    if (!child.stdout) return; // No streams or process group on EMFILE. Node emits the error on the next tick.
     groups.add(child.pid);
     const signalGroup = (signal) => killGroup(child.pid, signal);
     timer = setTimeout(() => {
@@ -113,7 +115,6 @@ function runBounded(command, args, { cwd, env, input, timeoutSeconds, deadline =
     const keep = capture(out);
     child.stdout.on('data', (chunk) => { lines?.write(chunk); keep(chunk); });
     child.stderr.on('data', capture(err));
-    child.on('error', spawnFailed);
     // An acknowledged background launch can leave its session daemon in this group.
     if (!keepSession) child.on('exit', () => signalGroup('SIGKILL'));
     child.on('close', (code, signal) => finish({ code, signal }));
@@ -561,7 +562,7 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   if (receipt.id) bg.id = receipt.id;
   if (launch.timedOut) (record.timeouts ??= []).push(launch.timeout);
   let timedOut = launch.timedOut;
-  let failure = launch.code !== 0 || receipt.error ? 'claude --bg: ' + (launch.stderr.trim() || receipt.error || launch.spawnError || 'exit ' + launch.code) : null;
+  let failure = launch.code !== 0 || receipt.error ? 'claude --bg: ' + (launch.spawnError || launch.stderr.trim() || receipt.error || 'exit ' + launch.code) : null;
   let terminal = false, stopped = false, transcript;
   while (!timedOut && !failure && Date.now() < deadline) {
     const list = await probe(['agents', '--json', '--all']);
@@ -727,7 +728,11 @@ async function runPhase(request, secrets) {
   const version = await call(cli, ['--version'], { env, cwd: request.background ? scratch : undefined, timeoutSeconds: probeSeconds, label: `${route.cli} --version` });
   record.cli_version = version.code === 0 ? version.stdout.trim().split('\n').at(-1) : 'unverified';
   if (timeouts.length) return finish('timeout');
-  if (version.code !== 0) { record.blockers.push(`${route.cli}: version probe failed; check the installed CLI`); return finish('refused'); }
+  if (version.code !== 0) {
+    const cause = version.spawnError ? ` (${version.spawnError})` : '';
+    record.blockers.push(`${route.cli}: version probe failed${cause}; check the installed CLI`);
+    return finish('refused');
+  }
   const link = gitLink(request.worktree);
   const isCodex = route.cli === 'codex';
   const events = isCodex ? codexEvents() : claudeEvents();
@@ -767,7 +772,8 @@ async function runPhase(request, secrets) {
       const probe = await call(BOUNDED_SHELL, ['true'], { cwd: request.worktree, env: phaseEnv, timeoutSeconds: probeSeconds, label: 'bounded-shell probe' });
       if (timeouts.length) return finish('timeout');
       if (probe.code !== 0) {
-        record.blockers.push(`bounded-shell: the worker could not start (${probe.stderr.trim().split('\n')[0]?.slice(0, 160) || `exit ${probe.code}`}); it needs bubblewrap and unprivileged user namespaces`);
+        const cause = probe.spawnError || probe.stderr.trim().split('\n')[0]?.slice(0, 160) || `exit ${probe.code}`;
+        record.blockers.push(`bounded-shell: the worker could not start (${cause}); it needs bubblewrap and unprivileged user namespaces`);
         return finish('refused');
       }
     } else {
@@ -781,7 +787,7 @@ async function runPhase(request, secrets) {
       if (probe.code !== 0) {
         // Codex warns first when CODEX_HOME is a temporary directory, so the first line that is not a warning follows the first line.
         const lines = probe.stderr.trim().split('\n');
-        const cause = [...new Set([lines[0], lines.find((line) => !line.startsWith('WARNING:'))])].filter(Boolean)
+        const cause = probe.spawnError || [...new Set([lines[0], lines.find((line) => !line.startsWith('WARNING:'))])].filter(Boolean)
           .map((line) => line.slice(0, 160)).join('; ') || `exit ${probe.code}`;
         record.blockers.push(`bounded-tools: codex sandbox could not run a command under the phase's permission profile (${cause})`);
         return finish('refused');
@@ -807,7 +813,8 @@ async function runPhase(request, secrets) {
     record.blockers.push('git-metadata: the phase changed the worktree\'s .git entry, so no Git command runs in it; inspect it before any commit');
     return finish('blocked');
   }
-  record.head_after = await gitIn(['rev-parse', 'HEAD']);
+  record.head_after = await gitIn(['rev-parse', 'HEAD']) || null;
+  if (record.head_after === null) record.blockers.push('git HEAD could not be read after the phase');
   const statusAfter = await gitIn(['status', '--porcelain']);
   record.dirty_after = statusAfter !== '';
   record.commits = record.head_after && record.head_after !== record.head_before
@@ -834,7 +841,7 @@ async function runPhase(request, secrets) {
   if (report.blocker) record.blockers.push(report.blocker); else output.report = report.text;
   if (request.role === 'reviewer') {
     if (statusAfter === null) record.blockers.push('read-only check: git status could not be read after the phase');
-    if (record.head_after !== record.head_before || statusAfter) record.blockers.push('read-only violation: the reviewer changed the worktree');
+    if ((record.head_after && record.head_after !== record.head_before) || statusAfter) record.blockers.push('read-only violation: the reviewer changed the worktree');
   }
   return finish(record.blockers.length ? 'blocked' : 'completed');
 }

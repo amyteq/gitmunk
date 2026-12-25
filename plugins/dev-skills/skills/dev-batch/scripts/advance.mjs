@@ -76,6 +76,8 @@ function wanted(f) {
 }
 
 export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
+// A worker can ask before adoption. The stall clock still starts at startedAt.
+export const questionStart = session => session?.listedStart ?? session?.startedAt;
 
 export const checkpoint = (at) => `awaiting coordinator refinement requested ${at}`;
 export const selectOwner = 'select --refine-owner coordinator or native at takeover';
@@ -121,7 +123,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
   const baseline = assignment ? assignment.event?.detail : refineWait; // Retire the exact question known at dispatch.
-  const start = assignment ? row.next.slice(checkpoint('').length) : sessions.at(-1)?.startedAt; // Without a baseline, prefer the start over verdict order.
+  const start = assignment ? row.next.slice(checkpoint('').length) : questionStart(sessions.at(-1)); // Without a baseline, prefer the start over verdict order.
   let q = baseline && !isHeld(row) && baseline.question === facts.ownerQuestion?.url ? null : facts.ownerQuestion;
   if (q && !baseline && row.status === 'refining' && (start ? Date.parse(q.at) <= Date.parse(start) : q.beforeVerdict)) q = null;
   if (q?.beforeVerdict && row.status === 'owner' && row.next.startsWith('decision needed on ') && !isHeld(row)) q = null;
@@ -132,6 +134,12 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const judgment = kind => kind === 'owner-question' ? pendingQuestion : JUDGMENT.has(kind);
   const halt = (status, next, kind) => to(status, next, { type: 'event', kind, judgment: judgment(kind), detail: `${ref}: ${next}` });
   const currentHandoff = s => s.handoff && s.commentId === facts.task?.commentId && s.revision === facts.task?.revision;
+  function hasQuestion(s, answered = false) {
+    if (!q) return false;
+    if (!s) return true;
+    if (s.resetQuestion === undefined ? answered : q.url === s.resetQuestion) return false;
+    return Date.parse(q.at) > Date.parse(questionStart(s));
+  }
   // The owner's manual pause retains the legacy progress display for its recorded PR.
   function manualProgress() {
     const implement = sessions.findLast((s) => s.stage === 'implement');
@@ -147,7 +155,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (facts.closedAs) return facts.completed && recorded.merged ? { ...pr, ...to('merged') } : keep(row);
     if (recorded.merged) return { ...pr, held: true, ...to('merging', WAITING.closure) };
     if (recorded.state !== 'OPEN') return keep(row);
-    if (q && !facts.ownerAnswer && (!sessions.length || Date.parse(q.at) > Date.parse(sessions.at(-1).startedAt))) {
+    if (!facts.ownerAnswer && hasQuestion(sessions.at(-1))) {
       const raised = row.status === 'owner' && row.next === decision;
       return { ...pr, held: true, ...(raised ? to('owner', decision) : halt('owner', decision, 'owner-question')) };
     }
@@ -205,8 +213,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       return to(STATUS_OF[stage], s === assignment ? row.next : '');
     }
     // §11: a worker that needs the owner posts its question and ends.
-    const pending = s?.resetQuestion === undefined ? !answered : q?.url !== s.resetQuestion;
-    if (s && pending && !replied && q && Date.parse(q.at) > Date.parse(s.startedAt)) return halt('owner', decision, 'owner-question');
+    if (s && !replied && hasQuestion(s, answered)) return halt('owner', decision, 'owner-question');
     if (want !== stage || !s) return goTo(want);
     if (stage === 'implement' && currentHandoff(s)) {
       return halt('implementing', `coordinator PR handoff for ${s.name}`, 'implement-handoff');
@@ -229,15 +236,18 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const announced = reviewer?.announcedReview && reviewer.announcedReview === facts.pr?.reviewUrl;
   const stopped = replied && reviewer?.state === 'stopped' && reviewer.limited;
   const standing = replied || (row.status === 'blocked' && !announced && !row.next.startsWith('review ended ') && !row.next.endsWith(' needs input'));
+  const limited = standing && (reviewer?.state === 'limited' || stopped);
+  // An interrupted stop can retry the announcement only while the review still needs one.
+  const interrupted = reviewer?.reviewStop && ['blocked', 'queued'].includes(row.status) && !(row.resetFrom ?? row.next).startsWith('review ended ');
   let out;
-  if (want === 'review' && standing && (reviewer?.state === 'limited' || stopped) && reviewer.id && facts.pr.reviewEnded) out = inStage('review', reviewer);
+  if (want === 'review' && reviewer?.id && facts.pr.reviewEnded && (interrupted || limited)) out = inStage('review', reviewer);
   else if (want === 'merged') out = to('merged');
   else if (want === 'await-close') out = to('merging', WAITING.closure);
   else if (requestRefine && !assignment && !facts.pr && !facts.closedAs) out = refineWait ? goTo(want) : launch('refine', 1);
   else if (row.status === 'blocked' && row.session && row.next === `${row.session} needs input`) {
     const s = sessions.findLast((x) => x.name === row.session);
     if (s?.state === 'working') out = inStage(s.stage, s);
-    else if (s?.state === 'done' && q && !facts.ownerAnswer && Date.parse(q.at) > Date.parse(s.startedAt)) out = halt('owner', decision, 'owner-question');
+    else if (s?.state === 'done' && !facts.ownerAnswer && hasQuestion(s)) out = halt('owner', decision, 'owner-question');
     else out = to(row.status, row.next);
   } else if (row.status === 'merged' || row.status === 'blocked') out = to(row.status, row.next);
   else if (want === 'closed') out = halt('blocked', `issue closed (${facts.closedAs}) without a merged PR of this batch`, 'issue-closed');
