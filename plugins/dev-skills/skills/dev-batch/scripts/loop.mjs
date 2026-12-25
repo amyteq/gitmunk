@@ -438,7 +438,8 @@ export function tick(ctx) {
     rec.id = agent?.id ?? rec.id; // a session recorded before its launch, found by name
     rec.sessionId = agent?.sessionId ?? rec.sessionId;
     if (rec.state === 'working') delete rec.workSpans;
-    else if (agent && rec.idleAt && !rec.endedAt && !ENDED.has(rec.state)) {
+    else if (agent && rec.idleAt && !rec.endedAt) {
+      // A final listing can reveal work since the last idle tick. Read it before recording the end.
       const since = rec.workSpans?.at(-1)?.[1] ?? Date.parse(rec.idleAt);
       const span = sessions.workSpan(account.get(rec.account).dir, rec.sessionId, since);
       if (span) (rec.workSpans ??= []).push(span);
@@ -525,7 +526,6 @@ export function tick(ctx) {
     const workers = records.filter(r => keyOf(r) === k);
     row = recoverInputRow(row, workers, base.rows.find(r => keyOf(r) === k), prompts);
     const reviewer = workers.findLast(x => x.stage === 'review');
-    if (reviewer?.reviewStop && ['blocked', 'queued'].includes(row.status) && !(row.resetFrom ?? row.next).startsWith('review ended ')) row = { ...row, status: 'reviewing' };
     const repo = repoOf(row);
     const lr = lockRepo(repo);
     const f = facts.get(k);
@@ -728,6 +728,7 @@ export function tick(ctx) {
       adoptable.delete(agent.name);
       records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state });
+      if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion) records.at(-1).resetQuestion = d.facts.ownerQuestion.url;
       if (slots.length) records.at(-1).slots = slots;
       d.next.session = agent.name;
       free--;

@@ -2380,6 +2380,33 @@ for (const [n, minute, reply] of [[1, 40, false], [2, 40, false], [3, 20, true],
   });
 }
 
+for (const state of ['stopped', 'failed']) {
+  for (const minute of [40, 50]) {
+    const n = minute === 50 ? 3 : state === 'stopped' ? 1 : 2;
+    test(`#279 AC-3 case ${n} comment at 10:${minute} with a newly ${state} worker`, () => {
+      const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })] });
+      w.agent('er-i41a', { state: 'done', stage: 'implement', issue: 41 });
+      w.issues[41] = { refined: true };
+      pausedTick(w, T(10, 15));
+      const [worker] = w.sessions();
+      assert.deepEqual([Date.parse(worker.idleAt), worker.endedAt], [T(10, 15), null]);
+      writeTranscript(w.accts[0], worker.sessionId, [
+        { type: 'user', timestamp: '2026-11-19T10:25:00Z' },
+        { type: 'assistant', timestamp: '2026-11-19T10:46:00Z' },
+      ]);
+      const q = question41();
+      w.issues[41].comments = [q, ask('A comment.', new Date(T(10, minute)).toISOString())];
+      w.set(worker.name, state);
+      for (const now of [T(11), T(11, 5), T(11, 10)]) {
+        assert.deepEqual(w.tick(now).launched, []);
+        const replied = minute === 50 && now > T(11);
+        assert.deepEqual(rowOf(w, 41), ['owner', `${replied ? 'owner replied: ' : ''}[decision on #41](${q.url})`, worker.name]);
+        assert.deepEqual(w.pending().map(e => e.type), minute === 40 ? ['owner-question'] : replied ? ['owner-reply'] : []);
+      }
+    });
+  }
+}
+
 test('#271 AC-3 separate bursts of unseen work leave an idle gap for an owner reply', () => {
   const w = asked({ stopFails: true });
   w.issues[41].comments = [ask(question41().body, '2026-11-19T10:10:00Z')];
@@ -2970,6 +2997,56 @@ test('the 15 s check does not count a session still registering as left working'
   assert.deepEqual(ticks.map((t) => t.launched), [['er-i41r']]);
   assert.equal(waits.length, 8); // woken once the launch is 120 s old and still not listed
 });
+
+function adoptWithQuestion(status, session, { takeover = true, comment = false } = {}) {
+  const review = status === 'reviewing';
+  const w = world({ rows: [row(1, 41, { status, session: takeover ? session : null, pr: review ? 50 : null })] });
+  const q = ask(question41().body, '2026-11-19T10:10:00Z');
+  const comments = [q];
+  if (comment) comments.push(ask('Working on it.', '2026-11-19T10:12:00Z'));
+  w.issues[41] = { refined: session !== 'er-i41r', pr: review ? { number: 50 } : null, comments };
+  w.agent(session, { state: 'working', record: false });
+  w.agents[w.accts[0].dir][0].startedAt = T(10, 5);
+  const result = takeover ? reconcile(w.ctx(T(10, 15))) : w.tick(T(10, 15));
+  assert.deepEqual(result.launched, []);
+  assert.deepEqual(result.adopted ?? result.events.filter(e => e.type === 'adopt').map(e => e.session), [session]);
+  w.set(session, 'done');
+  return { w, comments, decision: `[decision on #41](${q.url})` };
+}
+
+for (const [status, session] of [['refining', 'er-i41r'], ['implementing', 'er-i41a'], ['reviewing', 'er-pr50']]) {
+  for (const comment of [false, true]) {
+    test(`#279 AC-4 case ${comment ? 2 : 1} takeover during ${status} preserves the earlier question`, () => {
+      const { w, comments, decision } = adoptWithQuestion(status, session, { comment });
+      for (const now of [T(10, 20), T(10, 25)]) {
+        assert.deepEqual(w.tick(now).launched, []);
+        assert.deepEqual(rowOf(w, 41), ['owner', decision, session]);
+        assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+      }
+      if (comment) {
+        comments.push(ask('Use CSV.', '2026-11-19T10:30:00Z'));
+        w.tick(T(10, 35));
+        assert.deepEqual(w.pending().map(e => e.type), ['owner-question', 'owner-reply']);
+      }
+    });
+  }
+}
+
+test('#279 AC-4 case 3 a tick adopts the implementer as refinement ends', () => {
+  const { w, decision } = adoptWithQuestion('refining', 'er-i41a', { takeover: false });
+  assert.equal(w.status()[41], 'implementing');
+  assert.deepEqual(w.tick(T(10, 20)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['owner', decision, 'er-i41a']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+});
+
+for (const status of ['queued', 'waiting']) {
+  test(`#279 AC-4 case 8 adoption from ${status} dismisses the existing question`, () => {
+    const { w } = adoptWithQuestion(status, 'er-i41a', { takeover: false });
+    assert.deepEqual(w.tick(T(10, 20)).launched, ['er-i41a2']);
+    assert.deepEqual(w.pending(), []);
+  });
+}
 
 test('reconcile for takeover adopts listed sessions and keeps unlisted ones unknown', () => {
   const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43, { status: 'reviewing', pr: 51, session: 'er-pr51' })] });
@@ -4527,6 +4604,34 @@ for (const reset of [false, true]) {
     assert.deepEqual(w.tick(T(11, 5)).launched, []);
     assert.deepEqual(rowOf(w, 41), ['blocked', 'review ended blocked', 'er-pr50']);
     assert.deepEqual(w.pending().map(e => e.type), [...(reset ? ['owner-reply'] : []), 'review-blocked']);
+  });
+}
+
+for (const [n, change, next = 'stalled: no progress'] of [
+  [1, 'approval'], [2, 'closed'], [3, 'continue'],
+  [4, 'approval', 'review failed 2 attempts (er-pr50)'], [4, 'approval', 'review not launched: x'],
+  [5, 'unchanged'], [5, 'queued'],
+]) {
+  test(`#279 AC-2 case ${n} interrupted review stop with ${change} from ${next}`, () => {
+    const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next } });
+    const path = join(w.dir, 'events.jsonl');
+    mkdirSync(path);
+    assert.throws(() => w.tick(T(11)), { code: 'EISDIR' });
+    rmSync(path, { recursive: true });
+    assert.equal(w.sessions()[0].reviewStop, true);
+    assert.equal(existsSync(join(w.dir, 'ledger.next.md')), false);
+    const { pr } = w.issues[41];
+    if (change === 'approval') pr.reports.push({ ...publishedRound('later', 3, 'approval-eligible'), createdAt: new Date(T(11, 2)).toISOString() });
+    if (change === 'closed') pr.closed = true;
+    if (change === 'continue') pr.reports[1] = publishedRound(w.records[0].runId, 2);
+    if (change === 'queued') w.edit(l => { l.rows[0].status = 'queued'; });
+    const judgments = change === 'queued' ? ['owner-reply', 'review-blocked'] : n === 5 ? ['review-blocked'] : [];
+    for (const now of [T(11, 5), T(11, 10)]) {
+      const { launched } = w.tick(now);
+      assert.deepEqual(rowOf(w, 41), ['blocked', n === 5 ? 'review ended blocked' : next, 'er-pr50']);
+      assert.deepEqual(launched, []);
+      assert.deepEqual(w.pending().map(e => e.type), judgments);
+    }
   });
 }
 

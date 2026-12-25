@@ -130,6 +130,15 @@ const heldRow = { ...at('hold'), pr: 55 };
 const heldReview = { ...at('reviewing', 'round 1 of 10'), held: true, pr: 55, head: 'aaaaaaa' };
 const heldProgress = (status, next = '') => ({ status, held: true, pr: 55, head: 'c0ffee1', next });
 const mergedRecorded = recorded({ state: 'MERGED', merged: true });
+const earlyQuestion = { ownerQuestion: { url: URL, at: T(10, 10) } };
+const adopted = { listedStart: T(10, 5), startedAt: T(10, 15) };
+
+test('#279 AC-4 case 9 the four-hour stall clock starts at adoption', () => {
+  const step = now => advance({ row: row(1, 41, at('implementing')), facts: READY,
+    sessions: [ses('er-i41a', 'implement', 'working', adopted)], settings: {}, authorized: true, now });
+  assert.equal(step(T(14, 14)).status, 'implementing');
+  assert.equal(step(T(14, 15)).actions[0].kind, 'stall');
+});
 
 test('advance: a merged mention waits for issue closure on successive calls', () => {
   const before = row(1, 41, { status: 'merging', pr: 55 });
@@ -143,6 +152,21 @@ test('advance: a merged mention waits for issue closure on successive calls', ()
 // [name, input, expected]. Input defaults: issue #41, merge=auto, rounds=10, authorized, lock free, now 12:00.
 // Expected `next` defaults to '' and `actions` to []; an event's free-text detail is checked apart.
 const cases = [
+  ['#279 AC-4 case 4 an adopted worker finishes its input wait with a question',
+    { row: NEEDS('er-i41a'), facts: { ...READY, ...earlyQuestion }, sessions: [ses('er-i41a', 'implement', 'done', adopted)] },
+    { status: 'owner', next: DECISION, actions: [stop('er-i41a'), event('owner-question', true)] }],
+  ['#279 AC-4 case 5 a held PR shows the question asked before adoption',
+    { row: heldRow, facts: heldFacts(earlyQuestion), sessions: [ses('er-pr55', 'review', 'done', adopted)] },
+    { ...heldProgress('owner', DECISION), actions: [event('owner-question', false)] }],
+  ['#279 AC-4 case 7 without a listed start the adoption time decides',
+    { row: at('implementing'), facts: { ...READY, ...earlyQuestion }, sessions: [ses('er-i41a', 'implement', 'done', { startedAt: T(10, 15) })] },
+    { status: 'implementing', actions: [launch('implement', 2)] }],
+  ['#279 AC-4 case 8 an input wait keeps the question dismissed at adoption',
+    { row: NEEDS('er-pr55'), facts: { ...prFacts(), ...earlyQuestion }, sessions: [ses('er-pr55', 'review', 'done', { ...adopted, resetQuestion: URL })] },
+    reviewBlock],
+  ['#279 AC-4 case 8 a hold keeps the question dismissed at adoption',
+    { row: heldRow, facts: heldFacts(earlyQuestion), sessions: [ses('er-pr55', 'review', 'done', { ...adopted, resetQuestion: URL })] },
+    heldProgress('reviewing')],
   // queued
   ['queued without a current task → refine', { row: at('queued') }, { status: 'refining', actions: [launch('refine')] }],
   ['queued with a current task and a ready verdict → implement, no refine (§9 already-refined)',

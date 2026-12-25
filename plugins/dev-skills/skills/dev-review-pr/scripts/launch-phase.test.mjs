@@ -1976,6 +1976,56 @@ test('preflight shares the phase deadline across Git and the foreground and back
   }
 });
 
+// Intercept one start inside the launcher only. The first HEAD read is preflight.
+function failStart(f, target, mode) {
+  const path = join(f.root, 'spawn.cjs');
+  writeFileSync(path, `
+if (process.argv[1] === ${JSON.stringify(HELPER)}) {
+  const cp = require('node:child_process');
+  const spawn = cp.spawn;
+  const target = ${JSON.stringify(target)};
+  const mode = ${JSON.stringify(mode)};
+  let heads = 0;
+  cp.spawn = (command, args, options) => {
+    const match = target === 'HEAD' ? command === 'git' && args.slice(-2).join(' ') === 'rev-parse HEAD' && ++heads === 2
+      : target === 'bounded-shell' ? command === ${JSON.stringify(BOUNDED_SHELL)} : args[0] === target;
+    if (!match) return spawn(command, args, options);
+    cp.spawn = spawn;
+    require('node:module').syncBuiltinESMExports();
+    if (mode === 'exit') return spawn('sh', ['-c', 'exit 128'], options);
+    if (mode === 'timeout') return spawn('sleep', ['10'], options);
+    const error = Object.assign(new Error('could not start'), { code: mode });
+    if (mode !== 'EMFILE') throw error;
+    const child = new cp.ChildProcess();
+    process.nextTick(() => child.emit('error', error));
+    return child;
+  };
+  require('node:module').syncBuiltinESMExports();
+}
+`);
+  return { NODE_OPTIONS: [process.env.NODE_OPTIONS, '--require=' + JSON.stringify(path)].filter(Boolean).join(' ') };
+}
+
+for (const [ac, n, role, mode, dirty = false] of [
+  [5, 1, 'reviewer', 'EAGAIN'], [5, 1, 'reviewer', 'exit'], [5, 2, 'background', 'EAGAIN'],
+  [5, 3, 'writer', 'EAGAIN'], [5, 3, 'writer', 'exit'], [5, 4, 'reviewer', 'exit', true],
+  [5, 5, 'reviewer', 'timeout'], [7, 5, 'reviewer', 'EMFILE'],
+]) {
+  test(`#279 AC-${ac} case ${n} closing HEAD ${mode} for ${role}${dirty ? ' with changes' : ''}`, () => {
+    const f = fixture();
+    const env = failStart(f, 'HEAD', mode);
+    if (dirty) env.STUB_DIRTY = '1';
+    const flags = mode === 'timeout' ? { timeout: '2' } : {};
+    const run = role === 'background' ? background(f, { env }) : launch(f, { role, env, flags });
+    assert.ok(run.record, run.stderr);
+    assert.deepEqual([run.record.head_after, run.record.commits], [null, []]);
+    assert.deepEqual([run.code, run.record.status], [1, mode === 'timeout' ? 'timeout' : 'blocked']);
+    assert.ok(run.record.blockers.includes('git HEAD could not be read after the phase'), JSON.stringify(run.record.blockers));
+    assert.equal(run.record.blockers.some(b => b.startsWith('read-only violation')), dirty);
+    if (role === 'background') assert.equal(existsSync(join(f.root, 'report.md')), false);
+  });
+}
+
 function postPhaseStatus(f, command, headAfter = '') {
   writeFileSync(join(f.bin, 'git'), `#!/bin/sh
 if [ -f "$STUB_LOG.packet" ]; then
@@ -2342,6 +2392,47 @@ for (const [item, state, calls] of [
     const run = background(fixture(), { flags: { timeout: '2' }, bg: { states: [state] } });
     assertAccepted(run);
     assert.deepEqual(cleanupCalls(run), calls);
+  });
+}
+
+for (const [n, command, provider, exitMessage] of [
+  [1, '--bg', 'claude', 'claude --bg: Claude did not confirm a launch (exit 128).'],
+  [2, '--version', 'claude', 'claude: version probe failed; check the installed CLI'],
+  [3, 'bounded-shell', 'claude', 'bounded-shell: the worker could not start (exit 128); it needs bubblewrap and unprivileged user namespaces'],
+  [4, 'sandbox', 'codex', "bounded-tools: codex sandbox could not run a command under the phase's permission profile (exit 128)"],
+]) {
+  for (const mode of ['EAGAIN', 'exit']) {
+    test(`#279 AC-6 case ${mode === 'exit' ? 5 : n} ${provider} ${command} ${mode}`, () => {
+      const f = fixture();
+      const env = failStart(f, command, mode);
+      const bg = command === '--bg';
+      const run = bg ? background(f, { env }) : launch(f, { provider, env });
+      assert.deepEqual([run.code, run.record?.status], [1, bg ? 'failed' : 'refused'], run.stderr);
+      const message = bg ? run.record.transport_failure : run.record.blockers[0];
+      if (mode === 'exit') assert.equal(message, exitMessage);
+      else if (bg) assert.equal(message, 'claude --bg: EAGAIN');
+      else {
+        assert.match(message, /EAGAIN/);
+        assert.doesNotMatch(message, /exit null/);
+      }
+    });
+  }
+}
+
+for (const [n, command, field] of [[1, 'stop', 'stop_error'], [2, 'rm', 'remove_error'], [3, 'agents', 'listing_error']]) {
+  test(`#279 AC-7 case ${n} claude ${command} without streams keeps the answer`, () => {
+    const f = fixture();
+    const run = background(f, { env: failStart(f, command, 'EMFILE') });
+    assertAccepted(run);
+    assert.equal(run.record.background[field], 'EMFILE');
+  });
+}
+
+for (const [provider, command] of [['claude', '-p'], ['codex', 'exec']]) {
+  test(`#279 AC-7 case 4 foreground ${provider} without streams records EMFILE`, () => {
+    const f = fixture();
+    const run = launch(f, { provider, env: failStart(f, command, 'EMFILE') });
+    assert.deepEqual([run.code, run.record?.status, run.record?.transport_failure], [1, 'failed', 'EMFILE'], run.stderr);
   });
 }
 

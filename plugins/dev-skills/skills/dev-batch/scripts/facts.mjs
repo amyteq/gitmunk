@@ -366,9 +366,9 @@ export function issueFacts(raw, issue, { repo, login, sessions = [], pr: rowPr =
 
   const q = mine.filter((c) => firstLine(c.body) === `<!-- dev-batch:owner issue=${issue} -->`).at(-1);
   // A transcript can show work between idle observations, with gaps for owner replies.
-  const during = (t) => sessions.some(({ startedAt, endedAt, idleAt, workSpans }) => {
+  const during = (t) => sessions.some(({ listedStart, startedAt, endedAt, idleAt, workSpans }) => {
     const at = Date.parse(t);
-    return at >= Date.parse(startedAt) && (!endedAt || at <= Date.parse(endedAt))
+    return at >= Date.parse(listedStart ?? startedAt) && (!endedAt || at <= Date.parse(endedAt))
       && (!idleAt || at <= Date.parse(idleAt) || workSpans?.some(([from, to]) => from <= at && at <= to));
   });
   const replies = q && mine.filter((c) => time(c.createdAt) > time(q.createdAt) && unmarked(c.body) && !during(c.createdAt));

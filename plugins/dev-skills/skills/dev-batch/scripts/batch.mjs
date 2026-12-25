@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, workerCooling } from './accounts.mjs';
-import { dependenciesMet, layers, recoverInputRow, refinements, selectOwner, verdictKey } from './advance.mjs';
+import { dependenciesMet, layers, questionStart, recoverInputRow, refinements, selectOwner, verdictKey } from './advance.mjs';
 import { BATCH_ALIASES, InputError, ROLE_ACCOUNT_KEYS, SETTINGS, askQuestions, batchStateRoot, deriveAbbr, parseInvocation, repoStateDir, resolveConfig, resolveSettings,
   reviewEnvironment, roleAccountSettings, roleAccountSources, savedSettings, settingsForDisk, stageAccounts, stageCompaction, stageModels, stateDir, validateStageAccounts } from './config.mjs';
 import { decision, digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -1240,7 +1240,7 @@ function ownerDecision(dir, { task, comment, action, fingerprint, selection, 'bo
     if (pickup) {
       const stage = loop.askingStage(row, receipts[key], sessions);
       if (pickup.stage !== stage || row.session !== live.session || pickup.pr !== (pr?.number ?? null)
-        || sessions.some(r => (loop.RUNNING.has(r.state) && !(pickup.beforeStops && r.state === 'limited')) || Date.parse(r.startedAt) > Date.parse(q.at))) refuse('decision-deferred');
+        || sessions.some(r => (loop.RUNNING.has(r.state) && !(pickup.beforeStops && r.state === 'limited')) || Date.parse(questionStart(r)) > Date.parse(q.at))) refuse('decision-deferred');
       if (![base, ledger].every(l => dependenciesMet(l.rows.find(same), new Map(l.rows.map(r => [rowKey(r), r])), new Set())))
         refuse('row-inactive');
     }

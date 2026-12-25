@@ -4461,6 +4461,21 @@ function reviewInterview(askingStage = 'review', options) {
   return { w, pick, q, launches };
 }
 
+test('#279 AC-4 cases 6 and 7 interview pickup checks the listed start of every session', () => {
+  const { w, pick } = reviewInterview();
+  const path = w.file('sessions.json');
+  const [reviewer] = json(path);
+  reviewer.startedAt = '2026-01-01T10:15:00Z';
+  reviewer.listedStart = '2026-01-01T10:05:00Z';
+  const later = { ...reviewer, name: 'er-i41a', stage: 'implement', id: 'abcdef01', listedStart: '2026-01-01T10:12:00Z' };
+  saveJson(path, [later, reviewer]);
+  assert.equal(pick().error, 'decision-deferred');
+  saveJson(path, [reviewer]);
+  const result = pick();
+  assert.equal(result.launched, 'er-pr502', JSON.stringify(result));
+  assert.equal(json(path).at(-1).stage, 'review');
+});
+
 test('#263 AC-5 explicit review relaunch names the earlier review in scope', () => {
   const { w, pick } = reviewInterview();
   assert.equal(pick().launched, 'er-pr502');
