@@ -691,9 +691,10 @@ export function tick(ctx) {
   }
   // Adopt the worker that asked before checking capacity or pause, so its merge lock and slot count.
   const recorded = new Set(records.map((x) => x.name));
-  const adoptable = new Map(); // live sessions that no record knows, by name
+  const adoptable = new Map(), inactive = new Map(); // An ended worker can identify the asking stage without being adopted.
   for (const [alias, list] of Object.entries(agents)) {
-    for (const x of list ?? []) if ((x.state === 'working' || x.state === 'blocked') && !recorded.has(x.name) && lockRepos.some((r) => inRepo(r, x))) adoptable.set(x.name, { alias, agent: x });
+    for (const x of list ?? []) if (!recorded.has(x.name) && lockRepos.some(r => inRepo(r, x)))
+      (x.state === 'working' || x.state === 'blocked' ? adoptable : inactive).set(x.name, { alias, agent: x });
   }
   const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
   const nameFor = (d, stage) => sessionName({ abbr: abbrOf(s, repoOf(d.row)), stage, issue: d.row.issue, pr: d.next.pr });
@@ -701,7 +702,9 @@ export function tick(ctx) {
     if (codex.usesCodex(s, stage)) return false;
     const repo = repoOf(d.row);
     for (let n = attempt; taken.has(attemptName(baseName, n)); n++) {
-      const listed = adoptable.get(attemptName(baseName, n));
+      const name = attemptName(baseName, n), idle = inactive.get(name)?.agent;
+      if (d.adopt && inRepo(repo, idle) && new Date(idle.startedAt || 0) <= Date.parse(d.facts.ownerQuestion.at)) d.asker = d.adopt;
+      const listed = adoptable.get(name);
       if (!inRepo(repo, listed?.agent)) continue;
       const { alias, agent } = listed;
       adoptable.delete(agent.name);
@@ -990,8 +993,8 @@ export function tick(ctx) {
       const key = digest(q.url.toLowerCase());
       const receipt = receipts[key];
       const edited = hasInterview(q) || receipt?.seen;
-      const stage = askingStage({ ...d.row, session: d.next.session }, receipt, records.filter(r => keyOf(r) === keyOf(d.row)));
-      if (!edited && !receipt) observations.set(key, { question: questionKey(q.body), stage });
+      const stage = askingStage({ ...d.row, session: d.next.session }, receipt ?? readReceipts(base.decisions)?.[key] ?? d.asker, records.filter(r => keyOf(r) === keyOf(d.row)));
+      if (!receipt) observations.set(key, edited ? { stage } : { question: questionKey(q.body), stage });
       if (edited) {
         d.actions = d.actions.filter(a => a.kind !== 'owner-question' && a.kind !== 'owner-reply');
         const fingerprint = editKey(q);

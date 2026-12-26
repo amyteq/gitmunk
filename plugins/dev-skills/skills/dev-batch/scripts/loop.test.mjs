@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { resolveSettings } from './config.mjs';
+import { digest, marker, readReceipts } from './decisions.mjs';
 import { queueJudgment, takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { askingStage, reconcile, run, tick } from './loop.mjs';
@@ -3984,6 +3985,105 @@ test('#285 AC-5 case 2 the decision receipt keeps the adopted stage for intervie
     w.tick(T(10, minute));
     assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-question', undefined], ['owner-interview', 'implement']]);
   }
+});
+
+function checkInterviewStage(w, stage) {
+  const { rows, decisions } = w.ledger();
+  const receipt = readReceipts(decisions)[digest(question41().url.toLowerCase())];
+  assert.equal(receipt?.stage, stage);
+  assert.equal(askingStage(rows[0], receipt, w.sessions()), stage);
+  return receipt;
+}
+
+for (const [ac, stage, name, pr, previous] of [
+  ['#285 AC-2 case 3', 'implement', 'er-i41a'],
+  ['#285 AC-5 case 6', 'review', 'er-pr50', { number: 50 }],
+  ['#285 AC-5 case 6', 'merge', 'er-pr50m', { number: 50, approved: true }, { name: 'er-pr50', stage: 'review', pr: 50 }],
+]) {
+  test(`${ac} a late question keeps the ${stage} stage for interview pickup after the worker ends`, () => {
+    const w = unrecordedQuestion({ name, pr, previous, state: 'done' });
+    assert.deepEqual(w.tick(T(10, 35)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), previous?.name ?? null]);
+    assert.ok(!w.sessions().some(r => r.name === name));
+    assert.equal(checkInterviewStage(w, stage).question, digest(question41().body));
+    w.issues[41].comments[0].body += interviewAnswer('10:38');
+    for (const minute of [40, 45]) {
+      assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-question', undefined], ['owner-interview', stage]]);
+      checkInterviewStage(w, stage);
+    }
+  });
+}
+
+test('#285 AC-5 case 6 the recorded reviewer keeps the interview when merge workers ran elsewhere or started later', () => {
+  const w = v2world([row2(1, REPO, 41, { session: 'er-pr50' }), row2(2, LIB, 42, { status: 'blocked' })]);
+  w.agent('er-pr50m', { stage: 'merge', issue: 41, pr: 50 });
+  w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50 });
+  w.agent('er-pr50m2', { repo: LIB, record: false });
+  w.agent('er-pr50m3', { record: false });
+  w.agents[w.accts[0].dir].at(-1).startedAt = T(10, 32);
+  const q = question41();
+  q.body += interviewAnswer('10:33');
+  w.issues[41] = { pr: { number: 50, approved: true }, comments: [q] };
+  w.editedAt = new Date(T(10, 25)).toISOString();
+  assert.deepEqual(w.tick(T(10, 35)).launched, []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-interview', 'review']]);
+  checkInterviewStage(w, 'review');
+});
+
+test('#285 AC-5 case 6 a published review receipt takes precedence over a pending merge receipt', () => {
+  const w = unrecordedQuestion({ name: 'er-pr50m', state: 'done', pr: { number: 50, approved: true } });
+  w.writeFails = true;
+  assert.equal(w.tick(T(10, 35)).githubDown, true);
+  w.writeFails = false;
+  const q = w.issues[41].comments[0];
+  const published = { stage: 'review', question: digest(q.body) };
+  w.edit(l => { l.decisions = marker({ [digest(q.url.toLowerCase())]: published }); });
+  q.body += interviewAnswer('10:38');
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.pending().filter(e => e.type === 'owner-interview').map(e => e.stage), ['review']);
+  assert.equal(checkInterviewStage(w, 'review').question, published.question);
+});
+
+test('#285 AC-2 case 3 the ended implementer’s interview keeps the stage after a failed ledger write', () => {
+  const w = unrecordedQuestion({ state: 'done' });
+  w.agent('er-i41a', { cwd: '/other', record: false });
+  w.writeFails = true;
+  assert.equal(w.tick(T(10, 35)).githubDown, true);
+  w.writeFails = false;
+  assert.equal(w.tick(T(10, 36)).wrote, true);
+  const q = w.issues[41].comments[0];
+  const original = q.body;
+  q.body += ' CSV or JSON?';
+  w.tick(T(10, 37));
+  assert.equal(checkInterviewStage(w, 'implement').question, digest(original));
+  q.body = original + interviewAnswer('10:38');
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-question', undefined], ['owner-interview', 'implement']]);
+  checkInterviewStage(w, 'implement');
+});
+
+test('#285 AC-2 case 3 an unreadable local receipt does not hide the ended implementer’s first interview', () => {
+  const w = unrecordedQuestion({ state: 'done' });
+  const last = w.ledger();
+  last.decisions = '<!-- dev-batch:decisions { -->';
+  writeFileSync(join(w.dir, 'ledger.last.md'), renderLedger(last));
+  w.issues[41].comments[0].body += interviewAnswer('10:33');
+  assert.deepEqual(w.tick(T(10, 35)).launched, []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-interview', 'implement']]);
+  checkInterviewStage(w, 'implement');
+});
+
+test('#285 AC-2 case 3 a pause defers an interview already in the ended implementer’s late question', () => {
+  const w = unrecordedQuestion({ state: 'done' });
+  delete w.agents[w.accts[0].dir][0].startedAt;
+  w.issues[41].comments[0].body += interviewAnswer('10:33');
+  assert.deepEqual(pausedTick(w, T(10, 35)).launched, []);
+  assert.deepEqual(w.pending(), []);
+  assert.deepEqual(checkInterviewStage(w, 'implement'), { stage: 'implement' });
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-interview', 'implement']]);
+  assert.equal(checkInterviewStage(w, 'implement').question, undefined);
 });
 
 for (const scenario of ['ended worker', 'missing start']) {
