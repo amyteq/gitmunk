@@ -129,8 +129,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
   const baseline = assignment ? assignment.event?.detail : refineWait; // Retire the exact question known at dispatch.
-  const last = sessions.at(-1);
-  const source = assignment ? { startedAt: row.next.slice(checkpoint('').length) } : last;
+  const source = assignment ? { startedAt: row.next.slice(checkpoint('').length) } : sessions.at(-1);
   let q = baseline && !isHeld(row) && baseline.question === facts.ownerQuestion?.url ? null : facts.ownerQuestion;
   if (q && !baseline && row.status === 'refining' && (questionStart(source) ? !afterStart(q, source) : q.beforeVerdict)) q = null;
   if (q?.beforeVerdict && row.status === 'owner' && row.next.startsWith('decision needed on ') && !isHeld(row)) q = null;
@@ -162,7 +161,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (facts.closedAs) return facts.completed && recorded.merged ? { ...pr, ...to('merged') } : keep(row);
     if (recorded.merged) return { ...pr, held: true, ...to('merging', WAITING.closure) };
     if (recorded.state !== 'OPEN') return keep(row);
-    if ((!facts.ownerAnswer || facts.possibleMerge === 'unseen') && hasQuestion(last)) {
+    if ((!facts.ownerAnswer || facts.possibleMerge === 'unseen') && hasQuestion(sessions.at(-1))) {
       const raised = row.status === 'owner' && row.next === decision;
       return { ...pr, held: true, ...(raised ? to('owner', decision) : halt('owner', decision, 'owner-question')) };
     }
@@ -279,6 +278,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const previous = facts.droppedPr === row.pr ? { ...row, pr: null, head: null } : row;
   if (!out) return { ...keep(previous), actions: lock(liveMerge), refineWait };
 
+  const last = sessions.at(-1);
   const refiner = facts.listedRefiner;
   const settled = q?.beforeVerdict && facts.verdict?.state === 'ready' && last?.stage !== 'refine' && !refiner;
   // Remember a late question before the next ledger write, even if a worker comment looks like an answer.
@@ -288,7 +288,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     out = refiner?.state === 'working' && refiner.status !== 'idle' ? to('refining') : halt('owner', decision, 'owner-question');
     out.adopt = refiner ? { stage: 'refine', attempt: 1, search: true, refiner } : proposed;
   }
-  // A comment by an unseen worker can look like a reply while Next still links the question.
   if (!out.adopt && q && out.status === 'owner' && out.next.endsWith(`(${q.url})`)) {
     const stage = want === 'checks' ? 'merge' : refiner || ['owner', 'not-ready'].includes(want) ? 'refine' : want;
     if (STATUS_OF[stage]) out.adopt = { stage, attempt: 1, search: true, refiner };

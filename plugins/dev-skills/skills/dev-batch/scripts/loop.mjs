@@ -488,16 +488,15 @@ export function tick(ctx) {
   //    #56: one lock per repository with rows, in that repository's state directory (AC3).
   const lockRepos = v2 ? [...new Set([s.repo, ...rows.map(repoOf)])] : [s.repo];
   const recorded = new Set(records.map(x => x.name));
-  const listedAgents = Object.entries(agents).flatMap(([alias, list]) => (list ?? []).map(x => ({ ...x, alias })));
-  const unrecorded = listedAgents.filter(x => !recorded.has(x.name));
+  const unrecorded = Object.entries(agents).flatMap(([alias, list]) => (list ?? []).filter(x => !recorded.has(x.name)).map(x => ({ ...x, alias })));
   const running = x => x.state === 'working' || x.state === 'blocked';
-  const listedMerge = (repo, pr) => unrecorded.some(x => running(x) && inRepo(repo, x)
+  const listedMerges = (repo, pr) => unrecorded.filter(x => inRepo(repo, x)
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr ?? '\\d+'}m\\d*$`).test(x.name));
   const holders = new Map();
   const liveRow = (k) => rows.some((r) => keyOf(r) === k && !FINISHED.has(r.status));
   // Deleting the row retires a takeover record that no account could identify.
   const ownFree = (k, repo) => rows.some((r) => keyOf(r) === k && r.status === 'merged')
-    || (!liveRow(k) && !listedMerge(repo)
+    || (!liveRow(k) && !listedMerges(repo).some(running)
       && !records.some((x) => keyOf(x) === k && x.stage === 'merge' && LIVE.has(x.state) && (x.account || x.transport === 'codex')));
   for (const repo of lockRepos) {
     const lr = lockRepo(repo);
@@ -625,7 +624,11 @@ export function tick(ctx) {
     }
     const mine = ownsLock(row, holders.get(repo));
     const pr = f?.pr?.number ?? row.pr;
-    if (f && (pr || mine) && !(f.pr ?? f.recorded)?.merged && listedMerge(repo, pr)) f.possibleMerge = 'listed';
+    const listed = f && (pr || mine) && !(f.pr ?? f.recorded)?.merged ? listedMerges(repo, pr) : [];
+    if (listed.some(running)) f.possibleMerge = 'listed';
+    const askers = f?.possibleMerge === 'listed' || row.next?.startsWith('owner replied: ') ? listed.filter(running) : listed;
+    if (pr && q && (isHeld(row) || row.released) && row.next.endsWith(`(${q.url})`) && askers.some(x => new Date(x.startedAt) <= Date.parse(q.at)))
+      Object.assign(f, { heldAsker: 'merge', ownerAnswer: row.released && f.possibleMerge !== 'listed' ? f.ownerAnswer : null });
     if (f?.possibleMerge) merging.add(keyOf(row));
     let priority = f ? f.priority : row.priority;
     if (mine) priority = -2;
@@ -719,7 +722,7 @@ export function tick(ctx) {
     for (const x of list ?? []) if (!recorded.has(x.name) && lockRepos.some(r => inRepo(r, x)))
       (x.state === 'working' || x.state === 'blocked' ? adoptable : inactive).set(x.name, { alias, agent: x });
   }
-  const taken = new Set([...recorded, ...listedAgents.map(x => x.name), ...rows.map((r) => r.session).filter(Boolean)]);
+  const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
   const nameFor = (d, stage) => sessionName({ abbr: abbrOf(s, repoOf(d.row)), stage, issue: d.row.issue, pr: d.next.pr });
   function adopt(d, { stage, attempt, search, refiner }, baseName = refiner?.name ?? nameFor(d, stage)) {
     if (codex.usesCodex(s, stage) || (stage === 'refine' && display.refineOwner === 'coordinator')) return false;
@@ -730,9 +733,8 @@ export function tick(ctx) {
       const listed = refiner && running(refiner) ? { alias: refiner.alias, agent: refiner } : adoptable.get(name);
       if (!inRepo(repo, listed?.agent)) continue;
       const { alias, agent } = listed;
-      // A proposed launch can also pick up a worker to account for its progress comment.
-      const reply = !search && stage !== 'merge' ? d.facts.ownerAnswer : null;
-      if (d.adopt && new Date(agent.startedAt) > Date.parse(reply?.at ?? d.facts.ownerQuestion.at)) continue;
+      const possibleProgress = !search && stage !== 'merge' ? d.facts.ownerAnswer : null;
+      if (d.adopt && new Date(agent.startedAt) > Date.parse(possibleProgress?.at ?? d.facts.ownerQuestion.at)) continue;
       adoptable.delete(agent.name);
       const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
@@ -1023,7 +1025,7 @@ export function tick(ctx) {
       const receipt = receipts[key];
       const edited = hasInterview(q) || receipt?.seen;
       const workers = records.filter(r => keyOf(r) === keyOf(d.row));
-      const known = receipt?.stage ?? readReceipts(base.decisions)?.[key]?.stage ?? d.asker?.stage;
+      const known = receipt?.stage ?? readReceipts(base.decisions)?.[key]?.stage ?? d.asker?.stage ?? d.facts.heldAsker;
       const guess = d.adopt && (!workers.length || (d.adopt.stage === 'refine' && stageReached('refine', d.facts)));
       const stage = known ?? (guess ? d.adopt.stage : askingStage({ ...d.row, session: d.next.session }, null, workers));
       // Preserve the original question digest while the listing can still change the answer.
@@ -1046,7 +1048,7 @@ export function tick(ctx) {
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
-      if (a.kind === 'owner-question' && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
+      if ((a.kind === 'owner-question' || d.facts?.heldAsker) && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
         && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${d.facts.ownerQuestion.url})`))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
       const gap = a.kind === 'authorization-missing' && lineOk;
