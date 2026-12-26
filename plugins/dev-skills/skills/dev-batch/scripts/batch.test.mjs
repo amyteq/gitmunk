@@ -6946,12 +6946,12 @@ test('#202 F030 (round 9): a takeover refuses before its locked step when ledger
   };
   refused('a loop-starting takeover');
   assert.equal(w.cli('pause').code, 0);
+  w.set((v) => { v.factsDown = true; });
   const start = w.cli('start');
   assert.equal(start.code, 0, start.text);
   t.after(() => { try { process.kill(start.out.pid); } catch { /* already stopped */ } });
   const held = () => existsSync(w.file('lease.json')) && json(w.file('lease.json')).pid === start.out.pid && existsSync(w.file('loop-generation.json'));
   for (let i = 0; i < 100 && !held(); i++) await sleep(100);
-  w.set((v) => { v.factsDown = true; });
   refused('a join', '--batch', w.dir);
   // A missing ledger.last.md is a legacy batch: the join publishes a new receipt and retires the old wake.
   rmSync(last);
