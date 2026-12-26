@@ -71,32 +71,32 @@ const graphql = (gh, args) => {
 
 const restPath = (repo, src) => (src.kind === 'comment' ? `repos/${repo}/issues/comments/${src.id}` : `repos/${repo}/issues/${src.number}`);
 const repoVars = (repo) => { const [owner, name] = repo.split('/'); return ['-f', `owner=${owner}`, '-f', `name=${name}`]; };
-const READ_DISCUSSION = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { discussion(number: $number) { id body authorAssociation author { login } } } }';
+const READ_DISCUSSION = 'query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { discussion(number: $number) { id body lastEditedAt authorAssociation author { login } } } }';
 const UPDATE_DISCUSSION = 'mutation($id: ID!, $body: String!) { updateDiscussion(input: { discussionId: $id, body: $body }) { discussion { id } } }';
-const READ_DISCUSSION_COMMENT = 'query($id: ID!) { node(id: $id) { ... on DiscussionComment { body authorAssociation author { login } } } }';
+const READ_DISCUSSION_COMMENT = 'query($id: ID!) { node(id: $id) { ... on DiscussionComment { body lastEditedAt authorAssociation author { login } } } }';
 const UPDATE_DISCUSSION_COMMENT = 'mutation($id: ID!, $body: String!) { updateDiscussionComment(input: { commentId: $id, body: $body }) { comment { id } } }';
 const ADD_DISCUSSION_COMMENT = 'mutation($id: ID!, $body: String!) { addDiscussionComment(input: { discussionId: $id, body: $body }) { comment { id databaseId } } }';
 const inDiscussion = (src) => src.kind === 'comment' && src.parent?.kind === 'discussion';
-const authorOf = (login, association) => ({ author: login ?? '', association });
+const sourceFields = (body, login, association, editedAt) => ({ body: body ?? '', author: login ?? '', association, ...(editedAt && { editedAt }) });
 
 export const sourceUrl = (repo, src) => (src.kind === 'comment'
   ? `https://github.com/${repo}/${src.parent?.kind === 'discussion' ? `discussions/${src.parent.number}#discussioncomment-` : `issues/${src.parent?.number}#issuecomment-`}${src.id}`
   : `https://github.com/${repo}/${src.kind === 'discussion' ? 'discussions' : 'issues'}/${src.number}`);
 
-/** → { body, author, association }, plus `id` (its node id) for a discussion. Throws GithubUnavailable. */
+/** → { body, author, association }, plus `editedAt` when known and `id` for a discussion. Throws GithubUnavailable. */
 export function readSource({ repo, src, gh }) {
   if (inDiscussion(src)) {
     const c = graphql(gh, ['-f', `query=${READ_DISCUSSION_COMMENT}`, '-f', `id=${src.nodeId}`])?.node;
     if (!c) throw new GithubUnavailable(`discussion comment ${src.id} not found`);
-    return { body: c.body ?? '', ...authorOf(c.author?.login, c.authorAssociation) };
+    return sourceFields(c.body, c.author?.login, c.authorAssociation, c.lastEditedAt);
   }
   if (src.kind !== 'discussion') {
     const r = run(gh, ['api', restPath(repo, src)]);
-    return { body: r.body ?? '', ...authorOf(r.user?.login, r.author_association) };
+    return sourceFields(r.body, r.user?.login, r.author_association, r.updated_at);
   }
   const d = graphql(gh, ['-f', `query=${READ_DISCUSSION}`, ...repoVars(repo), '-F', `number=${src.number}`])?.repository?.discussion;
   if (!d) throw new GithubUnavailable(`discussion #${src.number} not found`);
-  return { body: d.body ?? '', id: d.id, ...authorOf(d.author?.login, d.authorAssociation) };
+  return { ...sourceFields(d.body, d.author?.login, d.authorAssociation, d.lastEditedAt), id: d.id };
 }
 
 // `fn(file)` with `body` in a file of a private temporary directory, so the text never becomes argv.

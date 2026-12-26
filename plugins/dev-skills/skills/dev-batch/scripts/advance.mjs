@@ -60,6 +60,8 @@ const WAITING = {
   checks: 'waiting for checks to finish',
   closure: 'merged; waiting for the issue to close',
 };
+export const awaitingLaunch = row => ['queued', 'waiting'].includes(row.status)
+  || [WAITING.checks, WAITING.lock, WAITING.merge, WAITING.authorization].includes(row.next);
 
 // For a closed issue, issueFacts selects a PR only when the issue was completed.
 export const mergeCompletesRow = (f) => f?.pr?.merged && (f.pr.closesIssue || !!f.closedAs);
@@ -76,8 +78,8 @@ function wanted(f) {
 }
 
 export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
-// An interrupted stop cannot settle the result until the reviewer is visibly idle or ended.
-export const awaitingReviewer = reviewer => reviewer?.state === 'working' || reviewer?.state === 'unknown';
+// A prompt after an interrupted stop still leaves the reviewer's result pending.
+export const awaitingReviewer = reviewer => ['working', 'blocked', 'unknown'].includes(reviewer?.state);
 // A worker can ask before adoption. The stall clock still starts at startedAt.
 export const questionStart = session => session?.listedStart ?? session?.startedAt;
 
@@ -272,6 +274,9 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const previous = facts.droppedPr === row.pr ? { ...row, pr: null, head: null } : row;
   if (!out) return { ...keep(previous), refineWait };
 
+  // After a failed stop, a worker comment posted since the last idle observation can look like an answer.
+  if (!baseline && (!facts.ownerAnswer || facts.lateQuestion) && awaitingLaunch(row) && sessions.length && hasQuestion(sessions.at(-1), true)
+      && (awaitingLaunch(out) || out.actions.some(a => a.type === 'launch'))) out = halt('owner', decision, 'owner-question');
   let { status, next, actions } = out;
   const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
   const pending = refineLaunch && (assignment || refineWait || refineOwner === 'unknown' || refineOwner === 'coordinator');

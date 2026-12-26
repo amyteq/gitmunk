@@ -8,7 +8,7 @@ import { activeCooling, coolUntil } from '../../../scripts/codex-profiles.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, awaitingReviewer, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
+import { advance, awaitingLaunch, awaitingReviewer, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -265,9 +265,9 @@ export function tick(ctx) {
   const guard = (fn) => { try { return { value: fn() }; } catch (e) { if (e instanceof GithubUnavailable) return { down: githubDown(e) }; throw e; } };
 
   // 1. The source and its ledger region; GitHub comes first, so a failure aborts before any launch or write.
-  const source = guard(() => readSource({ repo: s.repo, src: s.src, gh }).body);
+  const source = guard(() => readSource({ repo: s.repo, src: s.src, gh }));
   if (source.down) return source.down;
-  const body = source.value;
+  const { body, editedAt } = source.value;
   const found = findRegion(body);
   const lastText = read(at('ledger.last.md'));
   const lastRaw = lastText && parseLedger(lastText, { repo: s.repo }).ledger;
@@ -551,9 +551,12 @@ export function tick(ctx) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
-    if (row.resetFrom !== undefined) {
+    f.lateQuestion = Date.parse(f.ownerQuestion?.at) > Date.parse(editedAt);
+    if (row.resetFrom !== undefined || (f.lateQuestion && awaitingLaunch(row))) {
       for (const worker of workers) {
-        if (worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
+        // An explicit null keeps the question open even if the listing is unreadable this tick.
+        if (f.lateQuestion) worker.resetQuestion ??= null;
+        else if (worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
           worker.resetQuestion = f.ownerQuestion?.url ?? null;
         }
       }
@@ -574,6 +577,10 @@ export function tick(ctx) {
         if (previous) previous.requeued = true;
       }
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
+    }
+    const retired = (assignment ? assignment.event?.detail : prior)?.question;
+    if (retired && retired === f.ownerQuestion?.url && !r.refineWait && awaitingLaunch(r)) {
+      for (const worker of workers) if (worker.resetQuestion !== undefined) worker.resetQuestion = retired;
     }
     // #58: a merge that waits for a full slot leaves the lock, free or its own, to a later row, unless a merge session of its row may still merge (live, or listed for step 7 to adopt).
     const launch = r.actions.find((a) => a.type === 'launch');
@@ -734,7 +741,7 @@ export function tick(ctx) {
       adoptable.delete(agent.name);
       records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state });
-      if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion) records.at(-1).resetQuestion = d.facts.ownerQuestion.url;
+      if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) records.at(-1).resetQuestion = d.facts.ownerQuestion.url;
       if (slots.length) records.at(-1).slots = slots;
       d.next.session = agent.name;
       free--;
