@@ -82,7 +82,6 @@ export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
 export const awaitingReviewer = reviewer => ['working', 'blocked', 'unknown'].includes(reviewer?.state);
 // A worker can ask before adoption. The stall clock still starts at startedAt.
 export const questionStart = session => session?.listedStart ?? session?.startedAt;
-// A question found at adoption can have the same timestamp as the listed start.
 const afterStart = (q, s) => Date.parse(q.at) > Date.parse(questionStart(s))
   || (s?.resetQuestion === null && Date.parse(q.at) === Date.parse(s.listedStart));
 
@@ -163,13 +162,13 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (facts.closedAs) return facts.completed && recorded.merged ? { ...pr, ...to('merged') } : keep(row);
     if (recorded.merged) return { ...pr, held: true, ...to('merging', WAITING.closure) };
     if (recorded.state !== 'OPEN') return keep(row);
-    if (!facts.ownerAnswer && hasQuestion(sessions.at(-1))) {
+    if ((!facts.ownerAnswer || facts.possibleMerge) && hasQuestion(last)) {
       const raised = row.status === 'owner' && row.next === decision;
       return { ...pr, held: true, ...(raised ? to('owner', decision) : halt('owner', decision, 'owner-question')) };
     }
     return { ...pr, held: true, ...to('reviewing') };
   }
-  const liveMerge = !facts.pr?.merged && sessions.some(s => s.stage === 'merge' && LIVE.has(s.state));
+  const liveMerge = !facts.pr?.merged && (facts.possibleMerge || sessions.some(s => s.stage === 'merge' && LIVE.has(s.state)));
   const lock = needed => needed && mergeLock === 'free' ? [{ type: 'lock' }] : !needed && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   if (isHeld(row)) {
     const progress = manualProgress();
@@ -285,14 +284,13 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const proposed = out.actions.find(a => a.type === 'launch');
   if (!baseline && !settled && awaitingLaunch(row) && (proposed || awaitingLaunch(out))
       && (facts.lateQuestion || (last && !facts.ownerAnswer)) && hasQuestion(last, true)) {
-    out = facts.listedRefiner === 'working' ? to('refining') : halt('owner', decision, 'owner-question');
-    if (facts.listedRefiner) out.adopt = { stage: 'refine', attempt: 1, search: true };
-    else if (proposed) out.adopt = proposed;
+    const refiner = facts.listedRefiner;
+    out = refiner?.state === 'working' && refiner.status !== 'idle' ? to('refining') : halt('owner', decision, 'owner-question');
+    out.adopt = refiner ? { stage: 'refine', attempt: 1, search: true, refiner } : proposed;
   }
-  // A question can also arrive as the previous stage ends. Keep searching on every
-  // owner tick, even when a comment by an unseen worker looks like a reply.
+  // A comment by an unseen worker can look like a reply while Next still links the question.
   if (!out.adopt && q && out.status === 'owner' && out.next.endsWith(`(${q.url})`)) {
-    const stage = want === 'checks' ? 'merge' : want;
+    const stage = want === 'checks' ? 'merge' : ['owner', 'not-ready'].includes(want) ? 'refine' : want;
     if (STATUS_OF[stage]) out.adopt = { stage, attempt: 1, search: true };
   }
   let { status, next, actions } = out;
@@ -319,8 +317,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = actions.filter(a => a.type !== 'event' || (a.kind === 'owner-question' && (released || row.recheck)) || (released && a.kind === 'implement-handoff'));
   }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
-  const possibleMerge = out.adopt?.stage === 'merge' && (facts.listedMerge || facts.unseenMerge);
-  const needsLock = liveMerge || possibleMerge || actions.some(a => a.type === 'launch' && a.stage === 'merge');
+  const needsLock = liveMerge || actions.some(a => a.type === 'launch' && a.stage === 'merge');
   // §11: without idleAt, stopping the worker that asked lets later comments count as owner replies.
   const asked = status === 'owner' && next === decision;
   // Retry a failed reviewer stop even after the row has announced the result.

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.64 makes `dev-batch` keep looking for the worker that asked an open question, preserve a refiner’s question after a ready verdict and identify the asking stage in interviews. Other merges wait for a possible unseen merge worker. Deleting a row frees its merge lock when takeover found no account for the session (#289)
+- `dev-skills` 0.10.64 makes `dev-batch` keep looking for the worker that asked an open question, preserve a refiner’s question after a ready verdict and identify the asking stage in interviews. Other merges wait for a possible unseen merge worker. After row deletion, a takeover record without an account no longer holds the lock, but a listed merge worker still does (#289)
 
 - `dev-skills` 0.10.63 makes `dev-batch` show late questions from unrecorded sessions and adopt workers that are still running. Owner answers survive holds, and repeated waits no longer reopen questions settled by refinement (#285)
 
