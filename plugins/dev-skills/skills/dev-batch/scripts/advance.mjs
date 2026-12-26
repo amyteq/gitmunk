@@ -60,6 +60,8 @@ const WAITING = {
   checks: 'waiting for checks to finish',
   closure: 'merged; waiting for the issue to close',
 };
+export const awaitingLaunch = row => ['queued', 'waiting'].includes(row.status)
+  || [WAITING.checks, WAITING.lock, WAITING.merge, WAITING.authorization].includes(row.next);
 
 // For a closed issue, issueFacts selects a PR only when the issue was completed.
 export const mergeCompletesRow = (f) => f?.pr?.merged && (f.pr.closesIssue || !!f.closedAs);
@@ -200,8 +202,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       const adopted = inStage(step, s);
       return step === 'refine' && adopted ? { ...adopted, session: s.name } : adopted;
     }
-    // A session can ask after the reset and end before the loop sees either.
-    if (answered && s && hasQuestion(s, answered)) return halt('owner', decision, 'owner-question');
     if (step !== 'merge') return launch(step, 1);
     if (settings.merge !== 'auto') return to('owner', WAITING.merge);
     return mergeLock === 'held' ? to('reviewing', WAITING.lock) : launch('merge', 1);
@@ -274,6 +274,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const previous = facts.droppedPr === row.pr ? { ...row, pr: null, head: null } : row;
   if (!out) return { ...keep(previous), refineWait };
 
+  if (!baseline && awaitingLaunch(row) && sessions.length && hasQuestion(sessions.at(-1), true)
+      && (awaitingLaunch(out) || out.actions.some(a => a.type === 'launch'))) out = halt('owner', decision, 'owner-question');
   let { status, next, actions } = out;
   const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
   const pending = refineLaunch && (assignment || refineWait || refineOwner === 'unknown' || refineOwner === 'coordinator');

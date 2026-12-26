@@ -43,7 +43,7 @@ function issueNode(n, { refined = false, verdict = 'ready', pr = null, mention =
       labels: { nodes: (p.labels ?? []).map((name) => ({ name })), totalCount: p.labels?.length ?? 0 },
       number: p.number, state: closed ? 'CLOSED' : merged ? 'MERGED' : 'OPEN', merged, headRefOid: head, author: { login: author },
       createdAt: p.createdAt ?? '2026-11-19T10:05:00Z', mergedAt: merged ? (p.mergedAt ?? '2026-11-19T10:19:00Z') : null, baseRepository: { nameWithOwner: base },
-      commits: { nodes: [{ commit: { committedDate: '2026-11-19T10:00:00Z', statusCheckRollup: { state: 'SUCCESS' } } }] }, reviews: { nodes: [] },
+      commits: { nodes: [{ commit: { committedDate: '2026-11-19T10:00:00Z', statusCheckRollup: { state: p.checks ?? 'SUCCESS' } } }] }, reviews: { nodes: [] },
       comments: { nodes: [...approval, ...reports] },
     };
   };
@@ -3148,25 +3148,28 @@ test('#281 AC-3 case 4 reset relaunches after a successful stop', () => {
   assert.equal(native.sessions()[0].resetQuestion, undefined);
 });
 
-function resetStalledImplementer(state, { adopted = false, edit = T(14, 20) } = {}) {
-  const w = adopted ? adoptWithQuestion('queued', 'er-i41a', { takeover: false }).w : world({ rows: [row(1, 41)] });
+function resetStalledWorker(session, state, { adopted = false, edit = T(14, 20), other = [] } = {}) {
+  const w = adopted ? adoptWithQuestion('queued', session, { takeover: false }).w : world({ rows: [row(1, 41), ...other] });
   if (adopted) {
     assert.equal(w.sessions()[0].resetQuestion, w.issues[41].comments[0].url);
-    w.set('er-i41a', 'working');
+    w.set(session, 'working');
   } else {
-    w.issues[41] = { refined: true, comments: [] };
-    assert.deepEqual(w.tick(T(10, 15)).launched, ['er-i41a']);
+    const pr = session.startsWith('er-pr') ? { number: 50, approved: session === 'er-pr50m' } : null;
+    w.issues[41] = { refined: session !== 'er-i41r', pr, comments: [] };
+    assert.deepEqual(w.tick(T(10, 15)).launched, [session]);
     assert.equal(w.sessions()[0].resetQuestion, undefined);
   }
   w.tick(T(14, 15));
-  assert.deepEqual(rowOf(w, 41), ['blocked', 'stalled: no GitHub progress for 4 h (er-i41a)', 'er-i41a']);
+  assert.deepEqual(rowOf(w, 41), ['blocked', `stalled: no GitHub progress for 4 h (${session})`, session]);
   w.edit(l => { l.rows[0].status = 'queued'; });
   w.editedAt = new Date(edit).toISOString();
   w.issues[41].comments.push(ask(question41().body, new Date(T(14, 21)).toISOString()));
-  w.set('er-i41a', state === 'limited' ? 'blocked' : state);
+  w.set(session, state === 'limited' ? 'blocked' : state);
   if (state === 'limited') w.logs[w.sessions()[0].id] = "You've hit your session limit · resets 4pm (UTC)";
   return w;
 }
+
+const resetStalledImplementer = (state, options) => resetStalledWorker('er-i41a', state, options);
 
 function checkLateQuestion(w, session, now) {
   const q = w.issues[41].comments.at(-1);
@@ -3253,6 +3256,174 @@ for (const edit of [T(14, 21), T(14, 22)]) {
     assert.ok(!w.pending().some(e => e.type === 'owner-question'));
   });
 }
+
+function checkLaunchAfterReset(w, now, session, status) {
+  for (const at of [now, now + 60_000]) {
+    assert.deepEqual(w.tick(at).launched, at === now ? [session] : []);
+    assert.deepEqual(rowOf(w, 41), [status, '', session]);
+    assert.ok(!w.pending().some(e => e.type === 'owner-question'));
+  }
+}
+
+for (const [scenario, session, pr, next, status] of [
+  ['refiner', 'er-i41r', null, 'er-i41r2', 'refining'],
+  ['reviewer without a result', 'er-pr50', null, 'er-pr502', 'reviewing'],
+  ['merge worker', 'er-pr50m', null, 'er-pr50m2', 'merging'],
+  ['implementer with an open PR', 'er-i41a', {}, 'er-pr50', 'reviewing'],
+  ['reviewer with approval', 'er-pr50', { approved: true }, 'er-pr50m', 'merging'],
+  ['reviewer with approval and pending checks', 'er-pr50', { approved: true, checks: 'PENDING' }, 'er-pr50m', 'merging'],
+]) {
+  for (const late of [true, false]) {
+    test(`#283 AC-2 loop-launched ${scenario} is done at reset, question ${late ? 'after' : 'before'} the edit`, () => {
+      const w = resetStalledWorker(session, 'done', { edit: T(14, late ? 20 : 22) });
+      if (pr) w.issues[41].pr = { number: 50, ...pr };
+      if (pr?.checks === 'PENDING') {
+        if (late) checkLateQuestion(w, session, T(14, 25));
+        else {
+          assert.deepEqual(w.tick(T(14, 25)).launched, []);
+          assert.deepEqual(rowOf(w, 41), ['reviewing', 'waiting for checks to finish', session]);
+        }
+        w.issues[41].pr.checks = 'SUCCESS';
+      }
+      if (late) checkLateQuestion(w, session, T(14, 30));
+      else checkLaunchAfterReset(w, T(14, 30), next, status);
+    });
+  }
+}
+
+test('#283 AC-2 a working implementer with an open PR raises the late question before review', () => {
+  const w = resetStalledImplementer('working');
+  w.issues[41].pr = { number: 50 };
+  checkLateQuestion(w, 'er-i41a', T(14, 25));
+  assert.equal(w.sessions()[0].state, 'working');
+  w.set('er-i41a', 'done');
+  checkLateQuestion(w, 'er-i41a', T(14, 30));
+});
+
+for (const status of ['queued', 'waiting']) {
+  for (const late of [true, false]) {
+    test(`#283 AC-2 first question seen while ${status} after reset, posted ${late ? 'after' : 'before'} the loop write`, () => {
+      const w = resetStalledImplementer(status === 'waiting' ? 'limited' : 'working', { other: [row(2, 42, { status: 'blocked' })] });
+      w.issues[41].comments = [];
+      if (status === 'waiting') w.edit(l => { l.rows[0].deps = [42]; });
+      else w.unreadable.add(w.accts[0].dir);
+      assert.deepEqual(w.tick(T(14, 25)).launched, []);
+      assert.deepEqual(rowOf(w, 41), [status, '', 'er-i41a']);
+      assert.equal(w.editedAt, new Date(T(14, 25)).toISOString());
+
+      w.set('er-i41a', 'done');
+      w.issues[41].comments.push(ask(question41().body, new Date(T(14, late ? 26 : 24)).toISOString()));
+      w.unreadable.add(w.accts[0].dir);
+      w.issues[42] = { closed: 'COMPLETED', pr: { number: 51, merged: true } };
+      assert.deepEqual(w.tick(T(14, 30)).launched, []);
+      assert.deepEqual(rowOf(w, 41), [status, '', 'er-i41a']);
+      assert.equal(w.status()[42], 'merged');
+      assert.equal(w.editedAt, new Date(T(14, 30)).toISOString());
+      w.unreadable.clear();
+      if (!late) return checkLaunchAfterReset(w, T(16, 5), 'er-i41a2', 'implementing');
+      checkLateQuestion(w, 'er-i41a', T(16, 5));
+      assert.equal(w.sessions()[0].resetQuestion, null);
+      w.edit(l => { l.rows[0].status = 'queued'; });
+      w.editedAt = new Date(T(16, 7)).toISOString();
+      assert.deepEqual(w.tick(T(16, 10)).launched, ['er-i41a2']);
+      assert.equal(w.sessions()[0].resetQuestion, w.issues[41].comments[0].url);
+      assert.equal(w.pending().filter(e => e.type === 'owner-question').length, 1);
+    });
+  }
+}
+
+for (const [wait, next, status] of [
+  ['checks', 'waiting for checks to finish', 'reviewing'],
+  ['lock', 'waiting for the merge lock', 'reviewing'],
+  ['merge', 'waiting for merge authorization', 'owner'],
+  ['authorization', "waiting for the owner's authorization", 'owner'],
+]) {
+  test(`#283 AC-2 the reviewer asks after reset while ${next}`, () => {
+    const w = resetStalledWorker('er-pr50', 'working');
+    const pr = w.issues[41].pr;
+    pr.approved = true;
+    w.issues[41].comments = [];
+    if (wait === 'checks') pr.checks = 'PENDING';
+    if (wait === 'lock') writeFileSync(w.lock, '{}');
+    if (wait === 'merge') configure(w, { merge: 'off' });
+    if (wait === 'authorization') w.edit(l => { l.authorization = null; });
+    assert.deepEqual(w.tick(T(14, 25)).launched, []);
+    assert.deepEqual(rowOf(w, 41), [status, next, 'er-pr50']);
+    w.issues[41].comments.push(ask(question41().body, new Date(T(14, 26)).toISOString()));
+    w.set('er-pr50', 'done');
+    checkLateQuestion(w, 'er-pr50', T(14, 30));
+    if (wait === 'checks') pr.checks = 'SUCCESS';
+    if (wait === 'lock') rmSync(w.lock);
+    if (wait === 'merge') configure(w, { merge: 'auto' });
+    if (wait === 'authorization') w.edit(l => { l.authorization = AUTH; });
+    checkLateQuestion(w, 'er-pr50', T(14, 35));
+  });
+}
+
+test('#283 AC-2 a late worker question precedes an explicit refinement request at reset', () => {
+  const w = resetStalledImplementer('done');
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  const result = tick({ ...w.ctx(T(14, 25)), refine: 41 });
+  assert.deepEqual(result.launched, []);
+  assert.ok(!w.pending().some(e => e.type === 'coordinator-refine'));
+  checkLateQuestion(w, 'er-i41a', T(14, 30));
+});
+
+for (const fresh of [false, true]) {
+  test(`#283 AC-2 an account wait ${fresh ? 'keeps a new question open' : 'does not reopen the answered question'}`, () => {
+    const w = resetStalledImplementer('limited', { edit: T(14, 22) });
+    for (const minute of [25, 30]) {
+      assert.deepEqual(w.tick(T(14, minute)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['queued', '', 'er-i41a']);
+      assert.equal(w.sessions()[0].state, 'limited');
+    }
+    w.set('er-i41a', 'done');
+    if (!fresh) return checkLaunchAfterReset(w, T(16, 5), 'er-i41a2', 'implementing');
+    w.issues[41].comments.push(ask(question41().body, new Date(T(16, 1)).toISOString()));
+    checkLateQuestion(w, 'er-i41a', T(16, 5));
+  });
+}
+
+test('#283 AC-2 an answered question stays dismissed through a slot wait and unreadable ticks', () => {
+  const w = resetStalledImplementer('done', { edit: T(14, 22), other: [row(2, 42, { status: 'blocked', session: 'er-i42a' })] });
+  configure(w, { slots: 'e2e=1' });
+  w.issues[41].labels = ['slot:e2e'];
+  w.issues[42] = { refined: true };
+  w.records = w.sessions();
+  holder(w, 'er-i42a', { stage: 'implement', issue: 42 });
+  w.ghDown = true;
+  assert.equal(w.tick(T(14, 23)).githubDown, true);
+  w.ghDown = false;
+  w.unreadable.add(w.accts[0].dir);
+  for (const minute of [25, 30]) {
+    assert.deepEqual(w.tick(T(14, minute)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['queued', '', 'er-i41a']);
+    w.unreadable.clear();
+  }
+  w.issues[42].pr = { number: 51, merged: true };
+  w.set('er-i42a', 'done');
+  checkLaunchAfterReset(w, T(14, 35), 'er-i41a2', 'implementing');
+});
+
+test('#283 AC-2 a question during implementation leaves an active row without a reset mark', () => {
+  const w = asked();
+  w.editedAt = new Date(T(10, 25)).toISOString();
+  checkLateQuestion(w, 'er-i41a', T(10, 35));
+  assert.equal(w.sessions()[0].resetQuestion, undefined);
+});
+
+test('#283 AC-2 the owner reply still permits explicit refinement from the decision row', () => {
+  const { w, comments } = adoptWithQuestion('queued', 'er-i41a', { takeover: false });
+  comments.push(question41());
+  checkLateQuestion(w, 'er-i41a', T(10, 35));
+  comments.push(ask('Use CSV.', new Date(T(10, 40)).toISOString()));
+  w.tick(T(10, 45));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question', 'owner-reply']);
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  tick({ ...w.ctx(T(10, 50)), refine: 41 });
+  assert.equal(w.status()[41], 'refining');
+  assert.equal(w.pending().at(-1).type, 'coordinator-refine');
+});
 
 test('reconcile for takeover adopts listed sessions and keeps unlisted ones unknown', () => {
   const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43, { status: 'reviewing', pr: 51, session: 'er-pr51' })] });

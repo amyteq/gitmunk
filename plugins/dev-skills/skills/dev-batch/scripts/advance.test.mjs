@@ -140,6 +140,13 @@ test('#279 AC-4 case 9 the four-hour stall clock starts at adoption', () => {
   assert.equal(step(T(14, 15)).actions[0].kind, 'stall');
 });
 
+test('#283 AC-2 a deferred coordinator refinement still follows the newer ready verdict', () => {
+  const result = advance({ row: row(1, 41, at('waiting')), facts: { ...READY, ...earlyQuestion },
+    sessions: [ses('er-i41r', 'refine', 'stopped', { resetQuestion: null })],
+    refineWait: { verdict: null, question: null }, settings: {}, authorized: true, now: T(12) });
+  assert.deepEqual(result.actions, [launch('implement')]);
+});
+
 test('advance: a merged mention waits for issue closure on successive calls', () => {
   const before = row(1, 41, { status: 'merging', pr: 55 });
   const step = row => advance({ row, facts: MERGED_MENTION, settings: { merge: 'auto' }, authorized: true, sessions: [], mergeLock: 'free', now: T(12) });
