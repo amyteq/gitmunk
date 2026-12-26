@@ -727,6 +727,30 @@ test('readSource reads an issue body, an issue comment and a discussion, with th
 
 const DC = { kind: 'comment', id: 456, parent: { kind: 'discussion', number: 9 }, nodeId: 'DC_1' };
 
+for (const [kind, src, reply] of [
+  ['issue', { kind: 'issue', number: 40 }, r => r],
+  ['issue comment', { kind: 'comment', id: 77, parent: { kind: 'issue', number: 40 } }, r => r],
+  ['discussion', { kind: 'discussion', number: 9 }, r => ({ data: { repository: { discussion: { ...r, id: 'D_1' } } } })],
+  ['discussion comment', DC, r => ({ data: { node: r } })],
+]) {
+  const graphql = kind.startsWith('discussion');
+  const field = graphql ? 'lastEditedAt' : 'updated_at';
+  test(`#283 AC-3 case ${graphql ? 2 : 1} readSource returns ${field} from the same ${kind} read`, () => {
+    const editedAt = '2026-11-19T10:00:00Z';
+    const read = recorder(() => ok(reply({ body: BODY, [field]: editedAt })));
+    assert.equal(readSource({ repo: REPO, src, gh: read.gh }).editedAt, editedAt);
+    assert.equal(read.calls.length, 1);
+    if (graphql) assert.match(read.calls[0].args.find(a => a.startsWith('query=')), /\blastEditedAt\b/);
+  });
+
+  test(`#283 AC-3 case 3 readSource omits a null edit time for the ${kind}`, () => {
+    const gh = () => ok(reply({ body: BODY, [field]: null }));
+    assert.deepEqual(readSource({ repo: REPO, src, gh }), {
+      body: BODY, author: '', association: undefined, ...(kind === 'discussion' && { id: 'D_1' }),
+    });
+  });
+}
+
 test('a discussion comment is read and written through GraphQL by its node id', () => {
   const read = recorder(() => ok({ data: { node: { body: 'dc text', authorAssociation: 'COLLABORATOR', author: { login: 'c' } } } }));
   assert.deepEqual(readSource({ repo: REPO, src: DC, gh: read.gh }), { body: 'dc text', author: 'c', association: 'COLLABORATOR' });

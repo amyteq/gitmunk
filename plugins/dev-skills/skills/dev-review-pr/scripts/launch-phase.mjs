@@ -861,7 +861,12 @@ async function attribute({ record: path, operation, sha }) {
   const descends = await runBounded('git', ['-C', record.worktree, 'merge-base', '--is-ancestor', record.head_before, sha],
     { env: process.env, timeoutSeconds: PROBE_SECONDS, label: 'git merge-base' });
   if (descends.spawnError) return [false, [`git merge-base: ${descends.spawnError}`]];
-  if (descends.code !== 0 || descends.timedOut) return [false, [descends.timeout ?? `${sha} is not a commit descending from ${record.head_before}`]];
+  if (descends.timedOut) return [false, [descends.timeout]];
+  if (descends.code === 1) return [false, [`${sha} is not a commit descending from ${record.head_before}`]];
+  if (descends.code !== 0) {
+    const error = descends.stderr.trim() || descends.signal || `exit ${descends.code}`;
+    return [false, [`git merge-base: ${error}`]];
+  }
   record.coordinator.push({ actor: 'coordinator', operation, sha, recorded_at: new Date().toISOString() });
   writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`);
   return [true, [`${path}: coordinator ${operation} ${sha}`]];

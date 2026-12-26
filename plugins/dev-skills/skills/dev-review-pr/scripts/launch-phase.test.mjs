@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1022,6 +1022,38 @@ test('a writer that leaves uncommitted changes completes, and the coordinator co
   assert.equal(refused.status, 1);
   assert.match(refused.stderr, /is not a commit descending from/);
 });
+
+for (const [n, cause, script, expected] of [
+  [1, 'missing worktree'], [1, 'outside a repository'], [1, 'unknown commit'],
+  [2, 'silent exit', 'exit 42', '42'], [2, 'signal', 'kill -TERM $$', 'SIGTERM'],
+]) {
+  test(`#283 AC-5 case ${n} attribute reports git merge-base failure for ${cause}`, () => {
+    const f = fixture();
+    const env = { ...CLEAN_ENV, PATH: `${f.bin}:${process.env.PATH}`, GIT_CEILING_DIRECTORIES: realpathSync(f.root) };
+    if (script) writeFileSync(join(f.bin, 'git'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    if (cause === 'missing worktree') rmSync(f.repo, { recursive: true });
+    const worktree = cause === 'outside a repository' ? f.home : f.repo;
+    const sha = cause === 'unknown commit' ? 'a'.repeat(40) : f.head;
+    const record = join(f.root, 'record.json');
+    const original = JSON.stringify({ role: 'writer', worktree, head_before: f.head, coordinator: [] });
+    writeFileSync(record, original);
+    const error = expected ?? spawnSync(GIT, ['-C', worktree, 'merge-base', '--is-ancestor', f.head, sha],
+      { ...noInput, encoding: 'utf8', env }).stderr.trim();
+    assert.ok(error);
+    const path = join(f.root, 'stderr');
+    const fd = openSync(path, 'w');
+    try {
+      const result = spawnSync(process.execPath, [HELPER, 'attribute', '--record', record, '--operation', 'commit', '--sha', sha],
+        { stdio: ['ignore', 'ignore', fd], env });
+      assert.equal(result.status, 1);
+    } finally { closeSync(fd); }
+    const stderr = readFileSync(path, 'utf8');
+    assert.equal(readFileSync(record, 'utf8'), original);
+    assert.doesNotMatch(stderr, /is not a commit descending from/);
+    assert.match(stderr, /git merge-base: /);
+    assert.ok(stderr.includes(error), stderr);
+  });
+}
 
 test('both writers run, each only through the bounded worker, and the coordinator commits for them', () => {
   const f = fixture();

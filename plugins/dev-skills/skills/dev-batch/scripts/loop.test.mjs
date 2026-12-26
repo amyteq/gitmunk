@@ -124,7 +124,7 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
       w.edits.push(w.body);
       return ok({});
     }
-    if (args[1] === `repos/${REPO}/issues/40`) { w.reads++; w.onRead?.(w.reads); return ok({ body: w.body }); }
+    if (args[1] === `repos/${REPO}/issues/40`) { w.reads++; w.onRead?.(w.reads); return ok({ body: w.body, updated_at: w.editedAt }); }
     throw new Error(`unexpected gh ${args.join(' ')}`);
   };
   w.claude = (cmd, args, { env, cwd }) => {
@@ -175,7 +175,11 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
   };
   w.set = (name, state) => { Object.values(w.agents).flat().find((a) => a.name === name).state = state; };
   w.ctx = (now) => ({ dir, procRoot: w.procRoot, settings: JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')), gh: w.gh, claude: w.claude, now, host: 'test-host', pid: process.pid });
-  w.tick = (now) => tick(w.ctx(now));
+  w.tick = (now) => {
+    const result = tick(w.ctx(now));
+    if (result.wrote && w.editedAt) w.editedAt = new Date(now).toISOString();
+    return result;
+  };
   w.ledger = () => { const r = findRegion(w.body); return parseLedger(w.body.slice(r.start, r.end)).ledger; };
   // The owner edits the region in the body: `fn` changes the parsed ledger, which is rendered back in place.
   w.edit = (fn) => { const { start, end } = findRegion(w.body); const l = w.ledger(); fn(l); w.body = w.body.slice(0, start) + renderLedger(l, { eol: '\n' }) + w.body.slice(end); };
@@ -2998,7 +3002,7 @@ test('the 15 s check does not count a session still registering as left working'
   assert.equal(waits.length, 8); // woken once the launch is 120 s old and still not listed
 });
 
-function adoptWithQuestion(status, session, { takeover = true, comment = false } = {}) {
+function adoptWithQuestion(status, session, { takeover = true, comment = false, editedAt } = {}) {
   const review = status === 'reviewing';
   const w = world({ rows: [row(1, 41, { status, session: takeover ? session : null, pr: review ? 50 : null })] });
   const q = ask(question41().body, '2026-11-19T10:10:00Z');
@@ -3007,6 +3011,7 @@ function adoptWithQuestion(status, session, { takeover = true, comment = false }
   w.issues[41] = { refined: session !== 'er-i41r', pr: review ? { number: 50 } : null, comments };
   w.agent(session, { state: 'working', record: false });
   w.agents[w.accts[0].dir][0].startedAt = T(10, 5);
+  w.editedAt = editedAt;
   const result = takeover ? reconcile(w.ctx(T(10, 15))) : w.tick(T(10, 15));
   assert.deepEqual(result.launched, []);
   assert.deepEqual(result.adopted ?? result.events.filter(e => e.type === 'adopt').map(e => e.session), [session]);
@@ -3142,6 +3147,112 @@ test('#281 AC-3 case 4 reset relaunches after a successful stop', () => {
   assert.deepEqual(native.tick(T(11, 5)).launched, ['er-i41a2']);
   assert.equal(native.sessions()[0].resetQuestion, undefined);
 });
+
+function resetStalledImplementer(state, { adopted = false, edit = T(14, 20) } = {}) {
+  const w = adopted ? adoptWithQuestion('queued', 'er-i41a', { takeover: false }).w : world({ rows: [row(1, 41)] });
+  if (adopted) {
+    assert.equal(w.sessions()[0].resetQuestion, w.issues[41].comments[0].url);
+    w.set('er-i41a', 'working');
+  } else {
+    w.issues[41] = { refined: true, comments: [] };
+    assert.deepEqual(w.tick(T(10, 15)).launched, ['er-i41a']);
+    assert.equal(w.sessions()[0].resetQuestion, undefined);
+  }
+  w.tick(T(14, 15));
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'stalled: no GitHub progress for 4 h (er-i41a)', 'er-i41a']);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.editedAt = new Date(edit).toISOString();
+  w.issues[41].comments.push(ask(question41().body, new Date(T(14, 21)).toISOString()));
+  w.set('er-i41a', state === 'limited' ? 'blocked' : state);
+  if (state === 'limited') w.logs[w.sessions()[0].id] = "You've hit your session limit · resets 4pm (UTC)";
+  return w;
+}
+
+function checkLateQuestion(w, session, now) {
+  const q = w.issues[41].comments.at(-1);
+  const decision = `[decision on #41](${q.url})`;
+  for (const at of [now, now + 60_000]) {
+    const { launched } = w.tick(at);
+    assert.deepEqual(rowOf(w, 41), ['owner', decision, session]);
+    assert.deepEqual(launched, []);
+    assert.deepEqual(w.pending().filter(e => e.type === 'owner-question').map(e => e.detail), [`#41: ${decision}`]);
+  }
+}
+
+for (const state of ['working', 'done']) {
+  test(`#283 AC-2 case ${state === 'working' ? 1 : 2} adopted implementer is ${state} at reset`, () => {
+    const w = resetStalledImplementer(state, { adopted: true });
+    if (state === 'working') {
+      assert.deepEqual(w.tick(T(14, 25)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a']);
+      w.set('er-i41a', 'done');
+    }
+    checkLateQuestion(w, 'er-i41a', T(14, 30));
+    assert.equal(w.sessions()[0].resetQuestion, w.issues[41].comments[0].url);
+  });
+
+  test(`#283 AC-2 case 5 reviewer is ${state} at reset after a failed stop`, () => {
+    const w = resetAfterFailedStop();
+    w.editedAt = new Date(T(11)).toISOString();
+    questionAfterReport(w, false);
+    w.set('er-pr50', state);
+    if (state === 'working') {
+      assert.deepEqual(w.tick(T(11, 5)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['reviewing', '', 'er-pr50']);
+      w.set('er-pr50', 'done');
+    }
+    checkLateQuestion(w, 'er-pr50', T(11, 10));
+  });
+}
+
+for (const state of ['done', 'stopped', 'limited', 'blocked']) {
+  test(`#283 AC-2 case 3 loop-launched implementer is ${state} at reset`, () => {
+    const w = resetStalledImplementer(state);
+    checkLateQuestion(w, 'er-i41a', T(14, 25));
+    assert.equal(w.sessions()[0].resetQuestion, null);
+  });
+}
+
+for (const status of ['queued', 'waiting']) {
+  test(`#283 AC-2 case 4 adoption from ${status} keeps a late question`, () => {
+    const { w } = adoptWithQuestion(status, 'er-i41a', { takeover: false, editedAt: new Date(T(10, 9)).toISOString() });
+    checkLateQuestion(w, 'er-i41a', T(10, 20));
+  });
+}
+
+test('#283 AC-2 case 6 late question survives an unreadable listing at reset', () => {
+  const w = resetStalledImplementer('done');
+  w.unreadable.add(w.accts[0].dir);
+  assert.deepEqual(w.tick(T(14, 25)).launched, []);
+  assert.equal(w.status()[41], 'queued');
+  w.unreadable.clear();
+  checkLateQuestion(w, 'er-i41a', T(14, 30));
+});
+
+test('#283 AC-2 case 7 a second reset after the late question answers it', () => {
+  const w = resetStalledImplementer('working', { adopted: true });
+  assert.deepEqual(w.tick(T(14, 25)).launched, []);
+  w.stopFails = true;
+  w.set('er-i41a', 'done');
+  checkLateQuestion(w, 'er-i41a', T(14, 30));
+  assert.ok(w.events().some(e => e.type === 'stop-failed'));
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.editedAt = new Date(T(14, 32)).toISOString();
+  w.stopFails = false;
+  assert.deepEqual(w.tick(T(14, 35)).launched, ['er-i41a2']);
+  assert.equal(w.status()[41], 'implementing');
+  assert.equal(w.sessions()[0].resetQuestion, w.issues[41].comments.at(-1).url);
+  assert.equal(w.pending().filter(e => e.type === 'owner-question').length, 1);
+});
+
+for (const edit of [T(14, 21), T(14, 22)]) {
+  test(`#283 AC-2 case 8 reset dismisses a question ${edit === T(14, 21) ? 'at' : 'before'} the edit time`, () => {
+    const w = resetStalledImplementer('done', { adopted: true, edit });
+    assert.deepEqual(w.tick(T(14, 25)).launched, ['er-i41a2']);
+    assert.equal(w.sessions()[0].resetQuestion, w.issues[41].comments.at(-1).url);
+    assert.ok(!w.pending().some(e => e.type === 'owner-question'));
+  });
+}
 
 test('reconcile for takeover adopts listed sessions and keeps unlisted ones unknown', () => {
   const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43, { status: 'reviewing', pr: 51, session: 'er-pr51' })] });
@@ -4730,8 +4841,8 @@ for (const [n, change, next = 'stalled: no progress'] of [
   });
 }
 
-function interruptedReviewer() {
-  const w = reviewerAtLimit({ verdict: 'blocked', rowState: { status: 'blocked', next: 'stalled: no progress' } });
+function interruptedReviewer(rowState = { status: 'blocked', next: 'stalled: no progress' }) {
+  const w = reviewerAtLimit({ verdict: 'blocked', rowState });
   w.onStop = () => { throw new Error('interrupted'); };
   assert.throws(() => w.tick(T(11)), /interrupted/);
   w.onStop = null;
@@ -4748,6 +4859,76 @@ function checkStalledReview(w, minute) {
   assert.deepEqual(w.tick(T(11, minute)).launched, []);
   assert.deepEqual(rowOf(w, 41), ['blocked', 'stalled: no progress', 'er-pr50']);
   assert.deepEqual(w.pending(), []);
+}
+
+function reviewerAtPrompt({ unreadable = false } = {}) {
+  const w = interruptedReviewer();
+  if (unreadable) {
+    w.unreadable.add(w.accts[0].dir);
+    checkStalledReview(w, 2);
+    w.unreadable.clear();
+  }
+  w.set('er-pr50', 'blocked');
+  delete w.logs[w.records[0].id];
+  return w;
+}
+
+test('#283 AC-4 case 1 a prompt after an interrupted stop keeps the stall', () => {
+  const w = reviewerAtPrompt();
+  checkStalledReview(w, 5);
+  assert.equal(w.sessions()[0].reviewStop, true);
+});
+
+for (const unreadable of [false, true]) {
+  test(`#283 AC-4 case ${unreadable ? 3 : 2} approval after a prompt cannot release the stall (unreadable=${unreadable})`, () => {
+    const w = reviewerAtPrompt({ unreadable });
+    const rows = [];
+    for (const [minute, state] of [[5, 'blocked'], [10, 'working'], [15, 'done'], [20, 'done']]) {
+      if (minute === 15) laterReview(w, 'approval-eligible', 12);
+      w.set('er-pr50', state);
+      assert.deepEqual(w.tick(T(11, minute)).launched, []);
+      rows.push(rowOf(w, 41));
+    }
+    assert.deepEqual(rows, Array(4).fill(['blocked', 'stalled: no progress', 'er-pr50']));
+    assert.deepEqual(w.pending(), []);
+  });
+}
+
+for (const state of ['done', 'stopped']) {
+  test(`#283 AC-4 case 4 a reviewer ${state} after a prompt announces only the blocked report`, () => {
+    const w = reviewerAtPrompt();
+    assert.deepEqual(w.tick(T(11, 5)).launched, []);
+    w.set('er-pr50', state);
+    checkReviewEnd(w, 'blocked', T(11, 10), []);
+    checkReviewEnd(w, 'blocked', T(11, 15), []);
+  });
+}
+
+test('#283 AC-4 case 5 reset at a prompt shows the input wait and permits a later merge', () => {
+  const w = reviewerAtPrompt();
+  checkStalledReview(w, 5);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(11, 10)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'session-blocked']);
+  w.set('er-pr50', 'working');
+  assert.deepEqual(w.tick(T(11, 15)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['reviewing', '', 'er-pr50']);
+  laterReview(w, 'approval-eligible', 17);
+  w.set('er-pr50', 'done');
+  assert.deepEqual(w.tick(T(11, 20)).launched, ['er-pr50m']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'session-blocked']);
+});
+
+for (const marked of [false, true]) {
+  test(`#283 AC-4 case 6 a prompt in review needs input (marked=${marked})`, () => {
+    const w = marked ? interruptedReviewer({ status: 'reviewing' }) : reviewerAtLimit({ verdict: 'blocked' });
+    w.set('er-pr50', 'blocked');
+    delete w.logs[w.records[0].id];
+    assert.deepEqual(w.tick(T(11, 5)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'er-pr50 needs input', 'er-pr50']);
+    assert.deepEqual(w.pending().map(e => e.type), ['session-blocked']);
+  });
 }
 
 test('#281 AC-2 case 1 a working reviewer leaves the stall in place', () => {

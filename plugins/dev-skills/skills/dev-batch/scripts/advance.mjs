@@ -76,8 +76,8 @@ function wanted(f) {
 }
 
 export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
-// An interrupted stop cannot settle the result until the reviewer is visibly idle or ended.
-export const awaitingReviewer = reviewer => reviewer?.state === 'working' || reviewer?.state === 'unknown';
+// A prompt after an interrupted stop still leaves the reviewer's result pending.
+export const awaitingReviewer = reviewer => ['working', 'blocked', 'unknown'].includes(reviewer?.state);
 // A worker can ask before adoption. The stall clock still starts at startedAt.
 export const questionStart = session => session?.listedStart ?? session?.startedAt;
 
@@ -200,6 +200,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
       const adopted = inStage(step, s);
       return step === 'refine' && adopted ? { ...adopted, session: s.name } : adopted;
     }
+    // A session can ask after the reset and end before the loop sees either.
+    if (answered && s && hasQuestion(s, answered)) return halt('owner', decision, 'owner-question');
     if (step !== 'merge') return launch(step, 1);
     if (settings.merge !== 'auto') return to('owner', WAITING.merge);
     return mergeLock === 'held' ? to('reviewing', WAITING.lock) : launch('merge', 1);

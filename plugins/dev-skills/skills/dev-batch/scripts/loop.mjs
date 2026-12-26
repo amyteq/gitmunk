@@ -265,9 +265,11 @@ export function tick(ctx) {
   const guard = (fn) => { try { return { value: fn() }; } catch (e) { if (e instanceof GithubUnavailable) return { down: githubDown(e) }; throw e; } };
 
   // 1. The source and its ledger region; GitHub comes first, so a failure aborts before any launch or write.
-  const source = guard(() => readSource({ repo: s.repo, src: s.src, gh }).body);
+  const source = guard(() => readSource({ repo: s.repo, src: s.src, gh }));
   if (source.down) return source.down;
-  const body = source.value;
+  const { body, editedAt } = source.value;
+  // Only a question strictly newer than this snapshot is known to postdate the owner's reset.
+  const lateQuestion = q => Date.parse(q?.at) > Date.parse(editedAt);
   const found = findRegion(body);
   const lastText = read(at('ledger.last.md'));
   const lastRaw = lastText && parseLedger(lastText, { repo: s.repo }).ledger;
@@ -552,8 +554,11 @@ export function tick(ctx) {
       }
     }
     if (row.resetFrom !== undefined) {
+      const late = lateQuestion(f.ownerQuestion);
       for (const worker of workers) {
-        if (worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
+        // An explicit null keeps the question open even if the listing is unreadable this tick.
+        if (late) worker.resetQuestion ??= null;
+        else if (worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
           worker.resetQuestion = f.ownerQuestion?.url ?? null;
         }
       }
@@ -734,7 +739,9 @@ export function tick(ctx) {
       adoptable.delete(agent.name);
       records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state });
-      if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion) records.at(-1).resetQuestion = d.facts.ownerQuestion.url;
+      if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !lateQuestion(d.facts.ownerQuestion)) {
+        records.at(-1).resetQuestion = d.facts.ownerQuestion.url;
+      }
       if (slots.length) records.at(-1).slots = slots;
       d.next.session = agent.name;
       free--;
