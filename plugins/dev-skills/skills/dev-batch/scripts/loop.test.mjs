@@ -3425,6 +3425,93 @@ test('#283 AC-2 the owner reply still permits explicit refinement from the decis
   assert.equal(w.pending().at(-1).type, 'coordinator-refine');
 });
 
+function implementerQuestion({ adopted = false, answer = true } = {}) {
+  const w = adopted ? adoptWithQuestion('queued', 'er-i41a', { takeover: false }).w : resetStalledImplementer('done');
+  const { comments } = w.issues[41];
+  if (adopted) comments.push(question41());
+  checkLateQuestion(w, 'er-i41a', T(14, 25));
+  assert.equal(w.sessions()[0].resetQuestion, adopted ? comments[0].url : null);
+  if (answer) {
+    comments.push(ask('Use CSV.', new Date(T(14, 28)).toISOString()));
+    assert.deepEqual(w.tick(T(14, 30)).launched, []);
+    assert.deepEqual(w.pending().slice(-2).map(e => e.type), ['owner-question', 'owner-reply']);
+  }
+  return w;
+}
+
+function releaseHold(w) {
+  w.edit(l => { l.rows[0].status = 'hold'; });
+  assert.deepEqual(w.tick(T(14, 35)).launched, []);
+  assert.equal(w.status()[41], 'hold');
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  if (w.editedAt) w.editedAt = new Date(T(14, 39)).toISOString();
+}
+
+for (const adopted of [true, false]) {
+  test(`#283 AC-2 releasing a hold respects a comment answer with resetQuestion set to ${adopted ? 'an earlier URL' : 'null'}`, () => {
+    const w = implementerQuestion({ adopted });
+    releaseHold(w);
+    const pending = w.pending();
+    for (const minute of [40, 45]) {
+      assert.deepEqual(w.tick(T(14, minute)).launched, minute === 40 ? ['er-i41a2'] : []);
+      assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a2']);
+      assert.deepEqual(w.pending(), pending);
+    }
+  });
+}
+
+test('#283 AC-2 releasing a hold keeps an unanswered question visible', () => {
+  const w = implementerQuestion({ adopted: true, answer: false });
+  releaseHold(w);
+  checkLateQuestion(w, 'er-i41a', T(14, 40));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+});
+
+function reviewAfterReply({ stopFails = false } = {}) {
+  const w = implementerQuestion();
+  // A second reset would mark the implementer's question answered on its record.
+  assert.deepEqual(tick({ ...w.ctx(T(14, 35)), refine: 41 }).launched, ['er-i41r']);
+  w.set('er-i41r', 'done');
+  w.issues[41].pr = { number: 50 };
+  assert.deepEqual(w.tick(T(14, 40)).launched, ['er-pr50']);
+  w.stopFails = stopFails;
+  w.set('er-pr50', 'done');
+  Object.assign(w.issues[41].pr, { approved: true, checks: 'PENDING' });
+  assert.deepEqual(w.tick(T(14, 45)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['reviewing', 'waiting for checks to finish', 'er-pr50']);
+  return w;
+}
+
+test('#283 AC-2 the latest session lets the merge launch after checks even if the reply to the implementer disappears', () => {
+  const w = reviewAfterReply();
+  const pending = w.pending();
+  w.issues[41].comments.pop();
+  assert.deepEqual(w.tick(T(14, 50)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['reviewing', 'waiting for checks to finish', 'er-pr50']);
+  w.issues[41].pr.checks = 'SUCCESS';
+  assert.deepEqual(w.tick(T(14, 55)).launched, ['er-pr50m']);
+  assert.deepEqual(rowOf(w, 41), ['merging', '', 'er-pr50m']);
+  assert.deepEqual(w.pending(), pending);
+});
+
+for (const state of ['working', 'done']) {
+  test(`#283 AC-2 a second late question and plain comment during checks block automatic merge with the reviewer ${state}`, () => {
+    const w = reviewAfterReply({ stopFails: true });
+    assert.ok(w.events().some(e => e.type === 'stop-failed' && e.session === 'er-pr50'));
+    w.stopFails = false;
+    w.set('er-pr50', state);
+    const q = ask(question41().body, new Date(T(14, 46)).toISOString());
+    w.issues[41].comments.push(q, ask('Working on it.', new Date(T(14, 47)).toISOString()));
+    w.issues[41].pr.checks = 'SUCCESS';
+    const pending = w.pending().length;
+    assert.deepEqual(w.tick(T(14, 50)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${q.url})`, 'er-pr50']);
+    assert.deepEqual(w.tick(T(14, 55)).launched, []);
+    assert.equal(w.status()[41], 'owner');
+    assert.deepEqual(w.pending().slice(pending).map(e => e.type), [state === 'working' ? 'owner-question' : 'owner-reply']);
+  });
+}
+
 test('reconcile for takeover adopts listed sessions and keeps unlisted ones unknown', () => {
   const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43, { status: 'reviewing', pr: 51, session: 'er-pr51' })] });
   rmSync(join(w.dir, 'ledger.last.md')); // another machine: nothing local

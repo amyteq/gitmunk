@@ -274,7 +274,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const previous = facts.droppedPr === row.pr ? { ...row, pr: null, head: null } : row;
   if (!out) return { ...keep(previous), refineWait };
 
-  if (!baseline && awaitingLaunch(row) && sessions.length && hasQuestion(sessions.at(-1), true)
+  // After a failed stop, a worker comment posted since the last idle observation can look like an answer.
+  if (!baseline && (!facts.ownerAnswer || facts.lateQuestion) && awaitingLaunch(row) && sessions.length && hasQuestion(sessions.at(-1), true)
       && (awaitingLaunch(out) || out.actions.some(a => a.type === 'launch'))) out = halt('owner', decision, 'owner-question');
   let { status, next, actions } = out;
   const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
