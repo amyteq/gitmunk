@@ -8,7 +8,7 @@ import { activeCooling, coolUntil } from '../../../scripts/codex-profiles.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, awaitingLaunch, awaitingReviewer, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
+import { advance, awaitingLaunch, awaitingReviewer, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, questionStart, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -597,14 +597,16 @@ export function tick(ctx) {
     if (f.labelHolds.length && !FINISHED.has(next.status)) recordHolds(next, row, f.labelHolds, repo);
     return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, adopt, next, refineWait, finishedRefiners };
   };
-  // Reconcile a merge worker's question before new merges, so it can take or release the lock this tick.
+  // Decide the holder first, then any running merge workers, before competing launches.
+  const merging = new Set(records.filter(x => x.stage === 'merge' && LIVE.has(x.state)).map(keyOf));
   const order = dispatchOrder(rows.map(row => {
     const f = facts.get(keyOf(row));
     const repo = repoOf(row);
-    const merging = f?.ownerQuestion && ((row.status === 'owner' && ownsLock(row, holders.get(repo)))
-      || (f.lateQuestion && f.pr && listedMerge(repo, f.pr.number)));
-    const priority = f ? f.priority : row.priority;
-    return { row, batch: row.batch, priority: merging ? -1 : priority };
+    if (f?.lateQuestion && f.pr) f.listedMerge = listedMerge(repo, f.pr.number);
+    let priority = f ? f.priority : row.priority;
+    if (ownsLock(row, holders.get(repo))) priority = -2;
+    else if (f?.listedMerge || merging.has(keyOf(row))) priority = -1;
+    return { row, batch: row.batch, priority };
   }));
   const decision = new Map(order.map(({ row }) => [row, decideRow(row)]));
   const decided = rows.map((row) => decision.get(row));
@@ -687,8 +689,7 @@ export function tick(ctx) {
       }
     }
   }
-  // A question can replace a launch. Adopt its worker before counting capacity and taking merge locks,
-  // even during a pause. Ordinary launches use the same lookup after their launch gates below.
+  // Adopt the worker that asked before checking capacity or pause, so its merge lock and slot count.
   const recorded = new Set(records.map((x) => x.name));
   const adoptable = new Map(); // live sessions that no record knows, by name
   for (const [alias, list] of Object.entries(agents)) {
@@ -706,8 +707,12 @@ export function tick(ctx) {
       adoptable.delete(agent.name);
       const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
-      if (d.adopt) rec.resetQuestion = null;
-      else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
+      if (d.adopt) {
+        rec.resetQuestion = null;
+        // The next tick will count a comment since the listed start as the worker's own.
+        if (!d.facts.labelHolds.length && Date.parse(d.facts.ownerAnswer?.at) >= Date.parse(questionStart(rec)))
+          d.actions.find(a => a.kind === 'owner-question').judgment = true;
+      } else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
       const slots = slotsNeeded(s, d.facts.labels, stage);
       if (slots.length) rec.slots = slots;
       records.push(rec);
@@ -985,7 +990,7 @@ export function tick(ctx) {
       const key = digest(q.url.toLowerCase());
       const receipt = receipts[key];
       const edited = hasInterview(q) || receipt?.seen;
-      const stage = askingStage(d.row, receipt, records.filter(r => keyOf(r) === keyOf(d.row)));
+      const stage = askingStage({ ...d.row, session: d.next.session }, receipt, records.filter(r => keyOf(r) === keyOf(d.row)));
       if (!edited && !receipt) observations.set(key, { question: questionKey(q.body), stage });
       if (edited) {
         d.actions = d.actions.filter(a => a.kind !== 'owner-question' && a.kind !== 'owner-reply');

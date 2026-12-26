@@ -159,6 +159,19 @@ test('advance: a merged mention waits for issue closure on successive calls', ()
 // [name, input, expected]. Input defaults: issue #41, merge=auto, rounds=10, authorized, lock free, now 12:00.
 // Expected `next` defaults to '' and `actions` to []; an event's free-text detail is checked apart.
 const cases = [
+  ['#285 AC-5 case 4 a live merge with a question leaves another holder’s lock alone',
+    { row: at('owner', DECISION), facts: { ...APPROVED, ...QUESTION }, mergeLock: 'held', sessions: [ses('er-pr55m', 'merge', 'working')] },
+    at('owner', DECISION)],
+  ['#285 AC-5 case 4 an earlier live merge with a question still needs the free lock',
+    { row: at('owner', DECISION), facts: { ...APPROVED, ...QUESTION },
+      sessions: [ses('er-pr55m', 'merge', 'working'), ses('er-pr55m2', 'merge', 'stopped')] },
+    { ...at('owner', DECISION), actions: [LOCK] }],
+  ['#285 AC-5 case 4 a live reviewer with a question needs no merge lock',
+    { row: at('owner', DECISION), facts: { ...APPROVED, ...QUESTION }, sessions: [ses('er-pr55', 'review', 'working')] },
+    at('owner', DECISION)],
+  ['#285 AC-5 case 4 a held merge worker needs no lock once the PR has merged',
+    { row: heldRow, facts: heldFacts({ ...MERGED, recorded: mergedRecorded }), sessions: [ses('er-pr55m', 'merge', 'working')] },
+    heldProgress('merging', 'merged; waiting for the issue to close')],
   ['#285 AC-3 case 2 the latest native refiner still needs an answer during a wait',
     { row: at('waiting'), facts: { ...READY, ownerQuestion: { ...earlyQuestion.ownerQuestion, beforeVerdict: true } },
       sessions: [ses('er-i41r', 'refine', 'done', { resetQuestion: null })] },

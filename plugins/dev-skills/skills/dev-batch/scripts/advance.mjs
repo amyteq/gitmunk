@@ -165,12 +165,14 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     }
     return { ...pr, held: true, ...to('reviewing') };
   }
+  const liveMerge = !facts.pr?.merged && sessions.some(s => s.stage === 'merge' && LIVE.has(s.state));
+  const lock = needed => needed && mergeLock === 'free' ? [{ type: 'lock' }] : !needed && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   if (isHeld(row)) {
     const progress = manualProgress();
     for (const s of sessions) {
       if (IDLE.has(s.state) && stageReached(s.stage, facts)) progress.actions.push({ type: 'stop', session: s.name });
     }
-    if (mergeLock === 'mine' && !sessions.some((s) => s.stage === 'merge' && LIVE.has(s.state))) progress.actions.push({ type: 'unlock' });
+    progress.actions.push(...lock(liveMerge));
     return { ...progress, refineWait };
   }
 
@@ -272,18 +274,16 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     else out = inStage(stage, s);
   } else out = goTo(want); // queued, waiting, and the waits above
   const previous = facts.droppedPr === row.pr ? { ...row, pr: null, head: null } : row;
-  if (!out) return { ...keep(previous), refineWait };
+  if (!out) return { ...keep(previous), actions: lock(liveMerge), refineWait };
 
-  // A ready verdict settles an earlier question unless the latest worker was the refiner itself.
   const last = sessions.at(-1);
   const settled = q?.beforeVerdict && facts.verdict?.state === 'ready' && last?.stage !== 'refine';
-  // A worker comment after a failed stop can look like an answer. Without a record, the owner row
-  // must remember a late question before the loop's next ledger write changes the edit time.
+  // Remember a late question before the next ledger write, even if a worker comment looks like an answer.
   const proposed = out.actions.find(a => a.type === 'launch');
   if (!baseline && !settled && awaitingLaunch(row) && (proposed || awaitingLaunch(out))
       && (facts.lateQuestion || (last && !facts.ownerAnswer)) && hasQuestion(last, true)) {
     out = halt('owner', decision, 'owner-question');
-    if (proposed) out.adopt = proposed; // Look for a running worker only. Never dispatch this launch.
+    if (proposed || facts.listedMerge) out.adopt = proposed ?? { stage: 'merge', attempt: 1 };
   }
   let { status, next, actions } = out;
   const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
@@ -296,6 +296,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = [];
   }
   if (facts.labelHolds?.length) {
+    if (actions.some(a => a.kind === 'owner-reply')) ({ next, actions } = keep(row));
     if (actions.some((a) => a.type === 'launch')) ({ status, next } = deferLaunch(row, facts));
     actions = actions.filter((a) => a.type !== 'launch' && a.kind !== 'implement-handoff');
   }
@@ -308,12 +309,11 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = actions.filter(a => a.type !== 'event' || (a.kind === 'owner-question' && (released || row.recheck)) || (released && a.kind === 'implement-handoff'));
   }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
-  const needsLock = !facts.pr?.merged && (out.adopt?.stage === 'merge' || actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
-  const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
+  const needsLock = liveMerge || out.adopt?.stage === 'merge' || actions.some(a => a.type === 'launch' && a.stage === 'merge');
   // §11: without idleAt, stopping the worker that asked lets later comments count as owner replies.
   const asked = status === 'owner' && next === decision;
   // Retry a failed reviewer stop even after the row has announced the result.
   const stops = sessions.filter(s => IDLE.has(s.state) && (RANK[s.stage] < RANK[want] || asked
     || (s === reviewer && s.state === 'limited' && facts.pr?.reviewEnded && (announced || next.startsWith('review ended '))))).map(s => ({ type: 'stop', session: s.name }));
-  return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock, ...actions] };
+  return { ...out, status, pr: facts.pr?.number ?? previous.pr, head: facts.pr?.head?.slice(0, 7) ?? previous.head, next, refineWait: waiting ? { verdict, question } : undefined, actions: [...stops, ...lock(needsLock), ...actions] };
 }
