@@ -3002,9 +3002,9 @@ test('the 15 s check does not count a session still registering as left working'
   assert.equal(waits.length, 8); // woken once the launch is 120 s old and still not listed
 });
 
-function adoptWithQuestion(status, session, { takeover = true, comment = false, editedAt } = {}) {
+function adoptWithQuestion(status, session, { takeover = true, comment = false, editedAt, other = [] } = {}) {
   const review = status === 'reviewing';
-  const w = world({ rows: [row(1, 41, { status, session: takeover ? session : null, pr: review ? 50 : null })] });
+  const w = world({ rows: [row(1, 41, { status, session: takeover ? session : null, pr: review ? 50 : null }), ...other] });
   const q = ask(question41().body, '2026-11-19T10:10:00Z');
   const comments = [q];
   if (comment) comments.push(ask('Working on it.', '2026-11-19T10:12:00Z'));
@@ -3412,6 +3412,20 @@ test('#283 AC-2 a question during implementation leaves an active row without a 
   assert.equal(w.sessions()[0].resetQuestion, undefined);
 });
 
+test('#283 AC-2 a reset marks only the latest of two reviewers with announced results', () => {
+  const w = world({ rows: [row(1, 41, { status: 'blocked', next: 'review ended blocked', session: 'er-pr502', pr: 50 })] });
+  w.issues[41] = { pr: { number: 50 } };
+  for (const name of ['er-pr50', 'er-pr502']) {
+    w.agent(name, { stage: 'review', issue: 41, pr: 50, state: 'stopped' });
+    const reviewer = w.records.at(-1);
+    reviewer.announcedReview = publishedRound(reviewer.runId, w.records.length, 'blocked').url;
+  }
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  w.edit(l => { l.rows[0].status = 'queued'; l.authorization = null; });
+  assert.deepEqual(w.tick(T(11)).launched, []);
+  assert.deepEqual(w.sessions().map(r => r.resetQuestion), [undefined, null]);
+});
+
 test('#283 AC-2 the owner reply still permits explicit refinement from the decision row', () => {
   const { w, comments } = adoptWithQuestion('queued', 'er-i41a', { takeover: false });
   comments.push(question41());
@@ -3425,8 +3439,8 @@ test('#283 AC-2 the owner reply still permits explicit refinement from the decis
   assert.equal(w.pending().at(-1).type, 'coordinator-refine');
 });
 
-function implementerQuestion({ adopted = false, answer = true } = {}) {
-  const w = adopted ? adoptWithQuestion('queued', 'er-i41a', { takeover: false }).w : resetStalledImplementer('done');
+function implementerQuestion({ adopted = false, answer = true, other = [] } = {}) {
+  const w = adopted ? adoptWithQuestion('queued', 'er-i41a', { takeover: false, other }).w : resetStalledImplementer('done', { other });
   const { comments } = w.issues[41];
   if (adopted) comments.push(question41());
   checkLateQuestion(w, 'er-i41a', T(14, 25));
@@ -3438,6 +3452,107 @@ function implementerQuestion({ adopted = false, answer = true } = {}) {
   }
   return w;
 }
+
+const interviewAnswer = time => `\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-11-19 ${time} UTC | Q1 | CSV | — | — |`;
+
+function refineAfterInterview(w) {
+  const q = w.issues[41].comments.at(-1);
+  q.body += interviewAnswer('14:42');
+  assert.deepEqual(w.tick(T(14, 43)).launched, []);
+  assert.equal(w.pending().at(-1).type, 'owner-interview');
+  assert.deepEqual(rowOf(w, 41).slice(0, 2), ['owner', `[decision on #41](${q.url})`]);
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  const result = tick({ ...w.ctx(T(14, 45)), refine: 41 });
+  assert.deepEqual(result.launched, []);
+  assert.deepEqual(result.events.filter(e => e.type === 'coordinator-refine').map(e => e.detail.question), [q.url]);
+  assert.deepEqual(rowOf(w, 41), ['refining', 'awaiting coordinator refinement requested 2026-11-19T14:45:00.000Z', null]);
+}
+
+test('#283 AC-2 an interview answer without a reply permits explicit refinement from the decision row', () => {
+  refineAfterInterview(implementerQuestion({ adopted: true, answer: false }));
+});
+
+function coordinatorQuestion() {
+  const w = implementerQuestion({ adopted: true, other: [row(2, 42, { status: 'blocked' })] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  assert.deepEqual(tick({ ...w.ctx(T(14, 35)), refine: 41 }).launched, []);
+  assert.equal(w.pending().at(-1).type, 'coordinator-refine');
+  const q = ask(question41().body, new Date(T(14, 38)).toISOString());
+  w.issues[41].comments.push(q);
+  for (const minute of [40, 41]) {
+    assert.deepEqual(w.tick(T(14, minute)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${q.url})`, null]);
+  }
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question', 'owner-reply', 'coordinator-refine', 'owner-question']);
+  refineAfterInterview(w);
+  assert.deepEqual(w.tick(T(14, 46)).launched, []);
+  assert.equal(w.status()[41], 'refining');
+  assert.equal(w.sessions()[0].resetQuestion, w.issues[41].comments[0].url);
+  return w;
+}
+
+const readyVerdict = () => ask('<!-- dev-batch:verdict issue=41 revision=1 state=ready -->', new Date(T(14, 48)).toISOString());
+
+for (const wait of ['dependency', 'authorization']) {
+  test(`#283 AC-2 waiting for ${wait === 'dependency' ? 'a dependency' : 'authorization'} after a ready verdict keeps the coordinator's interview answer`, () => {
+    const w = coordinatorQuestion();
+    const pending = w.pending();
+    w.issues[41].comments.push(readyVerdict());
+    if (wait === 'dependency') w.edit(l => { l.rows[0].deps = [42]; });
+    else w.edit(l => { l.authorization = null; });
+    for (const minute of [50, 51]) {
+      assert.deepEqual(w.tick(T(14, minute)).launched, []);
+      assert.deepEqual(rowOf(w, 41), wait === 'dependency' ? ['waiting', '', null] : ['owner', "waiting for the owner's authorization", null]);
+      assert.deepEqual(w.pending(), pending);
+    }
+    if (wait === 'dependency') w.issues[42] = { closed: 'COMPLETED', pr: { number: 51, merged: true } };
+    else w.edit(l => { l.authorization = AUTH; });
+    for (const minute of [55, 56]) {
+      assert.deepEqual(w.tick(T(14, minute)).launched, minute === 55 ? ['er-i41a2'] : []);
+      assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a2']);
+      assert.deepEqual(w.pending(), pending);
+    }
+  });
+}
+
+test('#283 AC-2 a verdict during a deferred handover updates only marked workers once refinement settles', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })] });
+  const q = question41();
+  w.issues[41] = { refined: true, comments: [q] };
+  w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'stopped' });
+  w.records[0].resetQuestion = null;
+  w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'done' });
+  assert.deepEqual(w.tick(T(11)).stopped, ['er-i41a']);
+  refineAfterInterview(w);
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator', selection: 'next' }));
+  w.edit(l => { l.authorization = null; });
+  assert.deepEqual(w.tick(T(14, 46)).launched, []);
+  assert.equal(w.loop().refineWaits[REPO + '#41'].question, q.url);
+  assert.deepEqual(w.sessions().map(r => r.resetQuestion), [null, undefined]);
+  w.issues[41].comments.push(readyVerdict());
+  assert.deepEqual(w.tick(T(14, 50)).launched, []);
+  assert.deepEqual(w.sessions().map(r => r.resetQuestion), [q.url, undefined]);
+  w.edit(l => { l.authorization = AUTH; });
+  assert.deepEqual(w.tick(T(14, 55)).launched, ['er-i41a2']);
+});
+
+test('#283 AC-2 a new unanswered question survives the wait after coordinator refinement', () => {
+  const w = coordinatorQuestion();
+  const pending = w.pending().length;
+  w.edit(l => { l.authorization = null; });
+  w.editedAt = new Date(T(14, 46)).toISOString();
+  const q = ask(question41().body, new Date(T(14, 49)).toISOString());
+  w.issues[41].comments.push(readyVerdict(), q);
+  assert.deepEqual(w.tick(T(14, 50)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['owner', "waiting for the owner's authorization", null]);
+  assert.equal(w.sessions()[0].resetQuestion, w.issues[41].comments[0].url);
+  w.edit(l => { l.authorization = AUTH; });
+  for (const minute of [55, 56]) {
+    assert.deepEqual(w.tick(T(14, minute)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${q.url})`, null]);
+    assert.deepEqual(w.pending().slice(pending).map(e => e.type), ['owner-question']);
+  }
+});
 
 function releaseHold(w) {
   w.edit(l => { l.rows[0].status = 'hold'; });
@@ -7473,8 +7588,7 @@ test('an edited interview wakes the linked row once per change across ticks and 
 
 test('v2 first observation of an interview replaces the prompt only in its own repository', () => {
   const q = ask('<!-- dev-batch:owner issue=41 -->\nQ1: Format?', '2026-11-19T10:30:00Z');
-  const other = { ...q, url: q.url.replace(REPO, LIB), body: q.body +
-    '\n\n### Decisions (dev-interview)\n\n| Date | ID | Decision | Words | Follow-ups |\n|---|---|---|---|---|\n| 2026-11-19 10:40 UTC | Q1 | CSV | — | — |' };
+  const other = { ...q, url: q.url.replace(REPO, LIB), body: q.body + interviewAnswer('10:40') };
   const w = v2world([REPO, LIB].map((repo, i) => row2(i + 1, repo, 41, { status: 'owner' })));
   w.issues[41] = { comments: [q] };
   w.issues[lib(41)] = { comments: [other] };

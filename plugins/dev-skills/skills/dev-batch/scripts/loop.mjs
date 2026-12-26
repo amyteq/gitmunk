@@ -578,6 +578,10 @@ export function tick(ctx) {
       }
       r = { ...r, status: 'waiting', next: '', actions: r.actions.filter((a) => a.type === 'stop') };
     }
+    const retired = (assignment ? assignment.event?.detail : prior)?.question;
+    if (retired && retired === f.ownerQuestion?.url && !r.refineWait && awaitingLaunch(r)) {
+      for (const worker of workers) if (worker.resetQuestion !== undefined) worker.resetQuestion = retired;
+    }
     // #58: a merge that waits for a full slot leaves the lock, free or its own, to a later row, unless a merge session of its row may still merge (live, or listed for step 7 to adopt).
     const launch = r.actions.find((a) => a.type === 'launch');
     if (assignment && launch) row = { ...row, ...deferLaunch(row, f) }; // A deferred dispatch must release the old receipt's slot.
@@ -737,9 +741,7 @@ export function tick(ctx) {
       adoptable.delete(agent.name);
       records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state });
-      if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) {
-        records.at(-1).resetQuestion = d.facts.ownerQuestion.url;
-      }
+      if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) records.at(-1).resetQuestion = d.facts.ownerQuestion.url;
       if (slots.length) records.at(-1).slots = slots;
       d.next.session = agent.name;
       free--;

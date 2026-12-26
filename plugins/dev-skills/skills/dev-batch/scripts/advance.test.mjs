@@ -175,6 +175,10 @@ const cases = [
     { row: heldRow, facts: heldFacts(earlyQuestion), sessions: [ses('er-pr55', 'review', 'done', { ...adopted, resetQuestion: URL })] },
     heldProgress('reviewing')],
   // queued
+  ['#283 AC-2 a late question leaves the issue-closed judgment on a queued row',
+    { row: at('queued'), facts: { ...QUESTION, lateQuestion: true, closedAs: 'not planned' },
+      sessions: [ses('er-i41a', 'implement', 'stopped', { resetQuestion: null })] },
+    { status: 'blocked', next: 'issue closed (not planned) without a merged PR of this batch', actions: [event('issue-closed', true)] }],
   ['queued without a current task → refine', { row: at('queued') }, { status: 'refining', actions: [launch('refine')] }],
   ['queued with a current task and a ready verdict → implement, no refine (§9 already-refined)',
     { row: at('queued'), facts: READY }, { status: 'implementing', actions: [launch('implement')] }],
