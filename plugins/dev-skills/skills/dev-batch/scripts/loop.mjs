@@ -491,8 +491,8 @@ export function tick(ctx) {
   const listedAgents = Object.entries(agents).flatMap(([alias, list]) => (list ?? []).map(x => ({ ...x, alias })));
   const unrecorded = listedAgents.filter(x => !recorded.has(x.name));
   const running = x => x.state === 'working' || x.state === 'blocked';
-  const listedMerge = (repo, pr = '\\d+') => unrecorded.some(x => running(x) && inRepo(repo, x)
-    && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name));
+  const listedMerge = (repo, pr) => unrecorded.some(x => running(x) && inRepo(repo, x)
+    && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr ?? '\\d+'}m\\d*$`).test(x.name));
   const holders = new Map();
   const liveRow = (k) => rows.some((r) => keyOf(r) === k && !FINISHED.has(r.status));
   // Deleting the row retires a takeover record that no account could identify.
@@ -611,22 +611,24 @@ export function tick(ctx) {
     const f = facts.get(keyOf(row));
     const repo = repoOf(row);
     const q = f?.ownerQuestion;
-    if (f?.pr) {
+    if (q && unreadable.length && f.pr?.evidence.ok) {
       const workers = records.filter(x => keyOf(x) === keyOf(row));
       const last = workers.at(-1);
-      const open = q && (f.lateQuestion || row.next.endsWith(`(${q.url})`)
+      const open = f.lateQuestion || row.next.endsWith(`(${q.url})`)
         || (last && last.resetQuestion !== q.url && Date.parse(q.at) > Date.parse(questionStart(last))
-          && row.resetFrom === undefined && (!awaitingLaunch(row) || (last.resetQuestion !== undefined && !f.ownerAnswer))));
-      f.possibleMerge = listedMerge(repo, f.pr.number) || (unreadable.length && f.pr.evidence.ok && open
-        && !workers.some(x => workingAt(x, Date.parse(q.at))));
-      if (f.possibleMerge) merging.add(keyOf(row));
-    } else if (q?.beforeVerdict && f.verdict?.state === 'ready' && (display.refineOwner ?? 'native') === 'native') {
+          && row.resetFrom === undefined && (!awaitingLaunch(row) || (last.resetQuestion !== undefined && !f.ownerAnswer)));
+      if (open && !workers.some(x => workingAt(x, Date.parse(q.at)))) f.possibleMerge = 'unseen';
+    } else if (q?.beforeVerdict && !f.pr && f.verdict?.state === 'ready' && (display.refineOwner ?? 'native') === 'native') {
       const name = new RegExp(`^${abbrOf(s, repo)}-i${row.issue}r\\d*$`);
       const matches = unrecorded.filter(x => name.test(x.name) && inRepo(repo, x) && new Date(x.startedAt) <= Date.parse(q.at));
       f.listedRefiner = matches.find(x => x.state === 'working' && x.status !== 'idle') ?? matches.find(x => x.state === 'blocked') ?? matches[0];
     }
+    const mine = ownsLock(row, holders.get(repo));
+    const pr = f?.pr?.number ?? row.pr;
+    if (f && (pr || mine) && !(f.pr ?? f.recorded)?.merged && listedMerge(repo, pr)) f.possibleMerge = 'listed';
+    if (f?.possibleMerge) merging.add(keyOf(row));
     let priority = f ? f.priority : row.priority;
-    if (ownsLock(row, holders.get(repo))) priority = -2;
+    if (mine) priority = -2;
     else if (merging.has(keyOf(row))) priority = -1;
     return { row, batch: row.batch, priority };
   }));
@@ -728,12 +730,9 @@ export function tick(ctx) {
       const listed = refiner && running(refiner) ? { alias: refiner.alias, agent: refiner } : adoptable.get(name);
       if (!inRepo(repo, listed?.agent)) continue;
       const { alias, agent } = listed;
-      if (d.adopt) {
-        const start = new Date(agent.startedAt);
-        // A proposed launch can also pick up a worker to account for its progress comment.
-        const progress = !search && stage !== 'merge' && start <= Date.parse(d.facts.ownerAnswer?.at);
-        if (!progress && start > Date.parse(d.facts.ownerQuestion.at)) continue;
-      }
+      // A proposed launch can also pick up a worker to account for its progress comment.
+      const reply = !search && stage !== 'merge' ? d.facts.ownerAnswer : null;
+      if (d.adopt && new Date(agent.startedAt) > Date.parse(reply?.at ?? d.facts.ownerQuestion.at)) continue;
       adoptable.delete(agent.name);
       const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
