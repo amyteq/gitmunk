@@ -54,6 +54,9 @@ const listedStart = agent => {
   const at = new Date(agent?.startedAt || NaN);
   return Number.isNaN(+at) ? {} : { listedStart: at.toISOString() };
 };
+// Use the same work intervals as issueFacts uses to distinguish replies from worker comments.
+const workingAt = (rec, at) => at >= Date.parse(questionStart(rec)) && (!rec.endedAt || at <= Date.parse(rec.endedAt))
+  && (!rec.idleAt || at <= Date.parse(rec.idleAt) || rec.workSpans?.some(([from, to]) => from <= at && at <= to));
 const ENDED = new Set(['stopped', 'failed']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable; never working or unknown
 const FINISHED = new Set(['merged', 'removed']);
@@ -486,8 +489,9 @@ export function tick(ctx) {
   const lockRepos = v2 ? [...new Set([s.repo, ...rows.map(repoOf)])] : [s.repo];
   const holders = new Map();
   const liveRow = (k) => rows.some((r) => keyOf(r) === k && !FINISHED.has(r.status));
+  // Deleting the row retires a takeover record that no account could identify.
   const ownFree = (k) => rows.some((r) => keyOf(r) === k && r.status === 'merged')
-    || (!liveRow(k) && !records.some((x) => keyOf(x) === k && x.stage === 'merge' && LIVE.has(x.state)));
+    || (!liveRow(k) && !records.some((x) => keyOf(x) === k && x.stage === 'merge' && LIVE.has(x.state) && (x.account || x.transport === 'codex')));
   for (const repo of lockRepos) {
     const lr = lockRepo(repo);
     let h = readLock(dir, lr);
@@ -518,9 +522,11 @@ export function tick(ctx) {
     const f = facts.get(keyOf(r));
     return isHeld(r) ? f?.completed && f.recorded?.merged : r.status === 'merged' || mergeCompletesRow(f);
   }).map(keyOf));
-  // An unrecorded merge session of the row's PR in the row's checkout, named with its repository's abbreviation in `v=2` (AC3.e).
-  const listedMerge = (repo, pr) => Object.values(agents).some((l) => l?.some((x) => (x.state === 'working' || x.state === 'blocked') && inRepo(repo, x)
-    && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
+  const recorded = new Set(records.map(x => x.name));
+  const listedAgents = Object.values(agents).flatMap(list => list ?? []);
+  const unrecorded = listedAgents.filter(x => !recorded.has(x.name));
+  const listedMerge = (repo, pr) => unrecorded.some(x => (x.state === 'working' || x.state === 'blocked') && inRepo(repo, x)
+    && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name));
   const ownsLock = (row, holder) => holder && holder.issue === row.issue && ownLock(dir, holder, lockRepo(repoOf(row)));
   const announcements = new Map();
   const decideRow = (row) => {
@@ -602,10 +608,17 @@ export function tick(ctx) {
   const order = dispatchOrder(rows.map(row => {
     const f = facts.get(keyOf(row));
     const repo = repoOf(row);
-    if (f?.lateQuestion && f.pr) f.listedMerge = listedMerge(repo, f.pr.number);
+    if (f?.ownerQuestion && f.pr) {
+      f.listedMerge = listedMerge(repo, f.pr.number);
+      f.unseenMerge = unreadable.length > 0 && f.pr.evidence.ok
+        && !records.some(x => keyOf(x) === keyOf(row) && workingAt(x, Date.parse(f.ownerQuestion.at)));
+    } else if (f?.ownerQuestion?.beforeVerdict && f.verdict?.state === 'ready' && (display.refineOwner ?? 'native') === 'native') {
+      const name = new RegExp(`^${abbrOf(s, repo)}-i${row.issue}r\\d*$`);
+      f.listedRefiner = unrecorded.find(x => name.test(x.name) && inRepo(repo, x) && new Date(x.startedAt) <= Date.parse(f.ownerQuestion.at))?.state;
+    }
     let priority = f ? f.priority : row.priority;
     if (ownsLock(row, holders.get(repo))) priority = -2;
-    else if (f?.listedMerge || merging.has(keyOf(row))) priority = -1;
+    else if (f?.listedMerge || f?.unseenMerge || merging.has(keyOf(row))) priority = -1;
     return { row, batch: row.batch, priority };
   }));
   const decision = new Map(order.map(({ row }) => [row, decideRow(row)]));
@@ -690,15 +703,14 @@ export function tick(ctx) {
     }
   }
   // Adopt the worker that asked before checking capacity or pause, so its merge lock and slot count.
-  const recorded = new Set(records.map((x) => x.name));
   const adoptable = new Map(), inactive = new Map(); // An ended worker can identify the asking stage without being adopted.
   for (const [alias, list] of Object.entries(agents)) {
     for (const x of list ?? []) if (!recorded.has(x.name) && lockRepos.some(r => inRepo(r, x)))
       (x.state === 'working' || x.state === 'blocked' ? adoptable : inactive).set(x.name, { alias, agent: x });
   }
-  const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
+  const taken = new Set([...recorded, ...listedAgents.map(x => x.name), ...rows.map((r) => r.session).filter(Boolean)]);
   const nameFor = (d, stage) => sessionName({ abbr: abbrOf(s, repoOf(d.row)), stage, issue: d.row.issue, pr: d.next.pr });
-  function adopt(d, { stage, attempt }, baseName = nameFor(d, stage)) {
+  function adopt(d, { stage, attempt, search }, baseName = nameFor(d, stage)) {
     if (codex.usesCodex(s, stage)) return false;
     const repo = repoOf(d.row);
     for (let n = attempt; taken.has(attemptName(baseName, n)); n++) {
@@ -707,14 +719,21 @@ export function tick(ctx) {
       const listed = adoptable.get(name);
       if (!inRepo(repo, listed?.agent)) continue;
       const { alias, agent } = listed;
+      if (d.adopt) {
+        const start = new Date(agent.startedAt);
+        // A proposed launch can also pick up a worker to account for its progress comment.
+        const progress = !search && stage !== 'merge' && start <= Date.parse(d.facts.ownerAnswer?.at);
+        if (!progress && start > Date.parse(d.facts.ownerQuestion.at)) continue;
+      }
       adoptable.delete(agent.name);
       const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
       if (d.adopt) {
+        d.asker = d.adopt;
         rec.resetQuestion = null;
         // The next tick will count a comment since the listed start as the worker's own.
-        if (!d.facts.labelHolds.length && Date.parse(d.facts.ownerAnswer?.at) >= Date.parse(questionStart(rec)))
-          d.actions.find(a => a.kind === 'owner-question').judgment = true;
+        const question = d.actions.find(a => a.kind === 'owner-question');
+        if (question && !d.facts.labelHolds.length && Date.parse(d.facts.ownerAnswer?.at) >= Date.parse(questionStart(rec))) question.judgment = true;
       } else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
       const slots = slotsNeeded(s, d.facts.labels, stage);
       if (slots.length) rec.slots = slots;
@@ -727,14 +746,17 @@ export function tick(ctx) {
   }
   for (const d of decided) if (d.adopt) adopt(d, d.adopt);
 
-  // The lock follows the rows: released on unlock, taken for a live merge session that lacks it.
+  // A search may need the lock even before a merge session can be recorded.
   for (const d of decided) {
     const lr = lockRepo(repoOf(d.row));
     const h = d.actions.some((a) => a.type === 'unlock') && readLock(dir, lr);
     if (h?.key && ownsLock(d.row, h)) dropLock(dir, h, lr);
   }
   for (const d of decided) {
-    if (d.actions.some((a) => a.type === 'lock') && records.some((x) => keyOf(x) === keyOf(d.row) && x.stage === 'merge' && LIVE.has(x.state))) acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
+    if (!d.actions.some(a => a.type === 'lock')) continue;
+    if (d.adopt?.stage === 'merge' || records.some(x => keyOf(x) === keyOf(d.row) && x.stage === 'merge' && LIVE.has(x.state))) {
+      acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
+    }
   }
   // #58: one cost-alert per row and batch, recorded by its judgment file in pending/ or delivered/ (none yet: raised again); it changes no row.
   const alerted = judgments.filter((e) => e?.type === 'cost-alert').map((e) => keyOf({ issue: e.task, repo: e.repo }));
@@ -993,8 +1015,14 @@ export function tick(ctx) {
       const key = digest(q.url.toLowerCase());
       const receipt = receipts[key];
       const edited = hasInterview(q) || receipt?.seen;
-      const stage = askingStage({ ...d.row, session: d.next.session }, receipt ?? readReceipts(base.decisions)?.[key] ?? d.asker, records.filter(r => keyOf(r) === keyOf(d.row)));
-      if (!receipt) observations.set(key, edited ? { stage } : { question: questionKey(q.body), stage });
+      const workers = records.filter(r => keyOf(r) === keyOf(d.row));
+      const known = receipt?.stage ?? readReceipts(base.decisions)?.[key]?.stage ?? d.asker?.stage;
+      const stage = known ?? (!workers.length && d.adopt ? d.adopt.stage : askingStage({ ...d.row, session: d.next.session }, null, workers));
+      // Preserve the original question digest while the listing can still change the answer.
+      if (!receipt?.stage) observations.set(key, {
+        ...(!receipt && !edited && { question: questionKey(q.body) }),
+        ...((known || edited || !unreadable.length) && { stage }),
+      });
       if (edited) {
         d.actions = d.actions.filter(a => a.kind !== 'owner-question' && a.kind !== 'owner-reply');
         const fingerprint = editKey(q);
