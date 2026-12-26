@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.63 makes `dev-batch` show late questions from unrecorded sessions and adopt workers that are still running. Owner answers survive holds, and repeated waits no longer reopen questions settled by refinement (#285)
+
 - `dev-skills` 0.10.62 fixes a race in the `dev-batch` takeover test by blocking the first loop tick from writing `ledger.next.md` during the file comparison (#286)
 
 - `dev-skills` 0.10.61 fixes two `dev-batch` waits. An owner reset leaves later questions open, and a reviewer at a prompt after an interrupted stop leaves a stalled row blocked. In `dev-review-pr`, `attribute` reports Git’s error when Git cannot check ancestry (#283)

@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { resolveSettings } from './config.mjs';
+import { digest, marker, readReceipts } from './decisions.mjs';
 import { queueJudgment, takeLease, wait } from './events.mjs';
 import { findRegion, parseLedger, renderLedger } from './ledger.mjs';
 import { askingStage, reconcile, run, tick } from './loop.mjs';
@@ -3145,7 +3146,7 @@ test('#281 AC-3 case 4 reset relaunches after a successful stop', () => {
   assert.deepEqual(native.tick(T(11)).stopped, ['er-i41a']);
   native.edit(l => { l.rows[0].status = 'queued'; });
   assert.deepEqual(native.tick(T(11, 5)).launched, ['er-i41a2']);
-  assert.equal(native.sessions()[0].resetQuestion, undefined);
+  assert.equal(native.sessions()[0].resetQuestion, question41().url);
 });
 
 function resetStalledWorker(session, state, { adopted = false, edit = T(14, 20), other = [] } = {}) {
@@ -3626,6 +3627,608 @@ for (const state of ['working', 'done']) {
     assert.deepEqual(w.pending().slice(pending).map(e => e.type), [state === 'working' ? 'owner-question' : 'owner-reply']);
   });
 }
+
+// A worker in the checkout asked after the ledger edit, before the loop could record it.
+function unrecordedQuestion({ name = 'er-i41a', state = 'working', cwd, pr, previous, wait, other = [] } = {}) {
+  const task = wait === 'dependency' ? { status: 'waiting', deps: [42] } : { session: previous?.name ?? null };
+  const w = world({ rows: [row(1, 41, task), ...other], cap: wait === 'cap' ? 1 : 4 });
+  w.issues[41] = { refined: name !== 'er-i41r', pr, comments: [question41()] };
+  if (previous) w.agent(previous.name, { ...previous, issue: 41, state: 'done' });
+  w.agent(name, { state, cwd, record: false });
+  w.agents[w.accts[0].dir].at(-1).startedAt = T(10, 20);
+  w.editedAt = new Date(T(10, 25)).toISOString();
+  return w;
+}
+
+const questionDecision = q => `[decision on #41](${q.url})`;
+const pendingQuestions = w => w.pending().filter(e => e.type === 'owner-question').map(e => e.detail);
+
+function lateQuestionDuring(wait) {
+  const w = unrecordedQuestion({ wait, other: [row(2, 42, { status: 'blocked' })] });
+  if (wait === 'authorization') w.edit(l => { l.authorization = null; });
+  if (wait === 'cap') w.agent('er-i42a', { stage: 'implement', issue: 42, state: 'working' });
+  if (wait === 'unreadable') w.unreadable.add(w.accts[0].dir);
+  if (wait === 'hold') w.issues[41].labels = ['hold'];
+  const ticks = [];
+  function poll(minute) {
+    const now = T(10, minute);
+    const result = wait === 'pause' && minute < 45 ? pausedTick(w, now) : w.tick(now);
+    ticks.push({ row: rowOf(w, 41), launched: result.launched, questions: pendingQuestions(w) });
+    if (minute === 35) w.editedAt = new Date(now).toISOString(); // Late on the first read only.
+  }
+  poll(35);
+  poll(40);
+  if (wait === 'dependency') w.issues[42] = { closed: 'COMPLETED', pr: { number: 51, merged: true } };
+  if (wait === 'authorization') w.edit(l => { l.authorization = AUTH; });
+  if (wait === 'cap') w.set('er-i42a', 'done');
+  w.unreadable.clear();
+  w.issues[41].labels = [];
+  poll(45);
+  w.set('er-i41a', 'done');
+  poll(50);
+  return { w, ticks };
+}
+
+for (const wait of ['dependency', 'authorization', 'cap', 'pause', 'unreadable', 'hold']) {
+  test(`#285 AC-2 case 1 late question survives ${wait}`, () => {
+    const { w, ticks } = lateQuestionDuring(wait);
+    const decision = questionDecision(question41());
+    const session = wait === 'unreadable' ? null : 'er-i41a';
+    for (const [index, tick] of ticks.entries()) {
+      assert.deepEqual(tick.row, ['owner', decision, session]);
+      assert.deepEqual(tick.launched, []);
+      assert.deepEqual(tick.questions, wait === 'hold' && index < 2 ? [] : [`#41: ${decision}`]);
+    }
+    assert.deepEqual(w.events().filter(e => e.type === 'adopt').map(e => e.session), session ? [session] : []);
+  });
+
+  test(`#285 AC-2 case 2 the owner reset releases implementation after ${wait}`, () => {
+    const { w, ticks } = lateQuestionDuring(wait);
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    w.editedAt = new Date(T(10, 52)).toISOString();
+    assert.deepEqual(w.tick(T(10, 55)).launched, ['er-i41a2']);
+    // Clearing the wait alone must not resume implementation before the owner answers.
+    assert.deepEqual([...ticks.slice(2).map(t => t.row[0]), w.status()[41]], ['owner', 'owner', 'implementing']);
+    assert.deepEqual(w.tick(T(11)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a2']);
+    assert.equal(w.launches().length, 1);
+    assert.equal(pendingQuestions(w).length, 1);
+  });
+}
+
+test('#285 AC-2 case 1 an unreadable listing defers adoption until the owner reset', () => {
+  const w = unrecordedQuestion();
+  w.unreadable.add(w.accts[0].dir);
+  checkLateQuestion(w, null, T(10, 35));
+  w.unreadable.clear();
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a']);
+  assert.deepEqual(w.sessions().map(r => [r.name, r.resetQuestion]), [['er-i41a', question41().url]]);
+});
+
+test('#285 AC-2 case 3 a missing worker leaves the late question open', () => {
+  const w = unrecordedQuestion();
+  w.agents[w.accts[0].dir] = [];
+  checkLateQuestion(w, null, T(10, 35));
+  assert.deepEqual(w.sessions(), []);
+});
+
+for (const [scenario, opts] of [
+  ['#285 AC-2 case 3 and #285 AC-5 case 6 ended worker', { state: 'done' }],
+  ['#285 AC-5 case 6 worker in another checkout', { cwd: '/other' }],
+]) {
+  test(`${scenario} leaves the late question open without adoption`, () => {
+    const w = unrecordedQuestion(opts);
+    checkLateQuestion(w, null, T(10, 35));
+    assert.deepEqual(w.sessions(), []);
+    assert.ok(!w.events().some(e => e.type === 'adopt'));
+  });
+}
+
+test('#285 AC-2 case 4 adoption dismisses a question before the edit', () => {
+  const w = unrecordedQuestion();
+  w.editedAt = new Date(T(10, 31)).toISOString();
+  assert.deepEqual(w.tick(T(10, 35)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a']);
+  assert.equal(w.sessions()[0].resetQuestion, question41().url);
+  w.set('er-i41a', 'done');
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-i41a2']);
+  assert.deepEqual(w.pending(), []);
+});
+
+for (const [first, last] of [
+  ['hold', 'dependency'], ['hold', 'authorization'], ['capacity', 'authorization'],
+  ['between ticks', 'dependency'], ['between ticks', 'authorization'],
+]) {
+  for (const adopted of [false, true]) {
+    test(`#285 AC-3 case 1 settled interview, ${first} then ${last}, resetQuestion=${adopted ? 'URL' : 'null'}`, () => {
+      const w = implementerQuestion({ adopted, other: [row(2, 42, { status: 'blocked' })] });
+      writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+      assert.deepEqual(tick({ ...w.ctx(T(14, 35)), refine: 41 }).launched, []);
+      assert.equal(w.pending().at(-1).type, 'coordinator-refine');
+      const q = ask(question41().body, new Date(T(14, 38)).toISOString());
+      w.issues[41].comments.push(q);
+      if (first === 'between ticks') q.body += interviewAnswer('14:42');
+      else {
+        w.tick(T(14, 40));
+        assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(q), null]);
+        refineAfterInterview(w);
+      }
+      const pending = w.pending().length;
+      w.issues[41].comments.push(readyVerdict());
+      if (first !== 'between ticks') {
+        if (first === 'hold') w.issues[41].labels = ['hold'];
+        else w.usage(0, 100, 100, T(16));
+        assert.deepEqual(w.tick(T(14, 50)).launched, []);
+        assert.deepEqual(rowOf(w, 41), ['refining', 'ready verdict for revision 1', null]);
+        w.issues[41].labels = [];
+        w.usage(0, 10, 10);
+      }
+      if (last === 'dependency') w.edit(l => { l.rows[0].deps = [42]; });
+      else w.edit(l => { l.authorization = null; });
+      for (const minute of [51, 52]) {
+        assert.deepEqual(w.tick(T(14, minute)).launched, []);
+        assert.deepEqual(rowOf(w, 41), last === 'dependency' ? ['waiting', '', null] : ['owner', "waiting for the owner's authorization", null]);
+      }
+      if (last === 'dependency') w.issues[42] = { closed: 'COMPLETED', pr: { number: 51, merged: true } };
+      else w.edit(l => { l.authorization = AUTH; });
+      assert.deepEqual(w.tick(T(14, 55)).launched, ['er-i41a2']);
+      assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a2']);
+      assert.deepEqual(w.pending().slice(pending).map(e => e.type), first === 'capacity' ? ['accounts-at-cap'] : []);
+    });
+  }
+}
+
+test('#285 AC-3 case 2 the native refiner asks before its own ready verdict', () => {
+  const w = world({ rows: [row(1, 41)] });
+  assert.deepEqual(w.tick(T(10)).launched, ['er-i41r']);
+  w.issues[41] = { refined: true, comments: [question41(), readyVerdict()] };
+  w.set('er-i41r', 'done');
+  assert.deepEqual(w.tick(T(14, 50)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), 'er-i41r']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+});
+
+for (const [n, hold] of [[1, 'label after reset'], [2, 'label at reset'], [3, 'paused row']]) {
+  for (const second of [false, true]) {
+    test(`#285 AC-4 case ${second ? 4 : n} ${hold} ${second ? 'preserves a new question' : 'keeps the answer'}`, () => {
+      const w = world({ rows: [row(1, 41)] });
+      const pr = { number: 50 };
+      const comments = [question41()];
+      w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'done' });
+      w.issues[41] = { pr };
+      assert.deepEqual(w.tick(T(10)).launched, ['er-pr50']);
+      w.stopFails = true;
+      w.set('er-pr50', 'done');
+      Object.assign(pr, { approved: true, checks: 'PENDING' });
+      w.issues[41].comments = comments;
+      assert.ok(w.tick(T(10, 35)).events.some(e => e.type === 'stop-failed'));
+      assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(comments[0]), 'er-pr50']);
+      w.edit(l => { l.rows[0].status = 'queued'; });
+      w.editedAt = new Date(T(10, 38)).toISOString();
+      if (n === 2) w.issues[41].labels = ['hold'];
+      assert.deepEqual(w.tick(T(10, 40)).launched, []);
+      assert.equal(w.status()[41], 'reviewing');
+      if (n === 3) w.edit(l => { l.rows[0].status = 'hold'; });
+      else w.issues[41].labels = ['hold'];
+      if (second) comments.push(ask(question41().body, new Date(T(10, 42)).toISOString()));
+      pr.checks = 'SUCCESS';
+      assert.deepEqual(w.tick(T(10, 45)).launched, []);
+      if (!second) assert.notEqual(w.status()[41], 'owner');
+      if (n === 3) w.edit(l => { l.rows[0].status = 'queued'; });
+      else w.issues[41].labels = [];
+      if (second) {
+        assert.deepEqual(w.tick(T(10, 50)).launched, []);
+        assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(comments[1]), 'er-pr50']);
+      } else {
+        assert.deepEqual(w.tick(T(10, 50)).launched, ['er-pr50m']);
+        assert.deepEqual(rowOf(w, 41), ['merging', '', 'er-pr50m']);
+        assert.deepEqual(w.sessions().slice(0, 2).map(r => r.resetQuestion), [comments[0].url, comments[0].url]);
+      }
+    });
+  }
+}
+
+test('#285 AC-4 case 5 resetting a stall does not answer an unseen question', () => {
+  const w = resetStalledImplementer('working', { edit: T(14, 22) });
+  assert.deepEqual(w.tick(T(14, 25)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a']);
+  w.set('er-i41a', 'done');
+  checkLateQuestion(w, 'er-i41a', T(14, 30));
+});
+
+const previousAttempt = { name: 'er-i41a', stage: 'implement' };
+const lateImplementer = (state = 'working') => unrecordedQuestion({ name: 'er-i41a2', state, previous: previousAttempt });
+
+function checkAdoption(w, stage, name, state = 'working') {
+  const result = w.tick(T(10, 35));
+  assert.deepEqual(result.launched, []);
+  assert.deepEqual(result.events.filter(e => e.type === 'adopt').map(e => [e.stage, e.session]), [[stage, name]]);
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), name]);
+  const records = w.sessions().filter(r => r.name === name);
+  assert.deepEqual(records.map(r => [r.stage, r.state, r.resetQuestion]), [[stage, state, null]]);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+}
+
+for (const state of ['working', 'blocked']) {
+  test(`#285 AC-5 case 1 adopt a ${state} implementer beside its late question`, () => {
+    checkAdoption(lateImplementer(state), 'implement', 'er-i41a2', state);
+  });
+}
+
+test('#285 AC-5 case 2 a later worker comment is not an owner reply', () => {
+  const w = lateImplementer();
+  w.tick(T(10, 35));
+  w.issues[41].comments.push(ask('Still working.', new Date(T(10, 38)).toISOString()));
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+  w.set('er-i41a2', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).stopped, ['er-i41a2']);
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), 'er-i41a2']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+});
+
+for (const state of ['working', 'done']) {
+  test(`#285 AC-5 case 3 reset when the adopted implementer is ${state}`, () => {
+    const w = lateImplementer();
+    checkAdoption(w, 'implement', 'er-i41a2');
+    w.set('er-i41a2', state);
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    w.editedAt = new Date(T(10, 38)).toISOString();
+    assert.deepEqual(w.tick(T(10, 40)).launched, state === 'working' ? [] : ['er-i41a3']);
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['implementing', '', state === 'working' ? 'er-i41a2' : 'er-i41a3']);
+  });
+}
+
+test('#285 AC-5 case 4 a late merge question holds the repository lock even against a higher priority', () => {
+  const w = unrecordedQuestion({ name: 'er-pr50m', previous: { name: 'er-pr50', stage: 'review', pr: 50 },
+    pr: { number: 50, approved: true }, other: [row(2, 42)] });
+  w.issues[42] = { labels: ['P0'], pr: { number: 51, approved: true } };
+  for (const minute of [35, 40]) {
+    assert.deepEqual(w.tick(T(10, minute)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), 'er-pr50m']);
+    assert.deepEqual(rowOf(w, 42), ['reviewing', 'waiting for the merge lock', null]);
+    assert.equal(JSON.parse(readFileSync(w.lock, 'utf8')).issue, 41);
+  }
+  w.set('er-pr50m', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr51m']);
+  assert.equal(w.status()[41], 'owner');
+});
+
+for (const [stage, name, pr] of [
+  ['review', 'er-pr50', { number: 50 }],
+  ['merge', 'er-pr50m', { number: 50, approved: true }],
+  ['refine', 'er-i41r', null],
+]) {
+  test(`#285 AC-5 case 5 first record adopts the ${stage} worker with its late question`, () => {
+    const w = unrecordedQuestion({ name, pr });
+    checkAdoption(w, stage, name);
+  });
+}
+
+test('#285 AC-3 case 3 an unrecorded refiner’s owner verdict leaves its late question open', () => {
+  const w = unrecordedQuestion({ name: 'er-i41r', state: 'done' });
+  w.issues[41].refined = true;
+  w.issues[41].comments.push(ask('<!-- dev-batch:verdict issue=41 revision=1 state=owner -->', new Date(T(10, 33)).toISOString()));
+  assert.deepEqual(w.tick(T(10, 35)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), null]);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+});
+
+test('#285 AC-3 case 1 a ready verdict settles an interview during a dependency wait without records', () => {
+  const w = world({ rows: [row(1, 41, { status: 'waiting', deps: [42] }), row(2, 42, { status: 'blocked' })] });
+  const q = question41();
+  q.body += interviewAnswer('10:40');
+  w.issues[41] = { refined: true, comments: [q, readyVerdict()] };
+  w.editedAt = new Date(T(10, 25)).toISOString();
+  assert.deepEqual(w.tick(T(14, 50)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['waiting', '', null]);
+  assert.deepEqual(w.pending(), []);
+});
+
+for (const second of [false, true]) {
+  const scenario = second ? 'case 5 a reset on the first decision leaves a second question open' : 'case 1 resetting owner replied keeps the decision closed';
+  test(`#285 AC-4 ${scenario} after a label hold`, () => {
+    const w = world({ rows: [row(1, 41, { status: 'reviewing', session: 'er-pr50', pr: 50 })] });
+    const pr = { number: 50, approved: true, checks: 'PENDING' };
+    const comments = [question41()];
+    w.issues[41] = { pr, comments };
+    w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50 });
+    w.stopFails = true;
+    assert.ok(w.tick(T(10, 35)).events.some(e => e.type === 'stop-failed'));
+    assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(comments[0]), 'er-pr50']);
+    comments.push(ask(second ? question41().body : 'Use CSV.', new Date(T(10, 36)).toISOString()));
+    if (!second) {
+      w.tick(T(10, 37));
+      assert.equal(rowOf(w, 41)[1], `owner replied: ${questionDecision(comments[0])}`);
+    }
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    w.editedAt = new Date(T(10, 38)).toISOString();
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    w.issues[41].labels = ['hold'];
+    pr.checks = 'SUCCESS';
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    w.issues[41].labels = [];
+    assert.deepEqual(w.tick(T(10, 50)).launched, second ? [] : ['er-pr50m']);
+    assert.deepEqual(rowOf(w, 41), second ? ['owner', questionDecision(comments[1]), 'er-pr50'] : ['merging', '', 'er-pr50m']);
+  });
+}
+
+const progressComment = () => ask('Still working.', new Date(T(10, 32)).toISOString());
+
+test('#285 AC-5 case 1 a comment before paused adoption still gives one judgment across a failed write', () => {
+  const w = unrecordedQuestion();
+  w.issues[41].comments.push(progressComment());
+  w.writeFails = true;
+  assert.equal(pausedTick(w, T(10, 35)).githubDown, true);
+  assert.ok(existsSync(join(w.dir, 'ledger.next.md')));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+  w.writeFails = false;
+  for (const minute of [40, 45]) {
+    assert.deepEqual(w.tick(T(10, minute)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), 'er-i41a']);
+    assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+  }
+  assert.equal(existsSync(join(w.dir, 'ledger.next.md')), false);
+});
+
+test('#285 AC-5 case 2 the decision receipt keeps the adopted stage for interview pickup', () => {
+  const w = unrecordedQuestion();
+  checkAdoption(w, 'implement', 'er-i41a');
+  w.tick(T(10, 40));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+  w.set('er-i41a', 'done');
+  w.issues[41].comments[0].body += interviewAnswer('10:42');
+  for (const minute of [45, 50]) {
+    w.tick(T(10, minute));
+    assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-question', undefined], ['owner-interview', 'implement']]);
+  }
+});
+
+function checkInterviewStage(w, stage) {
+  const { rows, decisions } = w.ledger();
+  const receipt = readReceipts(decisions)[digest(question41().url.toLowerCase())];
+  assert.equal(receipt?.stage, stage);
+  assert.equal(askingStage(rows[0], receipt, w.sessions()), stage);
+  return receipt;
+}
+
+for (const [ac, stage, name, pr, previous] of [
+  ['#285 AC-2 case 3', 'implement', 'er-i41a'],
+  ['#285 AC-5 case 6', 'review', 'er-pr50', { number: 50 }],
+  ['#285 AC-5 case 6', 'merge', 'er-pr50m', { number: 50, approved: true }, { name: 'er-pr50', stage: 'review', pr: 50 }],
+]) {
+  test(`${ac} a late question keeps the ${stage} stage for interview pickup after the worker ends`, () => {
+    const w = unrecordedQuestion({ name, pr, previous, state: 'done' });
+    assert.deepEqual(w.tick(T(10, 35)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), previous?.name ?? null]);
+    assert.ok(!w.sessions().some(r => r.name === name));
+    assert.equal(checkInterviewStage(w, stage).question, digest(question41().body));
+    w.issues[41].comments[0].body += interviewAnswer('10:38');
+    for (const minute of [40, 45]) {
+      assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-question', undefined], ['owner-interview', stage]]);
+      checkInterviewStage(w, stage);
+    }
+  });
+}
+
+test('#285 AC-5 case 6 the recorded reviewer keeps the interview when merge workers ran elsewhere or started later', () => {
+  const w = v2world([row2(1, REPO, 41, { session: 'er-pr50' }), row2(2, LIB, 42, { status: 'blocked' })]);
+  w.agent('er-pr50m', { stage: 'merge', issue: 41, pr: 50 });
+  w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50 });
+  w.agent('er-pr50m2', { repo: LIB, record: false });
+  w.agent('er-pr50m3', { record: false });
+  w.agents[w.accts[0].dir].at(-1).startedAt = T(10, 32);
+  const q = question41();
+  q.body += interviewAnswer('10:33');
+  w.issues[41] = { pr: { number: 50, approved: true }, comments: [q] };
+  w.editedAt = new Date(T(10, 25)).toISOString();
+  assert.deepEqual(w.tick(T(10, 35)).launched, []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-interview', 'review']]);
+  checkInterviewStage(w, 'review');
+});
+
+test('#285 AC-5 case 6 a published review receipt takes precedence over a pending merge receipt', () => {
+  const w = unrecordedQuestion({ name: 'er-pr50m', state: 'done', pr: { number: 50, approved: true } });
+  w.writeFails = true;
+  assert.equal(w.tick(T(10, 35)).githubDown, true);
+  w.writeFails = false;
+  const q = w.issues[41].comments[0];
+  const published = { stage: 'review', question: digest(q.body) };
+  w.edit(l => { l.decisions = marker({ [digest(q.url.toLowerCase())]: published }); });
+  q.body += interviewAnswer('10:38');
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.pending().filter(e => e.type === 'owner-interview').map(e => e.stage), ['review']);
+  assert.equal(checkInterviewStage(w, 'review').question, published.question);
+});
+
+test('#285 AC-2 case 3 the ended implementer’s interview keeps the stage after a failed ledger write', () => {
+  const w = unrecordedQuestion({ state: 'done' });
+  w.agent('er-i41a', { cwd: '/other', record: false });
+  w.writeFails = true;
+  assert.equal(w.tick(T(10, 35)).githubDown, true);
+  w.writeFails = false;
+  assert.equal(w.tick(T(10, 36)).wrote, true);
+  const q = w.issues[41].comments[0];
+  const original = q.body;
+  q.body += ' CSV or JSON?';
+  w.tick(T(10, 37));
+  assert.equal(checkInterviewStage(w, 'implement').question, digest(original));
+  q.body = original + interviewAnswer('10:38');
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-question', undefined], ['owner-interview', 'implement']]);
+  checkInterviewStage(w, 'implement');
+});
+
+test('#285 AC-2 case 3 an unreadable local receipt does not hide the ended implementer’s first interview', () => {
+  const w = unrecordedQuestion({ state: 'done' });
+  const last = w.ledger();
+  last.decisions = '<!-- dev-batch:decisions { -->';
+  writeFileSync(join(w.dir, 'ledger.last.md'), renderLedger(last));
+  w.issues[41].comments[0].body += interviewAnswer('10:33');
+  assert.deepEqual(w.tick(T(10, 35)).launched, []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-interview', 'implement']]);
+  checkInterviewStage(w, 'implement');
+});
+
+test('#285 AC-2 case 3 a pause defers an interview already in the ended implementer’s late question', () => {
+  const w = unrecordedQuestion({ state: 'done' });
+  delete w.agents[w.accts[0].dir][0].startedAt;
+  w.issues[41].comments[0].body += interviewAnswer('10:33');
+  assert.deepEqual(pausedTick(w, T(10, 35)).launched, []);
+  assert.deepEqual(w.pending(), []);
+  assert.deepEqual(checkInterviewStage(w, 'implement'), { stage: 'implement' });
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.pending().map(e => [e.type, e.stage]), [['owner-interview', 'implement']]);
+  assert.equal(checkInterviewStage(w, 'implement').question, undefined);
+});
+
+for (const scenario of ['ended worker', 'missing start']) {
+  test(`#285 AC-2 case 3 a comment outside known work gives only owner-reply with ${scenario}`, () => {
+    const w = unrecordedQuestion({ state: scenario === 'ended worker' ? 'done' : 'working' });
+    if (scenario === 'missing start') delete w.agents[w.accts[0].dir][0].startedAt;
+    w.issues[41].comments.push(progressComment());
+    assert.deepEqual(w.tick(T(10, 35)).launched, []);
+    assert.equal(rowOf(w, 41)[1], questionDecision(question41()));
+    assert.deepEqual(w.pending(), []);
+    for (const minute of [40, 45]) {
+      assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+    }
+  });
+}
+
+for (const state of ['working', 'done']) {
+  test(`#285 AC-2 case 1 a label defers the judgment for a late question and comment when the worker is ${state}`, () => {
+    const w = unrecordedQuestion({ state });
+    w.issues[41].labels = ['hold'];
+    w.issues[41].comments.push(progressComment());
+    for (const minute of [35, 40, 45, 50]) {
+      if (minute === 45) w.issues[41].labels = [];
+      assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      assert.equal(w.status()[41], 'owner');
+      assert.deepEqual(w.pending().map(e => e.type), minute < 45 ? [] : [state === 'working' ? 'owner-question' : 'owner-reply']);
+    }
+  });
+}
+
+test('#285 AC-5 case 1 a comment at the listed start after an earlier attempt gives one question judgment', () => {
+  const w = lateImplementer();
+  w.records[0].endedAt = new Date(T(10, 15)).toISOString();
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  w.agents[w.accts[0].dir].at(-1).startedAt = T(10, 32);
+  w.issues[41].comments.push(progressComment(), ask('More progress.', new Date(T(10, 33)).toISOString()));
+  checkAdoption(w, 'implement', 'er-i41a2');
+  w.tick(T(10, 40));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+});
+
+test('#285 AC-5 case 4 an earlier reviewer question during checks keeps its session when a merge is listed later', () => {
+  const w = unrecordedQuestion({ name: 'er-pr50m', previous: { name: 'er-pr50', stage: 'review', pr: 50 },
+    pr: { number: 50, approved: true, checks: 'PENDING' } });
+  w.records[0].resetQuestion = null;
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  w.editedAt = new Date(T(10, 31)).toISOString();
+  w.agents[w.accts[0].dir].at(-1).startedAt = T(10, 32);
+  checkLateQuestion(w, 'er-pr50', T(10, 35));
+});
+
+for (const [stage, state, name] of [['review', 'working', 'er-pr50'], ['merge', 'done', 'er-pr50m']]) {
+  test(`#285 AC-5 case 4 a ${state} ${stage} record does not outrank a P0 merge`, () => {
+    const w = unrecordedQuestion({ name: 'er-pr50m2', state: 'done', previous: { name, stage, pr: 50 },
+      pr: { number: 50, approved: true }, other: [row(2, 42)] });
+    w.set(name, state);
+    w.issues[42] = { labels: ['P0'], pr: { number: 51, approved: true } };
+    assert.deepEqual(w.tick(T(10, 35)).launched, ['er-pr51m']);
+    assert.equal(lockIn(w, REPO).issue, 42);
+  });
+}
+
+function lateMerge(other = []) {
+  const w = unrecordedQuestion({ name: 'er-pr50m', pr: { number: 50, approved: true }, other: [row(2, 42), ...other] });
+  w.issues[42] = { labels: ['P0'], pr: { number: 51, approved: true } };
+  return w;
+}
+
+for (const wait of ['pending checks', 'merge off']) {
+  test(`#285 AC-5 case 4 a late question adopts a running merge during ${wait}`, () => {
+    const w = lateMerge();
+    if (wait === 'pending checks') w.issues[41].pr.checks = 'PENDING';
+    else configure(w, { merge: 'off' });
+    checkAdoption(w, 'merge', 'er-pr50m');
+    assert.equal(lockIn(w, REPO).issue, 41);
+    configure(w, { merge: 'auto' });
+    w.issues[41].pr.checks = 'SUCCESS';
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    assert.deepEqual(rowOf(w, 42), ['reviewing', 'waiting for the merge lock', null]);
+    w.set('er-pr50m', 'done');
+    assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr51m']);
+  });
+}
+
+test('#285 AC-5 case 4 a late question during checks without a merge worker leaves the lock free', () => {
+  const w = lateMerge();
+  w.set('er-pr50m', 'done');
+  w.issues[41].pr.checks = 'PENDING';
+  w.issues[42].labels = [];
+  assert.deepEqual(w.tick(T(10, 35)).launched, ['er-pr51m']);
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), null]);
+  assert.equal(lockIn(w, REPO).issue, 42);
+});
+
+function otherBatchLock(w) {
+  const other = join(dirname(w.dir), 'i99');
+  mkdirSync(other);
+  const lease = join(other, 'lease.json');
+  writeFileSync(lease, JSON.stringify({ host: 'test-host', pid: process.pid }));
+  writeFileSync(w.lock, JSON.stringify({ key: 'i99', issue: 41 }));
+  return lease;
+}
+
+for (const status of ['open', 'answered', 'held', 'unreadable after reset']) {
+  test(`#285 AC-5 case 4 adopt under another batch’s lock and take it when free with the question ${status}`, () => {
+    const w = lateMerge();
+    const lease = otherBatchLock(w);
+    checkAdoption(w, 'merge', 'er-pr50m');
+    assert.deepEqual(lockIn(w, REPO), { key: 'i99', issue: 41 });
+    w.issues[41].comments.push(ask('Still working.', new Date(T(10, 36)).toISOString()));
+    if (status === 'held') w.edit(l => { l.rows[0].status = 'hold'; });
+    if (status === 'answered' || status === 'unreadable after reset') w.edit(l => { l.rows[0].status = 'queued'; });
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    assert.deepEqual(lockIn(w, REPO), { key: 'i99', issue: 41 });
+    if (status === 'open') assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+    if (status === 'answered') assert.equal(w.status()[41], 'merging');
+    if (status === 'unreadable after reset') w.unreadable.add(w.accts[0].dir);
+    rmSync(lease);
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.deepEqual(rowOf(w, 42), ['reviewing', 'waiting for the merge lock', null]);
+    assert.equal(lockIn(w, REPO).issue, 41);
+    assert.equal(lockIn(w, REPO).key, 'i40');
+    w.unreadable.clear();
+    w.set('er-pr50m', 'done');
+    assert.deepEqual(w.tick(T(10, 50)).launched, ['er-pr51m']);
+    assert.equal(lockIn(w, REPO).issue, 42);
+  });
+}
+
+test('#285 AC-5 case 4 another row releases its lock to the adopted worker before a higher priority merge', () => {
+  const w = lateMerge([row(3, 43, { status: 'merging', pr: 52, session: 'er-pr52m' })]);
+  w.issues[43] = { pr: { number: 52, approved: true } };
+  w.agent('er-pr52m', { stage: 'merge', issue: 43, pr: 52, state: 'working' });
+  writeFileSync(w.lock, JSON.stringify({ key: 'i40', issue: 43 }));
+  checkAdoption(w, 'merge', 'er-pr50m');
+  assert.deepEqual(lockIn(w, REPO), { key: 'i40', issue: 43 });
+  w.issues[43].pr.merged = true;
+  w.set('er-pr52m', 'done');
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(w.status()[41], 'merging');
+  assert.equal(lockIn(w, REPO).issue, 41);
+  assert.deepEqual(rowOf(w, 42), ['reviewing', 'waiting for the merge lock', null]);
+});
 
 test('reconcile for takeover adopts listed sessions and keeps unlisted ones unknown', () => {
   const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' }), row(2, 43, { status: 'reviewing', pr: 51, session: 'er-pr51' })] });
