@@ -82,6 +82,8 @@ export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
 export const awaitingReviewer = reviewer => ['working', 'blocked', 'unknown'].includes(reviewer?.state);
 // A worker can ask before adoption. The stall clock still starts at startedAt.
 export const questionStart = session => session?.listedStart ?? session?.startedAt;
+const afterStart = (q, s) => Date.parse(q.at) > Date.parse(questionStart(s))
+  || (s?.resetQuestion === null && Date.parse(q.at) === Date.parse(s.listedStart));
 
 export const checkpoint = (at) => `awaiting coordinator refinement requested ${at}`;
 export const selectOwner = 'select --refine-owner coordinator or native at takeover';
@@ -127,9 +129,9 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (!row.status || row.status === 'removed') return keep(row);
   if (facts.directPr) return { ...keep(row), next: `inspect PR #${row.issue} (PR task)` };
   const baseline = assignment ? assignment.event?.detail : refineWait; // Retire the exact question known at dispatch.
-  const start = assignment ? row.next.slice(checkpoint('').length) : questionStart(sessions.at(-1)); // Without a baseline, prefer the start over verdict order.
+  const source = assignment ? { startedAt: row.next.slice(checkpoint('').length) } : sessions.at(-1);
   let q = baseline && !isHeld(row) && baseline.question === facts.ownerQuestion?.url ? null : facts.ownerQuestion;
-  if (q && !baseline && row.status === 'refining' && (start ? Date.parse(q.at) <= Date.parse(start) : q.beforeVerdict)) q = null;
+  if (q && !baseline && row.status === 'refining' && (questionStart(source) ? !afterStart(q, source) : q.beforeVerdict)) q = null;
   if (q?.beforeVerdict && row.status === 'owner' && row.next.startsWith('decision needed on ') && !isHeld(row)) q = null;
   const ref = row.repo ? `${row.repo}#${row.issue}` : `#${row.issue}`; // #56: a `v=2` row names its repository
   const decision = q ? `[decision on ${ref}](${q.url})` : `decision needed on ${ref}`;
@@ -142,7 +144,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (!q) return false;
     if (!s) return true;
     if (s.resetQuestion === undefined ? answered : q.url === s.resetQuestion) return false;
-    return Date.parse(q.at) > Date.parse(questionStart(s));
+    return afterStart(q, s);
   }
   // The owner's manual pause retains the legacy progress display for its recorded PR.
   function manualProgress() {
@@ -159,13 +161,13 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     if (facts.closedAs) return facts.completed && recorded.merged ? { ...pr, ...to('merged') } : keep(row);
     if (recorded.merged) return { ...pr, held: true, ...to('merging', WAITING.closure) };
     if (recorded.state !== 'OPEN') return keep(row);
-    if (!facts.ownerAnswer && hasQuestion(sessions.at(-1))) {
+    if ((!facts.ownerAnswer || facts.possibleMerge === 'unseen') && hasQuestion(sessions.at(-1))) {
       const raised = row.status === 'owner' && row.next === decision;
       return { ...pr, held: true, ...(raised ? to('owner', decision) : halt('owner', decision, 'owner-question')) };
     }
     return { ...pr, held: true, ...to('reviewing') };
   }
-  const liveMerge = !facts.pr?.merged && sessions.some(s => s.stage === 'merge' && LIVE.has(s.state));
+  const liveMerge = !facts.pr?.merged && (facts.possibleMerge || sessions.some(s => s.stage === 'merge' && LIVE.has(s.state)));
   const lock = needed => needed && mergeLock === 'free' ? [{ type: 'lock' }] : !needed && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   if (isHeld(row)) {
     const progress = manualProgress();
@@ -277,13 +279,18 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (!out) return { ...keep(previous), actions: lock(liveMerge), refineWait };
 
   const last = sessions.at(-1);
-  const settled = q?.beforeVerdict && facts.verdict?.state === 'ready' && last?.stage !== 'refine';
+  const refiner = facts.listedRefiner;
+  const settled = q?.beforeVerdict && facts.verdict?.state === 'ready' && last?.stage !== 'refine' && !refiner;
   // Remember a late question before the next ledger write, even if a worker comment looks like an answer.
   const proposed = out.actions.find(a => a.type === 'launch');
   if (!baseline && !settled && awaitingLaunch(row) && (proposed || awaitingLaunch(out))
       && (facts.lateQuestion || (last && !facts.ownerAnswer)) && hasQuestion(last, true)) {
-    out = halt('owner', decision, 'owner-question');
-    if (proposed || facts.listedMerge) out.adopt = proposed ?? { stage: 'merge', attempt: 1 };
+    out = refiner?.state === 'working' && refiner.status !== 'idle' ? to('refining') : halt('owner', decision, 'owner-question');
+    out.adopt = refiner ? { stage: 'refine', attempt: 1, search: true, refiner } : proposed;
+  }
+  if (!out.adopt && q && out.status === 'owner' && out.next.endsWith(`(${q.url})`)) {
+    const stage = want === 'checks' ? 'merge' : refiner || ['owner', 'not-ready'].includes(want) ? 'refine' : want;
+    if (STATUS_OF[stage]) out.adopt = { stage, attempt: 1, search: true, refiner };
   }
   let { status, next, actions } = out;
   const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
@@ -309,7 +316,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = actions.filter(a => a.type !== 'event' || (a.kind === 'owner-question' && (released || row.recheck)) || (released && a.kind === 'implement-handoff'));
   }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
-  const needsLock = liveMerge || out.adopt?.stage === 'merge' || actions.some(a => a.type === 'launch' && a.stage === 'merge');
+  const needsLock = liveMerge || actions.some(a => a.type === 'launch' && a.stage === 'merge');
   // §11: without idleAt, stopping the worker that asked lets later comments count as owner replies.
   const asked = status === 'owner' && next === decision;
   // Retry a failed reviewer stop even after the row has announced the result.
