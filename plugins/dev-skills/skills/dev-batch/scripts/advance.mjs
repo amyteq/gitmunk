@@ -76,6 +76,8 @@ function wanted(f) {
 }
 
 export const stageReached = (stage, facts) => RANK[stage] < RANK[wanted(facts)];
+// An interrupted stop cannot settle the result until the reviewer is visibly idle or ended.
+export const awaitingReviewer = reviewer => reviewer?.state === 'working' || reviewer?.state === 'unknown';
 // A worker can ask before adoption. The stall clock still starts at startedAt.
 export const questionStart = session => session?.listedStart ?? session?.startedAt;
 
@@ -238,7 +240,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const standing = replied || (row.status === 'blocked' && !announced && !row.next.startsWith('review ended ') && !row.next.endsWith(' needs input'));
   const limited = standing && (reviewer?.state === 'limited' || stopped);
   // An interrupted stop can retry the announcement only while the review still needs one.
-  const interrupted = reviewer?.reviewStop && ['blocked', 'queued'].includes(row.status) && !(row.resetFrom ?? row.next).startsWith('review ended ');
+  const interrupted = reviewer?.reviewStop && !awaitingReviewer(reviewer)
+    && ['blocked', 'queued'].includes(row.status) && !(row.resetFrom ?? row.next).startsWith('review ended ');
   let out;
   if (want === 'review' && reviewer?.id && facts.pr.reviewEnded && (interrupted || limited)) out = inStage('review', reviewer);
   else if (want === 'merged') out = to('merged');

@@ -8,7 +8,7 @@ import { activeCooling, coolUntil } from '../../../scripts/codex-profiles.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
+import { advance, awaitingReviewer, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, recoverInputRow, refineBaseline, refinements, stageReached, verdictKey } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -551,12 +551,18 @@ export function tick(ctx) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
-    if (reviewer?.announcedReview && row.resetFrom !== undefined) reviewer.resetQuestion = f.ownerQuestion?.url ?? null;
+    if (row.resetFrom !== undefined) {
+      for (const worker of workers) {
+        if (worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
+          worker.resetQuestion = f.ownerQuestion?.url ?? null;
+        }
+      }
+    }
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     if (r.actions.some(a => a.kind === `review-${f.pr?.reviewEnded}`)) announcements.set(reviewer, f.pr.reviewUrl);
-    else delete reviewer?.reviewStop;
+    else if (!awaitingReviewer(reviewer)) delete reviewer?.reviewStop;
     // The owner can queue another refinement before the previous refiner stops.
     for (const x of finishedRefiners) if (!r.actions.some(a => a.type === 'stop' && a.session === x.name)) r.actions.push({ type: 'stop', session: x.name });
     // Deps unmet: nothing launches, but facts such as a hand merge still apply.

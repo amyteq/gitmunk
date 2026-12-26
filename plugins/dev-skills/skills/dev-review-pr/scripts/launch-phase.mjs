@@ -602,8 +602,9 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
     if (stopped) transcript = readTranscript(env, bg.session);
     if (stop.timedOut) (record.timeouts ??= []).push(stop.timeout);
   }
-  const retain = !terminal && !stopped;
-  if (retain) record.blockers.push(recovery());
+  const retain = !launch.spawnError && !terminal && !stopped;
+  if (launch.spawnError) backgroundRecovery = undefined;
+  else if (retain) record.blockers.push(recovery());
   else backgroundRecovery = () => redact(`${session()} has ended. Stop and remove it if it is still listed, then remove ${scratch}`);
   transcript ??= { stdout: '', text: '', model: null, tokens: usageOf([], {}) };
   if (!timedOut && !failure && !retain) {
@@ -649,13 +650,17 @@ async function runPhase(request, secrets) {
     started_at: new Date(started).toISOString(), blockers: [], coordinator: [], usage: null, usage_reason: 'not-run' };
   if (request.background) record.route = 'background';
   let scratch, lastDir, phase, output;
+  const removeScratch = dir => {
+    try { rmSync(dir, { recursive: true, force: true }); }
+    catch (error) { (record.scratch_errors ??= []).push(`${dir}: ${error.code || error.message.replace(/^, /, '')}`); }
+  };
   const finish = async (status, fields = {}) => {
     if (timeouts.length || record.timeouts?.length) {
       record.timeouts = [...(record.timeouts ?? []), ...timeouts];
       if (status !== 'failed') { status = 'timeout'; fields = { transport_failure: record.timeouts[0], ...fields }; }
     }
     if (phase?.cleanup) await phase.cleanup(status);
-    for (const dir of [scratch, lastDir]) if (dir) rmSync(dir, { recursive: true, force: true });
+    for (const dir of [scratch, lastDir]) if (dir) removeScratch(dir);
     Object.assign(record, fields, { status, ended_at: record.ended_at ?? new Date().toISOString() });
     return { status, record, output };
   };
@@ -782,7 +787,7 @@ async function runPhase(request, secrets) {
       const home = mkdtempSync(join(tmpdir(), 'dev-review-pr-codex-home-'));
       const probe = await call(cli, ['sandbox', ...profile, '--', 'true'], { cwd: request.worktree, env: { ...phaseEnv, CODEX_HOME: home },
         timeoutSeconds: probeSeconds, label: 'codex sandbox probe' });
-      rmSync(home, { recursive: true, force: true });
+      removeScratch(home);
       if (timeouts.length) return finish('timeout');
       if (probe.code !== 0) {
         // Codex warns first when CODEX_HOME is a temporary directory, so the first line that is not a warning follows the first line.
@@ -855,6 +860,7 @@ async function attribute({ record: path, operation, sha }) {
   }
   const descends = await runBounded('git', ['-C', record.worktree, 'merge-base', '--is-ancestor', record.head_before, sha],
     { env: process.env, timeoutSeconds: PROBE_SECONDS, label: 'git merge-base' });
+  if (descends.spawnError) return [false, [`git merge-base: ${descends.spawnError}`]];
   if (descends.code !== 0 || descends.timedOut) return [false, [descends.timeout ?? `${sha} is not a commit descending from ${record.head_before}`]];
   record.coordinator.push({ actor: 'coordinator', operation, sha, recorded_at: new Date().toISOString() });
   writeFileSync(path, `${JSON.stringify(record, null, 2)}\n`);
