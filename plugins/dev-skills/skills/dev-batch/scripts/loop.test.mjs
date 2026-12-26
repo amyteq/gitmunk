@@ -3092,6 +3092,47 @@ for (const status of ['queued', 'waiting']) {
   });
 }
 
+function checkInputReset(w, count) {
+  const question = question41();
+  w.issues[41].comments.push(question);
+  w.set('er-i41a', 'blocked');
+  w.stopFails = true;
+  assert.deepEqual(w.tick(T(10, 35)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['owner', `[decision on #41](${question.url})`, 'er-i41a']);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  for (const minute of [40, 45]) {
+    assert.deepEqual(w.tick(T(10, minute)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'er-i41a needs input', 'er-i41a']);
+    assert.deepEqual(w.sessions().map(worker => worker.resetQuestion), Array(count).fill(question.url));
+  }
+}
+
+test('#281 AC-3 case 1 reset answers the middle worker and refreshes all three marked workers', () => {
+  const w = world({ rows: [row(1, 41, { status: 'implementing', session: 'er-i41a' })] });
+  const first = ask(question41().body, '2026-11-19T10:10:00Z');
+  w.issues[41] = { refined: true, comments: [first] };
+  w.agent('er-i41r', { stage: 'refine', issue: 41, state: 'stopped' });
+  w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'working' });
+  w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50, state: 'stopped' });
+  for (const worker of w.records) worker.resetQuestion = first.url;
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  checkInputReset(w, 3);
+});
+
+test('#281 AC-3 case 1 a second reset answers a question after a reset without one', () => {
+  const { w, comments } = adoptWithQuestion('queued', 'er-i41a', { takeover: false });
+  comments.length = 0;
+  w.set('er-i41a', 'blocked');
+  assert.deepEqual(w.tick(T(10, 20)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'er-i41a needs input', 'er-i41a']);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.set('er-i41a', 'working');
+  assert.deepEqual(w.tick(T(10, 25)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a']);
+  assert.equal(w.sessions()[0].resetQuestion, null);
+  checkInputReset(w, 1);
+});
+
 test('#281 AC-3 case 4 reset relaunches after a successful stop', () => {
   const w = resetAdoptedImplementer('queued', { stopFails: false });
   assert.deepEqual(w.tick(T(10, 40)).launched, ['er-i41a2']);

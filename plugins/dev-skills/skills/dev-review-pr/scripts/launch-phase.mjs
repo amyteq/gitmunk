@@ -652,7 +652,7 @@ async function runPhase(request, secrets) {
   let scratch, lastDir, phase, output;
   const removeScratch = dir => {
     try { rmSync(dir, { recursive: true, force: true }); }
-    catch (error) { (record.scratch_errors ??= []).push(`${dir}: ${error.code ?? error.message}`); }
+    catch (error) { (record.scratch_errors ??= []).push(`${dir}: ${error.code || error.message.replace(/^, /, '')}`); }
   };
   const finish = async (status, fields = {}) => {
     if (timeouts.length || record.timeouts?.length) {

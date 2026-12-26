@@ -1981,8 +1981,10 @@ function failStart(f, target, mode) {
   const path = join(f.root, 'spawn.cjs');
   writeFileSync(path, `
 if (process.argv[1] === ${JSON.stringify(HELPER)}) {
-  if (process.env.STUB_RM_ERROR) {
-    require('node:fs').rmSync = () => { throw Object.assign(new Error('cannot remove directory'), { code: 'EMFILE' }); };
+  if (process.env.STUB_RM_ERROR !== undefined) {
+    require('node:fs').rmSync = dir => {
+      throw Object.assign(new Error(", Unknown error: Too many open files '" + dir + "'"), { code: process.env.STUB_RM_ERROR });
+    };
   }
   const cp = require('node:child_process');
   const spawn = cp.spawn;
@@ -2323,7 +2325,7 @@ for (const [n, route, provider = 'claude'] of [
   test(`#281 AC-4 case ${n} ${provider} ${route} keeps the phase result on removal failure`, () => {
     const f = fixture();
     const version = route === 'refused version probe';
-    const env = { TMPDIR: f.root, STUB_RM_ERROR: '1', ...failStart(f, version ? '--version' : null, 'EAGAIN') };
+    const env = { TMPDIR: f.root, STUB_RM_ERROR: 'EMFILE', ...failStart(f, version ? '--version' : null, 'EAGAIN') };
     if (route === 'failed model') env.STUB_EXIT = '1';
     const role = route === 'writer' ? 'writer' : 'reviewer';
     const run = route === 'background' ? background(f, { env }) : launch(f, { provider, role, env });
@@ -2344,6 +2346,15 @@ for (const [n, route, provider = 'claude'] of [
     assert.deepEqual(run.record.scratch_errors.toSorted(), dirs.map(dir => `${join(f.root, dir)}: EMFILE`));
   });
 }
+
+test('#281 AC-4 case 1 an empty removal code leaves a readable cause for each directory', () => {
+  const f = fixture();
+  const run = launch(f, { provider: 'codex', env: { TMPDIR: f.root, STUB_RM_ERROR: '', ...failStart(f, null) } });
+  assertAccepted(run, 'OK\n');
+  const paths = scratchDirs(f).map(dir => join(f.root, dir));
+  assert.equal(paths.length, 3);
+  assert.deepEqual(run.record.scratch_errors.toSorted(), paths.map(path => `${path}: Unknown error: Too many open files '${path}'`));
+});
 
 test('#281 AC-4 case 5 successful removal leaves no directories or errors', () => {
   const f = fixture();
