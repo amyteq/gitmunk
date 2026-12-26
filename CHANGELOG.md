@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.62 makes `dev-batch` show late questions from unrecorded sessions and adopt workers that are still running. Owner answers survive holds, and repeated waits no longer reopen questions settled by refinement (#285)
+
 - `dev-skills` 0.10.61 fixes two `dev-batch` waits. An owner reset leaves later questions open, and a reviewer at a prompt after an interrupted stop leaves a stalled row blocked. In `dev-review-pr`, `attribute` reports Git’s error when Git cannot check ancestry (#283)
 
 - `dev-skills` 0.10.60 keeps stalled `dev-batch` rows blocked when a reviewer resumes and announces pending review results after an unreadable account listing. An owner reset answers the current question of an adopted worker. `dev-review-pr` preserves phase results when directory cleanup fails, skips recovery advice for sessions that never started and reports Git start errors in `attribute` (#281)

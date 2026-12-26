@@ -499,6 +499,7 @@ export function tick(ctx) {
     sessions: records.filter((x) => keyOf(x) === keyOf(r)) })])));
   if (checked.down) return checked.down;
   const facts = checked.value;
+  for (const f of facts.values()) f.lateQuestion = Date.parse(f.ownerQuestion?.at) > Date.parse(editedAt);
   if (!s.paused) {
     coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s),
       agents, accountStatus, failedWorkers, cli, now, st, ev, lineOk, procRoot: ctx.procRoot, resumeWait: ctx.resumeWait });
@@ -520,6 +521,7 @@ export function tick(ctx) {
   // An unrecorded merge session of the row's PR in the row's checkout, named with its repository's abbreviation in `v=2` (AC3.e).
   const listedMerge = (repo, pr) => Object.values(agents).some((l) => l?.some((x) => (x.state === 'working' || x.state === 'blocked') && inRepo(repo, x)
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr}m\\d*$`).test(x.name) && !records.some((y) => y.name === x.name)));
+  const ownsLock = (row, holder) => holder && holder.issue === row.issue && ownLock(dir, holder, lockRepo(repoOf(row)));
   const announcements = new Map();
   const decideRow = (row) => {
     const k = keyOf(row);
@@ -531,7 +533,7 @@ export function tick(ctx) {
     const f = facts.get(k);
     if (!f || FINISHED.has(row.status)) return { row, batch: row.batch, priority: row.priority, actions: [], next: row };
     const holder = holders.get(repo);
-    const mergeLock = !holder ? 'free' : ownLock(dir, holder, lr) && holder.issue === row.issue ? 'mine' : 'held';
+    const mergeLock = !holder ? 'free' : ownsLock(row, holder) ? 'mine' : 'held';
     const assignment = assignments.find(x => keyOf(x) === k);
     const prior = st.refineWaits?.[qualified(row)];
     const requestRefine = ctx.refine === k;
@@ -551,12 +553,12 @@ export function tick(ctx) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
-    f.lateQuestion = Date.parse(f.ownerQuestion?.at) > Date.parse(editedAt);
     if (row.resetFrom !== undefined || (f.lateQuestion && awaitingLaunch(row))) {
+      const answered = f.ownerQuestion && row.resetFrom?.endsWith(`(${f.ownerQuestion.url})`);
       for (const worker of workers) {
         // An explicit null keeps the question open even if the listing is unreadable this tick.
         if (f.lateQuestion) worker.resetQuestion ??= null;
-        else if (worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
+        else if (answered || worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
           worker.resetQuestion = f.ownerQuestion?.url ?? null;
         }
       }
@@ -590,14 +592,21 @@ export function tick(ctx) {
     if (!holder && !slotWait && r.actions.some((a) => a.type === 'lock')) holders.set(repo, { key, ...(lr && { home: homeOf(dir) }), issue: row.issue });
     if (mergeLock === 'mine' && r.actions.some((a) => a.type === 'unlock')) holders.set(repo, null);
     const { held, labelHolds, ...previous } = row;
-    const { actions, refineWait, ...progress } = r;
+    const { actions, adopt, refineWait, ...progress } = r;
     const next = { ...previous, ...progress, priority: f.priority };
     if (f.labelHolds.length && !FINISHED.has(next.status)) recordHolds(next, row, f.labelHolds, repo);
-    return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, next, refineWait, finishedRefiners };
+    return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, adopt, next, refineWait, finishedRefiners };
   };
-  // Decided in dispatch order, so the merge lock goes to the first eligible row in that order (Q1); kept in row order.
-  const decision = new Map(dispatchOrder(rows.map((row) => ({ row, batch: row.batch, priority: facts.has(keyOf(row)) ? facts.get(keyOf(row)).priority : row.priority })))
-    .map(({ row }) => [row, decideRow(row)]));
+  // Reconcile a merge worker's question before new merges, so it can take or release the lock this tick.
+  const order = dispatchOrder(rows.map(row => {
+    const f = facts.get(keyOf(row));
+    const repo = repoOf(row);
+    const merging = f?.ownerQuestion && ((row.status === 'owner' && ownsLock(row, holders.get(repo)))
+      || (f.lateQuestion && f.pr && listedMerge(repo, f.pr.number)));
+    const priority = f ? f.priority : row.priority;
+    return { row, batch: row.batch, priority: merging ? -1 : priority };
+  }));
+  const decision = new Map(order.map(({ row }) => [row, decideRow(row)]));
   const decided = rows.map((row) => decision.get(row));
 
   // 6. Stop sessions whose stage is finished; write the metrics of every session that stopped or ended.
@@ -678,11 +687,43 @@ export function tick(ctx) {
       }
     }
   }
+  // A question can replace a launch. Adopt its worker before counting capacity and taking merge locks,
+  // even during a pause. Ordinary launches use the same lookup after their launch gates below.
+  const recorded = new Set(records.map((x) => x.name));
+  const adoptable = new Map(); // live sessions that no record knows, by name
+  for (const [alias, list] of Object.entries(agents)) {
+    for (const x of list ?? []) if ((x.state === 'working' || x.state === 'blocked') && !recorded.has(x.name) && lockRepos.some((r) => inRepo(r, x))) adoptable.set(x.name, { alias, agent: x });
+  }
+  const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
+  const nameFor = (d, stage) => sessionName({ abbr: abbrOf(s, repoOf(d.row)), stage, issue: d.row.issue, pr: d.next.pr });
+  function adopt(d, { stage, attempt }, baseName = nameFor(d, stage)) {
+    if (codex.usesCodex(s, stage)) return false;
+    const repo = repoOf(d.row);
+    for (let n = attempt; taken.has(attemptName(baseName, n)); n++) {
+      const listed = adoptable.get(attemptName(baseName, n));
+      if (!inRepo(repo, listed?.agent)) continue;
+      const { alias, agent } = listed;
+      adoptable.delete(agent.name);
+      const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
+        startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
+      if (d.adopt) rec.resetQuestion = null;
+      else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
+      const slots = slotsNeeded(s, d.facts.labels, stage);
+      if (slots.length) rec.slots = slots;
+      records.push(rec);
+      d.next.session = agent.name;
+      ev({ type: 'adopt', ...tag(d.row), stage, session: agent.name, account: alias, detail: `${agent.name} is already ${agent.state}: adopted, not relaunched` });
+      return true;
+    }
+    return false;
+  }
+  for (const d of decided) if (d.adopt) adopt(d, d.adopt);
+
   // The lock follows the rows: released on unlock, taken for a live merge session that lacks it.
   for (const d of decided) {
     const lr = lockRepo(repoOf(d.row));
     const h = d.actions.some((a) => a.type === 'unlock') && readLock(dir, lr);
-    if (h?.key && ownLock(dir, h, lr) && h.issue === d.row.issue) dropLock(dir, h, lr);
+    if (h?.key && ownsLock(d.row, h)) dropLock(dir, h, lr);
   }
   for (const d of decided) {
     if (d.actions.some((a) => a.type === 'lock') && records.some((x) => keyOf(x) === keyOf(d.row) && x.stage === 'merge' && LIVE.has(x.state))) acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
@@ -701,12 +742,6 @@ export function tick(ctx) {
   let paused = !!s.paused;
   const assigned = assignments.filter(x => x.state === 'working' && decided.some(d => keyOf(d.row) === keyOf(x) && d.next.next === x.next));
   let free = s.cap - records.filter((x) => RUNNING.has(x.state)).length - assigned.length;
-  const recorded = new Set(records.map((x) => x.name));
-  const adoptable = new Map(); // live sessions that no record knows, by name
-  for (const [alias, list] of Object.entries(agents)) {
-    for (const x of list ?? []) if ((x.state === 'working' || x.state === 'blocked') && !recorded.has(x.name) && lockRepos.some((r) => inRepo(r, x))) adoptable.set(x.name, { alias, agent: x });
-  }
-  const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
   const noCheckout = new Set();
   let snapshots;
   let choosable = null;
@@ -728,26 +763,10 @@ export function tick(ctx) {
     const { stage, attempt } = a;
     const coordinatorRefines = stage === 'refine' && display.refineOwner === 'coordinator';
     const onCodex = codex.usesCodex(s, stage);
-    const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     const pr = d.next.pr;
-    const baseName = sessionName({ abbr: abbrOf(s, repo), stage, issue, pr });
-    let orphan = null;
-    for (let n = attempt; !onCodex && !orphan && taken.has(attemptName(baseName, n)); n++) {
-      const listed = adoptable.get(attemptName(baseName, n));
-      if (inRepo(repo, listed?.agent)) orphan = listed;
-    }
-    if (orphan) {
-      const { alias, agent } = orphan;
-      adoptable.delete(agent.name);
-      records.push({ name: agent.name, stage, issue, ...(v2 && { repo }), pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
-        startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state });
-      if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) records.at(-1).resetQuestion = d.facts.ownerQuestion.url;
-      if (slots.length) records.at(-1).slots = slots;
-      d.next.session = agent.name;
-      free--;
-      ev({ type: 'adopt', ...tag(d.row), stage, session: agent.name, account: alias, detail: `${agent.name} is already ${agent.state}: adopted, not relaunched` });
-      continue;
-    }
+    const baseName = nameFor(d, stage);
+    if (adopt(d, a, baseName)) { free--; continue; }
+    const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     if (fullSlot(s, [...records, ...assigned], slots, limited)) { keep(); continue; }
     const refusePrompt = e => {
       d.next = { ...d.next, status: 'blocked', next: `${stage} not launched: ${e.message}` };

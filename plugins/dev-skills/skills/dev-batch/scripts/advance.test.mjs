@@ -159,6 +159,16 @@ test('advance: a merged mention waits for issue closure on successive calls', ()
 // [name, input, expected]. Input defaults: issue #41, merge=auto, rounds=10, authorized, lock free, now 12:00.
 // Expected `next` defaults to '' and `actions` to []; an event's free-text detail is checked apart.
 const cases = [
+  ['#285 AC-3 case 2 the latest native refiner still needs an answer during a wait',
+    { row: at('waiting'), facts: { ...READY, ownerQuestion: { ...earlyQuestion.ownerQuestion, beforeVerdict: true } },
+      sessions: [ses('er-i41r', 'refine', 'done', { resetQuestion: null })] },
+    { status: 'owner', next: DECISION, actions: [stop('er-i41r'), event('owner-question', true)] }],
+  ...[['after the ready verdict', READY], ['without a verdict', {}]].map(([when, facts]) => [
+    `#285 AC-3 case 3 a question ${when} needs the owner`,
+    { row: at('waiting'), facts: { ...facts, ownerQuestion: { url: URL, at: T(11), beforeVerdict: false } },
+      sessions: [ses('er-i41a', 'implement', 'stopped', { resetQuestion: null })] },
+    { status: 'owner', next: DECISION, actions: [event('owner-question', true)] },
+  ]),
   ['#279 AC-4 case 4 an adopted worker finishes its input wait with a question',
     { row: NEEDS('er-i41a'), facts: { ...READY, ...earlyQuestion }, sessions: [ses('er-i41a', 'implement', 'done', adopted)] },
     { status: 'owner', next: DECISION, actions: [stop('er-i41a'), event('owner-question', true)] }],

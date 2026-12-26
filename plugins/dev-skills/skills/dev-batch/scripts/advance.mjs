@@ -274,9 +274,17 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   const previous = facts.droppedPr === row.pr ? { ...row, pr: null, head: null } : row;
   if (!out) return { ...keep(previous), refineWait };
 
-  // After a failed stop, a worker comment posted since the last idle observation can look like an answer.
-  if (!baseline && (!facts.ownerAnswer || facts.lateQuestion) && awaitingLaunch(row) && sessions.length && hasQuestion(sessions.at(-1), true)
-      && (awaitingLaunch(out) || out.actions.some(a => a.type === 'launch'))) out = halt('owner', decision, 'owner-question');
+  // A ready verdict settles an earlier question unless the latest worker was the refiner itself.
+  const last = sessions.at(-1);
+  const settled = q?.beforeVerdict && facts.verdict?.state === 'ready' && last?.stage !== 'refine';
+  // A worker comment after a failed stop can look like an answer. Without a record, the owner row
+  // must remember a late question before the loop's next ledger write changes the edit time.
+  const proposed = out.actions.find(a => a.type === 'launch');
+  if (!baseline && !settled && awaitingLaunch(row) && (proposed || awaitingLaunch(out))
+      && (facts.lateQuestion || (last && !facts.ownerAnswer)) && hasQuestion(last, true)) {
+    out = halt('owner', decision, 'owner-question');
+    if (proposed) out.adopt = proposed; // Look for a running worker only. Never dispatch this launch.
+  }
   let { status, next, actions } = out;
   const refineLaunch = actions.some(a => a.type === 'launch' && a.stage === 'refine');
   const pending = refineLaunch && (assignment || refineWait || refineOwner === 'unknown' || refineOwner === 'coordinator');
@@ -300,7 +308,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     actions = actions.filter(a => a.type !== 'event' || (a.kind === 'owner-question' && (released || row.recheck)) || (released && a.kind === 'implement-handoff'));
   }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
-  const needsLock = !facts.pr?.merged && (actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
+  const needsLock = !facts.pr?.merged && (out.adopt?.stage === 'merge' || actions.some((a) => a.type === 'launch' && a.stage === 'merge') || LIVE.has(latest('merge')?.state));
   const lock = needsLock && mergeLock === 'free' ? [{ type: 'lock' }] : !needsLock && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   // §11: without idleAt, stopping the worker that asked lets later comments count as owner replies.
   const asked = status === 'owner' && next === decision;
