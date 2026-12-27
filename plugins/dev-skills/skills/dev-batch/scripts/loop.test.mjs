@@ -1527,6 +1527,29 @@ for (const [n, state] of [[3, 'done'], [3, 'absent'], [5, 'no file'], [5, 'no en
   });
 }
 
+test('#298 AC-4 case 1 in v=2 i99 keeps only the second repository’s lock while el-pr70m runs', () => {
+  const w = v2world([row2(1, LIB, 42)]);
+  w.issues[lib(42)] = { pr: { number: 51, approved: true } };
+  const other = join(dirname(w.dir), 'i99');
+  mkdirSync(other);
+  const startedAt = new Date(T(9)).toISOString();
+  const lock = { key: 'i99', issue: 7, at: startedAt };
+  writeFileSync(w.lock, JSON.stringify(lock));
+  mkdirSync(dirname(lockOf(w, LIB)), { recursive: true });
+  writeFileSync(lockOf(w, LIB), JSON.stringify({ ...lock, home: REPO }));
+  writeFileSync(join(other, 'settings.json'), JSON.stringify({ accounts: w.accts, repo: REPO, repos: w.ctx().settings.repos }));
+  writeFileSync(join(other, 'sessions.json'), '[]');
+  const merge = { repo: LIB, issue: 7, pr: 70, name: 'el-pr70m', account: 'A1', startedAt };
+  writeFileSync(join(other, 'loop.json'), JSON.stringify({ failedMerges: [merge] }));
+  w.agent('el-pr70m', { repo: LIB, state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.equal(lockIn(w, LIB)?.key, 'i99');
+  assert.equal(lockIn(w, REPO), null);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+  w.set('el-pr70m', 'done');
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['el-pr51m']);
+});
+
 test('#298 AC-4 case 3 i99 gets two minutes for its remembered merge to appear', () => {
   const w = otherBatchMerge('absent');
   assert.deepEqual(w.tick(T(9, 1)).launched, []);
@@ -4459,6 +4482,47 @@ for (const [n, state] of [[1, 'working'], [1, 'blocked'], [2, 'working']]) {
   });
 }
 
+test('#298 AC-6 case 2 in v=2 deleting issue 41 keeps only the lock for the checkout running el-pr50m', () => {
+  const w = v2world([row2(1, LIB, 41), row2(2, LIB, 42), row2(3, REPO, 41)]);
+  w.issues[lib(41)] = { pr: { number: 50, approved: true } };
+  w.issues[lib(42)] = { pr: { number: 51, approved: true, checks: 'PENDING' } };
+  w.issues[41] = { pr: { number: 50, approved: true, checks: 'PENDING' } };
+  w.launchFails = true;
+  assert.ok(w.tick(T(10, 35)).events.some(e => e.type === 'launch-failed' && e.session === 'el-pr50m'));
+  w.launchFails = false;
+
+  w.edit(l => { l.rows.shift(); });
+  w.agent('el-pr50m', { repo: LIB, state: 'working', record: false });
+  w.issues[lib(42)].pr.checks = 'SUCCESS';
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(at2(w)['el#41'][0], 'removed');
+  assert.deepEqual(w.loop().failedMerges.map(x => [x.repo, x.name]), [[LIB, 'el-pr50m']]);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+  assert.equal(lockIn(w, REPO), null);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+  assert.deepEqual(w.pending().filter(e => e.type === 'session-unknown'), []);
+
+  w.issues[41].pr.checks = 'SUCCESS';
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr50m']);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  w.set('er-pr50m', 'done');
+  w.edit(l => { l.rows.pop(); });
+  assert.deepEqual(w.tick(T(10, 50)).launched, []);
+  assert.equal(lockIn(w, REPO), null);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+  assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['el-pr50m']);
+
+  w.issues[41].pr.merged = true;
+  w.unreadable.add(w.accts[0].dir);
+  assert.deepEqual(w.tick(T(10, 55)).launched, []);
+  assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['el-pr50m']);
+  w.unreadable.clear();
+  w.set('el-pr50m', 'done');
+  assert.deepEqual(w.tick(T(11)).launched, ['el-pr51m']);
+  assert.equal(lockIn(w, LIB)?.issue, 42);
+  assert.deepEqual(w.loop().failedMerges, []);
+});
+
 for (const end of ['done', 'done and merged', 'merged while unreadable']) {
   test(`#298 AC-6 case 3 deleted row releases the lock immediately (${end})`, () => {
     const w = failedMerge();
@@ -5493,6 +5557,25 @@ for (const [state, attempt, session] of [['working', 1, 'er-i41r'], ['working', 
     assert.deepEqual(w.pending().map(e => e.type), [...pending, 'refine-not-ready']);
   });
 }
+
+test('#298 AC-5 case 4 in v=2 a listed refiner in the second checkout defers its new not-ready until done', () => {
+  const comments = [question41(), ask('Use CSV.', new Date(T(10, 37)).toISOString()), verdict41('not-ready', T(10, 39))]
+    .map(c => ({ ...c, url: c.url.replace(REPO, LIB) }));
+  const next = `[decision on ${lib(41)}](${comments[0].url})`;
+  const w = v2world([row2(1, LIB, 41, { status: 'owner', next })]);
+  w.issues[lib(41)] = { refined: true, verdict: 'owner', comments };
+  w.agent('el-i41r', { repo: LIB, state: 'working', record: false });
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 38)).toISOString();
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['refining', '', 'el-i41r']);
+  assert.deepEqual(adoptions(w), ['el-i41r']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+  w.set('el-i41r', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'refine: not ready', 'el-i41r']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'refine-not-ready']);
+});
 
 test('#298 AC-5 case 4 a listed blocked refiner is adopted before its new not-ready counts', () => {
   const w = listedRefiner({ verdict: 'owner', state: 'blocked' });

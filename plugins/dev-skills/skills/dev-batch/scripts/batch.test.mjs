@@ -2273,7 +2273,7 @@ test('launch replaces a stuck unknown session record and relaunches the stage', 
   assert.equal(w.cli('launch', '--task', '42', '--stage', 'review').out.error, 'no-pr');
 });
 
-function failedCoordinatorMerge(otherRepo = false) {
+function failedCoordinatorMerge(otherRepo = false, task = '41') {
   const w = multi({ accounts: ['A1', 'A2'] });
   const init = otherRepo ? w.initWith([T41, { ...EL7, deps: [] }]) : w.initWith([T41, { issue: 42, title: 'Import', deps: [] }], [], AUTH);
   assert.equal(init.code, 0, init.text);
@@ -2289,11 +2289,11 @@ function failedCoordinatorMerge(otherRepo = false) {
     }
     v.launchFails = true;
   });
-  const failed = w.cli('launch', '--task', '41', '--stage', 'merge');
+  const failed = w.cli('launch', '--task', task, '--stage', 'merge');
   assert.equal(failed.out?.error, 'launch-failed', failed.text);
   const [call] = w.calls('claude', '--bg');
   assert.equal(call.env.CLAUDE_CONFIG_DIR, w.accts[0].dir);
-  assert.equal(call.argv[call.argv.indexOf('--name') + 1], 'er-pr50m');
+  assert.equal(call.argv[call.argv.indexOf('--name') + 1], task === '41' ? 'er-pr50m' : 'el-pr51m');
   w.set(v => { v.launchFails = false; v.agentsFail = [w.accts[0].dir]; });
   return w;
 }
@@ -2320,6 +2320,19 @@ for (const [n, task] of [[1, '42'], [2, '41']]) {
     });
   }
 }
+
+test('#298 AC-2 case 2 in v=2 a manual retry waits for el-pr51m in the second checkout', () => {
+  const task = `${LIB}#7`;
+  const w = failedCoordinatorMerge(true, task);
+  w.set(v => {
+    v.agentsFail = [];
+    v.agents[w.accts[0].dir] = [{ id: 'c0ffee51', name: 'el-pr51m', state: 'working', cwd: w.lib }];
+  });
+  const result = w.cli('launch', '--task', task, '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
+  assert.match(result.out.detail, /el-pr51m.*A1/);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
 
 for (const where of ['done', 'another checkout', 'not listed']) {
   test(`#298 AC-2 case 3 manual merge proceeds with er-pr50m ${where}`, () => {
