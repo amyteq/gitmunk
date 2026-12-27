@@ -4865,6 +4865,50 @@ for (const [n, scenario] of [[1, 'ends unseen'], [1, 'listed working first'], [2
   });
 }
 
+for (const newer of [false, true]) {
+  test(`#292 AC-2 release while the merge listing is unreadable ${newer ? 'reports a new reply' : 'does not repeat a reply'}`, () => {
+    const w = transitionQuestion(mergeQuestion);
+    w.unreadable.add(w.accts[1].dir);
+    w.tick(T(10, 35));
+    w.issues[41].comments.push(ask('Still working.', new Date(T(10, 38)).toISOString()));
+    w.tick(T(10, 40));
+    assert.equal(repliesToQuestion(w).length, 1);
+    w.edit(l => { l.rows[0].held = true; });
+    w.tick(T(10, 45));
+    if (newer) w.issues[41].comments.push(ask('Use CSV.', new Date(T(10, 48)).toISOString()));
+    releaseQuestion(w);
+    for (const minute of [50, 55]) {
+      assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      assert.equal(rowOf(w, 41)[1], `owner replied: ${questionDecision(question41())}`);
+      assert.equal(repliesToQuestion(w).length, newer ? 2 : 1);
+    }
+  });
+}
+
+test('#292 AC-2 releasing a closed issue with a deleted question still reports the closure', () => {
+  const w = world({ rows: [row(1, 41, { status: 'owner', held: true, next: questionDecision(question41()) })] });
+  w.issues[41] = { closed: 'NOT_PLANNED' };
+  queueJudgment(w.dir, { type: 'issue-closed', task: 41, detail: 'Previously closed' }, T(10));
+  releaseQuestion(w);
+  w.tick(T(10, 55));
+  assert.deepEqual(w.pending().map(e => e.type), ['issue-closed', 'issue-closed']);
+});
+
+test('#292 AC-2 an unheld row still announces a reply after the question becomes current again', () => {
+  const w = asked();
+  w.tick(T(10, 35));
+  const reply = ask('Use CSV.', new Date(T(10, 38)).toISOString());
+  w.issues[41].comments.push(reply);
+  w.tick(T(10, 40));
+  const other = ask(question41().body, new Date(T(10, 42)).toISOString());
+  w.issues[41].comments.push(other);
+  w.tick(T(10, 45));
+  assert.equal(rowOf(w, 41)[1], questionDecision(other));
+  w.issues[41].comments.pop();
+  w.tick(T(10, 50));
+  assert.equal(repliesToQuestion(w).length, 2);
+});
+
 // The recorded worker started at 10:00. The unrecorded one also started before Q (10:30).
 function overlappingWorkers(target, { idle = false, newer = false, undated = false, other = false, state = 'done' } = {}) {
   const w = transitionQuestion(target, { reviewerAsked: !idle, state, competing: other });
@@ -4913,9 +4957,16 @@ for (const [n, scenario, opts] of [
 for (const target of questionStages.slice(1)) {
   for (const [n, scenario, opts] of [
     [1, 'later', {}], [1, 'only dated', { undated: true }], [2, 'idle', { idle: true }], [2, 'earlier', { newer: true }],
+    [2, 'earlier but adopted later', { newer: true, adopted: true }],
   ]) {
     test(`#292 AC-4 case ${n} interview after ${target.previous.stage} (${scenario} recorded worker) and ended ${target.stage}`, () => {
       const w = overlappingWorkers(target, opts);
+      if (opts.adopted) {
+        const [worker] = w.records;
+        worker.listedStart = worker.startedAt;
+        worker.startedAt = new Date(T(10, 25)).toISOString();
+        writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+      }
       assert.deepEqual(w.tick(T(10, 35)).launched, []);
       assert.deepEqual(adoptions(w), []);
       const stage = n === 1 ? target.previous.stage : target.stage;
@@ -4938,6 +4989,91 @@ for (const [n, state, judgments] of [
     assert.deepEqual(w.pending().map(e => e.type), judgments);
   });
 }
+
+function answeredRefiner(state, answer, other) {
+  const w = unrecordedQuestion({ name: 'er-i41r', state, other });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  const issue = w.issues[41];
+  if (answer === 'owner-interview') Object.assign(issue, { refined: true, verdict: 'owner' });
+  w.tick(T(10, 35));
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), null]);
+  if (answer === 'owner-interview') issue.comments[0].body += interviewAnswer('10:38');
+  else issue.comments.push(ask('Use CSV.', new Date(T(10, 38)).toISOString()));
+  w.tick(T(10, 40));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question', answer]);
+  return w;
+}
+
+for (const state of ['working', 'blocked']) {
+  for (const answer of ['owner-reply', 'owner-interview']) {
+    test(`#292 AC-5 coordinator pickup of ${answer} waits for the ${state} refiner and keeps the answer`, () => {
+      const w = answeredRefiner(state, answer);
+      const interview = answer === 'owner-interview';
+      let claims = 0;
+      const pickup = tick({ ...w.ctx(T(10, 45)), refine: 41, claimPickup: interview ? () => { claims++; } : null });
+      assert.deepEqual(pickup.launched, []);
+      assert.deepEqual(rowOf(w, 41), ['refining', '', 'er-i41r']);
+      assert.equal(claims, interview ? 1 : 0);
+      for (const minute of [50, 55]) assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      const expected = ['owner-question', answer];
+      if (state === 'blocked') expected.push('session-blocked');
+      assert.deepEqual(w.pending().map(e => e.type), expected);
+      w.set('er-i41r', 'done');
+      for (const minute of [0, 5]) {
+        assert.deepEqual(w.tick(T(11, minute)).launched, []);
+        assert.equal(w.status()[41], 'refining');
+        assert.deepEqual(w.pending().map(e => e.type), [...expected, 'coordinator-refine']);
+        assert.equal(w.pending().at(-1).detail.question, question41().url);
+      }
+      w.issues[41].refined = true;
+      w.issues[41].comments.push(verdict41('ready', T(11, 8)));
+      assert.deepEqual(w.tick(T(11, 10)).launched, ['er-i41a']);
+    });
+  }
+
+  test(`#292 AC-5 a new verdict from the ${state} refiner settles pickup without a second refinement`, () => {
+    const w = answeredRefiner(state, 'owner-reply');
+    tick({ ...w.ctx(T(10, 45)), refine: 41, claimPickup: null });
+    w.tick(T(10, 50));
+    w.issues[41].refined = true;
+    w.issues[41].comments.push(verdict41('ready', T(10, 53)));
+    w.set('er-i41r', 'done');
+    assert.deepEqual(w.tick(T(10, 55)).launched, ['er-i41a']);
+    assert.deepEqual(w.tick(T(11)).launched, []);
+    assert.ok(!w.pending().some(e => e.type === 'coordinator-refine'));
+  });
+}
+
+test('#292 AC-5 a refused interview pickup leaves the question open beside a listed refiner', () => {
+  const w = answeredRefiner('working', 'owner-interview');
+  const claimPickup = () => { throw new Error('decision-deferred'); };
+  assert.throws(() => tick({ ...w.ctx(T(10, 45)), refine: 41, claimPickup }), /decision-deferred/);
+  w.tick(T(10, 50));
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), null]);
+  assert.deepEqual(adoptions(w), []);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-question', 'owner-interview']);
+});
+
+test('#292 AC-5 an interview claim applies only to its own row during coordinator refinement', () => {
+  const w = answeredRefiner('working', 'owner-interview', [row(2, 42, { status: 'blocked' })]);
+  w.edit(l => { l.rows[1].status = 'queued'; });
+  let claims = 0;
+  tick({ ...w.ctx(T(10, 45)), refine: 41, claimPickup: () => { claims++; } });
+  assert.equal(claims, 1);
+  assert.deepEqual(w.pending().filter(e => e.type === 'coordinator-refine').map(e => e.task), [42]);
+});
+
+test('#292 AC-5 a queued reset keeps the input wait after the adopted refiner ends without a verdict', () => {
+  const w = answeredRefiner('blocked', 'owner-reply');
+  releaseQuestion(w);
+  w.tick(T(10, 45));
+  assert.deepEqual(rowOf(w, 41), ['refining', '', 'er-i41r']);
+  w.tick(T(10, 50));
+  w.set('er-i41r', 'done');
+  w.tick(T(10, 55));
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'er-i41r needs input', 'er-i41r']);
+  assert.equal(w.pending().at(-1).type, 'session-blocked');
+});
 
 function unseenMergeHolder() {
   const w = transitionQuestion(mergeQuestion, { competing: true });

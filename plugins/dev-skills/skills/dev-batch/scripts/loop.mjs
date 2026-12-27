@@ -559,7 +559,7 @@ export function tick(ctx) {
       // A terminal report can precede the end of a background review phase.
       const reviewEnded = waiting?.stage === 'review' && f.pr?.reviewEnded && (waiting.state === 'done' || ENDED.has(waiting.state)
         || (waiting.state === 'limited' && waiting === workers.findLast(x => x.stage === 'review')));
-      if (waiting && waiting.state !== 'unknown' && (hasResult(waiting) || reviewEnded)) {
+      if (waiting && waiting.state !== 'unknown' && (hasResult(waiting) || reviewEnded || (waiting.name === prior?.pickup && !LIVE.has(waiting.state)))) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
@@ -576,6 +576,7 @@ export function tick(ctx) {
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
+    if (prior?.pickup && (r.status === 'refining' || r.next === `${prior.pickup} needs input`)) r.refineWait ??= prior;
     if (r.actions.some(a => a.kind === `review-${f.pr?.reviewEnded}`)) announcements.set(reviewer, f.pr.reviewUrl);
     else if (!awaitingReviewer(reviewer)) delete reviewer?.reviewStop;
     // The owner can queue another refinement before the previous refiner stops.
@@ -771,6 +772,7 @@ export function tick(ctx) {
       if (slots.length) rec.slots = slots;
       records.push(rec);
       d.next.session = agent.name;
+      if (ctx.refine === keyOf(d.row) && d.refineWait?.question) d.refineWait.pickup = agent.name;
       ev({ type: 'adopt', ...tag(d.row), stage, session: agent.name, account: alias, detail: `${agent.name} is already ${agent.state}: adopted, not relaunched` });
       return true;
     }
@@ -824,7 +826,8 @@ export function tick(ctx) {
     const onCodex = codex.usesCodex(s, stage);
     const pr = d.next.pr;
     const baseName = nameFor(d, stage);
-    if (adopt(d, a, baseName)) { free--; continue; }
+    const pickup = coordinatorRefines && ctx.refine === keyOf(d.row);
+    if (!pickup && adopt(d, a, baseName)) { free--; continue; }
     const otherMerge = x => x !== d && repoOf(x.row) === repo && x.facts && !x.facts.pr?.merged && merging.has(keyOf(x.row));
     if (stage === 'merge' && (d.facts.possibleMerge || decided.some(otherMerge))) { keep(); continue; }
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
@@ -926,8 +929,9 @@ export function tick(ctx) {
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
     if (coordinatorRefines) {
-      try { if (ctx.refine === keyOf(d.row)) ctx.claimPickup?.(); }
+      try { if (pickup) ctx.claimPickup?.(); }
       catch (error) { pickupError = error; keep(); continue; }
+      if (pickup && adopt(d, a, baseName)) { free--; continue; }
       Object.assign(d.next, { status: 'refining', session: null, next: checkpoint(iso(now)) });
       const command = `${display.identity?.agent === 'codex' ? '$' : '/'}dev-refine-issue ${issue}`;
       const detail = { command, selection: display.selection, ...refineBaseline(d.facts), slots };
@@ -1070,7 +1074,7 @@ export function tick(ctx) {
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
-      if ((a.kind === 'owner-question' || d.facts?.heldAsker) && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
+      if ((a.kind === 'owner-question' || (a.kind === 'owner-reply' && d.row.released)) && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
         && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${q.url})`)
         && (a.kind !== 'owner-reply' || Date.parse(q.replies.at(-1).createdAt) <= Date.parse(e.at)))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
