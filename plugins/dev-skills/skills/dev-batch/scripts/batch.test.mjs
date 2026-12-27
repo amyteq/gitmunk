@@ -7059,3 +7059,20 @@ test('#202 F047: B coordinators shows a Claude init\'s unknown session as unknow
   saveJson(w.file('coordinator-display.json'), { ...display, identity: { agent: 'claude', accountDir } });
   assert.equal(listed().session, 'er-i40c');
 });
+
+for (const [repo, abbr, expected] of [[REPO, undefined, 'er'], [REPO, 'xy', 'xy'], [LIB, 'er', 'el']]) {
+  test(`#291 AC-2.6 B launch passes the row abbreviation ${expected} to review`, () => {
+    const w = multi();
+    const task = repo === LIB ? LIB + '#7' : '41';
+    w.set(v => { v.node = refinedNode(repo, repo === LIB ? 7 : 41); });
+    const init = w.initWith(repo === LIB ? [T41, { ...EL7, deps: [] }] : [T41]);
+    assert.equal(init.code, 0, init.text);
+    w.cli('pause');
+    const path = w.file('settings.json');
+    saveJson(path, { ...json(path), abbr });
+    reviewSnapshot(w.accts[0].dir, 10, 10);
+    const result = w.cli('launch', '--task', task, '--stage', 'review');
+    assert.equal(result.code, 0, result.text);
+    assert.equal(w.calls('claude', '--bg')[0].env.DEV_REVIEW_PR_ABBR, expected);
+  });
+}

@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.65 makes `dev-batch` announce new replies after a hold and use the worker that asked the question to identify the interview stage. Older ended merges no longer delay answers. The loop adopts listed native refiners before requesting coordinator refinement and moves an unused merge lock to the row with a listed merge worker (#292)
+- `dev-skills` 0.10.66 makes `dev-batch` announce new replies after a hold and use the worker that asked the question to identify the interview stage. Older ended merges no longer delay answers. The loop adopts listed native refiners before requesting coordinator refinement and moves an unused merge lock to the row with a listed merge worker (#292)
+
+- `dev-skills` 0.10.65 names background reviewers by PR and round in `dev-review-pr`. A completed retry removes ended entries from earlier attempts, and an interrupted launcher stops and removes its session. All review and writer phases reject empty briefs before calling either CLI (#291)
 
 - `dev-skills` 0.10.64 makes `dev-batch` keep looking for the worker that asked an open question, preserve a refiner’s question after a ready verdict and identify the asking stage in interviews. Other merges wait for a possible unseen merge worker. After row deletion, a takeover record without an account no longer holds the lock, but a listed merge worker still does (#289)
 
