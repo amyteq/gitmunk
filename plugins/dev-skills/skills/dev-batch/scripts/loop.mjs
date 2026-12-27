@@ -636,8 +636,6 @@ export function tick(ctx) {
       Object.assign(f, { heldAsker: 'merge', ownerAnswer: row.released && f.possibleMerge !== 'listed' ? f.ownerAnswer : null });
     if (f?.possibleMerge) merging.add(keyOf(row));
   }
-  // A holder with no merge of its own would take the lock again before the listed worker could be adopted.
-  // Transfer it under the guard so another batch never sees a free lock between the two rows.
   for (const [repo, holder] of holders) {
     const lr = lockRepo(repo);
     if (!holder || !ownLock(dir, holder, lr)) continue;
@@ -767,12 +765,14 @@ export function tick(ctx) {
         // The next tick will count a comment since the listed start as the worker's own.
         const question = d.actions.find(a => a.kind === 'owner-question');
         if (question && !d.facts.labelHolds.length && Date.parse(d.facts.ownerAnswer?.at) >= Date.parse(questionStart(rec))) question.judgment = true;
+      } else if (ctx.refine === keyOf(d.row) && d.refineWait) {
+        d.refineWait.pickup = agent.name;
+        rec.resetQuestion = d.refineWait.question ?? undefined;
       } else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
       const slots = slotsNeeded(s, d.facts.labels, stage);
       if (slots.length) rec.slots = slots;
       records.push(rec);
       d.next.session = agent.name;
-      if (ctx.refine === keyOf(d.row) && d.refineWait?.question) d.refineWait.pickup = agent.name;
       ev({ type: 'adopt', ...tag(d.row), stage, session: agent.name, account: alias, detail: `${agent.name} is already ${agent.state}: adopted, not relaunched` });
       return true;
     }

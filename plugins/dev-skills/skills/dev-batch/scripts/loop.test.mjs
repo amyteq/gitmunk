@@ -5044,6 +5044,126 @@ for (const state of ['working', 'blocked']) {
   });
 }
 
+for (const [state, answer, result, next] of [
+  ['working', 'owner-reply', 'ready verdict', 'er-i41a'], ['blocked', 'owner-interview', 'task PR', 'er-pr50'],
+]) {
+  test(`#292 AC-5 after ${answer} pickup a ${result} from the ${state} refiner survives a deferred launch`, () => {
+    const w = answeredRefiner(state, answer);
+    tick({ ...w.ctx(T(10, 45)), refine: 41, claimPickup: answer === 'owner-interview' ? () => {} : null });
+    w.tick(T(10, 50));
+    if (result === 'task PR') w.issues[41].pr = { number: 50 };
+    else {
+      w.issues[41].refined = true;
+      w.issues[41].comments.push(verdict41('ready', T(10, 53)));
+    }
+    w.set('er-i41r', 'done');
+    assert.deepEqual(pausedTick(w, T(10, 55)).launched, []);
+    assert.deepEqual(w.tick(T(11)).launched, [next]);
+    assert.deepEqual(w.tick(T(11, 5)).launched, []);
+    assert.equal(rowOf(w, 41)[2], next);
+  });
+}
+
+test('#292 AC-5 after pickup the reply to the refiner’s second question is announced once', () => {
+  const w = answeredRefiner('working', 'owner-interview');
+  tick({ ...w.ctx(T(10, 45)), refine: 41, claimPickup: () => {} });
+  const second = ask(question41().body, new Date(T(10, 48)).toISOString());
+  w.issues[41].comments.push(second);
+  w.set('er-i41r', 'done');
+  w.tick(T(10, 50));
+  assert.equal(rowOf(w, 41)[1], questionDecision(second));
+  w.issues[41].comments.push(ask('Use CSV.', new Date(T(10, 53)).toISOString()));
+  for (const at of [T(10, 55), T(11)]) {
+    w.tick(at);
+    assert.deepEqual(repliesToQuestion(w), [`#41: owner replied: ${questionDecision(second)}`]);
+  }
+});
+
+test('#292 AC-5 an interrupted pickup leaves another worker’s input wait intact', () => {
+  const w = world({ rows: [row(1, 41, inputWait)] });
+  w.agent('er-i41a', { stage: 'implement', issue: 41, state: 'done' });
+  w.agent('er-i41r', { state: 'working', record: false });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  const temp = join(w.dir, `ledger.next.md.${process.pid}.tmp`);
+  mkdirSync(temp);
+  assert.throws(() => tick({ ...w.ctx(T(10, 45)), refine: 41 }), { code: 'EISDIR' });
+  rmSync(temp, { recursive: true });
+  w.tick(T(10, 50));
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'er-i41a needs input', 'er-i41a']);
+});
+
+test('#292 AC-5 a new input wait after a deferred coordinator request belongs to the resumed refiner', () => {
+  const w = answeredRefiner('working', 'owner-interview');
+  tick({ ...w.ctx(T(10, 45)), refine: 41, claimPickup: () => {} });
+  w.set('er-i41r', 'done');
+  pausedTick(w, T(10, 50));
+  w.set('er-i41r', 'blocked');
+  w.tick(T(10, 55));
+  assert.equal(w.pending().at(-1).type, 'session-blocked');
+  w.set('er-i41r', 'done');
+  w.tick(T(11));
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'er-i41r needs input', 'er-i41r']);
+});
+
+function notReadyWithoutQuestion(state) {
+  const w = world({ rows: [row(1, 41, { status: 'refining' })] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, comments: [verdict41('not-ready', T(10, 30))] };
+  w.tick(T(10, 35));
+  assert.equal(rowOf(w, 41)[1], 'refine: not ready');
+  if (state) {
+    w.agent('er-i41r', { state, record: false });
+    w.agents[w.accts[0].dir][0].startedAt = T(10, 20);
+  }
+  return w;
+}
+
+test('#292 AC-5 a queued reset without pickup lets the old verdict stand after the working refiner ends', () => {
+  const w = notReadyWithoutQuestion('working');
+  releaseQuestion(w);
+  w.tick(T(10, 40));
+  w.tick(T(10, 45));
+  w.set('er-i41r', 'done');
+  w.tick(T(10, 50));
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'refine: not ready', 'er-i41r']);
+});
+
+for (const state of ['working', 'blocked']) {
+  test(`#292 AC-5 pickup without a question waits for the ${state} refiner then requests refinement once`, () => {
+    const w = notReadyWithoutQuestion(state);
+    tick({ ...w.ctx(T(10, 40)), refine: 41 });
+    for (const minute of [45, 50]) w.tick(T(10, minute));
+    const expected = ['refine-not-ready'];
+    if (state === 'blocked') expected.push('session-blocked');
+    assert.deepEqual(w.pending().map(e => e.type), expected);
+    assert.equal(w.sessions()[0].resetQuestion, undefined);
+    w.set('er-i41r', 'done');
+    for (const at of [T(10, 55), T(11)]) {
+      w.tick(at);
+      assert.deepEqual(w.pending().map(e => e.type), [...expected, 'coordinator-refine']);
+      assert.equal(w.pending().at(-1).detail.question, null);
+    }
+  });
+}
+
+test('#292 AC-5 pickup without a question or listed refiner requests coordinator refinement immediately', () => {
+  const w = notReadyWithoutQuestion();
+  tick({ ...w.ctx(T(10, 40)), refine: 41 });
+  assert.deepEqual(w.pending().map(e => e.type), ['refine-not-ready', 'coordinator-refine']);
+  w.tick(T(10, 45));
+  assert.deepEqual(w.pending().map(e => e.type), ['refine-not-ready', 'coordinator-refine']);
+});
+
+test('#292 AC-5 a repeated refinement request after a ready verdict adopts the listed implementer', () => {
+  const w = notReadyWithoutQuestion();
+  tick({ ...w.ctx(T(10, 40)), refine: 41 });
+  w.issues[41].comments.push(verdict41('ready', T(10, 43)));
+  w.agent('er-i41a', { state: 'working', record: false });
+  assert.deepEqual(tick({ ...w.ctx(T(10, 45)), refine: 41 }).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['implementing', '', 'er-i41a']);
+  assert.deepEqual(w.pending().map(e => e.type), ['refine-not-ready', 'coordinator-refine']);
+});
+
 test('#292 AC-5 a refused interview pickup leaves the question open beside a listed refiner', () => {
   const w = answeredRefiner('working', 'owner-interview');
   const claimPickup = () => { throw new Error('decision-deferred'); };
