@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.68 makes `dev-batch` check remembered merges before a manual launch or a lock takeover and keep the lock after row deletion. A 🆕 reset restarts a running refiner’s attempt count and respects a newer `not-ready` verdict even if the refiner has ended (#298)
+
 - `dev-skills` 0.10.67 makes `dev-batch` skip idle refiners on new requests, keep answers through native retries and report replies when the last `hold` label clears. Merges wait when a launch reports an error and its account cannot be listed. `dev-review-pr` documents and tests the cleanup message when a signal leaves the scratch directory behind (#296)
 
 - `dev-skills` 0.10.66 makes `dev-batch` announce new replies after a hold and use the worker that asked the question to identify the interview stage. Older ended merges no longer delay answers. The loop adopts listed native refiners before requesting coordinator refinement and moves an unused merge lock to the row with a listed merge worker (#292)

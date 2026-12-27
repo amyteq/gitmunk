@@ -2298,6 +2298,60 @@ function failedCoordinatorMerge(otherRepo = false) {
   return w;
 }
 
+function listedCoordinatorMerge(state, elsewhere = false) {
+  const w = failedCoordinatorMerge();
+  w.set(v => {
+    v.agentsFail = [];
+    v.agents[w.accts[0].dir] = [{ id: 'c0ffee50', name: 'er-pr50m', state, cwd: elsewhere ? w.lib : w.checkout }];
+  });
+  return w;
+}
+
+for (const [n, task] of [[1, '42'], [2, '41']]) {
+  for (const state of ['working', 'blocked']) {
+    test(`#298 AC-2 case ${n} manual merge of task ${task} waits for ${state} er-pr50m`, () => {
+      const w = listedCoordinatorMerge(state);
+      const result = w.cli('launch', '--task', task, '--stage', 'merge');
+      assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
+      assert.match(result.out.detail, /er-pr50m.*A1/);
+      assert.equal(w.calls('claude', '--bg').length, 1); // Only the failed launch.
+      const lock = join(dirname(w.dir), 'merge.lock');
+      assert.ok(!existsSync(lock) || json(lock).issue !== 42);
+    });
+  }
+}
+
+for (const where of ['done', 'another checkout', 'not listed']) {
+  test(`#298 AC-2 case 3 manual merge proceeds with er-pr50m ${where}`, () => {
+    const w = listedCoordinatorMerge(where === 'done' ? 'done' : 'working', where === 'another checkout');
+    if (where === 'not listed') w.set(v => { v.agents[w.accts[0].dir] = []; });
+    const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+    assert.equal(result.out?.launched, 'er-pr51m', result.text);
+  });
+}
+
+test('#298 AC-2 case 4 the lock refuses the manual merge after adoption', () => {
+  const w = listedCoordinatorMerge('working');
+  const tick = w.cli('tick');
+  assert.equal(tick.code, 0, tick.text);
+  assert.equal(w.ledger().rows[0].session, 'er-pr50m');
+  const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'merge-lock-held'], result.text);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
+
+test('#298 AC-2 case 1 manual merge waits even after the remembered row is deleted', () => {
+  const w = listedCoordinatorMerge('working');
+  w.set(v => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(/^\| 1 \| .*\n/m, ''); });
+  const tick = w.cli('tick');
+  assert.equal(tick.code, 0, tick.text);
+  assert.equal(w.ledger().rows[0].status, 'removed');
+  const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
+  assert.match(result.out.detail, /er-pr50m.*A1/);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
+
 test('#296 AC-3 case 5 a failed coordinator merge on unreadable A1 stops both merges', () => {
   const w = failedCoordinatorMerge();
   for (let i = 0; i < 2; i++) {

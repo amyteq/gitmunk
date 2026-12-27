@@ -101,6 +101,9 @@ export function rememberFailedMerge(dir, st, { issue, repo, pr, name, account, s
   (st.failedMerges ??= []).push({ issue, repo, pr, name, account, startedAt });
   writeJson(join(dir, 'loop.json'), st);
 }
+const running = x => x.state === 'working' || x.state === 'blocked';
+export const listedFailedMerge = (merge, list, checkout) => list?.some(x =>
+  x.name === merge.name && running(x) && sessions.inCheckout(checkout, x));
 function createLock(dir, lock, repo) {
   mkdirSync(dirname(lockFile(dir, repo)), { recursive: true });
   try {
@@ -142,8 +145,8 @@ export function claimLock(dir, issue, now, repo) {
   });
 }
 // Another batch's lock is free once that batch's loop is gone (no lease, or its pid is gone on this host) and every
-// merge session of the lock's issue in its sessions.json, which records a session before it launches, has ended as that
-// batch's own accounts list it. An unreadable sessions.json, a session they cannot show, or one still registering keeps it.
+// recorded or remembered merge of the lock's issue has ended according to that batch's own accounts.
+// Unreadable state, a session they cannot show, or one still registering keeps it.
 function otherLockFree(dir, holder, ctx, repo) {
   const lockRepo = repo ?? homeOf(dir);
   const home = holder.home ?? lockRepo;
@@ -152,13 +155,16 @@ function otherLockFree(dir, holder, ctx, repo) {
   if (lease && !(lease.host === ctx.host && !pidAlive(lease.pid))) return false;
   const accounts = readJson(join(other, 'settings.json'), {}).accounts ?? [];
   const records = existsSync(join(other, 'sessions.json')) ? readJson(join(other, 'sessions.json'), null) : [];
-  return Array.isArray(records) && records.every((r) => {
+  const state = existsSync(join(other, 'loop.json')) ? readJson(join(other, 'loop.json')) : {};
+  if (!Array.isArray(records) || !state || !Array.isArray(state.failedMerges ?? [])) return false;
+  for (const merge of state.failedMerges ?? []) records.push({ ...merge, stage: 'merge' });
+  return records.every((r) => {
     if ((r.repo ?? home) !== lockRepo || r.issue !== holder.issue || r.stage !== 'merge' || ENDED.has(r.state)) return true;
     const acc = accounts.find((a) => a.alias === r.account);
     const list = acc && sessions.listAgents({ configDir: acc.dir, run: ctx.claude });
     if (!Array.isArray(list)) return false;
     const listed = list.filter((x) => (r.id ? x.id === r.id : x.name === r.name)); // by name: any one running keeps it
-    return listed.length ? listed.every((x) => x.state !== 'working' && x.state !== 'blocked') : !registering(r, ctx.now);
+    return listed.length ? !listed.some(running) : !registering(r, ctx.now);
   });
 }
 
@@ -493,29 +499,57 @@ export function tick(ctx) {
   const lockRepos = v2 ? [...new Set([s.repo, ...rows.map(repoOf)])] : [s.repo];
   const recorded = new Set(records.map(x => x.name));
   const unrecorded = Object.entries(agents).flatMap(([alias, list]) => (list ?? []).filter(x => !recorded.has(x.name)).map(x => ({ ...x, alias })));
-  const running = x => x.state === 'working' || x.state === 'blocked';
+  const listedRefiners = row => {
+    const repo = repoOf(row);
+    const name = new RegExp(`^${abbrOf(s, repo)}-i${row.issue}r\\d*$`);
+    return unrecorded.filter(x => name.test(x.name) && inRepo(repo, x));
+  };
   // An ended listing is weaker evidence than a later worker active when the question appeared.
   const laterWorkerActive = (row, agent, q) => records.some(r => keyOf(r) === keyOf(row)
     && Date.parse(questionStart(r)) > new Date(agent.startedAt || 0) && workingAt(r, Date.parse(q.at)));
   const listedMerges = (repo, pr) => unrecorded.filter(x => inRepo(repo, x)
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr ?? '\\d+'}m\\d*$`).test(x.name));
-  const holders = new Map();
-  const liveRow = (k) => rows.some((r) => keyOf(r) === k && !FINISHED.has(r.status));
-  // Deleting the row retires a takeover record that no account could identify.
-  const ownFree = (k, repo) => rows.some((r) => keyOf(r) === k && r.status === 'merged')
-    || (!liveRow(k) && !listedMerges(repo).some(running)
-      && !records.some((x) => keyOf(x) === k && x.stage === 'merge' && LIVE.has(x.state) && (x.account || x.transport === 'codex')));
-  for (const repo of lockRepos) {
-    const lr = lockRepo(repo);
-    let h = readLock(dir, lr);
-    if (h?.key && (ownLock(dir, h, lr) ? ownFree(keyOf({ repo, issue: h.issue }), repo) : otherLockFree(dir, h, ctx, lr))) h = dropLock(dir, h, lr) ? null : readLock(dir, lr);
-    holders.set(repo, h);
-  }
-  const byKey = new Map(rows.map((r) => [keyOf(r), r]));
   const checked = guard(() => new Map(active.map((r) => [keyOf(r), issueFacts(rawOf(repoOf(r)), r.issue, { repo: repoOf(r), login: s.login, pr: r.pr, held: isHeld(r), gh,
     sessions: records.filter((x) => keyOf(x) === keyOf(r)) })])));
   if (checked.down) return checked.down;
   const facts = checked.value;
+  // Resolve failed launches before releasing locks. A deleted row has no stage decision to protect its merge.
+  st.failedMerges = (st.failedMerges ?? []).filter(x => {
+    const k = keyOf(x), f = facts.get(k);
+    if (records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt)) return false;
+    const known = [f?.pr, f?.recorded].find(p => p?.number === x.pr);
+    if (known?.merged) return false;
+    if (!unreadable.includes(x.account)) return !recorded.has(x.name) && listedFailedMerge(x, agents[x.account], home(repoOf(x)));
+    // A removed row's PR may no longer resolve. Keep its wait without failing the active rows' query.
+    try {
+      const pr = known ?? fetchFacts({ repo: repoOf(x), issues: [], prs: [x.pr], gh }).repository[`pr_${x.pr}`];
+      return !pr.merged;
+    } catch (error) {
+      if (error instanceof GithubUnavailable) return true;
+      throw error;
+    }
+  });
+  const holders = new Map();
+  const liveRow = (k) => rows.some((r) => keyOf(r) === k && !FINISHED.has(r.status));
+  const ownFree = (k, repo) => {
+    if (st.failedMerges.some(x => keyOf(x) === k)) return false;
+    if (rows.some(r => keyOf(r) === k && r.status === 'merged')) return true;
+    // Deleting the row retires a takeover record that no account could identify.
+    return !liveRow(k) && !listedMerges(repo).some(running)
+      && !records.some(x => keyOf(x) === k && x.stage === 'merge' && LIVE.has(x.state) && (x.account || x.transport === 'codex'));
+  };
+  for (const repo of lockRepos) {
+    const lr = lockRepo(repo);
+    let h = readLock(dir, lr);
+    if (h?.key && (ownLock(dir, h, lr) ? ownFree(keyOf({ repo, issue: h.issue }), repo) : otherLockFree(dir, h, ctx, lr))) h = dropLock(dir, h, lr) ? null : readLock(dir, lr);
+    const removed = !h && st.failedMerges.find(x => repoOf(x) === repo && !liveRow(keyOf(x)));
+    if (removed) {
+      acquireLock(dir, removed.issue, now, lr);
+      h = readLock(dir, lr);
+    }
+    holders.set(repo, h);
+  }
+  const byKey = new Map(rows.map((r) => [keyOf(r), r]));
   for (const f of facts.values()) f.lateQuestion = Date.parse(f.ownerQuestion?.at) > Date.parse(editedAt);
   if (!s.paused) {
     coordinator = automaticHandover({ dir, settings: s, route: coordinator, display: coordinatorDisplay(dir, s),
@@ -580,10 +614,18 @@ export function tick(ctx) {
     }
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
     if (!row.queuedByOwner) f.resetVerdict = st.resetVerdicts?.[qualified(row)];
-    else if (['owner', 'not-ready'].includes(f.verdict?.state) && !(Date.parse(f.verdict.at) > Date.parse(editedAt))) {
-      f.resetVerdict = verdictKey(f);
-      if (prior) prior = { ...prior, verdict: f.resetVerdict };
-      for (const x of rowSessions) if (x.stage === 'refine' && LIVE.has(x.state)) x.launchVerdict = f.resetVerdict;
+    else {
+      const refiners = rowSessions.filter(x => x.stage === 'refine' && LIVE.has(x.state));
+      for (const x of refiners) x.attempt = 1;
+      const newer = Date.parse(f.verdict?.at) > Date.parse(editedAt);
+      if (['owner', 'not-ready'].includes(f.verdict?.state) && !newer) {
+        f.resetVerdict = verdictKey(f);
+        if (prior) prior = { ...prior, verdict: f.resetVerdict };
+        for (const x of refiners) x.launchVerdict = f.resetVerdict;
+      } else if (newer && f.verdict?.state === 'not-ready' && !f.lateQuestion) {
+        // Give a listed refiner the usual chance to be adopted before acting on its verdict.
+        f.freshNotReady = !refiners.some(running) && !listedRefiners(row).some(running);
+      }
     }
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
@@ -621,24 +663,11 @@ export function tick(ctx) {
   };
   // Decide the holder first, then any running merge workers, before competing launches.
   const merging = new Set(records.filter(x => x.stage === 'merge' && LIVE.has(x.state)).map(keyOf));
-  // A removed row's PR may no longer resolve. Keep its wait without failing the active rows' query.
-  st.failedMerges = (st.failedMerges ?? []).filter(x => {
-    const k = keyOf(x), f = facts.get(k);
-    if (!unreadable.includes(x.account) || records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt)) return false;
-    try {
-      const pr = [f?.pr, f?.recorded].find(p => p?.number === x.pr)
-        ?? fetchFacts({ repo: repoOf(x), issues: [], prs: [x.pr], gh }).repository[`pr_${x.pr}`];
-      return !pr.merged;
-    } catch (error) {
-      if (error instanceof GithubUnavailable) return true;
-      throw error;
-    }
-  });
   for (const x of st.failedMerges) {
     const k = keyOf(x);
     merging.add(k);
     if (facts.has(k)) facts.get(k).failedMerge = true;
-    if (x.announced) continue;
+    if (x.announced || !unreadable.includes(x.account)) continue;
     ev({ type: 'session-unknown', ...tag(x), stage: 'merge', session: x.name, account: x.account, judgment: true,
       detail: `${x.name} may have started on ${x.account} despite a launch error. Check that account before retrying the merge.` });
     x.announced = true;
@@ -655,8 +684,7 @@ export function tick(ctx) {
           && row.resetFrom === undefined && (!awaitingLaunch(row) || (last.resetQuestion !== undefined && !f.ownerAnswer)));
       if (open && !workers.some(x => workingAt(x, Date.parse(q.at)))) f.possibleMerge = 'unseen';
     } else if (q?.beforeVerdict && !f.pr && f.verdict?.state === 'ready' && (display.refineOwner ?? 'native') === 'native') {
-      const name = new RegExp(`^${abbrOf(s, repo)}-i${row.issue}r\\d*$`);
-      const matches = unrecorded.filter(x => name.test(x.name) && inRepo(repo, x) && new Date(x.startedAt) <= Date.parse(q.at));
+      const matches = listedRefiners(row).filter(x => new Date(x.startedAt) <= Date.parse(q.at));
       f.listedRefiner = matches.find(x => x.state === 'working' && x.status !== 'idle') ?? matches.find(x => x.state === 'blocked') ?? matches[0];
     }
     const mine = ownsLock(row, holders.get(repo));
