@@ -1502,7 +1502,7 @@ function otherBatchMerge(state) {
   writeFileSync(w.lock, JSON.stringify({ key: 'i99', issue: 7, at: startedAt }));
   writeFileSync(join(other, 'settings.json'), JSON.stringify({ accounts: w.accts, repo: REPO, cwd: '/w' }));
   writeFileSync(join(other, 'sessions.json'), '[]');
-  const failedMerges = [{ issue: 7, pr: 70, name: 'er-pr70m', account: 'A1', startedAt }];
+  const failedMerges = state === 'failedMerges is not a list' ? {} : [{ issue: 7, pr: 70, name: 'er-pr70m', account: 'A1', startedAt }];
   if (state !== 'no file') writeFileSync(join(other, 'loop.json'),
     state === 'invalid' ? '{' : state === 'no entries' ? '{}' : JSON.stringify({ failedMerges }));
   if (state === 'unreadable') w.unreadable.add(w.accts[0].dir);
@@ -1510,7 +1510,7 @@ function otherBatchMerge(state) {
   return w;
 }
 
-for (const [n, state] of [[1, 'working'], [1, 'blocked'], [2, 'unreadable'], [4, 'invalid']]) {
+for (const [n, state] of [[1, 'working'], [1, 'blocked'], [2, 'unreadable'], [4, 'invalid'], [4, 'failedMerges is not a list']]) {
   test(`#298 AC-4 case ${n} i99 keeps the lock (${state})`, () => {
     const w = otherBatchMerge(state);
     assert.deepEqual(w.tick(T(10)).launched, []);
@@ -4476,6 +4476,18 @@ for (const end of ['done', 'done and merged', 'merged while unreadable']) {
   });
 }
 
+test('#298 AC-6 an active row stops waiting when PR 50 merges while er-pr50m is still working', () => {
+  const w = failedMerge();
+  assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['er-pr50m']);
+  w.unreadable.clear();
+  w.agent('er-pr50m', { state: 'working', record: false });
+  w.issues[41].pr.merged = true;
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr51m']);
+  assert.equal(w.status()[41], 'merged');
+  assert.equal(lockIn(w, REPO).issue, 42);
+  assert.deepEqual(w.loop().failedMerges, []);
+});
+
 test('#298 AC-6 case 3 er-pr50m in another checkout does not keep the lock of a deleted row', () => {
   const w = failedMerge();
   w.edit(l => { l.rows.shift(); });
@@ -5464,6 +5476,23 @@ test('#298 AC-5 case 1 the new not-ready of an ended refiner without a record co
   assert.deepEqual(rowOf(w, 41).slice(0, 2), ['blocked', 'refine: not ready']);
   assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'refine-not-ready']);
 });
+
+for (const [state, attempt, session] of [['working', 1, 'er-i41r'], ['working', 2, 'er-i41r2'], ['blocked', 1, 'er-i41r']]) {
+  test(`#298 AC-5 case 4 recorded ${state} ${session} defers a new not-ready until done`, () => {
+    const w = resetRecordedRefiner('owner', attempt);
+    w.set(session, state);
+    w.issues[41].comments.push(verdict41('not-ready', T(10, 39)));
+    const pending = state === 'blocked' ? ['owner-reply', 'session-blocked'] : ['owner-reply'];
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    assert.deepEqual(rowOf(w, 41), state === 'blocked' ? ['blocked', `${session} needs input`, session] : ['refining', '', session]);
+    assert.deepEqual(w.pending().map(e => e.type), pending);
+    assert.equal(w.sessions()[0].attempt, 1);
+    w.set(session, 'done');
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'refine: not ready', session]);
+    assert.deepEqual(w.pending().map(e => e.type), [...pending, 'refine-not-ready']);
+  });
+}
 
 test('#298 AC-5 case 4 a listed blocked refiner is adopted before its new not-ready counts', () => {
   const w = listedRefiner({ verdict: 'owner', state: 'blocked' });

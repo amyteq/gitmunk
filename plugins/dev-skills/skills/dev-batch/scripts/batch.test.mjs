@@ -2346,6 +2346,8 @@ test('#298 AC-2 case 1 manual merge waits even after the remembered row is delet
   const tick = w.cli('tick');
   assert.equal(tick.code, 0, tick.text);
   assert.equal(w.ledger().rows[0].status, 'removed');
+  const loop = json(w.file('loop.json')), earlier = { ...loop.failedMerges[0], issue: 43, pr: 52, name: 'er-pr52m' };
+  saveJson(w.file('loop.json'), { ...loop, failedMerges: [earlier, ...loop.failedMerges] });
   const result = w.cli('launch', '--task', '42', '--stage', 'merge');
   assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
   assert.match(result.out.detail, /er-pr50m.*A1/);
