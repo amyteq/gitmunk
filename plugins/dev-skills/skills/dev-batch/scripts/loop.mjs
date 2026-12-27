@@ -640,9 +640,9 @@ export function tick(ctx) {
     const lr = lockRepo(repo);
     if (!holder || !ownLock(dir, holder, lr)) continue;
     const k = keyOf({ repo, issue: holder.issue });
-    if (!liveRow(k) || merging.has(k)) continue;
     const listed = rows.find(row => repoOf(row) === repo && facts.get(keyOf(row))?.possibleMerge === 'listed');
-    if (!listed) continue;
+    if (!listed || !liveRow(k) || merging.has(k)) continue;
+    // Replace the lock in one step so another batch never sees it free.
     guarded(dir, lr, () => {
       if (sameLock(readLock(dir, lr), holder)) writeAtomic(lockFile(dir, lr), JSON.stringify(newLock(dir, listed.issue, now, lr)));
     });
@@ -765,7 +765,7 @@ export function tick(ctx) {
         // The next tick will count a comment since the listed start as the worker's own.
         const question = d.actions.find(a => a.kind === 'owner-question');
         if (question && !d.facts.labelHolds.length && Date.parse(d.facts.ownerAnswer?.at) >= Date.parse(questionStart(rec))) question.judgment = true;
-      } else if (ctx.refine === keyOf(d.row) && d.refineWait) {
+      } else if (d.refineWait && (display.refineOwner === 'coordinator' || ctx.refine === keyOf(d.row))) {
         d.refineWait.pickup = agent.name;
         rec.resetQuestion = d.refineWait.question ?? undefined;
       } else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
