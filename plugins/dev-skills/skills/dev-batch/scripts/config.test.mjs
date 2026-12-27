@@ -437,3 +437,10 @@ test('#201 role account lists resolve against the pool and agents after the edit
   for (const sub of ['init', 'add', 'setup']) assert.throws(() => parseInvocation(`${sub} reviewer_accounts=A1`), { message: 'unknown key "reviewer_accounts"' });
   assert.deepEqual(askQuestions('config', edit({ reviewer_accounts: 'A1' }), { args: { reviewer_accounts: 'A1' } }), []);
 });
+
+test('#291 AC-2.6 only review receives the row abbreviation', () => {
+  for (const stage of ['refine', 'implement', 'merge', 'review']) {
+    const env = reviewEnvironment({ abbr: 'er' }, stage, 'xy');
+    assert.equal(env.DEV_REVIEW_PR_ABBR, stage === 'review' ? 'xy' : undefined);
+  }
+});

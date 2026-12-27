@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { chooseAccount, limitCooling, readSnapshot } from './accounts.mjs';
+import { chooseAccount, hasListedWorker, limitCooling, readSnapshot } from './accounts.mjs';
 import { tempDir } from './test-helpers.mjs';
 
 const now = Date.parse('2026-11-19T10:00:00Z');
@@ -150,4 +150,10 @@ test('limitCooling takes the last stated reset, and only a limit message in the 
   const later = Array.from({ length: 20 }, (_, i) => `step ${i}`).join('\n');
   assert.equal(limitCooling(`${limit('9pm')}\n${later}\nDo you want to allow this command?\n`, evening), null);
   assert.equal(limitCooling(`${later}\n${limit('9pm')}\n\n`, evening), Date.parse('2026-11-19T21:00:00Z'));
+});
+
+test('#291 AC-2.7 a background reviewer does not occupy a batch worker slot', () => {
+  const agent = { id: 'abcd1234', name: 'er-pr55r2', state: 'working', cwd: '/w' };
+  assert.equal(hasListedWorker([agent], new Set()), false);
+  assert.equal(hasListedWorker([{ ...agent, name: 'er-pr55' }], new Set()), true);
 });

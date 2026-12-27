@@ -11267,3 +11267,27 @@ test('a submitted wake supersedes the failed turn before the next loop tick', as
   w.tick(T(10, 7));
   assert.equal(w.handoffs().length, 1);
 });
+
+for (const [repo, abbr, expected] of [[REPO, undefined, 'er'], [REPO, 'xy', 'xy'], [LIB, 'er', 'el']]) {
+  test(`#291 AC-2.6 loop passes the row abbreviation ${expected} to review`, () => {
+    const w = repo === LIB ? v2world([row2(1, LIB, 7)]) : world({ rows: [row(1, 7)] });
+    w.issues[repo === LIB ? lib(7) : 7] = { refined: true, pr: { number: 55 } };
+    const ctx = w.ctx(T(10));
+    ctx.settings.abbr = abbr;
+    const launches = [];
+    ctx.claude = (cmd, args, opts) => {
+      if (args[0] === '--bg') launches.push(opts.env.DEV_REVIEW_PR_ABBR);
+      return w.claude(cmd, args, opts);
+    };
+    assert.deepEqual(tick(ctx).launched, [expected + '-pr55']);
+    assert.deepEqual(launches, [expected]);
+  });
+}
+
+test('#291 AC-2.7 a tick neither adopts the background reviewer nor takes it for the merge worker', () => {
+  const w = world({ rows: [row(1, 41, { pr: 55, status: 'reviewing' })] });
+  w.issues[41] = { refined: true, pr: { number: 55, approved: true } };
+  w.agent('er-pr55r2', { state: 'working', record: false });
+  assert.deepEqual(w.tick(T(11)).launched, ['er-pr55m']);
+  assert.deepEqual(w.sessions().map(r => r.name), ['er-pr55m']);
+});

@@ -159,10 +159,11 @@ export function stageCompaction(s, onCodex) {
 }
 
 // The review session inherits the batch snapshot, including its choice to use a CLI default.
-export function reviewEnvironment(s, stage) {
+export function reviewEnvironment(s, stage, abbr) {
   if (stage !== 'review') return {};
   const codex = stageCompaction(s, true);
   const env = { DEV_REVIEW_PR_CODEX_USAGE_CAP: String(s.codex_usage_cap ?? s.usage_cap ?? 80), DEV_REVIEW_PR_BATCH_PRESET: String(codex.preset ?? '') };
+  if (abbr) env.DEV_REVIEW_PR_ABBR = abbr;
   if (codex.stage != null) env.DEV_REVIEW_PR_MODEL_AUTO_COMPACT_TOKEN_LIMIT = String(codex.stage);
   if (codex.stage != null || (s.autocompact != null && s.sources?.autocompact !== 'default')) {
     env.DEV_REVIEW_PR_CLAUDE_AUTOCOMPACT = String(stageCompaction(s, false).requested);

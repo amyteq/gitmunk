@@ -4,9 +4,10 @@ export { readToml, resolveCodex } from '../../../scripts/codex-profiles.mjs';
 import { LIMIT, claudeCompaction, claudeEnvironment, codexCompaction, integerLimit } from '../../../scripts/compaction.mjs';
 import { chooseAccount, isMetered, readSnapshot } from '../../../scripts/account-usage.mjs';
 import { accountLogin, backgroundArgs, currentAccountDir, launchReceipt, parseAgentListing } from '../../../scripts/session.mjs';
+import { deriveAbbr } from '../../dev-batch/scripts/config.mjs';
 import { transcriptPath } from '../../dev-batch/scripts/sessions.mjs';
 import { parseProfile, readSettings, roleDefaults, sharedSetting } from '../../../scripts/settings.mjs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -40,7 +41,7 @@ const stopGroups = (signal) => {
   if (backgroundRecovery) writeFileSync(2, backgroundRecovery() + '\n');
   process.exit(signal === 'SIGINT' ? 130 : 143);
 };
-for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, stopGroups);
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, stopGroups);
 
 const ROUTES = {
   codex: { cli: 'codex' },
@@ -465,6 +466,7 @@ function preparePacket(request, record) {
   const parts = [];
   for (const path of paths) {
     const bytes = readRegularFile(path);
+    if (path === request.prompt && !bytes.toString('utf8').trim()) fail(`--prompt ${path} must contain a nonempty brief`);
     record.packet.push({ path, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
     if (parts.length) parts.push(Buffer.from('\n\n## ' + basename(path) + '\n\n'));
     parts.push(bytes);
@@ -539,8 +541,37 @@ function readTranscript(env, session) {
   return { stdout, tokens, text, model, ending };
 }
 
+function reviewerName({ abbr, pr, round, phase, attempt }) {
+  const suffix = phase === 'review' ? '' : '-' + phase.replace(/-review$/, '');
+  return `${abbr ? abbr + '-' : ''}pr${pr}r${round}${suffix}${attempt > 1 ? '-' + attempt : ''}`;
+}
+
+const ended = state => ['done', 'stopped', 'failed'].includes(state);
+
+// The new record has not been written yet, so a retry can reuse the previous attempt's path.
+function earlierSessions(request, entries, currentId) {
+  const ids = new Set();
+  if (request.attempt === 1 || !Array.isArray(entries)) return ids;
+  const dir = dirname(request.record);
+  let files;
+  try { files = readdirSync(dir, { withFileTypes: true }); } catch { return ids; }
+  const listed = new Set(entries.filter(e => ended(e.state)).map(e => e.id));
+  listed.delete(currentId);
+  if (!listed.size) return ids;
+  for (const file of files) {
+    if (!file.isFile()) continue;
+    let prior;
+    try { prior = JSON.parse(readRegularFile(join(dir, file.name), 'utf8')); } catch { continue; }
+    if (prior?.run_id !== request.runId || prior.round !== request.round || prior.phase !== request.phase
+      || !Number.isInteger(prior.attempt) || prior.attempt < 1 || prior.attempt >= request.attempt) continue;
+    const id = prior.background?.id;
+    if (typeof id === 'string' && id && !prior.background.stop_error && listed.has(id)) ids.add(id);
+  }
+  return ids;
+}
+
 async function backgroundReview(request, record, scratch, packet, env, deadline, probeSeconds, redact) {
-  const name = [request.runId, 'r' + request.round, request.phase, request.attempt].join('-');
+  const name = reviewerName(request);
   const bg = record.background = { name };
   const args = backgroundArgs({ name, model: request.model, effort: request.effort, autocompact: request.compaction.window,
     permissionMode: 'dontAsk', remoteControl: true, mcp: 'none', prompt: 'Review the supplied packet and return your report.' });
@@ -550,7 +581,20 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
     label: 'claude ' + args[0], ...options });
   const session = () => `background: session ${name} (${bg.id || 'no receipt'})`;
   const recovery = () => `${session()} may still be running. Stop it, then remove ${scratch}`;
-  backgroundRecovery = () => redact(recovery());
+  let terminal = false, stopped = false, removed = false, transcript, entries;
+  // The signal handler kills pending probes first. Finish synchronously so the phase cannot resume.
+  backgroundRecovery = () => {
+    const cleanup = command => spawnSync('claude', [command, bg.id], {
+      cwd: scratch, env, stdio: 'ignore', timeout: 5000, killSignal: 'SIGKILL',
+    }).status === 0;
+    if (!bg.id || (!terminal && !stopped && !cleanup('stop'))) return redact(recovery());
+    if (!removed && !cleanup('rm')) {
+      return redact(`${session()} has ended. Stop and remove it if it is still listed, then remove ${scratch}`);
+    }
+    try { rmSync(scratch, { recursive: true, force: true }); }
+    catch { return redact(`${session()} was stopped and removed. Remove ${scratch}`); }
+    return redact(`${session()} was stopped and removed.`);
+  };
   const launch = await probe(args, { keepSession: true });
   if (launch.code === 1 && launch.stdout === '' && launch.stderr.startsWith('Workspace not trusted.')) {
     backgroundRecovery = undefined;
@@ -563,7 +607,6 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   if (launch.timedOut) (record.timeouts ??= []).push(launch.timeout);
   let timedOut = launch.timedOut;
   let failure = launch.code !== 0 || receipt.error ? 'claude --bg: ' + (launch.spawnError || launch.stderr.trim() || receipt.error || 'exit ' + launch.code) : null;
-  let terminal = false, stopped = false, transcript;
   while (!timedOut && !failure && Date.now() < deadline) {
     const list = await probe(['agents', '--json', '--all']);
     if (Date.now() >= deadline) {
@@ -571,13 +614,13 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
       break;
     }
     const listError = list.timeout || list.spawnError;
-    const entries = listError ? { error: listError } : parseAgentListing(list);
+    entries = listError ? { error: listError } : parseAgentListing(list);
     if (entries.error) bg.listing_error = entries.error;
     const entry = Array.isArray(entries) && entries.find(e => e.id === bg.id);
     if (entry) {
       bg.state = entry.state;
       if (entry.sessionId) bg.session = entry.sessionId;
-      terminal = ['done', 'stopped', 'failed'].includes(entry.state);
+      terminal = ended(entry.state);
       if (terminal || ['idle', 'blocked'].includes(entry.state) || entry.status === 'idle') {
         transcript = readTranscript(env, bg.session);
         const report = unwrapReport(transcript.text);
@@ -589,15 +632,17 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   // A late transcript can supply usage, but only a listing received in time can authorize a report.
   if (!failure && !terminal && Date.now() >= deadline) timedOut = true;
   const closingDeadline = deadline + probeSeconds * 1000;
-  const cleanupCall = async (command, field, bound = closingDeadline) => {
-    const result = await probe([command, bg.id], { deadline: bound });
+  const cleanupCall = async (command, { bound = closingDeadline, id = bg.id } = {}) => {
+    const result = await probe([command, id], { deadline: bound });
     if (result.timedOut || result.code !== 0) {
-      bg[field] = result.timeout || result.stderr.trim() || result.spawnError || 'exit ' + result.code;
+      const error = result.timeout || result.stderr.trim() || result.spawnError || 'exit ' + result.code;
+      if (id === bg.id) bg[command === 'stop' ? 'stop_error' : 'remove_error'] = error;
+      else (bg.earlier_remove_errors ??= {})[id] = error;
     }
     return result;
   };
   if (bg.id && !terminal) {
-    const stop = await cleanupCall('stop', 'stop_error', timedOut || Date.now() >= deadline ? closingDeadline : deadline);
+    const stop = await cleanupCall('stop', { bound: timedOut || Date.now() >= deadline ? closingDeadline : deadline });
     stopped = !bg.stop_error;
     if (stopped) transcript = readTranscript(env, bg.session);
     if (stop.timedOut) (record.timeouts ??= []).push(stop.timeout);
@@ -605,7 +650,6 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
   const retain = !launch.spawnError && !terminal && !stopped;
   if (launch.spawnError) backgroundRecovery = undefined;
   else if (retain) record.blockers.push(recovery());
-  else backgroundRecovery = () => redact(`${session()} has ended. Stop and remove it if it is still listed, then remove ${scratch}`);
   transcript ??= { stdout: '', text: '', model: null, tokens: usageOf([], {}) };
   if (!timedOut && !failure && !retain) {
     const report = unwrapReport(transcript.text);
@@ -619,10 +663,15 @@ async function backgroundReview(request, record, scratch, packet, env, deadline,
     effort: /Unknown --effort value/.test(launch.stderr) ? 'rejected' : null, context: 'N/A (not emitted)', completed: !failure && !timedOut,
     text: transcript.text, tokens: transcript.tokens };
   // A done listing already fixed the final turn. Stop alongside the Git checks so a slow stop cannot use up their grace.
-  const doneStop = bg.state === 'done' ? cleanupCall('stop', 'stop_error') : null;
+  const doneStop = bg.state === 'done' ? cleanupCall('stop') : null;
   const cleanup = async status => {
     await doneStop;
-    if (status === 'completed' && bg.id && !bg.stop_error) await cleanupCall('rm', 'remove_error');
+    if (status !== 'completed') return;
+    if (bg.id && !bg.stop_error) {
+      await cleanupCall('rm');
+      removed = !bg.remove_error;
+    }
+    for (const id of earlierSessions(request, entries, bg.id)) await cleanupCall('rm', { id });
   };
   return { ...launch, timedOut, failure, retain, stdout: transcript.stdout, observed, cleanup };
 }
@@ -687,6 +736,10 @@ async function runPhase(request, secrets) {
     record.blockers.push(`head-mismatch: worktree HEAD ${record.head_before ?? 'unreadable'} differs from expected ${request.expectedHead}`);
   } else if ((await gitIn(['status', '--porcelain'])) !== '') {
     record.blockers.push('dirty-worktree: the worktree has uncommitted changes or its status is unreadable');
+  }
+  if (request.background && !request.abbr && !record.blockers.length) {
+    const origin = await gitIn(['remote', 'get-url', 'origin']);
+    request.abbr = deriveAbbr(origin?.match(/(?:^|[/:])([a-zA-Z0-9._-]+?)(?:\.git)?\/?$/)?.[1] ?? '');
   }
   const home = codexHome(env);
   const resolved = route.cli === 'codex' ? resolveCodex(env.PATH ?? '', env) : {};
@@ -1005,7 +1058,7 @@ function readInput(argv) {
   const given = {};
   for (let index = 0; index < args.length; index += 2) {
     const flag = String(args[index]).replace(/^--/, '');
-    const allowed = [...FLAGS[command], ...(command === 'run' ? ['model', 'effort', 'profile', 'push', 'model-auto-compact-token-limit', 'route', 'evidence', 'token-budget'] : [])];
+    const allowed = [...FLAGS[command], ...(command === 'run' ? ['model', 'effort', 'profile', 'push', 'model-auto-compact-token-limit', 'route', 'pr', 'evidence', 'token-budget'] : [])];
     if (!args[index].startsWith('--') || !allowed.includes(flag) || Object.hasOwn(given, flag) || index + 1 >= args.length) {
       fail(`${command} does not accept ${args[index]} here`);
     }
@@ -1023,6 +1076,10 @@ function readInput(argv) {
   if (given.route !== undefined && !['foreground', 'background'].includes(given.route)) fail('--route must be foreground or background');
   const background = given.route === 'background';
   if (background && (given.provider !== 'claude' || given.role !== 'reviewer')) fail('--route background runs only a Claude reviewer phase');
+  if (!background && given.pr !== undefined) fail('--pr requires --route background');
+  const pr = background ? positive(given.pr, 'pr') : undefined;
+  const abbr = background && process.env.DEV_REVIEW_PR_ABBR;
+  if (abbr && !/^[a-z0-9]+$/i.test(abbr)) fail('DEV_REVIEW_PR_ABBR must contain only letters and digits');
   if (!background && (given.evidence !== undefined || given['token-budget'] !== undefined)) fail('--evidence and --token-budget require --route background');
   if (!RUN_ID.test(given['run-id'])) fail('--run-id must be 1-64 letters, digits, dots, dashes or underscores');
   if (!/^[0-9a-f]{40}$/.test(given['expected-head'])) fail('--expected-head must be a full 40-character commit SHA');
@@ -1030,7 +1087,7 @@ function readInput(argv) {
   if (!existsSync(absolute(given.prompt, 'prompt')) || !statSync(given.prompt).isFile()) fail('--prompt must be an existing file');
   checkRoute(given);
   if (Object.hasOwn(given, 'push') && (given.role !== 'writer' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(given.push))) fail('--push names one remote a writer phase is authorized to push to');
-  return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'], background,
+  return { command, provider: given.provider, role: given.role, phase: given.phase, runId: given['run-id'], background, pr, abbr,
     evidence: given.evidence === undefined ? undefined : absolute(given.evidence, 'evidence'), budget: positive(given['token-budget'] ?? '100000', 'token-budget'),
     round: positive(given.round, 'round'), attempt: positive(given.attempt, 'attempt'), timeout: positive(given.timeout, 'timeout'),
     worktree: given.worktree, expectedHead: given['expected-head'], prompt: given.prompt, push: given.push,
@@ -1108,7 +1165,7 @@ async function main(argv) {
     console.error(redactor(secrets)(`launch-phase: ${error.message}`));
     if (error instanceof AccountUnavailable) return 1;
     if (error instanceof InputError) {
-      console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE] [--route background] [--evidence DIR] [--token-budget N]`);
+      console.error(`Usage: node launch-phase.mjs run ${FLAGS.run.map((flag) => `--${flag} VALUE`).join(' ')} [--model MODEL] [--effort LEVEL] [--profile CODEX_PROFILE] [--model-auto-compact-token-limit TOKENS] [--push REMOTE] [--route background --pr N] [--evidence DIR] [--token-budget N]`);
       console.error('       node launch-phase.mjs attribute --record PATH --operation commit|push --sha SHA');
       console.error('       node launch-phase.mjs settings [pr=<n>] [rounds] [reviewer] [fixer]');
     }
