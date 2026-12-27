@@ -115,6 +115,7 @@ if (env.STUB_BG) {
   if (argv[0] === 'stop') {
     writeFileSync(env.STUB_LOG + '.stop', String(Date.now()));
     if (bg.append) appendFileSync(transcript, lines(bg.append));
+    if (bg.ignoreStopTerm) process.on('SIGTERM', () => {});
     if (bg.hangStop) hangCleanup();
     process.exitCode = bg.stopExit ?? 0;
     return;
@@ -2817,6 +2818,7 @@ for (const [n, origin, name] of [
 test('#291 AC-2.4 validates and prefers DEV_REVIEW_PR_ABBR', () => {
   const review = abbr => background(reviewFixture(), { env: { DEV_REVIEW_PR_ABBR: abbr } });
   assertReviewName(review('xy'), 'xy-pr55r1');
+  assertReviewName(review('ER'), 'ER-pr55r1');
   assertReviewName(review(''), 'er-pr55r1');
   assertReviewName(review('abcdefghi'), 'abcdefghi-pr55r1'); // dev-batch derives this from a name of nine words.
   const invalid = review('x y');
@@ -2900,6 +2902,7 @@ for (const file of ['prior.json', 'record.json']) {
   test('#291 AC-3.5 ignores invalid files and reads ' + file + ' before writing', () => {
     const f = reviewFixture();
     writeFileSync(join(f.root, 'bad.json'), '{');
+    writeFileSync(join(f.root, 'null.json'), 'null');
     mkdirSync(join(f.root, 'dir.json'));
     earlierAttempt(f, { file });
     const run = background(f, { flags: { attempt: '2' }, bg: { earlier: [{ id: earlierId, state: 'stopped' }] } });
@@ -2908,7 +2911,7 @@ for (const file of ['prior.json', 'record.json']) {
   });
 }
 
-function assertInterrupted(f, run, code, outcome, receipt = bgId) {
+function assertInterrupted(f, run, code, outcome, receipt = bgId, expectedName) {
   const { cwd, name } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
   const message = {
     removed: 'was stopped and removed.',
@@ -2916,14 +2919,14 @@ function assertInterrupted(f, run, code, outcome, receipt = bgId) {
     ended: 'has ended. Stop and remove it if it is still listed, then remove ' + cwd,
   };
   assert.equal(run.code, code);
-  assert.equal(run.stderr, `background: session ${name} (${receipt}) ${message[outcome]}\n`);
+  assert.equal(run.stderr, `background: session ${expectedName ?? name} (${receipt}) ${message[outcome]}\n`);
   assert.equal(existsSync(cwd), outcome !== 'removed');
   for (const file of ['record.json', 'report.md']) assert.equal(existsSync(join(f.root, file)), false);
 }
 
 for (const [n, signal, fault, outcome] of [
   [1, 'SIGTERM', {}, 'removed'], [1, 'SIGINT', {}, 'removed'],
-  [2, 'SIGTERM', { stopExit: 7 }, 'running'], [2, 'SIGINT', { hangStop: true }, 'running'],
+  [2, 'SIGTERM', { stopExit: 7 }, 'running'], [2, 'SIGINT', { hangStop: true, ignoreStopTerm: true }, 'running'],
   [3, 'SIGTERM', { removeExit: 7 }, 'ended'], [3, 'SIGINT', { hangRemove: true }, 'ended'],
 ]) {
   test(`#291 AC-4.${n} ${signal} while working, ${Object.keys(fault)[0] ?? 'success'}`, () => {
@@ -2932,6 +2935,15 @@ for (const [n, signal, fault, outcome] of [
     assert.ok(Date.now() - Number(readFileSync(join(f.root, 'stub.log.signal'))) < 15000);
     assert.deepEqual(cleanupCalls(run), outcome === 'running' ? [stopCall] : [stopCall, removeCall]);
     assertInterrupted(f, run, signal === 'SIGTERM' ? 143 : 130, outcome);
+  });
+}
+
+for (const [n, command, fault, outcome] of [[2, 'stop', { stopExit: 7 }, 'running'], [3, 'rm', { removeExit: 7 }, 'ended']]) {
+  test(`#291 AC-4.${n} redacts the session name when ${command} fails after SIGTERM`, () => {
+    const f = reviewFixture();
+    const run = background(f, { bg: { states: ['working'], interrupt: 'SIGTERM', ...fault }, env: { SYNTHETIC_SECRET: 'er-pr55r1' } });
+    assert.deepEqual(cleanupCalls(run), command === 'stop' ? [stopCall] : [stopCall, removeCall]);
+    assertInterrupted(f, run, 143, outcome, bgId, '<redacted>');
   });
 }
 
