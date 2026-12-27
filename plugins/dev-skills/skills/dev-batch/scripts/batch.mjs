@@ -711,9 +711,15 @@ function launchStage(dir, flags) {
     const now = Date.now();
     const lists = new Map(s.accounts.map((a) => [a.alias, sessions.listAgents(cli(a))]));
     const st = readJson(join(dir, 'loop.json'), {});
-    const other = stage === 'merge' && st.failedMerges?.find(x => (x.repo ?? s.repo) === repo && !same(x)
-      && lists.has(x.account) && !Array.isArray(lists.get(x.account)));
-    if (other) refuse('session-unknown', { detail: `${other.name} may still be running on ${other.account}` });
+    if (stage === 'merge') for (const merge of st.failedMerges ?? []) {
+      if ((merge.repo ?? s.repo) !== repo || !lists.has(merge.account)) continue;
+      const list = lists.get(merge.account);
+      if (!Array.isArray(list)) {
+        if (!same(merge)) refuse('session-unknown', { detail: `${merge.name} may still be running on ${merge.account}` });
+      } else if (!records.some(r => r.name === merge.name) && loop.listedFailedMerge(merge, list, checkout)) {
+        refuse('session-working', { detail: `${merge.name} is still running on ${merge.account}` });
+      }
+    }
     const retiring = old.filter((r) => loop.RUNNING.has(r.state) && !limited.includes(r));
     // Codex needs no Claude account, but a relaunch can retire an earlier Claude worker of the same stage.
     const toCheck = onCodex ? s.accounts.filter((a) => retiring.some((r) => r.account === a.alias)) : s.accounts;

@@ -185,7 +185,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   // The owner answered or unblocked (👤/⛔ → 🆕): refine again with the answer instead of stopping on the old verdict.
   if (baseline && !facts.pr && !facts.closedAs) {
     if (want === 'refine' || baseline.verdict === verdictKey(facts)) want = q && q.url !== baseline.question ? 'owner' : 'refine';
-  } else if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
+  } else if (answered && (want === 'owner' || (want === 'not-ready' && !facts.freshNotReady))) want = 'refine';
   if (!baseline && !facts.pr && !facts.closedAs && nativeRefiner?.launchVerdict
       && nativeRefiner.launchVerdict === verdictKey(facts)) want = 'refine';
   const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);

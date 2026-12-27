@@ -165,11 +165,11 @@ function world({ rows, accounts = ['A1'], cap = 4, root = tempDir(), key = 'i40'
   w.usage = (index, five, seven, reset) => writeFileSync(join(w.accts[index].dir, 'dev-batch-usage.json'),
     JSON.stringify({ five_hour: { used_percentage: five, resets_at: reset && reset / 1000 }, seven_day: { used_percentage: seven, resets_at: reset && reset / 1000 } }));
   // An agent listed by `claude agents`; `record` also puts it in the batch's sessions.json.
-  w.agent = (name, { alias = 'A1', state = 'done', status, record = true, stage, issue, repo, pr = null, cwd = repo && repo !== REPO ? checkouts[repo] : '/w' } = {}) => {
+  w.agent = (name, { alias = 'A1', state = 'done', status, record = true, stage, issue, repo, pr = null, attempt = 1, cwd = repo && repo !== REPO ? checkouts[repo] : '/w' } = {}) => {
     const id = (0xb0000000 + ++ids).toString(16);
     w.agents[acct(alias).dir].push({ id, sessionId: `session-${id}`, name, state, status, cwd, startedAt: '' });
     if (record) {
-      w.records.push({ name, stage, issue, ...(repo && { repo }), pr, ...reviewRun(stage, settings), attempt: 1, account: alias, id, sessionId: `session-${id}`, startedAt: new Date(T(10)).toISOString(), endedAt: null, state });
+      w.records.push({ name, stage, issue, ...(repo && { repo }), pr, ...reviewRun(stage, settings), attempt, account: alias, id, sessionId: `session-${id}`, startedAt: new Date(T(10)).toISOString(), endedAt: null, state });
       writeFileSync(join(dir, 'sessions.json'), JSON.stringify(w.records));
     }
     return id;
@@ -1491,6 +1491,70 @@ test('another batch\'s merge lock stays held while its merge session runs, even 
   w.set('er-pr70m', 'done');
   assert.deepEqual(w.tick(T(10, 5)).launched, ['er-pr51m']);
   assert.equal(JSON.parse(readFileSync(w.lock, 'utf8')).key, 'i40');
+});
+
+function otherBatchMerge(state) {
+  const w = world({ rows: [row(1, 42)], accounts: ['A1', 'A2'] });
+  w.issues[42] = { pr: { number: 51, approved: true } };
+  const other = join(dirname(w.dir), 'i99');
+  mkdirSync(other);
+  const startedAt = new Date(T(9)).toISOString();
+  writeFileSync(w.lock, JSON.stringify({ key: 'i99', issue: 7, at: startedAt }));
+  writeFileSync(join(other, 'settings.json'), JSON.stringify({ accounts: w.accts, repo: REPO, cwd: '/w' }));
+  writeFileSync(join(other, 'sessions.json'), '[]');
+  const failedMerges = state === 'failedMerges is not a list' ? {} : [{ issue: 7, pr: 70, name: 'er-pr70m', account: 'A1', startedAt }];
+  if (state !== 'no file') writeFileSync(join(other, 'loop.json'),
+    state === 'invalid' ? '{' : state === 'no entries' ? '{}' : JSON.stringify({ failedMerges }));
+  if (state === 'unreadable') w.unreadable.add(w.accts[0].dir);
+  if (['working', 'blocked', 'done'].includes(state)) w.agent('er-pr70m', { state, record: false });
+  return w;
+}
+
+for (const [n, state] of [[1, 'working'], [1, 'blocked'], [2, 'unreadable'], [4, 'invalid'], [4, 'failedMerges is not a list']]) {
+  test(`#298 AC-4 case ${n} i99 keeps the lock (${state})`, () => {
+    const w = otherBatchMerge(state);
+    assert.deepEqual(w.tick(T(10)).launched, []);
+    assert.equal(lockIn(w, REPO).key, 'i99');
+    assert.deepEqual(rowOf(w, 42), waitingForLock);
+  });
+}
+
+for (const [n, state] of [[3, 'done'], [3, 'absent'], [5, 'no file'], [5, 'no entries']]) {
+  test(`#298 AC-4 case ${n} i99 releases the lock (${state})`, () => {
+    const w = otherBatchMerge(state);
+    assert.deepEqual(w.tick(T(10)).launched, ['er-pr51m']);
+    assert.equal(lockIn(w, REPO).key, 'i40');
+  });
+}
+
+test('#298 AC-4 case 1 in v=2 i99 keeps only the second repository’s lock while el-pr70m runs', () => {
+  const w = v2world([row2(1, LIB, 42)]);
+  w.issues[lib(42)] = { pr: { number: 51, approved: true } };
+  const other = join(dirname(w.dir), 'i99');
+  mkdirSync(other);
+  const startedAt = new Date(T(9)).toISOString();
+  const lock = { key: 'i99', issue: 7, at: startedAt };
+  writeFileSync(w.lock, JSON.stringify(lock));
+  mkdirSync(dirname(lockOf(w, LIB)), { recursive: true });
+  writeFileSync(lockOf(w, LIB), JSON.stringify({ ...lock, home: REPO }));
+  writeFileSync(join(other, 'settings.json'), JSON.stringify({ accounts: w.accts, repo: REPO, repos: w.ctx().settings.repos }));
+  writeFileSync(join(other, 'sessions.json'), '[]');
+  const merge = { repo: LIB, issue: 7, pr: 70, name: 'el-pr70m', account: 'A1', startedAt };
+  writeFileSync(join(other, 'loop.json'), JSON.stringify({ failedMerges: [merge] }));
+  w.agent('el-pr70m', { repo: LIB, state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10)).launched, []);
+  assert.equal(lockIn(w, LIB)?.key, 'i99');
+  assert.equal(lockIn(w, REPO), null);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+  w.set('el-pr70m', 'done');
+  assert.deepEqual(w.tick(T(10, 5)).launched, ['el-pr51m']);
+});
+
+test('#298 AC-4 case 3 i99 gets two minutes for its remembered merge to appear', () => {
+  const w = otherBatchMerge('absent');
+  assert.deepEqual(w.tick(T(9, 1)).launched, []);
+  assert.equal(lockIn(w, REPO).key, 'i99');
+  assert.deepEqual(w.tick(T(9, 2)).launched, ['er-pr51m']);
 });
 
 test('a merge session is recorded before it launches; another batch\'s recorded one keeps the lock until its account shows it ended (R9)', () => {
@@ -4394,6 +4458,109 @@ function failedMerge(during = false) {
   return w;
 }
 
+function checkDeletedMergeLock(w, minute) {
+  assert.deepEqual(w.tick(T(10, minute)).launched, []);
+  assert.equal(w.status()[41], 'removed');
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+}
+
+for (const [n, state] of [[1, 'working'], [1, 'blocked'], [2, 'working']]) {
+  test(`#298 AC-6 case ${n} deleted row keeps the lock for ${state} er-pr50m`, () => {
+    const w = failedMerge();
+    w.edit(l => { l.rows.shift(); });
+    if (n === 1) {
+      checkDeletedMergeLock(w, 40);
+      const lock = lockIn(w, REPO);
+      checkDeletedMergeLock(w, 42);
+      assert.deepEqual(lockIn(w, REPO), lock);
+    }
+    w.unreadable.clear();
+    w.agent('er-pr50m', { state, record: false });
+    checkDeletedMergeLock(w, 45);
+    assert.equal(w.pending().filter(e => e.type === 'session-unknown').length, n === 1 ? 1 : 0);
+  });
+}
+
+test('#298 AC-6 case 2 in v=2 deleting issue 41 keeps only the lock for the checkout running el-pr50m', () => {
+  const w = v2world([row2(1, LIB, 41), row2(2, LIB, 42), row2(3, REPO, 41)]);
+  w.issues[lib(41)] = { pr: { number: 50, approved: true } };
+  w.issues[lib(42)] = { pr: { number: 51, approved: true, checks: 'PENDING' } };
+  w.issues[41] = { pr: { number: 50, approved: true, checks: 'PENDING' } };
+  w.launchFails = true;
+  assert.ok(w.tick(T(10, 35)).events.some(e => e.type === 'launch-failed' && e.session === 'el-pr50m'));
+  w.launchFails = false;
+
+  w.edit(l => { l.rows.shift(); });
+  w.agent('el-pr50m', { repo: LIB, state: 'working', record: false });
+  w.issues[lib(42)].pr.checks = 'SUCCESS';
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(at2(w)['el#41'][0], 'removed');
+  assert.deepEqual(w.loop().failedMerges.map(x => [x.repo, x.name]), [[LIB, 'el-pr50m']]);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+  assert.equal(lockIn(w, REPO), null);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+  assert.deepEqual(w.pending().filter(e => e.type === 'session-unknown'), []);
+
+  w.issues[41].pr.checks = 'SUCCESS';
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr50m']);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  w.set('er-pr50m', 'done');
+  w.edit(l => { l.rows.pop(); });
+  assert.deepEqual(w.tick(T(10, 50)).launched, []);
+  assert.equal(lockIn(w, REPO), null);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+  assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['el-pr50m']);
+
+  w.issues[41].pr.merged = true;
+  w.unreadable.add(w.accts[0].dir);
+  assert.deepEqual(w.tick(T(10, 55)).launched, []);
+  assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['el-pr50m']);
+  w.unreadable.clear();
+  w.set('el-pr50m', 'done');
+  assert.deepEqual(w.tick(T(11)).launched, ['el-pr51m']);
+  assert.equal(lockIn(w, LIB)?.issue, 42);
+  assert.deepEqual(w.loop().failedMerges, []);
+});
+
+for (const end of ['done', 'done and merged', 'merged while unreadable']) {
+  test(`#298 AC-6 case 3 deleted row releases the lock immediately (${end})`, () => {
+    const w = failedMerge();
+    w.edit(l => { l.rows.shift(); });
+    if (end !== 'merged while unreadable') {
+      w.unreadable.clear();
+      w.agent('er-pr50m', { state: 'working', record: false });
+    }
+    checkDeletedMergeLock(w, 40);
+    if (end !== 'merged while unreadable') w.set('er-pr50m', 'done');
+    if (end !== 'done') w.issues[41].pr.merged = true;
+    assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr51m']);
+    assert.equal(lockIn(w, REPO).issue, 42);
+    assert.deepEqual(w.loop().failedMerges, []);
+  });
+}
+
+test('#298 AC-6 an active row stops waiting when PR 50 merges while er-pr50m is still working', () => {
+  const w = failedMerge();
+  assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['er-pr50m']);
+  w.unreadable.clear();
+  w.agent('er-pr50m', { state: 'working', record: false });
+  w.issues[41].pr.merged = true;
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr51m']);
+  assert.equal(w.status()[41], 'merged');
+  assert.equal(lockIn(w, REPO).issue, 42);
+  assert.deepEqual(w.loop().failedMerges, []);
+});
+
+test('#298 AC-6 case 3 er-pr50m in another checkout does not keep the lock of a deleted row', () => {
+  const w = failedMerge();
+  w.edit(l => { l.rows.shift(); });
+  checkDeletedMergeLock(w, 40);
+  w.unreadable.clear();
+  w.agent('er-pr50m', { state: 'working', record: false, cwd: '/elsewhere' });
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr51m']);
+});
+
 for (const during of [false, true]) {
   test(`#296 AC-3 case 1 A1 unreadable ${during ? 'during' : 'after'} a failed merge launch stops both merges`, () => {
     const w = failedMerge(during);
@@ -5288,6 +5455,163 @@ function listedRefiner({ state = 'working', idle = false, verdict, delay } = {})
   w.agents[w.accts[0].dir].at(-1).startedAt = T(10, 20);
   return w;
 }
+
+function resetRecordedRefiner(verdict, attempt = 1) {
+  const session = attempt === 2 ? 'er-i41r2' : 'er-i41r';
+  const w = world({ rows: [row(1, 41, { status: 'owner', next: questionDecision(question41()), session })] });
+  w.agent(session, { stage: 'refine', issue: 41, state: 'working', attempt });
+  w.issues[41] = { refined: true, verdict, comments: [question41(), ask('Use CSV.', new Date(T(10, 37)).toISOString())] };
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 38)).toISOString();
+  return w;
+}
+
+for (const [n, session, retry] of [[1, 'er-i41r2', 'er-i41r3'], [2, 'er-i41r2', null], [3, 'er-i41r', 'er-i41r2']]) {
+  for (const verdict of ['owner', 'not-ready']) {
+    test(`#298 AC-3 case ${n} reset counts ${session} as the first attempt after ${verdict}`, () => {
+      const w = resetRecordedRefiner(verdict, n === 3 ? 1 : 2);
+      if (!retry) writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+      assert.deepEqual(w.tick(T(10, 40)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['refining', '', session]);
+      w.set(session, 'done');
+      assert.deepEqual(w.tick(T(10, 45)).launched, retry ? [retry] : []);
+      if (!retry) {
+        assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'coordinator-refine']);
+        return;
+      }
+      assert.deepEqual(rowOf(w, 41), ['refining', '', retry]);
+      assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+      w.set(retry, 'done');
+      assert.deepEqual(w.tick(T(10, 50)).launched, []);
+      assert.deepEqual(rowOf(w, 41), ['blocked', `refine failed 2 attempts (${retry})`, retry]);
+      assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'stage-failed']);
+    });
+  }
+}
+
+test('#298 AC-3 case 4 no reset leaves attempt two at the limit', () => {
+  const w = world({ rows: [row(1, 41, { status: 'refining', session: 'er-i41r2' })] });
+  w.agent('er-i41r2', { stage: 'refine', issue: 41, state: 'working', attempt: 2 });
+  w.tick(T(10, 40));
+  w.set('er-i41r2', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, []);
+  assert.equal(w.status()[41], 'blocked');
+  assert.deepEqual(w.pending().map(e => e.type), ['stage-failed']);
+});
+
+for (const [n, mode] of [[1, 'native'], [2, 'coordinator'], [3, 'paused']]) {
+  for (const earlier of ['owner', 'none']) {
+    test(`#298 AC-5 case ${n} ended refiner’s new not-ready counts (${mode}, earlier ${earlier})`, () => {
+      const w = resetRecordedRefiner(earlier);
+      w.issues[41].comments.push(verdict41('not-ready', T(10, 39)));
+      if (earlier === 'none') {
+        const node = w.targets[`${REPO}#41`] = issueNode(41, w.issues[41]);
+        node.comments.nodes.splice(1, 1); // Keep the task but omit the initial verdict.
+        node.comments.totalCount--;
+      }
+      w.set('er-i41r', 'done');
+      if (mode === 'coordinator') writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: mode }));
+      if (mode === 'paused') writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...w.ctx().settings, paused: true }));
+      for (const now of [T(10, 40), T(10, 45)]) {
+        assert.deepEqual(w.tick(now).launched, []);
+        assert.deepEqual(rowOf(w, 41), ['blocked', 'refine: not ready', 'er-i41r']);
+        assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'refine-not-ready']);
+      }
+    });
+  }
+}
+
+test('#298 AC-5 case 1 an unreadable listing cannot set aside a new not-ready', () => {
+  const w = resetRecordedRefiner('owner');
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 39)));
+  w.unreadable.add(w.accts[0].dir);
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(w.status()[41], 'blocked');
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'refine-not-ready']);
+});
+
+test('#298 AC-5 case 1 the new not-ready of an ended refiner without a record counts', () => {
+  const w = listedRefiner({ verdict: 'owner' });
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 38)).toISOString();
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 39)));
+  w.set('er-i41r', 'done');
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(rowOf(w, 41).slice(0, 2), ['blocked', 'refine: not ready']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'refine-not-ready']);
+});
+
+for (const [state, attempt, session] of [['working', 1, 'er-i41r'], ['working', 2, 'er-i41r2'], ['blocked', 1, 'er-i41r']]) {
+  test(`#298 AC-5 case 4 recorded ${state} ${session} defers a new not-ready until done`, () => {
+    const w = resetRecordedRefiner('owner', attempt);
+    w.set(session, state);
+    w.issues[41].comments.push(verdict41('not-ready', T(10, 39)));
+    const pending = state === 'blocked' ? ['owner-reply', 'session-blocked'] : ['owner-reply'];
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    assert.deepEqual(rowOf(w, 41), state === 'blocked' ? ['blocked', `${session} needs input`, session] : ['refining', '', session]);
+    assert.deepEqual(w.pending().map(e => e.type), pending);
+    assert.equal(w.sessions()[0].attempt, 1);
+    w.set(session, 'done');
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.deepEqual(rowOf(w, 41), ['blocked', 'refine: not ready', session]);
+    assert.deepEqual(w.pending().map(e => e.type), [...pending, 'refine-not-ready']);
+  });
+}
+
+test('#298 AC-5 case 4 in v=2 a listed refiner in the second checkout defers its new not-ready until done', () => {
+  const comments = [question41(), ask('Use CSV.', new Date(T(10, 37)).toISOString()), verdict41('not-ready', T(10, 39))]
+    .map(c => ({ ...c, url: c.url.replace(REPO, LIB) }));
+  const next = `[decision on ${lib(41)}](${comments[0].url})`;
+  const w = v2world([row2(1, LIB, 41, { status: 'owner', next })]);
+  w.issues[lib(41)] = { refined: true, verdict: 'owner', comments };
+  w.agent('el-i41r', { repo: LIB, state: 'working', record: false });
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 38)).toISOString();
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['refining', '', 'el-i41r']);
+  assert.deepEqual(adoptions(w), ['el-i41r']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+  w.set('el-i41r', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['blocked', 'refine: not ready', 'el-i41r']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'refine-not-ready']);
+});
+
+test('#298 AC-5 case 4 a listed blocked refiner is adopted before its new not-ready counts', () => {
+  const w = listedRefiner({ verdict: 'owner', state: 'blocked' });
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 38)).toISOString();
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 39)));
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(adoptions(w), ['er-i41r']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+  w.set('er-i41r', 'done');
+  w.tick(T(10, 45));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'refine-not-ready']);
+});
+
+for (const [n, verdict, minute, launch] of [
+  [5, 'not-ready', 37, 'er-i41r2'], [5, 'not-ready', 38, 'er-i41r2'],
+  [7, 'owner', 39, 'er-i41r2'], [7, 'ready', 39, 'er-i41a'],
+]) {
+  test(`#298 AC-5 case ${n} ended refiner’s ${verdict} at 10:${minute} leads to ${launch}`, () => {
+    const w = resetRecordedRefiner('owner');
+    w.issues[41].comments.push(verdict41(verdict, T(10, minute)));
+    w.set('er-i41r', 'done');
+    assert.deepEqual(w.tick(T(10, 40)).launched, [launch]);
+    assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+  });
+}
+
+test('#298 AC-5 case 6 a question after reset takes precedence over not-ready', () => {
+  const w = resetRecordedRefiner('owner');
+  const question = ask(question41().body, new Date(T(10, 40)).toISOString());
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 39)), question);
+  w.set('er-i41r', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question), 'er-i41r']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'owner-question']);
+});
 
 for (const action of ['owner-reply', 'owner-interview', 'reset']) {
   test(`#296 AC-2 case 1 ${action} requests coordinator refinement past an idle refiner`, () => {

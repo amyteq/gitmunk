@@ -373,6 +373,11 @@ const cases = [
     { status: 'owner', next: `owner replied: ${DECISION}` }],
   ['a 👤 question row without a reply waits', { row: at('owner', DECISION), facts: { ...verdict('owner'), ...QUESTION } }, { status: 'owner', next: DECISION }],
   // answered (👤/⛔ → 🆕 by the owner)
+  ['#298 AC-5 case 1 a new not-ready after reset blocks the answered row',
+    { row: at('queued'), facts: { ...verdict('not-ready'), freshNotReady: true } },
+    { status: 'blocked', next: 'refine: not ready', actions: [event('refine-not-ready', true)] }],
+  ['#298 AC-5 case 5 an old not-ready does not block a queued refinement',
+    { row: at('queued'), facts: verdict('not-ready') }, { status: 'refining', actions: [launch('refine')] }],
   ['answered → re-checks the facts and launches only the missing stage', { row: at('queued'), facts: prFacts(), sessions: [ses('er-i41r', 'refine', 'stopped'), ses('er-i41a', 'implement', 'stopped')] },
     { status: 'reviewing', actions: [launch('review')] }],
   ['answered while the verdict still says owner → refine again with the answer', { row: at('queued'), facts: { ...verdict('owner'), ...QUESTION }, sessions: [ses('er-i41r', 'refine', 'stopped')] },

@@ -2273,7 +2273,7 @@ test('launch replaces a stuck unknown session record and relaunches the stage', 
   assert.equal(w.cli('launch', '--task', '42', '--stage', 'review').out.error, 'no-pr');
 });
 
-function failedCoordinatorMerge(otherRepo = false) {
+function failedCoordinatorMerge(otherRepo = false, task = '41') {
   const w = multi({ accounts: ['A1', 'A2'] });
   const init = otherRepo ? w.initWith([T41, { ...EL7, deps: [] }]) : w.initWith([T41, { issue: 42, title: 'Import', deps: [] }], [], AUTH);
   assert.equal(init.code, 0, init.text);
@@ -2289,14 +2289,83 @@ function failedCoordinatorMerge(otherRepo = false) {
     }
     v.launchFails = true;
   });
-  const failed = w.cli('launch', '--task', '41', '--stage', 'merge');
+  const failed = w.cli('launch', '--task', task, '--stage', 'merge');
   assert.equal(failed.out?.error, 'launch-failed', failed.text);
   const [call] = w.calls('claude', '--bg');
   assert.equal(call.env.CLAUDE_CONFIG_DIR, w.accts[0].dir);
-  assert.equal(call.argv[call.argv.indexOf('--name') + 1], 'er-pr50m');
+  assert.equal(call.argv[call.argv.indexOf('--name') + 1], task === '41' ? 'er-pr50m' : 'el-pr51m');
   w.set(v => { v.launchFails = false; v.agentsFail = [w.accts[0].dir]; });
   return w;
 }
+
+function listedCoordinatorMerge(state, elsewhere = false) {
+  const w = failedCoordinatorMerge();
+  w.set(v => {
+    v.agentsFail = [];
+    v.agents[w.accts[0].dir] = [{ id: 'c0ffee50', name: 'er-pr50m', state, cwd: elsewhere ? w.lib : w.checkout }];
+  });
+  return w;
+}
+
+for (const [n, task] of [[1, '42'], [2, '41']]) {
+  for (const state of ['working', 'blocked']) {
+    test(`#298 AC-2 case ${n} manual merge of task ${task} waits for ${state} er-pr50m`, () => {
+      const w = listedCoordinatorMerge(state);
+      const result = w.cli('launch', '--task', task, '--stage', 'merge');
+      assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
+      assert.match(result.out.detail, /er-pr50m.*A1/);
+      assert.equal(w.calls('claude', '--bg').length, 1); // Only the failed launch.
+      const lock = join(dirname(w.dir), 'merge.lock');
+      assert.ok(!existsSync(lock) || json(lock).issue !== 42);
+    });
+  }
+}
+
+test('#298 AC-2 case 2 in v=2 a manual retry waits for el-pr51m in the second checkout', () => {
+  const task = `${LIB}#7`;
+  const w = failedCoordinatorMerge(true, task);
+  w.set(v => {
+    v.agentsFail = [];
+    v.agents[w.accts[0].dir] = [{ id: 'c0ffee51', name: 'el-pr51m', state: 'working', cwd: w.lib }];
+  });
+  const result = w.cli('launch', '--task', task, '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
+  assert.match(result.out.detail, /el-pr51m.*A1/);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
+
+for (const where of ['done', 'another checkout', 'not listed']) {
+  test(`#298 AC-2 case 3 manual merge proceeds with er-pr50m ${where}`, () => {
+    const w = listedCoordinatorMerge(where === 'done' ? 'done' : 'working', where === 'another checkout');
+    if (where === 'not listed') w.set(v => { v.agents[w.accts[0].dir] = []; });
+    const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+    assert.equal(result.out?.launched, 'er-pr51m', result.text);
+  });
+}
+
+test('#298 AC-2 case 4 the lock refuses the manual merge after adoption', () => {
+  const w = listedCoordinatorMerge('working');
+  const tick = w.cli('tick');
+  assert.equal(tick.code, 0, tick.text);
+  assert.equal(w.ledger().rows[0].session, 'er-pr50m');
+  const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'merge-lock-held'], result.text);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
+
+test('#298 AC-2 case 1 manual merge waits even after the remembered row is deleted', () => {
+  const w = listedCoordinatorMerge('working');
+  w.set(v => { v.sources[ISSUE].body = v.sources[ISSUE].body.replace(/^\| 1 \| .*\n/m, ''); });
+  const tick = w.cli('tick');
+  assert.equal(tick.code, 0, tick.text);
+  assert.equal(w.ledger().rows[0].status, 'removed');
+  const loop = json(w.file('loop.json')), earlier = { ...loop.failedMerges[0], issue: 43, pr: 52, name: 'er-pr52m' };
+  saveJson(w.file('loop.json'), { ...loop, failedMerges: [earlier, ...loop.failedMerges] });
+  const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
+  assert.match(result.out.detail, /er-pr50m.*A1/);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
 
 test('#296 AC-3 case 5 a failed coordinator merge on unreadable A1 stops both merges', () => {
   const w = failedCoordinatorMerge();
