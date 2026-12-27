@@ -97,7 +97,6 @@ const newLock = (dir, issue, now, repo) => ({ key: basename(dir), ...(repo && { 
 const sameLock = (a, b) => !!a && !!b && ['key', 'home', 'issue', 'at', 'id'].every((k) => a[k] === b[k]);
 // Written by this batch, for any of its rows of the lock's repository.
 const ownLock = (dir, held, repo) => held.key === basename(dir) && held.home === (repo ? homeOf(dir) : undefined);
-// A launch error can lose the receipt of a running merge. Save its identity before dropping the pending session.
 export function rememberFailedMerge(dir, st, { issue, repo, pr, name, account, startedAt }) {
   (st.failedMerges ??= []).push({ issue, repo, pr, name, account, startedAt });
   writeJson(join(dir, 'loop.json'), st);
@@ -179,7 +178,7 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
     } else if (e.type === 'answered' || e.type === 'release') {
       if (e.type === 'answered') r.resetFrom = r.next;
       if (e.type === 'release' && r.next.startsWith('[decision on ')) Object.assign(r, { status: 'owner', released: true });
-      else Object.assign(r, { status: 'queued', next: '' });
+      else Object.assign(r, { status: 'queued', next: '', queuedByOwner: true });
       delete r.held;
     }
     ev({ type: 'owner-edit', ...(e.issue !== undefined && tag(e)), detail: `${e.type}${e.issue ? ` ${ref(e)}` : ''}${e.value === undefined ? '' : ` ${JSON.stringify(e.value)}`}` });
@@ -550,12 +549,13 @@ export function tick(ctx) {
     const holder = holders.get(repo);
     const mergeLock = !holder ? 'free' : ownsLock(row, holder) ? 'mine' : 'held';
     const assignment = assignments.find(x => keyOf(x) === k);
-    const prior = st.refineWaits?.[qualified(row)];
+    let prior = st.refineWaits?.[qualified(row)];
     const requestRefine = ctx.refine === k;
     const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(recheckName(f.ownerQuestion.url));
     if (retry && existsSync(retry)) row.recheck = retry;
     // Only the stage decision sees a finished prompt as done. Its native record still holds capacity until stop succeeds.
     const hasResult = x => stageReached(x.stage, f)
+      && (f.pr || x.launchVerdict !== verdictKey(f))
       && (x.stage !== 'refine' || f.pr || Date.parse(f.verdict?.at) > Date.parse(x.resetQuestion === null ? questionStart(x) : x.startedAt));
     const promptFinished = x => atPrompt.has(x) && hasResult(x);
     const finishedRefiners = workers.filter(x => x.stage === 'refine' && promptFinished(x));
@@ -568,14 +568,9 @@ export function tick(ctx) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
-    // A later ledger write can hide the order of the reset and the verdict.
-    if (row.resetFrom !== undefined) f.resetVerdict = ['owner', 'not-ready'].includes(f.verdict?.state)
-      && !(Date.parse(f.verdict.at) > Date.parse(editedAt)) ? verdictKey(f) : null;
-    else f.resetVerdict = st.resetVerdicts?.[qualified(row)];
     if (row.resetFrom !== undefined || (f.lateQuestion && awaitingLaunch(row))) {
       const answered = f.ownerQuestion && row.resetFrom?.endsWith(`(${f.ownerQuestion.url})`);
       for (const worker of workers) {
-        if (f.resetVerdict && worker.stage === 'refine' && LIVE.has(worker.state)) worker.launchVerdict = f.resetVerdict;
         // An explicit null keeps the question open even if the listing is unreadable this tick.
         if (f.lateQuestion) worker.resetQuestion ??= null;
         else if (answered || worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
@@ -584,6 +579,12 @@ export function tick(ctx) {
       }
     }
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
+    if (!row.queuedByOwner) f.resetVerdict = st.resetVerdicts?.[qualified(row)];
+    else if (['owner', 'not-ready'].includes(f.verdict?.state) && !(Date.parse(f.verdict.at) > Date.parse(editedAt))) {
+      f.resetVerdict = verdictKey(f);
+      if (prior) prior = { ...prior, verdict: f.resetVerdict };
+      for (const x of rowSessions) if (x.stage === 'refine' && LIVE.has(x.state)) x.launchVerdict = f.resetVerdict;
+    }
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     if (prior?.pickup && (r.status === 'refining' || r.next === `${prior.pickup} needs input`)) r.refineWait ??= prior;
@@ -800,7 +801,8 @@ export function tick(ctx) {
         const question = d.actions.find(a => a.kind === 'owner-question');
         if (question && !d.facts.labelHolds.length && Date.parse(d.facts.ownerAnswer?.at) >= Date.parse(questionStart(rec))) question.judgment = true;
       } else if (d.refineWait && (display.refineOwner === 'coordinator' || ctx.refine === keyOf(d.row))) {
-        if (awaitingLaunch(d.row)) d.refineWait.verdict = rec.launchVerdict ?? null;
+        if (awaitingLaunch(d.row) && Date.parse(d.facts.verdict?.at) >= (Date.parse(rec.listedStart) || 0))
+          d.refineWait.verdict = rec.launchVerdict ?? null;
         d.refineWait.pickup = agent.name;
         rec.resetQuestion = d.refineWait.question ?? undefined;
       } else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
@@ -1123,12 +1125,13 @@ export function tick(ctx) {
       ev(duplicate ? null : { type: a.kind, ...tag(d.row), detail: message, judgment: a.judgment || gap }, detail);
     }
   }
-  st.resetVerdicts = Object.fromEntries(decided.filter(d => d.facts?.resetVerdict && awaitingLaunch(d.next))
+  const resets = Object.fromEntries(decided.filter(d => d.facts?.resetVerdict && awaitingLaunch(d.next))
     .map(d => [qualified(d.row), d.facts.resetVerdict]));
   // An unassigned interview must pass pickup checks again, even after a late hold or failed read.
   const waits = Object.fromEntries(decided.filter(d => d.refineWait
     && !(ctx.claimPickup && ctx.refine === keyOf(d.row) && d.next.status !== 'refining')).map(d => [qualified(d.row), d.refineWait]));
-  if (JSON.stringify(waits) !== JSON.stringify(st.refineWaits ?? {})) {
+  if (JSON.stringify([waits, resets]) !== JSON.stringify([st.refineWaits ?? {}, st.resetVerdicts ?? {}])) {
+    st.resetVerdicts = resets;
     st.refineWaits = waits;
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }

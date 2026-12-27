@@ -5504,6 +5504,192 @@ for (const verdict of ['owner', 'not-ready']) {
   });
 }
 
+for (const owner of ['native', 'coordinator']) {
+  test(`#296 AC-5 releasing a hold on an answered row keeps the answer under ${owner} refinement`, () => {
+    const w = world({ rows: [row(1, 41, { status: 'owner', next: questionDecision(question41()) })] });
+    if (owner === 'coordinator') writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: owner }));
+    w.issues[41] = { refined: true, comments: [question41(), verdict41('owner', T(10, 31)), ask('Use CSV.', new Date(T(10, 33)).toISOString())] };
+    w.tick(T(10, 35));
+    assert.equal(rowOf(w, 41)[1], `owner replied: ${questionDecision(question41())}`);
+    w.edit(l => { l.rows[0].status = 'hold'; });
+    w.tick(T(10, 40));
+    w.agent('er-i41r', { state: 'working', record: false });
+    w.agents[w.accts[0].dir][0].startedAt = T(10, 20);
+    releaseQuestion(w);
+    w.editedAt = new Date(T(10, 43)).toISOString();
+    w.tick(T(10, 45));
+    assert.deepEqual(adoptions(w), ['er-i41r']);
+    w.set('er-i41r', 'done');
+    assert.deepEqual(w.tick(T(10, 50)).launched, owner === 'native' ? ['er-i41r2'] : []);
+    assert.deepEqual(w.tick(T(10, 55)).launched, []);
+    assert.equal(w.status()[41], 'refining');
+    assert.deepEqual(w.pending().map(e => e.type), owner === 'native' ? ['owner-reply'] : ['owner-reply', 'coordinator-refine']);
+  });
+}
+
+test('#296 AC-5 releasing a hold back to the question leaves the asking refiner without a launch verdict', () => {
+  const w = listedRefiner({ verdict: 'owner' });
+  w.tick(T(10, 35));
+  w.edit(l => { l.rows[0].held = true; });
+  w.tick(T(10, 40));
+  releaseQuestion(w);
+  w.tick(T(10, 45));
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), 'er-i41r']);
+  assert.equal(w.sessions()[0].launchVerdict, undefined);
+  assert.equal(w.loop().resetVerdicts?.[REPO + '#41'], undefined);
+});
+
+test('#296 AC-5 a second reset on release replaces the live refiner’s first launch verdict', () => {
+  const w = listedRefiner({ verdict: 'owner' });
+  releaseQuestion(w);
+  w.tick(T(10, 35));
+  assert.deepEqual(adoptions(w), ['er-i41r']);
+  w.edit(l => { l.rows[0].status = 'hold'; });
+  w.tick(T(10, 40));
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 42)));
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 43)).toISOString();
+  w.tick(T(10, 45));
+  w.set('er-i41r', 'done');
+  assert.deepEqual(w.tick(T(10, 50)).launched, ['er-i41r2']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+});
+
+test('#296 AC-5 a second reset after a hold updates a pending coordinator baseline before adoption', () => {
+  const w = listedRefiner({ verdict: 'owner' });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 34)).toISOString();
+  pausedTick(w, T(10, 35));
+  w.edit(l => { l.rows[0].status = 'hold'; });
+  w.tick(T(10, 40));
+  assert.equal(w.status()[41], 'hold');
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 42)));
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 43)).toISOString();
+  w.tick(T(10, 45));
+  assert.deepEqual(adoptions(w), ['er-i41r']);
+  w.set('er-i41r', 'done');
+  for (const at of [T(10, 50), T(10, 55)]) {
+    w.tick(at);
+    assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'coordinator-refine']);
+  }
+});
+
+for (const [when, minute, result] of [['before', 19, 'coordinator-refine'], ['at', 20, 'refine-not-ready']]) {
+  test(`#296 AC-5 coordinator adoption without a reset handles a verdict ${when} the listed start`, () => {
+    const w = world({ rows: [row(1, 41)] });
+    writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+    w.agent('er-i41r', { state: 'working', record: false });
+    w.agents[w.accts[0].dir][0].startedAt = T(10, 20);
+    w.issues[41] = { refined: true, comments: [verdict41('not-ready', T(10, minute))] };
+    w.tick(T(10, 35));
+    assert.deepEqual(adoptions(w), ['er-i41r']);
+    w.set('er-i41r', 'done');
+    for (const at of [T(10, 40), T(10, 45)]) {
+      w.tick(at);
+      assert.deepEqual(w.pending().map(e => e.type), [result]);
+    }
+  });
+}
+
+for (const state of ['blocked', 'idle']) {
+  test(`#296 AC-5 the replaced verdict cannot finish a refiner that becomes ${state} after reset`, () => {
+    const w = listedRefiner({ verdict: 'owner' });
+    w.tick(T(10, 35));
+    w.issues[41].comments.push(verdict41('owner', T(10, 36)), ask('Use CSV.', new Date(T(10, 38)).toISOString()));
+    releaseQuestion(w);
+    w.editedAt = new Date(T(10, 39)).toISOString();
+    w.tick(T(10, 40));
+    if (state === 'idle') w.agents[w.accts[0].dir][0].status = 'idle';
+    else w.set('er-i41r', 'blocked');
+    for (const now of [T(10, 45), T(10, 50)]) {
+      const result = w.tick(now);
+      assert.deepEqual([result.launched, result.stopped], [[], []]);
+      assert.equal(w.status()[41], state === 'idle' ? 'refining' : 'blocked');
+      assert.deepEqual(w.pending().map(e => e.type), state === 'idle' ? ['owner-reply'] : ['owner-reply', 'session-blocked']);
+    }
+    if (state === 'blocked') w.issues[41].pr = { number: 50 };
+    else w.issues[41].comments.push(verdict41('not-ready', T(10, 53)));
+    const done = w.tick(T(10, 55));
+    assert.deepEqual(done.stopped, ['er-i41r']);
+    assert.deepEqual(done.launched, state === 'blocked' ? ['er-pr50'] : []);
+    assert.equal(w.pending().at(-1).type, state === 'blocked' ? 'session-blocked' : 'refine-not-ready');
+  });
+}
+
+test('#296 AC-5 an interrupted ledger write preserves the reset key until adoption', () => {
+  const w = listedRefiner({ verdict: 'owner' });
+  releaseQuestion(w);
+  w.onRead = n => { if (n === 2) throw new Error('interrupted before ledger write'); };
+  assert.throws(() => pausedTick(w, T(10, 35)), /interrupted before ledger write/);
+  assert.ok(existsSync(join(w.dir, 'ledger.next.md')));
+  w.onRead = null;
+  w.tick(T(10, 40));
+  assert.deepEqual(adoptions(w), ['er-i41r']);
+  w.set('er-i41r', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-i41r2']);
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply']);
+});
+
+test('#296 AC-5 a missing verdict at adoption cannot erase the pending coordinator baseline', () => {
+  const w = world({ rows: [row(1, 41)] });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  w.issues[41] = { refined: true, verdict: 'not-ready' };
+  pausedTick(w, T(10, 30));
+  w.issues[41].refined = false;
+  w.agent('er-i41r', { state: 'working', record: false });
+  w.agents[w.accts[0].dir][0].startedAt = T(10, 20);
+  w.tick(T(10, 35));
+  assert.deepEqual(adoptions(w), ['er-i41r']);
+  w.issues[41].refined = true;
+  w.set('er-i41r', 'done');
+  w.tick(T(10, 40));
+  assert.deepEqual(w.pending().map(e => e.type), ['coordinator-refine']);
+});
+
+test('#296 AC-5 an interrupted second reset saves the adopted coordinator refiner’s updated baseline', () => {
+  const w = listedRefiner({ verdict: 'owner' });
+  writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+  releaseQuestion(w);
+  w.tick(T(10, 35));
+  w.set('er-i41r', 'blocked');
+  w.tick(T(10, 40));
+  assert.equal(rowOf(w, 41)[1], 'er-i41r needs input');
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 42)));
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 43)).toISOString();
+  w.set('er-i41r', 'working');
+  const interrupt = w.reads + 2;
+  w.onRead = n => { if (n === interrupt) throw new Error('interrupted before ledger write'); };
+  assert.throws(() => w.tick(T(10, 45)), /interrupted before ledger write/);
+  w.onRead = null;
+  w.set('er-i41r', 'done');
+  w.tick(T(10, 50));
+  assert.deepEqual(w.pending().map(e => e.type), ['owner-reply', 'session-blocked', 'owner-reply', 'coordinator-refine']);
+});
+
+test('#296 AC-5 a failed stop before reset leaves one input judgment until the refiner repeats its verdict', () => {
+  const w = listedRefiner({ verdict: 'not-ready' });
+  w.tick(T(10, 35));
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 36)));
+  w.set('er-i41r', 'blocked');
+  w.stopFails = true;
+  assert.ok(w.tick(T(10, 40)).events.some(e => e.type === 'stop-failed'));
+  w.stopFails = false;
+  w.issues[41].comments.push(ask('Use CSV.', new Date(T(10, 42)).toISOString()));
+  releaseQuestion(w);
+  w.editedAt = new Date(T(10, 43)).toISOString();
+  for (const at of [T(10, 45), T(10, 50)]) {
+    assert.deepEqual(w.tick(at).stopped, []);
+    assert.equal(rowOf(w, 41)[1], 'er-i41r needs input');
+    assert.equal(w.pending().filter(e => e.type === 'session-blocked').length, 1);
+  }
+  w.issues[41].comments.push(verdict41('not-ready', T(10, 53)));
+  assert.deepEqual(w.tick(T(10, 55)).stopped, ['er-i41r']);
+  assert.equal(w.pending().at(-1).type, 'refine-not-ready');
+});
+
 for (const state of ['working', 'blocked']) {
   for (const answer of ['owner-reply', 'owner-interview']) {
     test(`#292 AC-5 coordinator pickup of ${answer} waits for the ${state} refiner and keeps the answer`, () => {

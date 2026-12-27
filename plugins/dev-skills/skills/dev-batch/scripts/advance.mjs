@@ -186,7 +186,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (baseline && !facts.pr && !facts.closedAs) {
     if (want === 'refine' || baseline.verdict === verdictKey(facts)) want = q && q.url !== baseline.question ? 'owner' : 'refine';
   } else if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
-  // A native refiner with a launch verdict must produce its own result, including after an owner reset.
   if (!baseline && !facts.pr && !facts.closedAs && nativeRefiner?.launchVerdict
       && nativeRefiner.launchVerdict === verdictKey(facts)) want = 'refine';
   const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);

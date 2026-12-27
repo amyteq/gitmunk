@@ -711,12 +711,9 @@ function launchStage(dir, flags) {
     const now = Date.now();
     const lists = new Map(s.accounts.map((a) => [a.alias, sessions.listAgents(cli(a))]));
     const st = readJson(join(dir, 'loop.json'), {});
-    const failedMerges = st.failedMerges ?? [];
-    if (stage === 'merge') {
-      const other = failedMerges.find(x => (x.repo ?? s.repo) === repo && !same(x)
-        && lists.has(x.account) && !Array.isArray(lists.get(x.account)));
-      if (other) refuse('session-unknown', { detail: `${other.name} may still be running on ${other.account}` });
-    }
+    const other = stage === 'merge' && st.failedMerges?.find(x => (x.repo ?? s.repo) === repo && !same(x)
+      && lists.has(x.account) && !Array.isArray(lists.get(x.account)));
+    if (other) refuse('session-unknown', { detail: `${other.name} may still be running on ${other.account}` });
     const retiring = old.filter((r) => loop.RUNNING.has(r.state) && !limited.includes(r));
     // Codex needs no Claude account, but a relaunch can retire an earlier Claude worker of the same stage.
     const toCheck = onCodex ? s.accounts.filter((a) => retiring.some((r) => r.account === a.alias)) : s.accounts;
@@ -739,7 +736,7 @@ function launchStage(dir, flags) {
     });
     const account = onCodex ? null : s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', {
       detail: stage === 'review' ? 'no eligible account for review' : 'every account is at its cap, cooling or logged out', ...choice });
-    const taken = new Set([...records.map((r) => r.name), ...failedMerges.map(r => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
+    const taken = new Set([...records.map((r) => r.name), ...(st.failedMerges ?? []).map(r => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
       ...[...lists.values()].flatMap((l) => (Array.isArray(l) ? l.map((x) => x.name) : []))]);
     if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
