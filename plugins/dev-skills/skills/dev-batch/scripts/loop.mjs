@@ -60,10 +60,6 @@ const workingAt = (rec, at) => at >= Date.parse(questionStart(rec)) && (!rec.end
 const ENDED = new Set(['stopped', 'failed']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable; never working or unknown
 const FINISHED = new Set(['merged', 'removed']);
-// A new refinement can reach a live refiner before or after its adoption. The verdict it replaces cannot complete it.
-function supersedeVerdict(facts, worker) {
-  if (worker.stage === 'refine' && LIVE.has(worker.state) && ['owner', 'not-ready'].includes(facts.verdict?.state)) worker.launchVerdict = verdictKey(facts);
-}
 // #56, D4, D5: a repository's checkout and session-name abbreviation; the source's are the batch's own `cwd` and `abbr`.
 export const checkoutOf = (s, repo) => (repo === s.repo ? s.cwd : s.repos?.[repo]?.cwd);
 export const abbrOf = (s, repo) => (repo === s.repo ? s.abbr ?? deriveAbbr(s.repo.split('/')[1]) : s.repos?.[repo]?.abbr);
@@ -572,10 +568,14 @@ export function tick(ctx) {
         row = { ...row, status: STATUS_OF[waiting.stage], next: '' };
       }
     }
+    // A later ledger write can hide the order of the reset and the verdict.
+    if (row.resetFrom !== undefined) f.resetVerdict = ['owner', 'not-ready'].includes(f.verdict?.state)
+      && !(Date.parse(f.verdict.at) > Date.parse(editedAt)) ? verdictKey(f) : null;
+    else f.resetVerdict = st.resetVerdicts?.[qualified(row)];
     if (row.resetFrom !== undefined || (f.lateQuestion && awaitingLaunch(row))) {
       const answered = f.ownerQuestion && row.resetFrom?.endsWith(`(${f.ownerQuestion.url})`);
       for (const worker of workers) {
-        if (row.resetFrom !== undefined) supersedeVerdict(f, worker);
+        if (f.resetVerdict && worker.stage === 'refine' && LIVE.has(worker.state)) worker.launchVerdict = f.resetVerdict;
         // An explicit null keeps the question open even if the listing is unreadable this tick.
         if (f.lateQuestion) worker.resetQuestion ??= null;
         else if (answered || worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
@@ -620,13 +620,18 @@ export function tick(ctx) {
   };
   // Decide the holder first, then any running merge workers, before competing launches.
   const merging = new Set(records.filter(x => x.stage === 'merge' && LIVE.has(x.state)).map(keyOf));
-  // A readable listing returns the row to normal adoption. Keep this separate from possibleMerge,
-  // which also decides whether a worker may have asked an open question.
+  // A removed row's PR may no longer resolve. Keep its wait without failing the active rows' query.
   st.failedMerges = (st.failedMerges ?? []).filter(x => {
     const k = keyOf(x), f = facts.get(k);
-    return unreadable.includes(x.account) && !merged.has(k)
-      && ![f?.pr, f?.recorded].some(pr => pr?.merged && pr.number === x.pr)
-      && !records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt);
+    if (!unreadable.includes(x.account) || records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt)) return false;
+    try {
+      const pr = [f?.pr, f?.recorded].find(p => p?.number === x.pr)
+        ?? fetchFacts({ repo: repoOf(x), issues: [], prs: [x.pr], gh }).repository[`pr_${x.pr}`];
+      return !pr.merged;
+    } catch (error) {
+      if (error instanceof GithubUnavailable) return true;
+      throw error;
+    }
   });
   for (const x of st.failedMerges) {
     const k = keyOf(x);
@@ -787,7 +792,7 @@ export function tick(ctx) {
       adoptable.delete(agent.name);
       const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
-      if (!d.adopt) supersedeVerdict(d.facts, rec); // also when a pause delayed the adoption past the reset
+      if (!d.adopt && stage === 'refine' && d.facts.resetVerdict) rec.launchVerdict = d.facts.resetVerdict;
       if (d.adopt) {
         d.asker = d.adopt;
         rec.resetQuestion = null;
@@ -795,6 +800,7 @@ export function tick(ctx) {
         const question = d.actions.find(a => a.kind === 'owner-question');
         if (question && !d.facts.labelHolds.length && Date.parse(d.facts.ownerAnswer?.at) >= Date.parse(questionStart(rec))) question.judgment = true;
       } else if (d.refineWait && (display.refineOwner === 'coordinator' || ctx.refine === keyOf(d.row))) {
+        if (awaitingLaunch(d.row)) d.refineWait.verdict = rec.launchVerdict ?? null;
         d.refineWait.pickup = agent.name;
         rec.resetQuestion = d.refineWait.question ?? undefined;
       } else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
@@ -1104,7 +1110,9 @@ export function tick(ctx) {
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
-      if ((a.kind === 'owner-question' || (a.kind === 'owner-reply' && (d.row.released || d.row.labelHolds?.length))) && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
+      const checkDuplicate = a.kind === 'owner-question' ? !d.row.recheck
+        : a.kind === 'owner-reply' && (d.row.next === d.next.next || (d.row.released && !d.row.recheck));
+      if (checkDuplicate && a.judgment && judgments.some(e => e?.type === a.kind
         && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${q.url})`)
         && (a.kind !== 'owner-reply' || Date.parse(q.replies.at(-1).createdAt) <= Date.parse(e.at)))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
@@ -1115,6 +1123,8 @@ export function tick(ctx) {
       ev(duplicate ? null : { type: a.kind, ...tag(d.row), detail: message, judgment: a.judgment || gap }, detail);
     }
   }
+  st.resetVerdicts = Object.fromEntries(decided.filter(d => d.facts?.resetVerdict && awaitingLaunch(d.next))
+    .map(d => [qualified(d.row), d.facts.resetVerdict]));
   // An unassigned interview must pass pickup checks again, even after a late hold or failed read.
   const waits = Object.fromEntries(decided.filter(d => d.refineWait
     && !(ctx.claimPickup && ctx.refine === keyOf(d.row) && d.next.status !== 'refining')).map(d => [qualified(d.row), d.refineWait]));
