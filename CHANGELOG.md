@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.65 names background reviewers by PR and round in `dev-review-pr`. A completed retry removes ended entries from earlier attempts, and an interrupted launcher stops and removes its session. All review and writer phases reject empty briefs before calling either CLI (#291)
+
 - `dev-skills` 0.10.64 makes `dev-batch` keep looking for the worker that asked an open question, preserve a refiner’s question after a ready verdict and identify the asking stage in interviews. Other merges wait for a possible unseen merge worker. After row deletion, a takeover record without an account no longer holds the lock, but a listed merge worker still does (#289)
 
 - `dev-skills` 0.10.63 makes `dev-batch` show late questions from unrecorded sessions and adopt workers that are still running. Owner answers survive holds, and repeated waits no longer reopen questions settled by refinement (#285)

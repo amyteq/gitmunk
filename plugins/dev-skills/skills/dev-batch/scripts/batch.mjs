@@ -784,7 +784,7 @@ function launchStage(dir, flags) {
     const opts = { name, model, effort, compaction,
       mcp: s.mcp ?? 'none', scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: rec.runId,
         previous: old.at(-1)?.name }), prompt };
-    const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage), cwd: checkout }, opts);
+    const launched = onCodex ? codex.launch(dir, checkout, rec, opts, facts) : sessions.launch({ ...cli(account), env: reviewEnvironment(s, stage, loop.abbrOf(s, repo)), cwd: checkout }, opts);
     if (launched.error) {
       // A pickup may have started. Keep its claim, pending session and any merge lock for reconciliation.
       if (pickup && !launched.notStarted) refuse('launch-failed', { detail: launched.error, session: name });
