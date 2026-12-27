@@ -710,6 +710,10 @@ function launchStage(dir, flags) {
     }
     const now = Date.now();
     const lists = new Map(s.accounts.map((a) => [a.alias, sessions.listAgents(cli(a))]));
+    const st = readJson(join(dir, 'loop.json'), {});
+    const other = stage === 'merge' && st.failedMerges?.find(x => (x.repo ?? s.repo) === repo && !same(x)
+      && lists.has(x.account) && !Array.isArray(lists.get(x.account)));
+    if (other) refuse('session-unknown', { detail: `${other.name} may still be running on ${other.account}` });
     const retiring = old.filter((r) => loop.RUNNING.has(r.state) && !limited.includes(r));
     // Codex needs no Claude account, but a relaunch can retire an earlier Claude worker of the same stage.
     const toCheck = onCodex ? s.accounts.filter((a) => retiring.some((r) => r.account === a.alias)) : s.accounts;
@@ -726,13 +730,13 @@ function launchStage(dir, flags) {
     const choice = onCodex ? { alias: null } : chooseAccount({
       accounts: stageAccounts(s, stage, accounts), order: s.account_order,
       snapshots: Object.fromEntries(s.accounts.map((a) => [a.alias, readSnapshot(a.dir, now)])),
-      cooling: new Map(Object.entries(workerCooling(readJson(join(dir, 'loop.json'), {}).cooling, records, now))), usageCap: s.usage_cap,
+      cooling: new Map(Object.entries(workerCooling(st.cooling, records, now))), usageCap: s.usage_cap,
       reviewUsageCap: stage === 'review' ? s.review_usage_cap : null, coordinatorAlias: base.header.alias, now,
       occupied: new Set(running.map((r) => r.account)),
     });
     const account = onCodex ? null : s.accounts.find((a) => a.alias === choice.alias) ?? refuse('no-account', {
       detail: stage === 'review' ? 'no eligible account for review' : 'every account is at its cap, cooling or logged out', ...choice });
-    const taken = new Set([...records.map((r) => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
+    const taken = new Set([...records.map((r) => r.name), ...(st.failedMerges ?? []).map(r => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
       ...[...lists.values()].flatMap((l) => (Array.isArray(l) ? l.map((x) => x.name) : []))]);
     if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
@@ -750,7 +754,7 @@ function launchStage(dir, flags) {
     const reader = codex.usageReader(dir, now);
     let selection;
     if (onCodex) {
-      const cooling = readJson(join(dir, 'loop.json'), {}).codexCooling ?? {};
+      const cooling = st.codexCooling ?? {};
       try { selection = codex.chooseImplementation(s, () => reader(checkout), cooling, now); }
       catch (error) { refuse('launch-refused', { detail: error.message }); }
       if (selection.waitUntil !== undefined) refuse('no-account', { detail: codex.implementationWait(s, selection.waitUntil) });
@@ -788,6 +792,7 @@ function launchStage(dir, flags) {
     if (launched.error) {
       // A pickup may have started. Keep its claim, pending session and any merge lock for reconciliation.
       if (pickup && !launched.notStarted) refuse('launch-failed', { detail: launched.error, session: name });
+      if (stage === 'merge' && !launched.notStarted) loop.rememberFailedMerge(dir, st, rec);
       writeJson(join(dir, 'sessions.json'), records);
       releaseLock();
       refuse('launch-failed', { detail: launched.error, retryable: nonStart?.(name) });

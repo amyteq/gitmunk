@@ -97,6 +97,10 @@ const newLock = (dir, issue, now, repo) => ({ key: basename(dir), ...(repo && { 
 const sameLock = (a, b) => !!a && !!b && ['key', 'home', 'issue', 'at', 'id'].every((k) => a[k] === b[k]);
 // Written by this batch, for any of its rows of the lock's repository.
 const ownLock = (dir, held, repo) => held.key === basename(dir) && held.home === (repo ? homeOf(dir) : undefined);
+export function rememberFailedMerge(dir, st, { issue, repo, pr, name, account, startedAt }) {
+  (st.failedMerges ??= []).push({ issue, repo, pr, name, account, startedAt });
+  writeJson(join(dir, 'loop.json'), st);
+}
 function createLock(dir, lock, repo) {
   mkdirSync(dirname(lockFile(dir, repo)), { recursive: true });
   try {
@@ -174,7 +178,7 @@ function applyOwnerEdits(baseRows, edits, current, ev, { keyOf, tag, ref }) {
     } else if (e.type === 'answered' || e.type === 'release') {
       if (e.type === 'answered') r.resetFrom = r.next;
       if (e.type === 'release' && r.next.startsWith('[decision on ')) Object.assign(r, { status: 'owner', released: true });
-      else Object.assign(r, { status: 'queued', next: '' });
+      else Object.assign(r, { status: 'queued', next: '', queuedByOwner: true });
       delete r.held;
     }
     ev({ type: 'owner-edit', ...(e.issue !== undefined && tag(e)), detail: `${e.type}${e.issue ? ` ${ref(e)}` : ''}${e.value === undefined ? '' : ` ${JSON.stringify(e.value)}`}` });
@@ -545,12 +549,13 @@ export function tick(ctx) {
     const holder = holders.get(repo);
     const mergeLock = !holder ? 'free' : ownsLock(row, holder) ? 'mine' : 'held';
     const assignment = assignments.find(x => keyOf(x) === k);
-    const prior = st.refineWaits?.[qualified(row)];
+    let prior = st.refineWaits?.[qualified(row)];
     const requestRefine = ctx.refine === k;
     const retry = !s.paused && !f.labelHolds.length && f.ownerQuestion?.url && at(recheckName(f.ownerQuestion.url));
     if (retry && existsSync(retry)) row.recheck = retry;
     // Only the stage decision sees a finished prompt as done. Its native record still holds capacity until stop succeeds.
     const hasResult = x => stageReached(x.stage, f)
+      && (f.pr || x.launchVerdict !== verdictKey(f))
       && (x.stage !== 'refine' || f.pr || Date.parse(f.verdict?.at) > Date.parse(x.resetQuestion === null ? questionStart(x) : x.startedAt));
     const promptFinished = x => atPrompt.has(x) && hasResult(x);
     const finishedRefiners = workers.filter(x => x.stage === 'refine' && promptFinished(x));
@@ -574,6 +579,12 @@ export function tick(ctx) {
       }
     }
     const rowSessions = workers.map(x => promptFinished(x) ? { ...x, state: 'done' } : x);
+    if (!row.queuedByOwner) f.resetVerdict = st.resetVerdicts?.[qualified(row)];
+    else if (['owner', 'not-ready'].includes(f.verdict?.state) && !(Date.parse(f.verdict.at) > Date.parse(editedAt))) {
+      f.resetVerdict = verdictKey(f);
+      if (prior) prior = { ...prior, verdict: f.resetVerdict };
+      for (const x of rowSessions) if (x.stage === 'refine' && LIVE.has(x.state)) x.launchVerdict = f.resetVerdict;
+    }
     let r = advance({ row, facts: f, sessions: rowSessions, settings: decide, authorized: authorizedFor(row), mergeLock, now: iso(now),
       assignment, requestRefine, refineOwner: display.refineOwner, refineWait: prior });
     if (prior?.pickup && (r.status === 'refining' || r.next === `${prior.pickup} needs input`)) r.refineWait ??= prior;
@@ -610,6 +621,28 @@ export function tick(ctx) {
   };
   // Decide the holder first, then any running merge workers, before competing launches.
   const merging = new Set(records.filter(x => x.stage === 'merge' && LIVE.has(x.state)).map(keyOf));
+  // A removed row's PR may no longer resolve. Keep its wait without failing the active rows' query.
+  st.failedMerges = (st.failedMerges ?? []).filter(x => {
+    const k = keyOf(x), f = facts.get(k);
+    if (!unreadable.includes(x.account) || records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt)) return false;
+    try {
+      const pr = [f?.pr, f?.recorded].find(p => p?.number === x.pr)
+        ?? fetchFacts({ repo: repoOf(x), issues: [], prs: [x.pr], gh }).repository[`pr_${x.pr}`];
+      return !pr.merged;
+    } catch (error) {
+      if (error instanceof GithubUnavailable) return true;
+      throw error;
+    }
+  });
+  for (const x of st.failedMerges) {
+    const k = keyOf(x);
+    merging.add(k);
+    if (facts.has(k)) facts.get(k).failedMerge = true;
+    if (x.announced) continue;
+    ev({ type: 'session-unknown', ...tag(x), stage: 'merge', session: x.name, account: x.account, judgment: true,
+      detail: `${x.name} may have started on ${x.account} despite a launch error. Check that account before retrying the merge.` });
+    x.announced = true;
+  }
   for (const row of rows) {
     const f = facts.get(keyOf(row));
     const repo = repoOf(row);
@@ -754,11 +787,13 @@ export function tick(ctx) {
       const listed = refiner && running(refiner) ? { alias: refiner.alias, agent: refiner } : adoptable.get(name);
       if (!inRepo(repo, listed?.agent)) continue;
       const { alias, agent } = listed;
+      if (!d.adopt && stage === 'refine' && agent.state === 'working' && agent.status === 'idle') continue;
       const possibleProgress = !search && stage !== 'merge' ? d.facts.ownerAnswer : null;
       if (d.adopt && new Date(agent.startedAt) > Date.parse(possibleProgress?.at ?? d.facts.ownerQuestion.at)) continue;
       adoptable.delete(agent.name);
       const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
+      if (!d.adopt && stage === 'refine' && d.facts.resetVerdict) rec.launchVerdict = d.facts.resetVerdict;
       if (d.adopt) {
         d.asker = d.adopt;
         rec.resetQuestion = null;
@@ -766,6 +801,8 @@ export function tick(ctx) {
         const question = d.actions.find(a => a.kind === 'owner-question');
         if (question && !d.facts.labelHolds.length && Date.parse(d.facts.ownerAnswer?.at) >= Date.parse(questionStart(rec))) question.judgment = true;
       } else if (d.refineWait && (display.refineOwner === 'coordinator' || ctx.refine === keyOf(d.row))) {
+        if (awaitingLaunch(d.row) && Date.parse(d.facts.verdict?.at) >= (Date.parse(rec.listedStart) || 0))
+          d.refineWait.verdict = rec.launchVerdict ?? null;
         d.refineWait.pickup = agent.name;
         rec.resetQuestion = d.refineWait.question ?? undefined;
       } else if (['queued', 'waiting'].includes(d.row.status) && d.facts.ownerQuestion && !d.facts.lateQuestion) rec.resetQuestion = d.facts.ownerQuestion.url;
@@ -829,7 +866,7 @@ export function tick(ctx) {
     const pickup = coordinatorRefines && ctx.refine === keyOf(d.row);
     if (!pickup && adopt(d, a, baseName)) { free--; continue; }
     const otherMerge = x => x !== d && repoOf(x.row) === repo && x.facts && !x.facts.pr?.merged && merging.has(keyOf(x.row));
-    if (stage === 'merge' && (d.facts.possibleMerge || decided.some(otherMerge))) { keep(); continue; }
+    if (stage === 'merge' && (d.facts.possibleMerge || st.failedMerges.some(x => repoOf(x) === repo) || decided.some(otherMerge))) { keep(); continue; }
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     if (fullSlot(s, [...records, ...assigned], slots, limited)) { keep(); continue; }
     const refusePrompt = e => {
@@ -956,6 +993,7 @@ export function tick(ctx) {
     try { launched = onCodex ? (ctx.launchCodex ?? codex.launch)(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), env: reviewEnvironment(s, stage, abbrOf(s, repo)), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
     const route = onCodex ? 'codex' : choice.alias;
     if (launched.error) {
+      if (stage === 'merge' && !launched.notStarted) rememberFailedMerge(dir, st, rec);
       records.splice(records.indexOf(rec), 1);
       if (claim?.fresh) dropLock(dir, claim.lock, lockRepo(repo));
       keep();
@@ -1074,7 +1112,9 @@ export function tick(ctx) {
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
-      if ((a.kind === 'owner-question' || (a.kind === 'owner-reply' && d.row.released)) && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
+      const checkDuplicate = a.kind === 'owner-question' ? !d.row.recheck
+        : a.kind === 'owner-reply' && (d.row.next === d.next.next || (d.row.released && !d.row.recheck));
+      if (checkDuplicate && a.judgment && judgments.some(e => e?.type === a.kind
         && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${q.url})`)
         && (a.kind !== 'owner-reply' || Date.parse(q.replies.at(-1).createdAt) <= Date.parse(e.at)))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
@@ -1085,10 +1125,13 @@ export function tick(ctx) {
       ev(duplicate ? null : { type: a.kind, ...tag(d.row), detail: message, judgment: a.judgment || gap }, detail);
     }
   }
+  const resets = Object.fromEntries(decided.filter(d => d.facts?.resetVerdict && awaitingLaunch(d.next))
+    .map(d => [qualified(d.row), d.facts.resetVerdict]));
   // An unassigned interview must pass pickup checks again, even after a late hold or failed read.
   const waits = Object.fromEntries(decided.filter(d => d.refineWait
     && !(ctx.claimPickup && ctx.refine === keyOf(d.row) && d.next.status !== 'refining')).map(d => [qualified(d.row), d.refineWait]));
-  if (JSON.stringify(waits) !== JSON.stringify(st.refineWaits ?? {})) {
+  if (JSON.stringify([waits, resets]) !== JSON.stringify([st.refineWaits ?? {}, st.resetVerdicts ?? {}])) {
+    st.resetVerdicts = resets;
     st.refineWaits = waits;
     writeJson(at('loop.json'), st); // The baseline must reach disk before the wait is published.
   }

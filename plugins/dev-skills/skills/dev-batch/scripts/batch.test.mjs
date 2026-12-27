@@ -2273,6 +2273,112 @@ test('launch replaces a stuck unknown session record and relaunches the stage', 
   assert.equal(w.cli('launch', '--task', '42', '--stage', 'review').out.error, 'no-pr');
 });
 
+function failedCoordinatorMerge(otherRepo = false) {
+  const w = multi({ accounts: ['A1', 'A2'] });
+  const init = otherRepo ? w.initWith([T41, { ...EL7, deps: [] }]) : w.initWith([T41, { issue: 42, title: 'Import', deps: [] }], [], AUTH);
+  assert.equal(init.code, 0, init.text);
+  w.set(v => {
+    v.prs = {};
+    for (const [repo, issue] of [[REPO, 41], otherRepo ? [LIB, 7] : [REPO, 42]]) {
+      const node = v.nodes[`${repo}#${issue}`] = refinedNode(repo, issue);
+      const [pr] = node.closedByPullRequestsReferences.nodes;
+      pr.number = issue === 41 ? 50 : 51;
+      v.prs[`${repo}#${pr.number}`] = pr;
+      const commit = `https://github.com/${repo}/commit/`;
+      pr.comments.nodes.push(decisionComment(1500, `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](${commit}${pr.headRefOid})\nBase: [y](${commit}${'b'.repeat(40)})\nVerdict: approval-eligible`));
+    }
+    v.launchFails = true;
+  });
+  const failed = w.cli('launch', '--task', '41', '--stage', 'merge');
+  assert.equal(failed.out?.error, 'launch-failed', failed.text);
+  const [call] = w.calls('claude', '--bg');
+  assert.equal(call.env.CLAUDE_CONFIG_DIR, w.accts[0].dir);
+  assert.equal(call.argv[call.argv.indexOf('--name') + 1], 'er-pr50m');
+  w.set(v => { v.launchFails = false; v.agentsFail = [w.accts[0].dir]; });
+  return w;
+}
+
+test('#296 AC-3 case 5 a failed coordinator merge on unreadable A1 stops both merges', () => {
+  const w = failedCoordinatorMerge();
+  for (let i = 0; i < 2; i++) {
+    const tick = w.cli('tick');
+    assert.equal(tick.code, 0, tick.text);
+    assert.equal(tick.out.githubDown, undefined, tick.text);
+    assert.deepEqual(tick.out.launched, []);
+    const wait = w.cli('wait', '--timeout', '0');
+    assert.equal(wait.code, i ? 3 : 0, wait.text);
+    if (!i) assert.deepEqual(wait.out.events.map(e => [e.type, e.task, e.session, e.account]), [['session-unknown', 41, 'er-pr50m', 'A1']]);
+  }
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
+
+test('#296 AC-3 case 6 the coordinator retries on A2 under a fresh name and ends the wait', () => {
+  const w = failedCoordinatorMerge();
+  const retry = w.cli('launch', '--task', '41', '--stage', 'merge');
+  assert.equal(retry.code, 0, retry.text);
+  assert.deepEqual([retry.out.launched, retry.out.account], ['er-pr50m2', 'A2']);
+  assert.ok(!lines(w.file('events.jsonl')).some(e => e.type === 'session-unknown'));
+});
+
+test('#296 AC-3 a manual launch for a different PR waits only while A1 is unreadable', () => {
+  const w = failedCoordinatorMerge();
+  const other = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.equal(other.out?.error, 'session-unknown', other.text);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+  w.set(v => { v.agentsFail = []; });
+  const readable = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.equal(readable.out?.launched, 'er-pr51m', readable.text);
+});
+
+for (const [limit, stage, name] of [
+  ['another repository', 'merge', 'el-pr51m'], ['a departed account', 'merge', 'er-pr51m'], ['another stage', 'review', 'er-pr51'],
+]) {
+  test(`#296 AC-3 a manual launch is free of the merge wait for ${limit}`, () => {
+    const otherRepo = limit === 'another repository';
+    const w = failedCoordinatorMerge(otherRepo);
+    if (limit === 'a departed account') {
+      const settings = json(w.file('settings.json'));
+      settings.accounts.shift();
+      saveJson(w.file('settings.json'), settings);
+    }
+    if (stage === 'review') reviewSnapshot(w.accts[1].dir, 10, 10);
+    const result = w.cli('launch', '--task', otherRepo ? `${LIB}#7` : '42', '--stage', stage);
+    assert.equal(result.out?.launched, name, result.text);
+  });
+}
+
+test('#296 AC-3 a failed manual review creates no merge wait', () => {
+  const w = world();
+  assert.equal(w.init().code, 0);
+  reviewSnapshot(w.accts[0].dir, 10, 10);
+  w.set(v => { v.node = refinedNode(REPO, 41); v.launchFails = true; });
+  const result = w.cli('launch', '--task', '41', '--stage', 'review');
+  assert.equal(result.out?.error, 'launch-failed', result.text);
+  const state = w.file('loop.json');
+  assert.ok(!existsSync(state) || !json(state).failedMerges?.length);
+});
+
+test('#296 AC-3 a manual merge that could not start creates no merge wait', () => {
+  const { w, pick } = reviewInterview('merge');
+  assert.equal(preventSpawn(w, pick).retryable, true);
+  assert.deepEqual(json(w.file('loop.json')).failedMerges ?? [], []);
+});
+
+test('#296 AC-3 a tick frees manual launches after the removed row’s PR merges', () => {
+  const w = failedCoordinatorMerge();
+  w.set(v => {
+    v.sources[ISSUE].body = v.sources[ISSUE].body.replace(/^\| 1 \| .*\n/m, '');
+    v.nodes[`${REPO}#42`].labels = { totalCount: 1, nodes: [{ name: 'hold' }] };
+    Object.assign(v.prs[`${REPO}#50`], { state: 'MERGED', merged: true });
+  });
+  const tick = w.cli('tick');
+  assert.equal(tick.out.githubDown, undefined, tick.text);
+  assert.equal(w.ledger().rows[0].status, 'removed');
+  w.set(v => { v.nodes[`${REPO}#42`].labels = PLAIN.labels; });
+  const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.equal(result.out?.launched, 'er-pr51m', result.text);
+});
+
 test('a merge launch claims the merge lock as the loop does: renews its own, refused while another batch holds it (R9)', () => {
   const w = world();
   w.init();

@@ -167,7 +167,7 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     }
     return { ...pr, held: true, ...to('reviewing') };
   }
-  const liveMerge = !facts.pr?.merged && (facts.possibleMerge || sessions.some(s => s.stage === 'merge' && LIVE.has(s.state)));
+  const liveMerge = !facts.pr?.merged && (facts.possibleMerge || facts.failedMerge || sessions.some(s => s.stage === 'merge' && LIVE.has(s.state)));
   const lock = needed => needed && mergeLock === 'free' ? [{ type: 'lock' }] : !needed && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   if (isHeld(row)) {
     const progress = manualProgress();
@@ -186,7 +186,6 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (baseline && !facts.pr && !facts.closedAs) {
     if (want === 'refine' || baseline.verdict === verdictKey(facts)) want = q && q.url !== baseline.question ? 'owner' : 'refine';
   } else if (answered && (want === 'owner' || want === 'not-ready')) want = 'refine';
-  // A native refiner must produce its own result. Adopted and older records have no launch verdict.
   if (!baseline && !facts.pr && !facts.closedAs && nativeRefiner?.launchVerdict
       && nativeRefiner.launchVerdict === verdictKey(facts)) want = 'refine';
   const latest = (stage) => sessions.filter((s) => s.stage === stage).at(-1);
@@ -313,7 +312,8 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
   if (settings.merge !== 'auto' && actions.some((a) => a.type === 'launch' && a.stage === 'merge')) ({ status, next, actions } = to('owner', WAITING.merge));
   if (status === row.status && next === row.next) {
     const released = (row.released || row.labelHolds?.length) && !facts.labelHolds?.length;
-    actions = actions.filter(a => a.type !== 'event' || (a.kind === 'owner-question' && (released || row.recheck)) || (released && a.kind === 'implement-handoff'));
+    actions = actions.filter(a => a.type !== 'event' || (a.kind === 'owner-question' && (released || row.recheck))
+      || (released && ['implement-handoff', 'owner-reply'].includes(a.kind)));
   }
   // One merge per repository: a merge launch or a live merge session holds the lock, until the PR is merged.
   const needsLock = liveMerge || actions.some(a => a.type === 'launch' && a.stage === 'merge');
