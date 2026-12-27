@@ -60,6 +60,10 @@ const workingAt = (rec, at) => at >= Date.parse(questionStart(rec)) && (!rec.end
 const ENDED = new Set(['stopped', 'failed']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable; never working or unknown
 const FINISHED = new Set(['merged', 'removed']);
+// A new refinement can reach a live refiner before or after its adoption. The verdict it replaces cannot complete it.
+function supersedeVerdict(facts, worker) {
+  if (worker.stage === 'refine' && LIVE.has(worker.state) && ['owner', 'not-ready'].includes(facts.verdict?.state)) worker.launchVerdict = verdictKey(facts);
+}
 // #56, D4, D5: a repository's checkout and session-name abbreviation; the source's are the batch's own `cwd` and `abbr`.
 export const checkoutOf = (s, repo) => (repo === s.repo ? s.cwd : s.repos?.[repo]?.cwd);
 export const abbrOf = (s, repo) => (repo === s.repo ? s.abbr ?? deriveAbbr(s.repo.split('/')[1]) : s.repos?.[repo]?.abbr);
@@ -97,6 +101,11 @@ const newLock = (dir, issue, now, repo) => ({ key: basename(dir), ...(repo && { 
 const sameLock = (a, b) => !!a && !!b && ['key', 'home', 'issue', 'at', 'id'].every((k) => a[k] === b[k]);
 // Written by this batch, for any of its rows of the lock's repository.
 const ownLock = (dir, held, repo) => held.key === basename(dir) && held.home === (repo ? homeOf(dir) : undefined);
+// A launch error can lose the receipt of a running merge. Save its identity before dropping the pending session.
+export function rememberFailedMerge(dir, st, { issue, repo, pr, name, account, startedAt }) {
+  (st.failedMerges ??= []).push({ issue, repo, pr, name, account, startedAt });
+  writeJson(join(dir, 'loop.json'), st);
+}
 function createLock(dir, lock, repo) {
   mkdirSync(dirname(lockFile(dir, repo)), { recursive: true });
   try {
@@ -566,6 +575,7 @@ export function tick(ctx) {
     if (row.resetFrom !== undefined || (f.lateQuestion && awaitingLaunch(row))) {
       const answered = f.ownerQuestion && row.resetFrom?.endsWith(`(${f.ownerQuestion.url})`);
       for (const worker of workers) {
+        if (row.resetFrom !== undefined) supersedeVerdict(f, worker);
         // An explicit null keeps the question open even if the listing is unreadable this tick.
         if (f.lateQuestion) worker.resetQuestion ??= null;
         else if (answered || worker.resetQuestion !== undefined || (worker === reviewer && worker.announcedReview)) {
@@ -610,6 +620,23 @@ export function tick(ctx) {
   };
   // Decide the holder first, then any running merge workers, before competing launches.
   const merging = new Set(records.filter(x => x.stage === 'merge' && LIVE.has(x.state)).map(keyOf));
+  // A readable listing returns the row to normal adoption. Keep this separate from possibleMerge,
+  // which also decides whether a worker may have asked an open question.
+  st.failedMerges = (st.failedMerges ?? []).filter(x => {
+    const k = keyOf(x), f = facts.get(k);
+    return unreadable.includes(x.account) && !merged.has(k)
+      && ![f?.pr, f?.recorded].some(pr => pr?.merged && pr.number === x.pr)
+      && !records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt);
+  });
+  for (const x of st.failedMerges) {
+    const k = keyOf(x);
+    merging.add(k);
+    if (facts.has(k)) facts.get(k).failedMerge = true;
+    if (x.announced) continue;
+    ev({ type: 'session-unknown', ...tag(x), stage: 'merge', session: x.name, account: x.account, judgment: true,
+      detail: `${x.name} may have started on ${x.account} despite a launch error. Check that account before retrying the merge.` });
+    x.announced = true;
+  }
   for (const row of rows) {
     const f = facts.get(keyOf(row));
     const repo = repoOf(row);
@@ -754,11 +781,13 @@ export function tick(ctx) {
       const listed = refiner && running(refiner) ? { alias: refiner.alias, agent: refiner } : adoptable.get(name);
       if (!inRepo(repo, listed?.agent)) continue;
       const { alias, agent } = listed;
+      if (!d.adopt && stage === 'refine' && agent.state === 'working' && agent.status === 'idle') continue;
       const possibleProgress = !search && stage !== 'merge' ? d.facts.ownerAnswer : null;
       if (d.adopt && new Date(agent.startedAt) > Date.parse(possibleProgress?.at ?? d.facts.ownerQuestion.at)) continue;
       adoptable.delete(agent.name);
       const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
+      if (!d.adopt) supersedeVerdict(d.facts, rec); // also when a pause delayed the adoption past the reset
       if (d.adopt) {
         d.asker = d.adopt;
         rec.resetQuestion = null;
@@ -829,7 +858,7 @@ export function tick(ctx) {
     const pickup = coordinatorRefines && ctx.refine === keyOf(d.row);
     if (!pickup && adopt(d, a, baseName)) { free--; continue; }
     const otherMerge = x => x !== d && repoOf(x.row) === repo && x.facts && !x.facts.pr?.merged && merging.has(keyOf(x.row));
-    if (stage === 'merge' && (d.facts.possibleMerge || decided.some(otherMerge))) { keep(); continue; }
+    if (stage === 'merge' && (d.facts.possibleMerge || st.failedMerges.some(x => repoOf(x) === repo) || decided.some(otherMerge))) { keep(); continue; }
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     if (fullSlot(s, [...records, ...assigned], slots, limited)) { keep(); continue; }
     const refusePrompt = e => {
@@ -956,6 +985,7 @@ export function tick(ctx) {
     try { launched = onCodex ? (ctx.launchCodex ?? codex.launch)(dir, home(repo), rec, opts, d.facts) : sessions.launch({ ...cli(choice.alias), env: reviewEnvironment(s, stage, abbrOf(s, repo)), cwd: home(repo) }, opts); } catch (e) { launched = { error: e.message }; } // AC1.f: in the row's checkout
     const route = onCodex ? 'codex' : choice.alias;
     if (launched.error) {
+      if (stage === 'merge' && !launched.notStarted) rememberFailedMerge(dir, st, rec);
       records.splice(records.indexOf(rec), 1);
       if (claim?.fresh) dropLock(dir, claim.lock, lockRepo(repo));
       keep();
@@ -1074,7 +1104,7 @@ export function tick(ctx) {
     if (from >= 0 && PIPELINE.indexOf(d.next.status) > from && d.row.status !== 'merging') ev({ type: 'stage-done', ...tag(d.row), stage: STAGE_OF[d.row.status] });
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
-      if ((a.kind === 'owner-question' || (a.kind === 'owner-reply' && d.row.released)) && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
+      if ((a.kind === 'owner-question' || (a.kind === 'owner-reply' && (d.row.released || d.row.labelHolds?.length))) && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
         && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${q.url})`)
         && (a.kind !== 'owner-reply' || Date.parse(q.replies.at(-1).createdAt) <= Date.parse(e.at)))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.

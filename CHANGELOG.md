@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.67 makes `dev-batch` skip idle refiners on new requests, keep answers through native retries and report replies when the last `hold` label clears. Merges wait when a launch reports an error and its account cannot be listed. `dev-review-pr` documents and tests the cleanup message when a signal leaves the scratch directory behind (#296)
+
 - `dev-skills` 0.10.66 makes `dev-batch` announce new replies after a hold and use the worker that asked the question to identify the interview stage. Older ended merges no longer delay answers. The loop adopts listed native refiners before requesting coordinator refinement and moves an unused merge lock to the row with a listed merge worker (#292)
 
 - `dev-skills` 0.10.65 names background reviewers by PR and round in `dev-review-pr`. A completed retry removes ended entries from earlier attempts, and an interrupted launcher stops and removes its session. All review and writer phases reject empty briefs before calling either CLI (#291)

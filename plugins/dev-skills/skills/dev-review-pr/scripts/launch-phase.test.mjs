@@ -123,6 +123,7 @@ if (env.STUB_BG) {
   if (argv[0] === 'rm') {
     if (argv[1] !== id && bg.earlierRemove) Object.assign(bg, bg.earlierRemove);
     if (bg.hangRemove) hangCleanup();
+    if (bg.lockScratch) fs.chmodSync(process.cwd(), 0o500);
     if (bg.removeExit) { console.error('cannot remove session'); process.exitCode = bg.removeExit; }
     return;
   }
@@ -2915,6 +2916,7 @@ function assertInterrupted(f, run, code, outcome, receipt = bgId, expectedName) 
   const { cwd, name } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
   const message = {
     removed: 'was stopped and removed.',
+    scratch: 'was stopped and removed. Remove ' + cwd,
     running: 'may still be running. Stop it, then remove ' + cwd,
     ended: 'has ended. Stop and remove it if it is still listed, then remove ' + cwd,
   };
@@ -2923,6 +2925,19 @@ function assertInterrupted(f, run, code, outcome, receipt = bgId, expectedName) 
   assert.equal(existsSync(cwd), outcome !== 'removed');
   for (const file of ['record.json', 'report.md']) assert.equal(existsSync(join(f.root, file)), false);
 }
+
+test('#296 AC-6 SIGTERM removes the working session but reports the remaining scratch directory',
+  { skip: process.getuid?.() === 0 && 'root can remove read-only scratch contents' }, () => {
+    const f = reviewFixture();
+    const run = background(f, { bg: { states: ['working'], interrupt: 'SIGTERM', lockScratch: true } });
+    const { cwd, mode } = JSON.parse(readFileSync(join(f.root, 'stub.log.cwd')));
+    try {
+      assert.deepEqual(cleanupCalls(run), [stopCall, removeCall]);
+      assertInterrupted(f, run, 143, 'scratch');
+    } finally {
+      if (existsSync(cwd)) chmodSync(cwd, mode);
+    }
+  });
 
 for (const [n, signal, fault, outcome] of [
   [1, 'SIGTERM', {}, 'removed'], [1, 'SIGINT', {}, 'removed'],
