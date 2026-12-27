@@ -4444,7 +4444,7 @@ test('#289 AC-2 a lock holder cannot launch beside a listed merge on a closed is
   w.edit(l => { l.rows[0].status = 'queued'; });
   for (const minute of [40, 45]) {
     assert.deepEqual(w.tick(T(10, minute)).launched, []);
-    assert.equal(lockIn(w, REPO).issue, 41);
+    assert.equal(lockIn(w, REPO).issue, 42);
   }
   w.set('er-pr51m', 'done');
   assert.deepEqual(w.tick(T(10, 50)).launched, ['er-pr50m2']);
@@ -4829,6 +4829,236 @@ for (const later of [false, true]) {
     assert.deepEqual(w.pending().map(e => e.type), ['owner-question', 'owner-reply']);
   });
 }
+
+const releaseQuestion = w => w.edit(l => { Object.assign(l.rows[0], { status: 'queued', held: false }); });
+const repliesToQuestion = w => w.pending().filter(e => e.type === 'owner-reply').map(e => e.detail);
+
+for (const [n, scenario] of [[1, 'ends unseen'], [1, 'listed working first'], [2, 'no new comment']]) {
+  test(`#292 AC-2 cases ${n} and 3 report a reply on release and merge on the next reset (${scenario})`, () => {
+    const w = transitionQuestion(mergeQuestion);
+    w.unreadable.add(w.accts[1].dir);
+    w.tick(T(10, 35));
+    w.issues[41].comments.push(ask('Still working.', new Date(T(10, 38)).toISOString()));
+    w.tick(T(10, 40));
+    const reply = `owner replied: ${questionDecision(question41())}`;
+    assert.deepEqual(repliesToQuestion(w), [`#41: ${reply}`]);
+    w.edit(l => { l.rows[0].held = true; });
+    w.tick(T(10, 45));
+    if (scenario !== 'ends unseen') {
+      w.unreadable.clear();
+      w.tick(T(10, 50));
+    }
+    w.set('er-pr50m', 'done');
+    if (n === 1) w.issues[41].comments.push(ask('Use CSV.', new Date(T(10, 53)).toISOString()));
+    w.unreadable.clear();
+    w.tick(T(10, 55));
+    assert.equal(rowOf(w, 41)[1], questionDecision(question41()));
+    assert.equal(repliesToQuestion(w).length, 1);
+    releaseQuestion(w);
+    for (const minute of [56, 57]) {
+      assert.deepEqual(w.tick(T(10, minute)).launched, []);
+      assert.equal(rowOf(w, 41)[1], reply);
+      assert.deepEqual(repliesToQuestion(w), Array(n === 1 ? 2 : 1).fill(`#41: ${reply}`));
+    }
+    w.edit(l => { l.rows[0].status = 'queued'; });
+    assert.deepEqual(w.tick(T(10, 58)).launched, ['er-pr50m2']);
+  });
+}
+
+// The recorded worker started at 10:00. The unrecorded one also started before Q (10:30).
+function overlappingWorkers(target, { idle = false, newer = false, undated = false, other = false, state = 'done' } = {}) {
+  const w = transitionQuestion(target, { reviewerAsked: !idle, state, competing: other });
+  if (other) w.agent('er-pr51', { issue: 42, stage: 'review', pr: 51 });
+  w.agents[w.accts[1].dir][0].startedAt = undated ? undefined : newer ? T(10, 20) : T(9, 55);
+  return w;
+}
+
+for (const [n, previous, next] of [
+  [1, mergeQuestion.previous, 'er-pr50m2'],
+  [2, { stage: 'merge', name: 'er-pr50m2', pr: 50, status: 'merging' }, 'er-pr50m3'],
+]) {
+  test(`#292 AC-3 case ${n} release the recorded ${previous.stage} worker’s answer past an older ended merge`, () => {
+    const w = overlappingWorkers({ ...mergeQuestion, previous });
+    w.tick(T(10, 35));
+    assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), previous.name]);
+    w.edit(l => { l.rows[0].held = true; });
+    w.issues[41].comments.push(ask('Use CSV.', new Date(T(10, 38)).toISOString()));
+    w.tick(T(10, 40));
+    releaseQuestion(w);
+    assert.deepEqual(w.tick(T(10, 45)).launched, [next]);
+    assert.deepEqual(repliesToQuestion(w), []);
+  });
+}
+
+for (const [n, scenario, opts] of [
+  [3, 'idle reviewer', { idle: true }], [3, 'earlier reviewer', { newer: true }],
+  [3, 'another row’s reviewer', { idle: true, other: true }], [4, 'working merge', { state: 'working' }],
+]) {
+  test(`#292 AC-3 case ${n} keep the held question with a possible merge asker (${scenario})`, () => {
+    const w = overlappingWorkers(mergeQuestion, opts);
+    if (n === 4) w.unreadable.add(w.accts[1].dir); // The working merge first appears during the hold.
+    w.tick(T(10, 35));
+    w.unreadable.clear();
+    w.edit(l => { l.rows[0].held = true; });
+    w.issues[41].comments.push(ask('Use CSV.', new Date(T(10, 38)).toISOString()));
+    w.tick(T(10, 40));
+    assert.equal(rowOf(w, 41)[1], questionDecision(question41()));
+    releaseQuestion(w);
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    const link = questionDecision(question41());
+    assert.equal(rowOf(w, 41)[1], n === 3 ? `owner replied: ${link}` : link);
+  });
+}
+
+for (const target of questionStages.slice(1)) {
+  for (const [n, scenario, opts] of [
+    [1, 'later', {}], [1, 'only dated', { undated: true }], [2, 'idle', { idle: true }], [2, 'earlier', { newer: true }],
+  ]) {
+    test(`#292 AC-4 case ${n} interview after ${target.previous.stage} (${scenario} recorded worker) and ended ${target.stage}`, () => {
+      const w = overlappingWorkers(target, opts);
+      assert.deepEqual(w.tick(T(10, 35)).launched, []);
+      assert.deepEqual(adoptions(w), []);
+      const stage = n === 1 ? target.previous.stage : target.stage;
+      checkInterviewStage(w, stage);
+      answerAndCheckStage(w, stage);
+    });
+  }
+}
+
+for (const [n, state, judgments] of [
+  [1, 'working', []], [1, 'blocked', []], [2, 'done', ['coordinator-refine']], [3, 'working', ['owner-question']],
+]) {
+  test(`#292 AC-5 case ${n} coordinator refinement with a native refiner (${state})`, () => {
+    const w = unrecordedQuestion({ name: 'er-i41r', state });
+    if (n !== 3) w.issues[41].comments = [];
+    writeFileSync(join(w.dir, 'coordinator-display.json'), JSON.stringify({ refineOwner: 'coordinator' }));
+    assert.deepEqual(w.tick(T(10, 35)).launched, []);
+    assert.deepEqual(adoptions(w), n === 1 ? ['er-i41r'] : []);
+    assert.equal(rowOf(w, 41)[2], n === 1 ? 'er-i41r' : null);
+    assert.deepEqual(w.pending().map(e => e.type), judgments);
+  });
+}
+
+function unseenMergeHolder() {
+  const w = transitionQuestion(mergeQuestion, { competing: true });
+  w.unreadable.add(w.accts[1].dir);
+  checkMergeWait(w, 35);
+  return w;
+}
+
+for (const [n, scenario] of [[1, 'working'], [1, 'blocked'], [2, 'pending checks'], [2, 'on hold']]) {
+  test(`#292 AC-6 case ${n} pass the lock to the listed merge (${scenario})`, () => {
+    const w = unseenMergeHolder();
+    w.issues[41].comments.push(ask('Use CSV.', new Date(T(10, 38)).toISOString()));
+    w.edit(l => {
+      l.rows[0].status = 'queued';
+      if (scenario === 'on hold') l.rows[1].held = true;
+    });
+    if (scenario === 'pending checks') w.issues[42].pr.checks = 'PENDING';
+    w.set('er-pr50m', 'done');
+    w.unreadable.clear();
+    w.agent('er-pr51m', { state: n === 1 ? scenario : 'working', record: false });
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    assert.equal(lockIn(w, REPO).issue, 42);
+    assert.equal(rowOf(w, 41)[1], 'waiting for the merge lock');
+    assert.deepEqual(adoptions(w), n === 1 ? ['er-pr51m'] : []);
+    assert.equal(rowOf(w, 42)[2], n === 1 ? 'er-pr51m' : null);
+    if (n === 1) {
+      const blocked = scenario === 'blocked';
+      assert.deepEqual(w.tick(blocked ? T(10, 45) : T(14, 40)).launched, []);
+      assert.deepEqual(w.pending().filter(e => e.task === 42).map(e => e.type), [blocked ? 'session-blocked' : 'stall']);
+      assert.equal(lockIn(w, REPO).issue, 42);
+    }
+    w.set('er-pr51m', 'done');
+    assert.deepEqual(w.tick(T(14, 45)).launched, ['er-pr50m2']);
+    assert.equal(lockIn(w, REPO).issue, 41);
+  });
+}
+
+for (const recorded of [true, false]) {
+  test(`#292 AC-6 case 3 keep the lock for a ${recorded ? 'recorded working' : 'still unseen'} merge`, () => {
+    const w = unseenMergeHolder();
+    if (recorded) {
+      w.unreadable.clear();
+      w.tick(T(10, 40));
+      assert.deepEqual(adoptions(w), ['er-pr50m']);
+    }
+    w.agent('er-pr51m', { state: 'working', record: false });
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.equal(lockIn(w, REPO).issue, 41);
+    assert.deepEqual(rowOf(w, 42), waitingForLock);
+  });
+}
+
+for (const [holder, issue] of [['another batch', 41], ['a deleted row', 41], ['an approved row beside an unseen merge', 42]]) {
+  test(`#292 AC-6 case 3 leave the lock with ${holder}`, () => {
+    const w = unseenMergeHolder();
+    if (issue === 42) {
+      writeFileSync(w.lock, JSON.stringify({ key: 'i40', issue }));
+    } else {
+      w.set('er-pr50m', 'done');
+      w.unreadable.clear();
+      w.agent('er-pr51m', { state: 'working', record: false });
+      if (holder === 'another batch') otherBatchLock(w);
+      else w.edit(l => { l.rows.shift(); });
+    }
+    const before = lockIn(w, REPO);
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    assert.deepEqual(lockIn(w, REPO), before);
+    assert.equal(before.issue, issue);
+  });
+}
+
+test('#292 AC-6 case 4 a listed merge in another repository leaves the answered row its lock', () => {
+  const w = v2world([row2(1, REPO, 41), row2(2, LIB, 42, { status: 'hold', pr: 51 })], { accounts: ['A1', 'A2'] });
+  w.issues[41] = { pr: mergeQuestion.pr, comments: [question41()] };
+  w.issues[lib(42)] = { pr: { number: 51, approved: true } };
+  w.editedAt = new Date(T(10, 25)).toISOString();
+  w.agent('er-pr50m', { alias: 'A2', state: 'working', record: false });
+  w.unreadable.add(w.accts[1].dir);
+  assert.deepEqual(w.tick(T(10, 35)).launched, []);
+  assert.equal(lockIn(w, REPO).issue, 41);
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.set('er-pr50m', 'done');
+  w.unreadable.clear();
+  w.agent('el-pr51m', { repo: LIB, state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr50m2']);
+  assert.equal(lockIn(w, REPO).issue, 41);
+  assert.equal(lockIn(w, LIB).issue, 42);
+});
+
+test('#292 AC-6 case 1 pass the lock of a second repository to its listed merge', () => {
+  const w = v2world([row2(1, LIB, 41), row2(2, LIB, 42)]);
+  w.issues[lib(41)] = { pr: { number: 50, approved: true } };
+  w.issues[lib(42)] = { pr: { number: 51, approved: true } };
+  mkdirSync(dirname(lockOf(w, LIB)), { recursive: true });
+  writeFileSync(lockOf(w, LIB), JSON.stringify({ key: 'i40', home: REPO, issue: 41 }));
+  w.agent('el-pr51m', { repo: LIB, state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  const { key, home, issue } = lockIn(w, LIB);
+  assert.deepEqual({ key, home, issue }, { key: 'i40', home: REPO, issue: 42 });
+  assert.deepEqual(adoptions(w), ['el-pr51m']);
+  w.set('el-pr51m', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['el-pr50m']);
+  assert.equal(lockIn(w, LIB).issue, 41);
+});
+
+test('#292 AC-6 the lock transfer waits for the guard and retries on the next tick', () => {
+  const w = unseenMergeHolder();
+  w.edit(l => { l.rows[0].status = 'queued'; });
+  w.set('er-pr50m', 'done');
+  w.unreadable.clear();
+  w.agent('er-pr51m', { state: 'working', record: false });
+  const original = lockIn(w, REPO);
+  writeFileSync(`${w.lock}.guard`, '');
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(lockIn(w, REPO), original);
+  assert.deepEqual(adoptions(w), []);
+  rmSync(`${w.lock}.guard`);
+  assert.deepEqual(w.tick(T(10, 45)).launched, []);
+  assert.equal(lockIn(w, REPO).issue, 42);
+  assert.deepEqual(adoptions(w), ['er-pr51m']);
+});
 
 test('#289 AC-2 an unapproved PR has no unseen merge to wait for', () => {
   const w = transitionQuestion({ ...mergeQuestion, pr: { number: 50 } }, { competing: true });

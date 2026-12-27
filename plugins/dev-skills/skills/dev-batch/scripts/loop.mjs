@@ -490,6 +490,9 @@ export function tick(ctx) {
   const recorded = new Set(records.map(x => x.name));
   const unrecorded = Object.entries(agents).flatMap(([alias, list]) => (list ?? []).filter(x => !recorded.has(x.name)).map(x => ({ ...x, alias })));
   const running = x => x.state === 'working' || x.state === 'blocked';
+  // An ended listing is weaker evidence than a later worker active when the question appeared.
+  const laterWorkerActive = (row, agent, q) => records.some(r => keyOf(r) === keyOf(row)
+    && Date.parse(questionStart(r)) > new Date(agent.startedAt || 0) && workingAt(r, Date.parse(q.at)));
   const listedMerges = (repo, pr) => unrecorded.filter(x => inRepo(repo, x)
     && new RegExp(`${v2 ? `^${abbrOf(s, repo)}` : ''}-pr${pr ?? '\\d+'}m\\d*$`).test(x.name));
   const holders = new Map();
@@ -606,7 +609,7 @@ export function tick(ctx) {
   };
   // Decide the holder first, then any running merge workers, before competing launches.
   const merging = new Set(records.filter(x => x.stage === 'merge' && LIVE.has(x.state)).map(keyOf));
-  const order = dispatchOrder(rows.map(row => {
+  for (const row of rows) {
     const f = facts.get(keyOf(row));
     const repo = repoOf(row);
     const q = f?.ownerQuestion;
@@ -627,11 +630,29 @@ export function tick(ctx) {
     const listed = f && (pr || mine) && !(f.pr ?? f.recorded)?.merged ? listedMerges(repo, pr) : [];
     if (listed.some(running)) f.possibleMerge = 'listed';
     const askers = f?.possibleMerge === 'listed' || row.next?.startsWith('owner replied: ') ? listed.filter(running) : listed;
-    if (pr && q && (isHeld(row) || row.released) && row.next.endsWith(`(${q.url})`) && askers.some(x => new Date(x.startedAt) <= Date.parse(q.at)))
+    if (pr && q && (isHeld(row) || row.released) && row.next.endsWith(`(${q.url})`)
+        && askers.some(x => new Date(x.startedAt) <= Date.parse(q.at) && (running(x) || !laterWorkerActive(row, x, q))))
       Object.assign(f, { heldAsker: 'merge', ownerAnswer: row.released && f.possibleMerge !== 'listed' ? f.ownerAnswer : null });
     if (f?.possibleMerge) merging.add(keyOf(row));
+  }
+  // A holder with no merge of its own would take the lock again before the listed worker could be adopted.
+  // Transfer it under the guard so another batch never sees a free lock between the two rows.
+  for (const [repo, holder] of holders) {
+    const lr = lockRepo(repo);
+    if (!holder || !ownLock(dir, holder, lr)) continue;
+    const k = keyOf({ repo, issue: holder.issue });
+    if (!liveRow(k) || merging.has(k)) continue;
+    const listed = rows.find(row => repoOf(row) === repo && facts.get(keyOf(row))?.possibleMerge === 'listed');
+    if (!listed) continue;
+    guarded(dir, lr, () => {
+      if (sameLock(readLock(dir, lr), holder)) writeAtomic(lockFile(dir, lr), JSON.stringify(newLock(dir, listed.issue, now, lr)));
+    });
+    holders.set(repo, readLock(dir, lr));
+  }
+  const order = dispatchOrder(rows.map(row => {
+    const f = facts.get(keyOf(row));
     let priority = f ? f.priority : row.priority;
-    if (mine) priority = -2;
+    if (ownsLock(row, holders.get(repoOf(row)))) priority = -2;
     else if (merging.has(keyOf(row))) priority = -1;
     return { row, batch: row.batch, priority };
   }));
@@ -725,11 +746,12 @@ export function tick(ctx) {
   const taken = new Set([...recorded, ...Object.values(agents).flatMap((l) => (l ?? []).map((x) => x.name)), ...rows.map((r) => r.session).filter(Boolean)]);
   const nameFor = (d, stage) => sessionName({ abbr: abbrOf(s, repoOf(d.row)), stage, issue: d.row.issue, pr: d.next.pr });
   function adopt(d, { stage, attempt, search, refiner }, baseName = refiner?.name ?? nameFor(d, stage)) {
-    if (codex.usesCodex(s, stage) || (stage === 'refine' && display.refineOwner === 'coordinator')) return false;
+    if (codex.usesCodex(s, stage) || (d.adopt && stage === 'refine' && display.refineOwner === 'coordinator')) return false;
     const repo = repoOf(d.row);
     for (let n = attempt; taken.has(attemptName(baseName, n)); n++) {
       const name = attemptName(baseName, n), idle = inactive.get(name)?.agent;
-      if (d.adopt && inRepo(repo, idle) && new Date(idle.startedAt || 0) <= Date.parse(d.facts.ownerQuestion.at)) d.asker = d.adopt;
+      if (d.adopt && inRepo(repo, idle) && new Date(idle.startedAt || 0) <= Date.parse(d.facts.ownerQuestion.at)
+          && !laterWorkerActive(d.row, idle, d.facts.ownerQuestion)) d.asker = d.adopt;
       const listed = refiner && running(refiner) ? { alias: refiner.alias, agent: refiner } : adoptable.get(name);
       if (!inRepo(repo, listed?.agent)) continue;
       const { alias, agent } = listed;
@@ -1049,7 +1071,8 @@ export function tick(ctx) {
     if (d.next.status === 'merged' && d.row.status !== 'merged') ev({ type: 'stage-done', ...tag(d.row), stage: 'merge' }, `${ref(d.row)}: merged`);
     for (const a of d.actions.filter((x) => x.type === 'event')) {
       if ((a.kind === 'owner-question' || d.facts?.heldAsker) && a.judgment && !d.row.recheck && judgments.some(e => e?.type === a.kind
-        && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${d.facts.ownerQuestion.url})`))) continue;
+        && (e.repo ?? s.repo) === repoOf(d.row) && e.task === d.row.issue && e.detail?.endsWith(`(${q.url})`)
+        && (a.kind !== 'owner-reply' || Date.parse(q.replies.at(-1).createdAt) <= Date.parse(e.at)))) continue;
       // AC1.l: the line is in place but does not name the row's repository (D7); only the owner can extend it.
       const gap = a.kind === 'authorization-missing' && lineOk;
       const detail = gap ? `${ref(d.row)}: the authorization line does not name ${repoOf(d.row)}` : a.detail;
