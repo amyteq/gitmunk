@@ -4584,6 +4584,38 @@ test('#300 AC-2 a failed start releases only the fresh lock in the second reposi
   assert.deepEqual(w.loop().failedMerges, []);
 });
 
+test('#300 AC-2 a paused batch releases only the expired lock in the second repository', () => {
+  const w = onePerRepo();
+  w.launchFails = true;
+  w.tick(T(10, 35));
+  w.launchFails = false;
+  assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['er-pr12m', 'el-pr12m']);
+  const source = lockIn(w, REPO);
+  const second = lockIn(w, LIB);
+  assert.equal(source?.issue, 7);
+  assert.equal(second?.issue, 7);
+  w.agent('er-pr12m', { repo: REPO, state: 'working', record: false });
+  for (const now of [T(10, 40), T(10, 45)]) {
+    assert.deepEqual(pausedTick(w, now).launched, []);
+    assert.deepEqual(lockIn(w, REPO), source);
+    assert.equal(lockIn(w, LIB), null);
+    assert.ok(!w.loop().pendingMergeReleases?.includes(second.id));
+  }
+});
+
+test('#300 AC-2 an approved row keeps its lock while no account is free', async () => {
+  const { claimLock } = await import('./loop.mjs');
+  const w = world({ rows: [row(1, 42)] });
+  w.issues[42] = { pr: { number: 51, approved: true } };
+  const { lock } = claimLock(w.dir, 42, T(10, 35));
+  w.usage(0, 100, 100, T(12));
+  for (const now of [T(10, 40), T(10, 45), T(10, 50)]) {
+    assert.deepEqual(w.tick(now).launched, []);
+    assert.equal(w.loop().atCap, true);
+    assert.deepEqual(lockIn(w, REPO), lock);
+  }
+});
+
 for (const n of [1, 2, 4]) {
   test(`#300 AC-3 case ${n} PR 51 merges ${n === 1 ? 'with checks pending on row 43' : 'on the last tick'}${n === 4 ? ' without a remembered merge' : ''}`, () => {
     const rows = [row(1, 41, { pr: 50 }), row(2, 42, { status: 'merging', pr: 51, session: 'er-pr51m' })];
