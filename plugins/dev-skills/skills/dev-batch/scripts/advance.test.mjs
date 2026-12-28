@@ -156,6 +156,13 @@ test('advance: a merged mention waits for issue closure on successive calls', ()
   }
 });
 
+test('#304 AC-3 case 1 a different merged PR leaves the running merge its lock', () => {
+  const result = advance({ row: row(1, 41, { status: 'merging', pr: 50 }), facts: { ...MERGED_MENTION, recordedMerge: true },
+    settings: { merge: 'auto' }, authorized: true, sessions: [ses('er-pr50m', 'merge', 'working', { pr: 50 })], mergeLock: 'mine', now: T(12) });
+  assert.deepEqual(result.actions, []);
+  assert.equal(result.next, 'merged; waiting for the issue to close');
+});
+
 // [name, input, expected]. Input defaults: issue #41, merge=auto, rounds=10, authorized, lock free, now 12:00.
 // Expected `next` defaults to '' and `actions` to []; an event's free-text detail is checked apart.
 const cases = [

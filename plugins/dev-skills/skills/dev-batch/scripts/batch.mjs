@@ -735,14 +735,13 @@ function launchStage(dir, flags) {
         }
       }
       if (unknown) refuse('session-unknown', { detail: unknown });
-      if (expiredLock && expiredLock.issue !== issue) {
-        // A different merge may have appeared since the failed launch, before a tick could adopt it.
-        const matches = loop.mergeInCheckout(s, repo, v2);
-        const recorded = new Set(records.map(r => r.name));
-        for (const list of lists.values()) {
-          if (Array.isArray(list) && list.some(x => !recorded.has(x.name) && loop.running(x) && matches(x)))
-            refuse('merge-lock-held', { lock: expiredLock });
-        }
+      const matches = loop.mergeInCheckout(s, repo, v2);
+      const recorded = new Set(records.map(r => r.name));
+      for (const [alias, list] of lists) {
+        const worker = Array.isArray(list) && list.find(x => !recorded.has(x.name) && loop.running(x) && matches(x));
+        if (!worker) continue;
+        if (beforeListing && beforeListing.issue !== issue) refuse('merge-lock-held', { lock: beforeListing });
+        refuse('session-working', { detail: `${worker.name} is ${worker.state} on ${alias}` });
       }
     }
     const retiring = old.filter((r) => loop.RUNNING.has(r.state) && !limited.includes(r));

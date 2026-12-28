@@ -24,7 +24,7 @@ Press Enter at each question to accept its default.
 
 It then prints every command and settings change as a numbered plan, asks once (`[Y/n]`) and runs the steps in order. It stops at the first step that fails.
 
-- It installs `dev-skills`. `dev-hooks` is opt-in through `--with-hooks`, for Claude Code only, because its hooks currently block the Claude Code phases of `dev-review-pr`.
+- It installs `dev-skills`. `dev-hooks` is opt-in through `--with-hooks` for Claude Code only.
 - A beta install also sets the stable plugin ids to `false` at the same scope, as the beta template does, so no skill loads twice.
 - Codex installs plugins per user, so the installer sets up Codex only at user scope; at project or local scope it prints a note and skips Codex. It also runs the `npm ci` step that Codex skips.
 - A second run changes nothing.

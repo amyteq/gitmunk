@@ -8,7 +8,7 @@ import { activeCooling, coolUntil } from '../../../scripts/codex-profiles.mjs';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { advance, awaitingLaunch, awaitingReviewer, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, questionStart, recoverInputRow, refineBaseline, refinements, stageReached, STALL_MS, verdictKey } from './advance.mjs';
+import { advance, awaitingLaunch, awaitingReviewer, checkpoint, deferLaunch, dependenciesMet, dispatchOrder, mergeCompletesRow, questionStart, recoverInputRow, refineBaseline, refinements, stageReached, STALL_MS, verdictKey, WAITING } from './advance.mjs';
 import { chooseAccount, hasListedWorker, isMetered, readSnapshot, saturatedUntil, workerCooling } from './accounts.mjs';
 import { deriveAbbr } from './config.mjs';
 import { digest, marker, readReceipts, recheckName } from './decisions.mjs';
@@ -548,13 +548,14 @@ export function tick(ctx) {
     const k = keyOf(x);
     if (records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt)) return false;
     const unknown = unreadable.includes(x.account);
-    if (!account.has(x.account) || mergePrMerged(x, unknown)) return false;
+    if (!account.has(x.account) || mergePrMerged(x, true)) return false;
     return unknown || (!recorded.has(x.name) && failedMergeWait(x, agents[x.account], home(repoOf(x)), now));
   });
   const holders = new Map();
   const liveRows = new Set(rows.filter(r => !FINISHED.has(r.status)).map(keyOf));
   // A takeover record without an account may never resolve, so it cannot hold the lock for a finished row.
-  const stillMerging = x => x.stage === 'merge' && x.account && LIVE.has(x.state) && !mergePrMerged(x, true);
+  const mergeRunning = x => x.stage === 'merge' && LIVE.has(x.state) && !mergePrMerged(x, true);
+  const stillMerging = x => x.account && mergeRunning(x);
   const finishedMerge = repo => st.failedMerges.find(x => repoOf(x) === repo && !liveRows.has(keyOf(x)))
     ?? records.find(x => repoOf(x) === repo && !liveRows.has(keyOf(x)) && stillMerging(x));
   // After deletion even an unidentified merge can keep the lock. A remembered worker belongs to its own row.
@@ -563,15 +564,20 @@ export function tick(ctx) {
     const merge = st.failedMerges.find(m => repoOf(m) === repo && m.name === x.name && m.account === x.alias);
     return merge ? keyOf(merge) === k : deleted;
   });
-  const mergeInProgress = repo => st.failedMerges.find(x => repoOf(x) === repo)
-    ?? records.find(r => repoOf(r) === repo && r.stage === 'merge' && liveRows.has(keyOf(r)) && LIVE.has(r.state))
-    ?? rows.find(r => repoOf(r) === repo && facts.get(keyOf(r))?.possibleMerge);
+  const activeMerge = x => liveRows.has(keyOf(x)) && (x.account || !facts.get(keyOf(x))?.pr?.merged) && mergeRunning(x);
+  // Recheck after stops and launches. Only a recorded or remembered worker identifies a successor.
+  const mergesInProgress = repo => [
+    ...st.failedMerges.filter(x => repoOf(x) === repo),
+    ...records.filter(x => repoOf(x) === repo && activeMerge(x)),
+  ];
+  const mayStillMerge = f => f?.possibleMerge && !f.pr?.merged;
+  const possibleMerge = repo => rows.find(r => repoOf(r) === repo && mayStillMerge(facts.get(keyOf(r))));
   const release = (repo, holder) => {
     const lr = lockRepo(repo);
     const ours = ownLock(dir, holder, lr);
     let next = finishedMerge(repo);
     // Without a lease, another batch checks only the issue named by the lock.
-    if (!next && ours && !liveRows.has(keyOf({ repo, issue: holder.issue }))) next = mergeInProgress(repo);
+    if (!next && ours && !liveRows.has(keyOf({ repo, issue: holder.issue }))) next = mergesInProgress(repo)[0] ?? possibleMerge(repo);
     if (next && ours && holder.issue === next.issue) return;
     replaceLock(dir, holder, lr, next && newLock(dir, next.issue, now, lr));
   };
@@ -625,7 +631,8 @@ export function tick(ctx) {
     const f = facts.get(k);
     if (!f || FINISHED.has(row.status)) return { row, batch: row.batch, priority: row.priority, actions: [], next: row };
     const holder = holders.get(repo);
-    const mergeLock = !holder ? 'free' : ownsLock(row, holder) ? 'mine' : 'held';
+    const waitForListing = !merging.has(k) && unmatchedMerges.get(repo).length > 0;
+    const mergeLock = ownsLock(row, holder) ? 'mine' : holder || waitForListing ? 'held' : 'free';
     const assignment = assignments.find(x => keyOf(x) === k);
     let prior = st.refineWaits?.[qualified(row)];
     const requestRefine = ctx.refine === k;
@@ -711,7 +718,8 @@ export function tick(ctx) {
     return { row, batch: row.batch, priority: requestRefine && launch?.stage === 'refine' ? -1 : f.priority, facts: f, actions, adopt, next, refineWait, finishedRefiners };
   };
   // Decide the holder first, then any running merge workers, before competing launches.
-  const merging = new Set(records.filter(x => x.stage === 'merge' && LIVE.has(x.state)).map(keyOf));
+  const merging = new Set(records.filter(activeMerge).map(keyOf));
+  for (const [k, f] of facts) f.recordedMerge = merging.has(k);
   for (const x of st.failedMerges) {
     const k = keyOf(x);
     merging.add(k);
@@ -721,6 +729,7 @@ export function tick(ctx) {
       detail: `${x.name} may have started on ${x.account} despite a launch error. Check that account before retrying the merge.` });
     x.announced = true;
   }
+  const matchedMerges = new Set();
   for (const row of rows) {
     const f = facts.get(keyOf(row));
     const repo = repoOf(row);
@@ -738,13 +747,24 @@ export function tick(ctx) {
     }
     const mine = ownsLock(row, holders.get(repo));
     const pr = f?.pr?.number ?? row.pr;
-    const listed = f && (pr || mine) && !(f.pr ?? f.recorded)?.merged ? listedMerges(repo, pr) : [];
+    const matches = f && (pr || mine) ? listedMerges(repo, pr) : [];
+    for (const x of matches) matchedMerges.add(x);
+    const listed = (f?.pr ?? f?.recorded)?.merged ? [] : matches;
     if (listed.some(running)) f.possibleMerge = 'listed';
     const askers = f?.possibleMerge === 'listed' || row.next?.startsWith('owner replied: ') ? listed.filter(running) : listed;
     if (pr && q && (isHeld(row) || row.released) && row.next.endsWith(`(${q.url})`)
         && askers.some(x => new Date(x.startedAt) <= Date.parse(q.at) && (running(x) || !laterWorkerActive(row, x, q))))
       Object.assign(f, { heldAsker: 'merge', ownerAnswer: row.released && f.possibleMerge !== 'listed' ? f.ownerAnswer : null });
-    if (f?.possibleMerge) merging.add(keyOf(row));
+    if (mayStillMerge(f)) merging.add(keyOf(row));
+  }
+  // A listing without a row can delay another merge, but cannot claim a lock or be adopted.
+  const unmatchedMerges = new Map();
+  for (const repo of lockRepos) {
+    unmatchedMerges.set(repo, listedMerges(repo).filter(x => {
+      if (!running(x) || matchedMerges.has(x) || st.failedMerges.some(m => m.name === x.name && m.account === x.alias)) return false;
+      const pr = Number(/-pr(\d+)m\d*$/.exec(x.name)[1]);
+      return !mergePrMerged({ repo, pr }, true);
+    }));
   }
   delete st.pendingMergeReleases; // Older loops scheduled retries. Every tick now checks after launches.
   for (const [repo, holder] of holders) {
@@ -903,36 +923,53 @@ export function tick(ctx) {
   for (const d of decided) {
     if (merging.has(keyOf(d.row)) && d.actions.some(a => a.type === 'lock')) acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
   }
-  // Finished rows no longer advance. Report workers still holding their lock after the normal stops.
+  // Report a worker once across blocked and stalled, even if several tasks are waiting for it.
   const reportedUnknown = new Set(st.reportedUnknown);
+  const reportedMergeWorkers = new Set(st.reportedMergeWorkers);
+  // A tick can stop between queuing a judgment and saving loop.json.
+  for (const e of judgments) {
+    if (e?.stage === 'merge' && e.session && ['session-blocked', 'stall'].includes(e.type)) reportedMergeWorkers.add(e.session);
+  }
+  const reportMergeWait = (task, { name, account, state }, since, reason) => {
+    if (reportedMergeWorkers.has(name)) return;
+    const stalled = now - since >= STALL_MS;
+    if (state !== 'blocked' && !stalled) return;
+    const type = state === 'blocked' ? 'session-blocked' : 'stall';
+    ev({ type, ...tag(task), stage: 'merge', session: name, account, judgment: true,
+      detail: `${name} on ${account} is ${state} and ${reason} ${ref(task)}.` });
+    reportedMergeWorkers.add(name);
+  };
   for (const repo of lockRepos) {
     const lr = lockRepo(repo);
     const holder = readLock(dir, lr);
+    const unmatched = unmatchedMerges.get(repo);
+    const waiting = unmatched.length && decided.find(d => repoOf(d.row) === repo && (!holder || ownsLock(d.row, holder))
+      && (d.next.next === WAITING.lock || d.actions.some(a => a.type === 'launch' && a.stage === 'merge')));
+    if (waiting) for (const x of unmatched) {
+      reportMergeWait(waiting.row, { ...x, account: x.alias }, +new Date(x.startedAt || NaN), 'delays the merge of task');
+    }
     if (!holder?.key || !ownLock(dir, holder, lr)) continue;
     const task = { repo, issue: holder.issue };
     const k = keyOf(task);
-    if (liveRows.has(k)) continue;
-    const mergedRow = merged.has(k);
+    // The normal stage decision no longer monitors a merge once another task PR has merged.
+    const f = facts.get(k);
+    if (liveRows.has(k) && !f?.pr?.merged) continue;
+    const mergedRow = merged.has(k) || f?.pr?.merged;
     const workers = records.filter(r => keyOf(r) === k && r.stage === 'merge' && r.account && LIVE.has(r.state)
       && (!mergedRow || stillMerging(r)));
     for (const x of listedHolders(k, repo, !mergedRow)) workers.push({ ...x, account: x.alias });
-    const stalled = now - Date.parse(holder.at) >= STALL_MS;
-    for (const { name, account, state } of workers) {
+    for (const worker of workers) {
+      const { name, account, state } = worker;
       if (state === 'unknown') {
         if (reportedUnknown.has(name)) continue;
         reportedUnknown.add(name);
-        const detail = `Restore access to ${account} to check ${name}, which holds the merge lock for finished task ${ref(task)}.`;
+        const detail = `Restore access to ${account} to check ${name}, which holds the merge lock for task ${ref(task)}.`;
         // A tick can stop between queuing the judgment and saving loop.json.
         if (judgments.some(e => e?.type === 'session-unknown' && e.detail === detail)) continue;
         ev({ type: 'session-unknown', ...tag(task), stage: 'merge', session: name, account, judgment: true, detail });
         continue;
       }
-      if (st.reportedMergeWorkers?.includes(name)) continue;
-      if (state !== 'blocked' && !stalled) continue;
-      const type = state === 'blocked' ? 'session-blocked' : 'stall';
-      ev({ type, ...tag(task), stage: 'merge', session: name, account, judgment: true,
-        detail: `${name} on ${account} is ${state} and holds the merge lock for finished task ${ref(task)}.` });
-      (st.reportedMergeWorkers ??= []).push(name);
+      reportMergeWait(task, worker, Date.parse(holder.at), 'holds the merge lock for task');
     }
   }
   // #58: one cost-alert per row and batch, recorded by its judgment file in pending/ or delivered/ (none yet: raised again); it changes no row.
@@ -974,8 +1011,9 @@ export function tick(ctx) {
     const baseName = nameFor(d, stage);
     const pickup = coordinatorRefines && ctx.refine === keyOf(d.row);
     if (!pickup && adopt(d, a, baseName)) { free--; continue; }
-    const otherMerge = x => x !== d && repoOf(x.row) === repo && x.facts && !x.facts.pr?.merged && merging.has(keyOf(x.row));
-    if (stage === 'merge' && (d.facts.possibleMerge || st.failedMerges.some(x => repoOf(x) === repo) || decided.some(otherMerge))) { keep(); continue; }
+    const otherMerge = x => x !== d && repoOf(x.row) === repo && x.facts && merging.has(keyOf(x.row));
+    if (stage === 'merge' && (unmatchedMerges.get(repo).length || mayStillMerge(d.facts)
+        || st.failedMerges.some(x => repoOf(x) === repo) || decided.some(otherMerge))) { keep(); continue; }
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     if (fullSlot(s, [...records, ...assigned], slots, limited)) { keep(); continue; }
     const refusePrompt = e => {
@@ -1133,8 +1171,14 @@ export function tick(ctx) {
     const holder = readLock(dir, lr);
     if (!holder || !ownLock(dir, holder, lr)) continue;
     const k = keyOf({ repo, issue: holder.issue });
-    const free = liveRows.has(k) ? !mergeInProgress(repo) : ownFree(k, repo);
-    if (free) release(repo, holder);
+    if (!liveRows.has(k)) {
+      if (ownFree(k, repo)) release(repo, holder);
+      continue;
+    }
+    const progress = mergesInProgress(repo);
+    if (progress.some(x => keyOf(x) === k) || mayStillMerge(facts.get(k))) continue;
+    if (progress.length) replaceLock(dir, holder, lr, newLock(dir, progress[0].issue, now, lr));
+    else if (!possibleMerge(repo)) release(repo, holder);
   }
   // AC1.h: one checkout-missing judgment per repository while its checkout is missing; the Log line names no path.
   if (v2) {
@@ -1261,6 +1305,7 @@ export function tick(ctx) {
   }
   flush();
   if (reportedUnknown.size) st.reportedUnknown = [...reportedUnknown];
+  if (reportedMergeWorkers.size) st.reportedMergeWorkers = [...reportedMergeWorkers];
   report(rowProblems); // #206: the problems whose events were just written reach disk before anything later in the tick can fail or stop.
   for (const d of decided) if (d.row.recheck && d.actions.some(a => a.kind === 'owner-question' && a.judgment)) rmSync(d.row.recheck);
   const newRows = decided.map((d) => d.next);
