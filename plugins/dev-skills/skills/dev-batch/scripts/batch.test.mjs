@@ -2307,6 +2307,37 @@ function listedCoordinatorMerge(state, elsewhere = false) {
   return w;
 }
 
+for (const [n, name, state, account, elsewhere, unreadable] of [
+  [1, 'er-pr50m2', 'working', 0],
+  [1, 'er-pr50m2', 'blocked', 0],
+  [1, 'er-pr50m2', 'working', 1],
+  [1, 'er-pr70m', 'working', 0],
+  [2, 'er-pr50m2', 'done', 0],
+  [2, 'er-pr50m2', 'working', 0, true],
+  [2, 'er-pr50', 'working', 0],
+  [2, 'er-pr50m2', 'done', 0, false, true],
+]) {
+  test(`#302 AC-5 case ${n} manual takeover with ${name} ${state} on A${account + 1}${elsewhere ? ' elsewhere' : ''}${unreadable ? ' and A2 unreadable' : ''}`, () => {
+    const w = listedCoordinatorMerge('done');
+    if (unreadable) w.set(v => { v.agentsFail = [w.accts[1].dir]; });
+    w.set(v => {
+      (v.agents[w.accts[account].dir] ??= []).push({ id: 'c0ffee52', name, state, cwd: elsewhere ? w.lib : w.checkout });
+    });
+    const lock = join(dirname(w.dir), 'merge.lock');
+    const before = json(lock);
+    assert.equal(before.issue, 41);
+    const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+    if (n === 1) {
+      assert.deepEqual([result.code, result.out?.error], [1, 'merge-lock-held'], result.text);
+      assert.equal(w.calls('claude', '--bg').length, 1); // Only the original failed launch.
+      assert.deepEqual(json(lock), before);
+    } else {
+      assert.deepEqual([result.code, result.out?.launched], [0, 'er-pr51m'], result.text);
+      assert.equal(json(lock).issue, 42);
+    }
+  });
+}
+
 test('#300 AC-2 case 2 a failed manual launch keeps the lock', () => {
   const w = world();
   assert.equal(w.init().code, 0);
