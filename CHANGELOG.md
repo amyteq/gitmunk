@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.70 keeps the `dev-batch` merge lock when another PR closes the issue and reports a finished row’s recorded worker once if its account is unreadable. The loop releases unused locks at the end of each tick. A manual merge waits for unrecorded workers before taking over a failed launch’s lock (#302)
+
 - `dev-skills` 0.10.69 keeps the `dev-batch` merge lock when a launch may have started, gives the worker two minutes to appear and hands the lock to a finished row’s remembered merge in the same tick. The loop reports workers holding up merges after their row finishes, and a manual merge waits for a recorded worker that needs input (#300)
 
 - `dev-skills` 0.10.68 makes `dev-batch` check remembered merges before a manual launch or a lock takeover and keep the lock after row deletion. A 🆕 reset restarts a running refiner’s attempt count and respects a newer `not-ready` verdict even if the refiner has ended (#298)

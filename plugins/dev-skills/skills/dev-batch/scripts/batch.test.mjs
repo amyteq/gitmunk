@@ -2307,6 +2307,66 @@ function listedCoordinatorMerge(state, elsewhere = false) {
   return w;
 }
 
+for (const [n, name, state, account, elsewhere, unreadable] of [
+  [1, 'er-pr50m2', 'working', 0],
+  [1, 'er-pr50m2', 'blocked', 0],
+  [1, 'er-pr50m2', 'working', 1],
+  [1, 'er-pr70m', 'working', 0],
+  [2, 'er-pr50m2', 'done', 0],
+  [2, 'er-pr50m2', 'working', 0, true],
+  [2, 'er-pr50', 'working', 0],
+  [2, 'er-pr50m2', 'done', 0, false, true],
+]) {
+  test(`#302 AC-5 case ${n} manual takeover with ${name} ${state} on A${account + 1}${elsewhere ? ' elsewhere' : ''}${unreadable ? ' and A2 unreadable' : ''}`, () => {
+    const w = listedCoordinatorMerge('done');
+    if (unreadable) w.set(v => { v.agentsFail = [w.accts[1].dir]; });
+    w.set(v => {
+      (v.agents[w.accts[account].dir] ??= []).push({ id: 'c0ffee52', name, state, cwd: elsewhere ? w.lib : w.checkout });
+    });
+    const lock = join(dirname(w.dir), 'merge.lock');
+    const before = json(lock);
+    assert.equal(before.issue, 41);
+    const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+    if (n === 1) {
+      assert.deepEqual([result.code, result.out?.error], [1, 'merge-lock-held'], result.text);
+      assert.equal(w.calls('claude', '--bg').length, 1); // Only the original failed launch.
+      assert.deepEqual(json(lock), before);
+    } else {
+      assert.deepEqual([result.code, result.out?.launched], [0, 'er-pr51m'], result.text);
+      assert.equal(json(lock).issue, 42);
+    }
+  });
+}
+
+test('#302 AC-5 a library launch checks the library checkout and session prefix', () => {
+  const w = failedCoordinatorMerge(true);
+  const st = json(w.file('loop.json'));
+  st.failedMerges.push({ ...st.failedMerges[0], repo: LIB, name: 'el-pr50m' });
+  saveJson(w.file('loop.json'), st);
+  const lock = join(w.env.XDG_STATE_HOME, 'dev-batch', LIB, 'merge.lock');
+  mkdirSync(dirname(lock), { recursive: true });
+  const held = { key: 'i40', home: REPO, issue: 41, id: 'held' };
+  saveJson(lock, held);
+  w.set(v => {
+    v.agentsFail = [];
+    v.agents[w.accts[0].dir] = [
+      { id: 'c0ffee50', name: 'el-pr50m', state: 'done', cwd: w.lib },
+      { id: 'c0ffee52', name: 'el-pr50m2', state: 'working', cwd: w.lib },
+      { id: 'c0ffee70', name: 'el-pr70m', state: 'working', cwd: w.checkout },
+    ];
+  });
+  const launch = () => w.cli('launch', '--task', `${LIB}#7`, '--stage', 'merge');
+  const refused = launch();
+  assert.deepEqual([refused.code, refused.out?.error], [1, 'merge-lock-held'], refused.text);
+  assert.deepEqual(refused.out.lock, held);
+  assert.deepEqual(json(lock), held);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+  w.set(v => { v.agents[w.accts[0].dir][1].name = 'er-pr50m2'; });
+  const retry = launch();
+  assert.deepEqual([retry.code, retry.out?.launched], [0, 'el-pr51m'], retry.text);
+  assert.equal(json(lock).issue, 7);
+});
+
 test('#300 AC-2 case 2 a failed manual launch keeps the lock', () => {
   const w = world();
   assert.equal(w.init().code, 0);
