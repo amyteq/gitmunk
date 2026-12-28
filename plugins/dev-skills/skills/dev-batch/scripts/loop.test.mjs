@@ -4486,14 +4486,14 @@ test('#300 AC-2 case 1 a failed launch keeps the lock against a second batch', (
 const mergeStart = new Date(T(10, 35)).toISOString();
 const rememberedMerge = { issue: 41, pr: 50, name: 'er-pr50m', account: 'A1', startedAt: mergeStart };
 
-function recordedMerge({ single = false, library = false } = {}) {
+function recordedMerge({ single = false, library = false, extraSourceRows = [] } = {}) {
   const name = library ? 'el-pr50m' : 'er-pr50m';
   const merging = { status: 'merging', pr: 50, session: name };
   const accounts = ['A1', 'A2'];
   const rows = [row(1, 41, merging)];
   if (!single) rows.push(row(2, 42));
   const w = library
-    ? v2world([...rows.map(r => ({ ...r, repo: LIB })), row2(3, REPO, 41)], { accounts })
+    ? v2world([...rows.map(r => ({ ...r, repo: LIB })), row2(3, REPO, 41), ...extraSourceRows], { accounts })
     : world({ rows, accounts });
   const repo = library ? LIB : REPO;
   w.issues[41] = { pr: { number: 50, approved: true } };
@@ -4728,6 +4728,67 @@ test('#302 AC-3 case 6 a library merge does not keep the lock of the source repo
   assert.equal(lockIn(w, LIB)?.issue, 41);
 });
 
+for (const finish of ['is deleted', 'closes through PR 52']) {
+  test(`#302 AC-3 a resumed merge keeps the batch lock when the stopped worker’s row ${finish}`, () => {
+    const w = world({ rows: [row(1, 41), row(2, 42)] });
+    w.issues[41] = { pr: { number: 50, approved: true, checks: 'PENDING' } };
+    w.issues[42] = { pr: { number: 51, approved: true } };
+    assert.deepEqual(w.tick(T(10, 30)).launched, ['er-pr51m']);
+    w.set('er-pr51m', 'done');
+    w.issues[41].pr.checks = 'SUCCESS';
+    assert.deepEqual(w.tick(T(10, 35)).launched, ['er-pr50m']);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    w.set('er-pr51m', 'working');
+    if (finish === 'is deleted') w.edit(l => { l.rows.shift(); });
+    else closeThrough52(w);
+    w.set('er-pr50m', 'blocked');
+    assert.deepEqual(w.tick(T(10, 40)).stopped, ['er-pr50m']);
+    assert.equal(w.status()[41], finish === 'is deleted' ? 'removed' : 'merged');
+    const lock = lockIn(w, REPO);
+    assert.equal(lock?.key, 'i40');
+    const other = secondBatch(w);
+    assert.deepEqual(other.tick(T(10, 41)).launched, []);
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.equal(lockIn(w, REPO)?.issue, 42);
+    assert.deepEqual(lockIn(w, REPO), lock);
+    w.set('er-pr51m', 'done');
+    assert.deepEqual(other.tick(T(10, 46)).launched, ['er-pr60m']);
+  });
+}
+
+for (const library of [false, true]) {
+  test(`#302 AC-3 stopping a deleted library row’s worker ${library ? 'keeps the lock for a library merge' : 'releases the lock despite a source merge'}`, () => {
+    const w = recordedMerge({ library: true, extraSourceRows: [row2(4, REPO, 42)] });
+    w.issues[42] = { pr: { number: 51, approved: true } };
+    w.agent(library ? 'el-pr51m' : 'er-pr51m', { repo: library ? LIB : REPO, issue: 42, pr: 51, stage: 'merge', state: 'working', status: 'busy' });
+    w.edit(l => { l.rows.shift(); });
+    w.set('el-pr50m', 'blocked');
+    assert.deepEqual(pausedTick(w, T(10, 40)).stopped, ['el-pr50m']);
+    assert.equal(at2(w)['el#41'][0], 'removed');
+    if (library) assert.equal(lockIn(w, LIB)?.key, 'i40');
+    else assert.equal(lockIn(w, LIB), null);
+  });
+}
+
+for (const kind of ['recorded', 'remembered']) {
+  test(`#302 AC-3 stopping a deleted row’s worker hands the lock to another finished row’s ${kind} merge`, () => {
+    const w = recordedMerge();
+    const merge = { ...rememberedMerge, issue: 42, pr: 51, name: 'er-pr51m' };
+    if (kind === 'remembered') writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ failedMerges: [merge] }));
+    w.agent(merge.name, { ...merge, stage: 'merge', state: 'working', status: 'busy', record: kind === 'recorded' });
+    w.edit(l => { l.rows.length = 0; });
+    w.set('er-pr50m', 'blocked');
+    const result = w.tick(T(10, 40));
+    assert.deepEqual(result.stopped, ['er-pr50m']);
+    assert.equal(result.complete, kind === 'remembered');
+    assert.equal(lockIn(w, REPO)?.issue, 42);
+    const other = secondBatch(w);
+    assert.deepEqual(other.tick(T(10, 41)).launched, []);
+    w.set('er-pr51m', 'done');
+    assert.deepEqual(other.tick(T(10, 42)).launched, ['er-pr60m']);
+  });
+}
+
 test('#302 AC-3 stopping a finished library merge releases only its lock in the same tick', () => {
   const w = recordedMerge({ library: true });
   w.agent('er-pr50m', { alias: 'A2', stage: 'merge', issue: 41, pr: 50, state: 'working' });
@@ -4837,6 +4898,44 @@ test('#302 AC-4 case 4 report an unreadable recorded worker when PR 52 closes th
     assert.equal(w.status()[41], 'merged');
     assert.equal(lockIn(w, REPO)?.issue, 41);
   }
+});
+
+for (const [issue, pr, name] of [[42, 51, 'er-pr51m'], [41, 50, 'er-pr50m2']]) {
+  test(`#302 AC-4 an earlier session-unknown does not hide another worker of ${issue === 41 ? 'the same' : 'a different'} task`, () => {
+    const w = recordedMerge();
+    w.agent(name, { alias: 'A2', issue, pr, stage: 'merge', state: 'working', status: 'busy' });
+    w.edit(l => { l.rows.shift(); });
+    w.unreadable.add(w.accts[0].dir);
+    w.tick(T(10, 40));
+    const reports = () => w.pending().filter(e => e.type === 'session-unknown').map(e => [e.task, e.session, e.account]);
+    const first = [41, 'er-pr50m', 'A1'];
+    assert.deepEqual(reports(), [first]);
+    w.unreadable.clear();
+    w.set('er-pr50m', 'stopped');
+    if (issue === 42) w.edit(l => { l.rows.pop(); });
+    w.unreadable.add(w.accts[1].dir);
+    w.tick(T(10, 45));
+    assert.deepEqual(reports(), [first, [issue, name, 'A2']]);
+  });
+}
+
+test('#302 AC-4 a failed merge launch saves no mark for a judgment interrupted before queuing', () => {
+  const w = recordedMerge({ library: true });
+  w.edit(l => { l.rows.shift(); });
+  w.unreadable.add(w.accts[0].dir);
+  const log = join(w.dir, 'events.jsonl');
+  w.launchFails = true;
+  w.onLaunch = () => mkdirSync(log);
+  assert.throws(() => w.tick(T(10, 40)), { code: 'EISDIR' });
+  assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['er-pr50m']);
+  assert.ok(!w.loop().reportedUnknown?.includes('el-pr50m'));
+  assert.deepEqual(w.pending(), []);
+  rmSync(log, { recursive: true });
+  delete w.onLaunch;
+  w.launchFails = false;
+  w.tick(T(10, 45));
+  assert.deepEqual(w.pending().filter(e => e.type === 'session-unknown').map(e => [e.repo, e.task, e.session, e.account]),
+    [[LIB, 41, 'el-pr50m', 'A1']]);
 });
 
 test('#302 AC-4 interruptions before and after queuing leave one session-unknown judgment', () => {

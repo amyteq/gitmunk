@@ -563,10 +563,16 @@ export function tick(ctx) {
     const merge = st.failedMerges.find(m => repoOf(m) === repo && m.name === x.name && m.account === x.alias);
     return merge ? keyOf(merge) === k : deleted;
   });
+  const mergeInProgress = repo => st.failedMerges.find(x => repoOf(x) === repo)
+    ?? records.find(r => repoOf(r) === repo && r.stage === 'merge' && liveRows.has(keyOf(r)) && LIVE.has(r.state))
+    ?? rows.find(r => repoOf(r) === repo && facts.get(keyOf(r))?.possibleMerge);
   const release = (repo, holder) => {
     const lr = lockRepo(repo);
-    const next = finishedMerge(repo);
-    if (next && ownLock(dir, holder, lr) && holder.issue === next.issue) return;
+    const ours = ownLock(dir, holder, lr);
+    let next = finishedMerge(repo);
+    // Without a lease, another batch checks only the issue named by the lock.
+    if (!next && ours && !liveRows.has(keyOf({ repo, issue: holder.issue }))) next = mergeInProgress(repo);
+    if (next && ours && holder.issue === next.issue) return;
     replaceLock(dir, holder, lr, next && newLock(dir, next.issue, now, lr));
   };
   const ownFree = (k, repo) => {
@@ -1127,14 +1133,8 @@ export function tick(ctx) {
     const holder = readLock(dir, lr);
     if (!holder || !ownLock(dir, holder, lr)) continue;
     const k = keyOf({ repo, issue: holder.issue });
-    if (!liveRows.has(k)) {
-      if (ownFree(k, repo)) release(repo, holder);
-      continue;
-    }
-    if (st.failedMerges.some(x => repoOf(x) === repo)
-      || rows.some(r => repoOf(r) === repo && facts.get(keyOf(r))?.possibleMerge)
-      || records.some(r => repoOf(r) === repo && r.stage === 'merge' && liveRows.has(keyOf(r)) && LIVE.has(r.state))) continue;
-    release(repo, holder);
+    const free = liveRows.has(k) ? !mergeInProgress(repo) : ownFree(k, repo);
+    if (free) release(repo, holder);
   }
   // AC1.h: one checkout-missing judgment per repository while its checkout is missing; the Log line names no path.
   if (v2) {
