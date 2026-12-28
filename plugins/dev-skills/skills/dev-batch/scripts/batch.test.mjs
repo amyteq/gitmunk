@@ -2338,6 +2338,42 @@ for (const [n, name, state, account, elsewhere, unreadable] of [
   });
 }
 
+for (const [n, name, state, account, elsewhere] of [
+  [1, 'er-pr50m2', 'working', 0],
+  [1, 'er-pr50m2', 'blocked', 0],
+  [1, 'er-pr50m2', 'working', 1],
+  [1, 'er-pr70m', 'working', 0],
+  [2, 'er-pr50m2', 'working', 0],
+  [2, 'er-pr50m2', 'blocked', 0],
+  [2, 'er-pr70m', 'working', 0],
+  [3, 'er-pr50m2', 'done', 0],
+  [3, 'er-pr50m2', 'working', 0, true],
+  [3, 'er-pr50', 'working', 0],
+]) {
+  test(`#304 AC-5 case ${n} manual merge with ${name} ${state} on A${account + 1}${elsewhere ? ' elsewhere' : ''}`, () => {
+    const w = listedCoordinatorMerge('done');
+    // Keep the two approved PRs but forget the failed launch and, except in case 1, its lock.
+    const stateFile = w.file('loop.json');
+    saveJson(stateFile, { ...json(stateFile), failedMerges: [] });
+    const lock = join(dirname(w.dir), 'merge.lock');
+    if (n !== 1) rmSync(lock);
+    const before = existsSync(lock) && json(lock);
+    w.set(v => {
+      v.agents[w.accts[account].dir] = [{ id: 'c0ffee52', name, state, cwd: elsewhere ? w.lib : w.checkout }];
+    });
+    const result = w.cli('launch', '--task', n === 1 ? '41' : '42', '--stage', 'merge');
+    if (n === 3) {
+      assert.deepEqual([result.code, result.out?.launched], [0, 'er-pr51m'], result.text);
+      assert.equal(json(lock).issue, 42);
+    } else {
+      assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
+      for (const field of [name, state, w.accts[account].alias]) assert.ok(result.out.detail.includes(field), result.text);
+      assert.equal(w.calls('claude', '--bg').length, 1); // Only the fixture's failed launch.
+      assert.deepEqual(existsSync(lock) && json(lock), before);
+    }
+  });
+}
+
 test('#302 AC-5 a library launch checks the library checkout and session prefix', () => {
   const w = failedCoordinatorMerge(true);
   const st = json(w.file('loop.json'));

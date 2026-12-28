@@ -53,7 +53,7 @@ const ATTEMPTS = 2;
 export const STALL_MS = 4 * 60 * 60 * 1000;
 
 // Next texts that are waits, not decisions: a row showing one re-reads GitHub every tick.
-const WAITING = {
+export const WAITING = {
   authorization: "waiting for the owner's authorization",
   merge: 'waiting for merge authorization',
   lock: 'waiting for the merge lock',
@@ -167,7 +167,9 @@ export function advance({ row, facts, sessions, settings, authorized, mergeLock,
     }
     return { ...pr, held: true, ...to('reviewing') };
   }
-  const liveMerge = !facts.pr?.merged && (facts.possibleMerge || facts.failedMerge || sessions.some(s => s.stage === 'merge' && LIVE.has(s.state)));
+  // The loop can verify a merge worker's own PR even when another PR is now selected for the row.
+  const recordedMerge = facts.recordedMerge ?? (!facts.pr?.merged && sessions.some(s => s.stage === 'merge' && LIVE.has(s.state)));
+  const liveMerge = recordedMerge || facts.failedMerge || (!facts.pr?.merged && facts.possibleMerge);
   const lock = needed => needed && mergeLock === 'free' ? [{ type: 'lock' }] : !needed && mergeLock === 'mine' ? [{ type: 'unlock' }] : [];
   if (isHeld(row)) {
     const progress = manualProgress();

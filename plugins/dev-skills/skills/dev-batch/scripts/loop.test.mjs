@@ -4437,6 +4437,7 @@ for (const closed of ['NOT_PLANNED', 'COMPLETED']) {
       assert.equal(w.status()[41], 'blocked');
       w.set('er-pr50m', 'done');
       w.agent('er-pr52m', { state: 'working', record: false });
+      workerPr(w, 52, true);
       assert.deepEqual(w.tick(T(10, 55)).launched, ['er-pr51m']);
       assert.equal(lockIn(w, REPO).issue, 42);
     });
@@ -4670,6 +4671,303 @@ function stoppedMerge(options = { single: true }) {
   return w;
 }
 
+// A PR outside the row's current links, read separately by the loop.
+function workerPr(w, number, merged, repo = REPO) {
+  w.prs[`${repo}#${number}`] = issueNode(41, { pr: { number, merged } }, repo).closedByPullRequestsReferences.nodes[0];
+}
+
+function unrecordedMerge(state, name = 'er-pr70m', cwd) {
+  const w = world({ rows: [row(1, 41), row(2, 42)] });
+  w.issues[41] = { pr: { number: 50, approved: true } };
+  w.issues[42] = { pr: { number: 51, approved: true } };
+  w.agent(name, { state, cwd, record: false });
+  workerPr(w, 70, false);
+  return w;
+}
+
+for (const [state, end] of [['working', 'done'], ['blocked', 'PR merged']]) {
+  test(`#304 AC-2 cases 1 and 2 both rows wait without a lock for er-pr70m (${state} until ${end})`, () => {
+    const w = unrecordedMerge(state);
+    for (const now of [T(10, 40), T(10, 45)]) {
+      assert.deepEqual(w.tick(now).launched, []);
+      assert.equal(lockIn(w, REPO), null);
+      for (const issue of [41, 42]) assert.deepEqual(rowOf(w, issue), waitingForLock);
+    }
+    assert.equal(w.queries.filter(q => q.includes('pr_70: pullRequest')).length, 2);
+    if (end === 'done') w.set('er-pr70m', 'done');
+    else workerPr(w, 70, true);
+    assert.deepEqual(w.tick(T(10, 50)).launched, ['er-pr50m']);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+  });
+}
+
+test('#304 AC-2 case 3 an unrelated blocked merge prevents a retry under its own lock', () => {
+  const w = stoppedMerge({});
+  w.agent('er-pr70m', { state: 'blocked', record: false });
+  workerPr(w, 70, false);
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(lockIn(w, REPO), null);
+});
+
+for (const [state, type] of [['blocked', 'session-blocked'], ['working', 'stall']]) {
+  test(`#304 AC-2 case 4 report er-pr70m once (${type})`, () => {
+    const w = unrecordedMerge(state);
+    w.agents[w.accts[0].dir][0].startedAt = T(6, 35);
+    if (state === 'working') {
+      w.tick(T(10, 34));
+      assert.deepEqual(w.pending(), []);
+    }
+    for (const now of [T(10, 40), T(10, 45), T(19)]) {
+      w.tick(now);
+      const reports = w.pending().filter(e => e.session === 'er-pr70m');
+      assert.deepEqual(reports.map(e => [e.type, e.account]), [[type, 'A1']]);
+      assert.ok([41, 42].includes(reports[0].task));
+      assert.deepEqual(rowOf(w, reports[0].task), waitingForLock);
+      w.set('er-pr70m', state === 'blocked' ? 'working' : 'blocked');
+    }
+    assert.equal(w.claudeCalls.some(c => c.args[0] === 'stop'), false);
+  });
+}
+
+test('#304 AC-2 an unreadable PR shared by two unrecorded attempts is checked once per tick', () => {
+  const w = unrecordedMerge('working');
+  w.agent('er-pr70m2', { state: 'working', record: false });
+  w.prs[`${REPO}#70`] = null;
+  const result = w.tick(T(10, 40));
+  assert.ok(!result.githubDown);
+  assert.deepEqual(result.launched, []);
+  assert.equal(lockIn(w, REPO), null);
+  assert.equal(w.queries.filter(q => q.includes('pr_70: pullRequest')).length, 1);
+  workerPr(w, 70, true);
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr50m']);
+});
+
+test('#304 AC-2 an unmatched worker leaves a free lock for a recorded merge already running', () => {
+  const w = recordedMerge();
+  rmSync(w.lock);
+  w.agent('er-pr70m', { state: 'working', record: false });
+  workerPr(w, 70, false);
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+});
+
+test('#304 AC-2 case 4 keep one judgment across an interrupted ledger write', () => {
+  const w = unrecordedMerge('blocked');
+  w.onRead = n => { if (n === 2) throw new Error('interrupted before ledger write'); };
+  assert.throws(() => w.tick(T(10, 40)), /interrupted before ledger write/);
+  assert.deepEqual(w.pending().map(e => e.session), ['er-pr70m']);
+  w.tick(T(10, 45));
+  assert.deepEqual(w.pending().map(e => e.session), ['er-pr70m']);
+});
+
+test('#304 AC-2 case 4 a listing without a start time is never a stall', () => {
+  const w = unrecordedMerge('working');
+  delete w.agents[w.accts[0].dir][0].startedAt;
+  w.tick(T(19));
+  assert.deepEqual(w.pending(), []);
+});
+
+test('#304 AC-2 case 4 the judgment names a waiting task of the worker’s repository', () => {
+  const w = v2world([row2(1, REPO, 41), row2(2, LIB, 42)]);
+  w.issues[41] = { pr: { number: 50, approved: true } };
+  w.issues[lib(42)] = { pr: { number: 51, approved: true } };
+  w.agent('el-pr70m', { repo: LIB, state: 'blocked', record: false });
+  workerPr(w, 70, false, LIB);
+  w.tick(T(10, 40));
+  assert.deepEqual(w.pending().map(e => [e.type, e.repo, e.task, e.session]), [['session-blocked', LIB, 42, 'el-pr70m']]);
+});
+
+test('#304 AC-2 case 5 only the library waits for el-pr70m', () => {
+  const w = v2world([row2(1, LIB, 41), row2(2, REPO, 41)]);
+  for (const issue of [lib(41), 41]) w.issues[issue] = { pr: { number: 50, approved: true } };
+  w.agent('el-pr70m', { repo: LIB, state: 'working', record: false });
+  workerPr(w, 70, false, LIB);
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr50m']);
+  assert.equal(lockIn(w, LIB), null);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+});
+
+for (const [name, state, cwd] of [['er-pr70m', 'done'], ['er-pr70m', 'working', '/other'], ['er-pr70', 'working']]) {
+  test(`#304 AC-2 case 6 ignore ${name} ${state}${cwd ? ' elsewhere' : ''}`, () => {
+    const w = unrecordedMerge(state, name, cwd);
+    assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr50m']);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+  });
+}
+
+// A merged mention counts for an open issue only after its implementation started.
+function mergedMention(w, issue, number, repo = REPO) {
+  const library = repo === LIB;
+  w.issues[library ? lib(issue) : issue] = { mention: { number, merged: true } };
+  w.records.unshift({ name: `${library ? 'el' : 'er'}-i${issue}a`, stage: 'implement', issue, ...(library && { repo }),
+    account: 'A1', state: 'stopped', startedAt: new Date(T(10)).toISOString(), endedAt: new Date(T(10, 10)).toISOString() });
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+}
+
+function otherPrMerged(held = false, repo = REPO) {
+  const w = recordedMerge({ library: repo === LIB });
+  if (held) {
+    closeThrough52(w);
+    w.edit(l => { l.rows[0].status = 'hold'; });
+  } else {
+    workerPr(w, 50, false, repo);
+    mergedMention(w, 41, 52, repo);
+  }
+  return w;
+}
+
+for (const held of [false, true]) {
+  for (const end of ['worker done', 'PR 50 merged']) {
+    test(`#304 AC-3 cases 1 and 2 ${held ? 'held' : 'open'} issue keeps the lock until ${end}`, () => {
+      const w = otherPrMerged(held);
+      const before = lockIn(w, REPO);
+      assert.deepEqual(w.tick(T(10, 40)).launched, []);
+      assert.deepEqual(lockIn(w, REPO), before);
+      if (held) assert.equal(w.status()[41], 'hold');
+      else assert.equal(rowOf(w, 41)[1], 'merged; waiting for the issue to close');
+      if (end === 'worker done') w.set('er-pr50m', 'done');
+      else workerPr(w, 50, true);
+      assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr51m']);
+      assert.equal(lockIn(w, REPO)?.issue, 42);
+    });
+  }
+}
+
+test('#304 AC-3 case 3 a failed separate read of PR 50 keeps the open issue’s lock', () => {
+  const w = otherPrMerged();
+  w.tick(T(10, 40)); // The ledger now names PR 52.
+  assert.equal(w.ledger().rows[0].pr, 52);
+  w.prs[`${REPO}#50`] = null;
+  w.queries.length = 0;
+  const result = w.tick(T(10, 45));
+  assert.ok(!result.githubDown);
+  assert.deepEqual(result.launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.equal(w.queries.filter(q => q.includes('pr_50: pullRequest')).length, 1);
+});
+
+for (const type of ['session-unknown', 'session-blocked', 'stall']) {
+  test(`#304 AC-3 case 4 report er-pr50m once on the open issue (${type})`, () => {
+    const w = otherPrMerged();
+    if (type === 'session-unknown') w.unreadable.add(w.accts[0].dir);
+    if (type === 'session-blocked') {
+      w.set('er-pr50m', 'blocked');
+      w.stopFails = true;
+    }
+    if (type === 'stall') {
+      w.tick(T(14, 34));
+      assert.deepEqual(mergeReports(w), []);
+    }
+    for (const now of [type === 'stall' ? T(14, 35) : T(10, 40), T(15), T(19)]) {
+      const result = w.tick(now);
+      assert.deepEqual(mergeReports(w), [[type, 41, 'er-pr50m', 'A1']]);
+      assert.deepEqual(result.launched, []);
+      assert.equal(lockIn(w, REPO)?.issue, 41);
+    }
+  });
+}
+
+test('#304 AC-3 case 4 a stray worker does not hold the lock of the open issue', () => {
+  const w = otherPrMerged();
+  w.agent('er-pr70m', { state: 'blocked', record: false });
+  workerPr(w, 70, false);
+  w.tick(T(10, 40));
+  assert.deepEqual(w.pending(), []);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+});
+
+for (const held of [false, true]) {
+  test(`#304 AC-3 a remembered merge of ${held ? 'a held row' : 'an open issue'} keeps the lock after PR 52 merges`, () => {
+    const w = otherPrMerged(held);
+    // The launch of er-pr50m reported an error, so the batch only remembers it.
+    writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records.filter(r => r.name !== 'er-pr50m')));
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ failedMerges: [rememberedMerge] }));
+    w.set('er-pr50m', 'blocked');
+    for (const now of [T(10, 40), T(10, 45)]) {
+      assert.deepEqual(w.tick(now).launched, []);
+      assert.equal(lockIn(w, REPO)?.issue, 41);
+      assert.deepEqual(mergeReports(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+    }
+    assert.deepEqual(secondBatch(w).tick(T(10, 46)).launched, []);
+    w.set('er-pr50m', 'done');
+    assert.deepEqual(w.tick(T(10, 50)).launched, ['er-pr51m']);
+    assert.equal(lockIn(w, REPO)?.issue, 42);
+  });
+}
+
+test('#304 AC-3 case 5 a library merge keeps its lock while the source starts its own merge', () => {
+  const w = otherPrMerged(false, LIB);
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr50m']);
+  assert.equal(at2(w)['el#41'][1], 'merged; waiting for the issue to close');
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+});
+
+for (const state of ['blocked', 'idle']) {
+  test(`#304 AC-3 case 6 stop the ${state} merge when PR 52 merges`, () => {
+    const w = otherPrMerged();
+    if (state === 'blocked') w.set('er-pr50m', 'blocked');
+    else w.agents[w.accts[0].dir][0].status = 'idle';
+    const first = w.tick(T(10, 40));
+    assert.deepEqual(first.stopped, ['er-pr50m']);
+    assert.deepEqual([...first.launched, ...w.tick(T(10, 45)).launched], ['er-pr51m']);
+  });
+}
+
+function competingRetry() {
+  const w = stoppedMerge({});
+  w.agent('er-pr51m', { stage: 'merge', issue: 42, pr: 51, state: 'working', status: 'busy' });
+  return w;
+}
+
+for (const scenario of ['working', 'paused', 'unreadable']) {
+  test(`#304 AC-4 case 1 the lock moves from the retry to row 42 (${scenario})`, () => {
+    const w = competingRetry();
+    if (scenario === 'unreadable') w.unreadable.add(w.accts[0].dir);
+    const result = scenario === 'paused' ? pausedTick(w, T(10, 40)) : w.tick(T(10, 40));
+    assert.deepEqual(result.launched, []);
+    assert.equal(lockIn(w, REPO)?.issue, 42);
+  });
+}
+
+test('#304 AC-4 case 2 a second batch without A1 waits on row 42 after the first loop stops', () => {
+  const w = competingRetry();
+  w.tick(T(10, 40));
+  const other = secondBatch(w);
+  writeFileSync(join(other.dir, 'settings.json'), JSON.stringify({ ...other.ctx().settings, accounts: [w.accts[1]] }));
+  assert.deepEqual(other.tick(T(10, 45)).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 42);
+});
+
+test('#304 AC-4 case 3 row 41 retries once PR 51 merges', () => {
+  const w = competingRetry();
+  w.tick(T(10, 40));
+  w.issues[42] = { closed: 'COMPLETED', pr: { number: 51, merged: true } };
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr50m2']);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+});
+
+test('#304 AC-6 case 1 a merged PR 51 leaves the released lock to row 43', () => {
+  const w = world({ rows: [row(1, 41, { status: 'merging', pr: 50, session: 'er-pr50m' }), row(2, 42), row(3, 43)] });
+  w.issues[41] = { closed: 'COMPLETED', pr: { number: 50, merged: true } };
+  w.issues[43] = { pr: { number: 52, approved: true } };
+  mergedMention(w, 42, 51);
+  w.agent('er-pr50m', { stage: 'merge', issue: 41, pr: 50, state: 'working', status: 'busy' });
+  w.agent('er-pr51m', { stage: 'merge', issue: 42, pr: 51, state: 'working', status: 'busy' });
+  writeFileSync(w.lock, JSON.stringify({ key: 'i40', issue: 41, at: mergeStart }));
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr52m']);
+  assert.equal(lockIn(w, REPO)?.issue, 43);
+  assert.equal(rowOf(w, 42)[1], 'merged; waiting for the issue to close');
+});
+
+test('#304 AC-6 case 2 a merged PR 51 leaves no lock in a paused batch', () => {
+  const w = competingRetry();
+  mergedMention(w, 42, 51);
+  assert.deepEqual(pausedTick(w, T(10, 40)).launched, []);
+  assert.equal(lockIn(w, REPO), null);
+  assert.equal(rowOf(w, 42)[1], 'merged; waiting for the issue to close');
+});
+
 for (const resume of [false, true]) {
   test(`#302 AC-3 case ${resume ? 3 : 1} paused after a limit, ${resume ? 'resume and reclaim' : 'let another batch merge'}`, () => {
     const w = stoppedMerge();
@@ -4711,7 +5009,7 @@ for (const state of ['working', 'blocked', 'limited', 'unknown']) {
   });
 }
 
-for (const [stage, name, issue] of [['merge', 'er-pr51m', 41], ['review', 'er-pr51', undefined]]) {
+for (const [stage, name, issue] of [['merge', 'er-pr51m', 42], ['review', 'er-pr51', undefined]]) {
   test(`#302 AC-3 case 6 a recorded ${stage} of row 42 ${issue ? 'keeps' : 'does not keep'} the lock of a paused batch`, () => {
     const w = stoppedMerge({});
     w.agent(name, { stage, issue: 42, pr: 51, state: 'working', status: 'busy' });
@@ -4816,7 +5114,7 @@ function pausedLibraryRetry() {
 test('#302 AC-3 a paused batch releases the library lock for an issue absent from the source', () => {
   const w = pausedLibraryRetry();
   pausedTick(w, T(10, 40));
-  assert.equal(lockIn(w, LIB)?.issue, 42);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
   w.set('el-pr50m', 'done');
   pausedTick(w, T(10, 45));
   assert.equal(lockIn(w, LIB), null);
@@ -5052,7 +5350,12 @@ for (const [when, worker] of [
     }
     assert.equal(lockIn(w, REPO), null);
     assert.deepEqual(w.loop().failedMerges, []);
-    assert.deepEqual(secondBatch(w).tick(T(10, 46)).launched, ['er-pr60m']);
+    const other = secondBatch(w);
+    if (worker === 'er-pr70m') {
+      assert.deepEqual(other.tick(T(10, 45)).launched, []);
+      w.set(worker, 'done');
+    }
+    assert.deepEqual(other.tick(T(10, 46)).launched, ['er-pr60m']);
   });
 }
 
@@ -5589,6 +5892,7 @@ test('#289 AC-2 a row without a PR or lock leaves another merge free to launch',
   w.unreadable.add(w.accts[1].dir);
   w.issues[42] = { pr: { number: 51, approved: true } };
   w.agent('er-pr52m', { state: 'working', record: false });
+  workerPr(w, 52, true);
   assert.deepEqual(w.tick(T(10, 35)).launched, ['er-pr51m']);
   assert.equal(lockIn(w, REPO).issue, 42);
 });
@@ -8164,6 +8468,7 @@ test('a merge whose earlier merge session was stopped at a usage limit leaves th
     w.agent('er-pr51', { stage: 'review', issue: 43, pr: 51 });
     holder(w, 'er-i44a', { stage: 'implement', issue: 44 });
     if (listed) w.agent(listed.name, { state: listed.state, record: false });
+    if (listed?.name === 'er-pr60m') workerPr(w, 60, true);
     assert.deepEqual(w.tick(T(12)).launched, ['er-pr51m'], JSON.stringify(listed));
     assert.equal(JSON.parse(readFileSync(w.lock, 'utf8')).issue, 43);
   }
