@@ -2351,6 +2351,41 @@ test('#300 AC-2 a manual merge cannot replace a lock renewed during the listing'
   assert.equal(w.calls('claude', '--bg').length, 1);
 });
 
+for (const [owner, key, issue] of [['another issue', 'i40', 42], ['another batch on the same issue', 'i99', 41]]) {
+  test(`#300 AC-2 manual merge protects the lock of ${owner} after a failed launch ends`, () => {
+    const w = listedCoordinatorMerge('done');
+    const lock = join(dirname(w.dir), 'merge.lock');
+    const held = { key, issue, id: 'other' };
+    saveJson(lock, held);
+    const result = w.cli('launch', '--task', '41', '--stage', 'merge');
+    assert.deepEqual([result.code, result.out?.error], [1, 'merge-lock-held'], result.text);
+    assert.deepEqual(json(lock), held);
+    assert.equal(w.calls('claude', '--bg').length, 1);
+  });
+}
+
+test('#300 AC-2 manual merge protects a running merge on the same issue only in its own repository', () => {
+  const w = failedCoordinatorMerge(true);
+  w.set(v => { v.agentsFail = []; });
+  const st = json(w.file('loop.json'));
+  const ended = { ...st.failedMerges[0], repo: LIB, name: 'el-pr50m', startedAt: new Date(0).toISOString() };
+  saveJson(w.file('loop.json'), { ...st, failedMerges: [...st.failedMerges, ended] });
+  const lock = join(w.env.XDG_STATE_HOME, 'dev-batch', LIB, 'merge.lock');
+  mkdirSync(dirname(lock), { recursive: true });
+  const held = { key: 'i40', home: REPO, issue: 41, id: 'held' };
+  saveJson(lock, held);
+  const worker = { repo: LIB, issue: 41, pr: 50, name: 'el-pr50m2', stage: 'merge', account: 'A1', state: 'working' };
+  saveJson(w.file('sessions.json'), [worker]);
+  const launch = () => w.cli('launch', '--task', `${LIB}#7`, '--stage', 'merge');
+  const result = launch();
+  assert.deepEqual([result.code, result.out?.error], [1, 'merge-lock-held'], result.text);
+  assert.deepEqual(json(lock), held);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+  saveJson(w.file('sessions.json'), [{ ...worker, repo: REPO, name: 'er-pr50m2' }]);
+  const retry = launch();
+  assert.equal(retry.out?.launched, 'el-pr51m', retry.text);
+});
+
 for (const [task, seconds, elsewhere] of [['42', 30, false], ['41', 90, false], ['42', 90, true]]) {
   test(`#300 AC-4 case 2 manual merge of ${task} waits at ${seconds}s (elsewhere=${elsewhere})`, () => {
     const w = listedCoordinatorMerge('working', elsewhere);

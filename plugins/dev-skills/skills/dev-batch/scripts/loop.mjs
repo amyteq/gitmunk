@@ -555,9 +555,8 @@ export function tick(ctx) {
     replaceLock(dir, holder, lr, next && newLock(dir, next.issue, now, lr));
   };
   const ownFree = (k, repo) => {
-    if (st.failedMerges.some(x => keyOf(x) === k)) return !liveRows.has(k) && keyOf(finishedMerge(repo)) !== k;
-    // A paused batch or a row that cannot merge yet must not keep the lock after the wait for a failed launch has ended.
-    if (liveRows.has(k) && !remembered.some(x => keyOf(x) === k)) return false;
+    if (liveRows.has(k)) return false; // Check active rows after matching listed workers to their PRs.
+    if (st.failedMerges.some(x => keyOf(x) === k)) return keyOf(finishedMerge(repo)) !== k;
     if (rows.some(r => keyOf(r) === k && r.status === 'merged')) return true;
     // Deleting the row retires a takeover record that no account could identify.
     return !listedHolders(k, repo, true).length
@@ -730,14 +729,22 @@ export function tick(ctx) {
       Object.assign(f, { heldAsker: 'merge', ownerAnswer: row.released && f.possibleMerge !== 'listed' ? f.ownerAnswer : null });
     if (f?.possibleMerge) merging.add(keyOf(row));
   }
+  const pendingReleases = st.pendingMergeReleases ?? [];
+  delete st.pendingMergeReleases;
   for (const [repo, holder] of holders) {
     const lr = lockRepo(repo);
     if (!holder || !ownLock(dir, holder, lr)) continue;
     const k = keyOf({ repo, issue: holder.issue });
+    if (!liveRows.has(k) || st.failedMerges.some(x => keyOf(x) === k)) continue;
+    const expired = pendingReleases.includes(holder.id) || remembered.some(x => keyOf(x) === k);
     const listed = rows.find(row => repoOf(row) === repo && facts.get(keyOf(row))?.possibleMerge === 'listed');
-    if (!listed || !liveRows.has(k) || merging.has(k)) continue;
-    replaceLock(dir, holder, lr, newLock(dir, listed.issue, now, lr));
-    holders.set(repo, readLock(dir, lr));
+    if (!merging.has(k) && (listed || expired)) {
+      if (listed) replaceLock(dir, holder, lr, newLock(dir, listed.issue, now, lr));
+      else release(repo, holder);
+      holders.set(repo, readLock(dir, lr));
+    }
+    // A worker or the guard can delay release. Retry only this claim, even while paused.
+    if (expired && sameLock(holder, holders.get(repo))) (st.pendingMergeReleases ??= []).push(holder.id);
   }
   const order = dispatchOrder(rows.map(row => {
     const f = facts.get(keyOf(row));
