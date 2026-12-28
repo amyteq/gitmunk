@@ -50,7 +50,7 @@ const LIVE = new Set(['working', 'blocked', 'limited', 'unknown']);
 const IDLE = new Set(['done', 'blocked', 'limited']); // stoppable once the stage's fact is in; never working or unknown
 const JUDGMENT = new Set(['refine-not-ready', 'refine-owner-unknown', 'owner-reply', 'implement-handoff', 'review-blocked', 'review-budget-exhausted', 'stall', 'stage-failed', 'merge-stopped', 'session-blocked', 'issue-closed']);
 const ATTEMPTS = 2;
-const STALL_MS = 4 * 60 * 60 * 1000;
+export const STALL_MS = 4 * 60 * 60 * 1000;
 
 // Next texts that are waits, not decisions: a row showing one re-reads GitHub every tick.
 const WAITING = {

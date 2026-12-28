@@ -4465,6 +4465,232 @@ function checkDeletedMergeLock(w, minute) {
   assert.deepEqual(rowOf(w, 42), waitingForLock);
 }
 
+function secondBatch(w) {
+  const other = world({ root: w.root, key: 'i99', rows: [row(1, 43)], accounts: [] });
+  writeFileSync(join(other.dir, 'settings.json'), JSON.stringify({ ...other.ctx().settings, accounts: w.accts }));
+  other.claude = w.claude;
+  other.issues[43] = { pr: { number: 60, approved: true } };
+  return other;
+}
+
+test('#300 AC-2 case 1 a failed launch keeps the lock against a second batch', () => {
+  const w = failedMerge();
+  w.unreadable.clear();
+  w.agent('er-pr50m', { state: 'working', record: false });
+  const lock = lockIn(w, REPO);
+  assert.equal(lock?.issue, 41);
+  assert.deepEqual(secondBatch(w).tick(T(10, 36)).launched, []);
+  assert.deepEqual(lockIn(w, REPO), lock);
+});
+
+const mergeStart = new Date(T(10, 35)).toISOString();
+const rememberedMerge = { issue: 41, pr: 50, name: 'er-pr50m', account: 'A1', startedAt: mergeStart };
+
+test('#300 AC-2 case 3 a launch that cannot start leaves neither a lock nor a remembered merge', () => {
+  const w = world({ rows: [row(1, 41)] });
+  w.issues[41] = { pr: { number: 50, approved: true } };
+  const cli = w.claude;
+  w.claude = (cmd, args, opts) => args[0] === '--bg' ? { code: null, error: { code: 'ENOENT' } } : cli(cmd, args, opts);
+  assert.ok(w.tick(T(10)).events.some(e => e.type === 'launch-failed'));
+  assert.equal(lockIn(w, REPO), null);
+  assert.deepEqual(w.loop().failedMerges, []);
+});
+
+for (const [seconds, reason] of [[30, 'done'], [300, 'absent'], [120, 'absent'], [30, 'merged'], [30, 'account removed']]) {
+  test(`#300 AC-2 case 4 and AC-4 cases 3–4 release the lock at ${seconds}s (${reason})`, () => {
+    const w = failedMerge();
+    w.unreadable.clear();
+    w.issues[41].pr.checks = 'PENDING';
+    if (reason === 'done') w.agent('er-pr50m', { state: 'done', record: false });
+    if (reason === 'merged') w.issues[41].pr.merged = true;
+    const ctx = w.ctx(T(10, 35) + seconds * 1000);
+    if (reason === 'account removed') ctx.settings.accounts.shift();
+    assert.deepEqual(tick(ctx).launched, ['er-pr51m']);
+    assert.equal(lockIn(w, REPO).issue, 42);
+    assert.deepEqual(w.loop().failedMerges, []);
+  });
+}
+
+test('#300 AC-2 a claim replaces only the expired lock it was given and is new', async () => {
+  const { claimLock } = await import('./loop.mjs');
+  const w = world({ rows: [row(1, 41)] });
+  const expired = claimLock(w.dir, 41, T(10)).lock;
+  assert.equal(claimLock(w.dir, 42, T(11)), null);
+  const claim = claimLock(w.dir, 42, T(11), undefined, expired);
+  assert.equal(claim.fresh, true);
+  assert.deepEqual(lockIn(w, REPO), claim.lock);
+  assert.equal(claimLock(w.dir, 43, T(12), undefined, expired), null);
+});
+
+for (const reason of ['done', 'absent']) {
+  test(`#300 AC-2 a paused batch frees the lock once the wait ends (${reason})`, () => {
+    const w = failedMerge();
+    w.unreadable.clear();
+    if (reason === 'done') w.agent('er-pr50m', { state: 'done', record: false });
+    const ctx = now => {
+      const c = w.ctx(now);
+      c.settings.paused = true;
+      return c;
+    };
+    if (reason === 'absent') {
+      tick(ctx(T(10, 36)));
+      assert.equal(lockIn(w, REPO)?.issue, 41);
+    }
+    assert.deepEqual(tick(ctx(T(10, 40))).launched, []);
+    assert.equal(lockIn(w, REPO), null);
+    assert.deepEqual(secondBatch(w).tick(T(10, 41)).launched, ['er-pr60m']);
+  });
+}
+
+for (const n of [1, 2, 4]) {
+  test(`#300 AC-3 case ${n} PR 51 merges ${n === 1 ? 'with checks pending on row 43' : 'on the last tick'}${n === 4 ? ' without a remembered merge' : ''}`, () => {
+    const rows = [row(1, 41, { pr: 50 }), row(2, 42, { status: 'merging', pr: 51, session: 'er-pr51m' })];
+    if (n === 1) rows.push(row(3, 43));
+    const w = world({ rows });
+    w.edit(l => { l.rows.shift(); });
+    if (n !== 4) {
+      writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ failedMerges: [rememberedMerge] }));
+      w.agent('er-pr50m', { state: 'working', record: false });
+    }
+    w.issues[42] = { closed: 'COMPLETED', pr: { number: 51, merged: true } };
+    w.issues[43] = { pr: { number: 60, approved: true, checks: 'PENDING' } };
+    w.agent('er-pr51m', { stage: 'merge', issue: 42, pr: 51, state: 'done' });
+    writeFileSync(w.lock, JSON.stringify({ key: 'i40', issue: 42, at: mergeStart }));
+    const result = w.tick(T(10, 40));
+    assert.equal(result.complete, n !== 1);
+    assert.equal(w.status()[42], 'merged');
+    if (n === 4) return assert.equal(lockIn(w, REPO), null);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    if (n === 2) {
+      const other = secondBatch(w);
+      assert.deepEqual(other.tick(T(10, 41)).launched, []);
+      w.set('er-pr50m', 'done');
+      assert.deepEqual(other.tick(T(10, 42)).launched, ['er-pr60m']);
+    }
+  });
+}
+
+function finishedMergeWorker(source, state, status) {
+  const w = world({ rows: [row(1, 41, { pr: 50 }), row(2, 42)] });
+  w.issues[42] = { pr: { number: 51, approved: true } };
+  if (source === 'merged') {
+    w.prs[`${REPO}#50`] = issueNode(41, { pr: { number: 50, approved: true } }).closedByPullRequestsReferences.nodes[0];
+    w.issues[41] = { closed: 'COMPLETED', pr: { number: 52, merged: true } };
+  } else w.edit(l => { l.rows.shift(); });
+  if (source === 'merged' || source === 'remembered')
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ failedMerges: [rememberedMerge] }));
+  writeFileSync(w.lock, JSON.stringify({ key: 'i40', issue: 41, at: mergeStart }));
+  w.agent('er-pr50m', { state, status, record: source === 'recorded', stage: 'merge', issue: 41, pr: 50 });
+  return w;
+}
+
+test('#300 AC-3 case 3 closing through PR 52 keeps the lock for PR 50', () => {
+  const w = finishedMergeWorker('merged', 'working');
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(w.status()[41], 'merged');
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.equal(lockIn(w, REPO).at, mergeStart);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+});
+
+test('#300 AC-3 the merge of a deleted row takes a lock that is already free', () => {
+  const w = finishedMergeWorker('remembered', 'working');
+  rmSync(w.lock);
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+});
+
+test('#300 AC-3 the oldest finished merge takes the lock and hands it on when it ends', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42), row(3, 43)] });
+  w.edit(l => { l.rows.splice(0, 2); });
+  w.issues[43] = { pr: { number: 60, approved: true } };
+  const later = { ...rememberedMerge, issue: 42, pr: 51, name: 'er-pr51m', startedAt: new Date(T(10, 36)).toISOString() };
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ failedMerges: [rememberedMerge, later] }));
+  writeFileSync(w.lock, JSON.stringify({ key: 'i40', issue: 42, at: later.startedAt }));
+  w.agent('er-pr50m', { state: 'working', record: false });
+  w.agent('er-pr51m', { state: 'blocked', record: false });
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.deepEqual(w.pending(), []);
+  w.set('er-pr50m', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 42);
+  assert.deepEqual(w.pending().map(e => [e.type, e.task, e.session]), [['session-blocked', 42, 'er-pr51m']]);
+});
+
+for (const [seconds, deleted, elsewhere] of [[30, false, false], [90, true, false], [90, false, true]]) {
+  test(`#300 AC-4 case 1 wait ${seconds}s for a missing merge (deleted=${deleted}, elsewhere=${elsewhere})`, () => {
+    const w = failedMerge();
+    w.unreadable.clear();
+    if (deleted) w.edit(l => { l.rows.shift(); });
+    if (elsewhere) w.agent('er-pr50m', { state: 'working', record: false, cwd: '/elsewhere' });
+    assert.deepEqual(w.tick(T(10, 35) + seconds * 1000).launched, []);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    assert.deepEqual(w.loop().failedMerges.map(x => x.name), ['er-pr50m']);
+  });
+}
+
+for (const source of ['remembered', 'unrecorded', 'recorded', 'merged']) {
+  for (const status of ['idle', 'busy', 'blocked']) {
+    const blocked = status === 'blocked';
+    if (blocked && ['recorded', 'merged'].includes(source)) continue;
+    test(`#300 AC-5 case ${blocked ? 1 : 2} and case 3 report the ${source} ${status} merge once`, () => {
+      const w = finishedMergeWorker(source, blocked ? 'blocked' : 'working', status);
+      const reports = () => w.pending().map(e => [e.type, e.task, e.session, e.account]);
+      if (!blocked) {
+        assert.deepEqual(w.tick(T(10, 40)).launched, []);
+        assert.deepEqual(w.tick(T(14, 34)).launched, []);
+        assert.deepEqual(reports(), []);
+      }
+      assert.deepEqual(w.tick(blocked ? T(10, 40) : T(14, 35)).launched, []);
+      const expected = [[blocked ? 'session-blocked' : 'stall', 41, 'er-pr50m', 'A1']];
+      assert.deepEqual(reports(), expected);
+      assert.deepEqual(rowOf(w, 42), waitingForLock);
+      w.set('er-pr50m', 'working');
+      for (const now of [T(15), T(19)]) {
+        assert.deepEqual(w.tick(now).launched, []);
+        assert.deepEqual(reports(), expected);
+      }
+    });
+  }
+}
+
+for (const source of ['remembered', 'merged']) {
+  test(`#300 AC-5 name only the ${source} merge that keeps the lock`, () => {
+    const w = finishedMergeWorker(source, 'working', 'busy');
+    w.agent('er-pr50', { state: 'working', stage: 'review', issue: 41, pr: 50 });
+    w.agent('er-pr50m0', { state: 'stopped', stage: 'merge', issue: 41, pr: 50 });
+    if (source === 'merged') w.agent('er-pr70m', { state: 'blocked', record: false });
+    assert.deepEqual(w.tick(T(14, 40)).launched, []);
+    assert.deepEqual(w.pending().filter(e => e.task === 41).map(e => [e.type, e.session]), [['stall', 'er-pr50m']]);
+  });
+}
+
+test('#300 AC-5 a batch does not report the worker behind another batch\'s lock', () => {
+  const w = failedMerge();
+  w.unreadable.clear();
+  w.agent('er-pr50m', { state: 'blocked', record: false });
+  const other = secondBatch(w);
+  for (const now of [T(10, 36), T(15)]) assert.deepEqual(other.tick(now).launched, []);
+  assert.deepEqual(other.pending(), []);
+});
+
+test('#300 AC-5 case 4 stop a recorded blocked merge without a judgment', () => {
+  const w = finishedMergeWorker('recorded', 'blocked');
+  assert.deepEqual(w.tick(T(10, 40)).stopped, ['er-pr50m']);
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr51m']);
+  assert.deepEqual(w.pending(), []);
+});
+
+test('#300 AC-5 case 5 an unreadable account gets only session-unknown', () => {
+  const w = failedMerge();
+  w.edit(l => { l.rows.shift(); });
+  for (const now of [T(10, 40), T(19)]) {
+    assert.deepEqual(w.tick(now).launched, []);
+    assert.deepEqual(w.pending().map(e => [e.type, e.task, e.session, e.account]), [['session-unknown', 41, 'er-pr50m', 'A1']]);
+  }
+});
+
 for (const [n, state] of [[1, 'working'], [1, 'blocked'], [2, 'working']]) {
   test(`#298 AC-6 case ${n} deleted row keeps the lock for ${state} er-pr50m`, () => {
     const w = failedMerge();
@@ -4735,7 +4961,7 @@ test('#289 AC-2 a merge that started despite a launch error takes the lock after
   w.launchFails = true;
   assert.ok(w.tick(T(10, 35)).events.some(e => e.type === 'launch-failed' && e.session === 'er-pr50m'));
   assert.deepEqual(w.sessions(), []);
-  assert.equal(lockIn(w, REPO), null);
+  assert.equal(lockIn(w, REPO).issue, 41);
   w.launchFails = false;
   delete w.onLaunch;
   w.issues[41].closed = 'NOT_PLANNED';
@@ -7369,13 +7595,13 @@ test('a limited merge whose replacement failed to launch gives up its merge lock
   assert.equal(JSON.parse(readFileSync(w.lock, 'utf8')).issue, 43);
 });
 
-test('a merge launch beside its row\'s working review session that fails to launch leaves no merge lock (#58 AC-1 b)', () => {
+test('a failed merge launch beside its row\'s working review session keeps the merge lock (#58 AC-1 b)', () => {
   const w = world({ rows: [row(1, 41, { status: 'owner', next: 'waiting for merge authorization', pr: 50, session: 'er-pr50' })] });
   w.issues[41] = { refined: true, pr: { number: 50, approved: true } };
   w.agent('er-pr50', { state: 'working', stage: 'review', issue: 41, pr: 50 }); // the owner released the merge while the review session still runs
   w.launchFails = true;
   assert.deepEqual(w.tick(T(10)).launched, []);
-  assert.deepEqual([w.launches().length, existsSync(w.lock)], [1, false]);
+  assert.deepEqual([w.launches().length, lockIn(w, REPO).issue], [1, 41]);
 });
 
 test('a merge session that started although its launch reported an error keeps the merge lock while its slot is full, and is adopted (#58 AC-1 b)', () => {

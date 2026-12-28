@@ -2307,6 +2307,106 @@ function listedCoordinatorMerge(state, elsewhere = false) {
   return w;
 }
 
+test('#300 AC-2 case 2 a failed manual launch keeps the lock', () => {
+  const w = world();
+  assert.equal(w.init().code, 0);
+  w.set(v => { v.node = refinedNode(REPO, 41); v.launchFails = true; });
+  const result = w.cli('launch', '--task', '41', '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'launch-failed'], result.text);
+  assert.deepEqual(json(w.file('loop.json')).failedMerges.map(x => x.name), ['er-pr50m']);
+  assert.equal(json(join(dirname(w.dir), 'merge.lock')).issue, 41);
+});
+
+function ageFailedMerge(w, seconds) {
+  const st = json(w.file('loop.json'));
+  st.failedMerges[0].startedAt = new Date(Date.now() - seconds * 1000).toISOString();
+  saveJson(w.file('loop.json'), st);
+  return new Date(Date.parse(st.failedMerges[0].startedAt) + 120_000).toISOString();
+}
+
+test('#300 AC-2 case 3 a manual launch that cannot start leaves no lock or wait', () => {
+  const { w, pick } = reviewInterview('merge');
+  assert.equal(preventSpawn(w, pick).retryable, true);
+  assert.equal(existsSync(join(dirname(w.dir), 'merge.lock')), false);
+  assert.deepEqual(json(w.file('loop.json')).failedMerges ?? [], []);
+});
+
+test('#300 AC-2 case 5 manual merge takes over a finished launch before another tick', () => {
+  const w = listedCoordinatorMerge('done');
+  const lock = join(dirname(w.dir), 'merge.lock');
+  assert.equal(json(lock).issue, 41);
+  const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.equal(result.out?.launched, 'er-pr51m', result.text);
+  assert.equal(json(lock).issue, 42);
+});
+
+test('#300 AC-2 a manual merge cannot replace a lock renewed during the listing', () => {
+  const w = listedCoordinatorMerge('done');
+  const lock = join(dirname(w.dir), 'merge.lock');
+  const renewed = { ...json(lock), id: 'renewed' };
+  w.set(v => { v.duringListing = { path: lock, text: JSON.stringify(renewed) }; });
+  const result = w.cli('launch', '--task', '42', '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'merge-lock-held'], result.text);
+  assert.deepEqual(json(lock), renewed);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+});
+
+for (const [task, seconds, elsewhere] of [['42', 30, false], ['41', 90, false], ['42', 90, true]]) {
+  test(`#300 AC-4 case 2 manual merge of ${task} waits at ${seconds}s (elsewhere=${elsewhere})`, () => {
+    const w = listedCoordinatorMerge('working', elsewhere);
+    if (!elsewhere) w.set(v => { v.agents[w.accts[0].dir] = []; });
+    const retry = ageFailedMerge(w, seconds);
+    const result = w.cli('launch', '--task', task, '--stage', 'merge');
+    assert.deepEqual([result.code, result.out?.error], [1, 'session-unknown'], result.text);
+    assert.match(result.out.detail, /er-pr50m.*A1/);
+    assert.ok(result.out.detail.includes(retry), result.text);
+    assert.equal(w.calls('claude', '--bg').length, 1);
+    assert.equal(json(join(dirname(w.dir), 'merge.lock')).issue, 41);
+  });
+}
+
+function adoptedBlockedMerge() {
+  const w = listedCoordinatorMerge('blocked');
+  const tick = w.cli('tick');
+  assert.equal(tick.code, 0, tick.text);
+  const [worker] = json(w.file('sessions.json'));
+  assert.deepEqual([worker.name, worker.state], ['er-pr50m', 'blocked']);
+  return w;
+}
+
+test('#300 AC-6 case 1 manual merge refuses a recorded blocked worker', () => {
+  const w = adoptedBlockedMerge();
+  const lock = join(dirname(w.dir), 'merge.lock');
+  const before = [json(w.file('sessions.json')), json(lock)];
+  const result = w.cli('launch', '--task', '41', '--stage', 'merge');
+  assert.deepEqual([result.code, result.out?.error], [1, 'session-working'], result.text);
+  assert.match(result.out.detail, /er-pr50m/);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+  assert.deepEqual([json(w.file('sessions.json')), json(lock)], before);
+});
+
+for (const [n, state] of [[2, 'stopped'], [3, 'limited']]) {
+  test(`#300 AC-6 case ${n} manual merge replaces a ${state} worker`, () => {
+    const w = adoptedBlockedMerge();
+    if (state === 'stopped') {
+      w.set(v => {
+        v.agents[w.accts[0].dir][0].state = 'stopped';
+        v.nodes[`${REPO}#42`].labels = { totalCount: 1, nodes: [{ name: 'hold' }] };
+      });
+      const tick = w.cli('tick');
+      assert.deepEqual(tick.out?.launched, [], tick.text);
+      assert.equal(json(w.file('sessions.json'))[0].state, 'stopped');
+    } else {
+      const records = json(w.file('sessions.json'));
+      records[0].state = 'limited';
+      saveJson(w.file('sessions.json'), records);
+      w.set(v => { v.afterStop = 'stopped'; });
+    }
+    const result = w.cli('launch', '--task', '41', '--stage', 'merge');
+    assert.deepEqual([result.code, result.out?.launched], [0, 'er-pr50m2'], result.text);
+  });
+}
+
 for (const [n, task] of [[1, '42'], [2, '41']]) {
   for (const state of ['working', 'blocked']) {
     test(`#298 AC-2 case ${n} manual merge of task ${task} waits for ${state} er-pr50m`, () => {
@@ -2338,6 +2438,7 @@ for (const where of ['done', 'another checkout', 'not listed']) {
   test(`#298 AC-2 case 3 manual merge proceeds with er-pr50m ${where}`, () => {
     const w = listedCoordinatorMerge(where === 'done' ? 'done' : 'working', where === 'another checkout');
     if (where === 'not listed') w.set(v => { v.agents[w.accts[0].dir] = []; });
+    if (where !== 'done') ageFailedMerge(w, 120);
     const result = w.cli('launch', '--task', '42', '--stage', 'merge');
     assert.equal(result.out?.launched, 'er-pr51m', result.text);
   });
@@ -2395,6 +2496,7 @@ test('#296 AC-3 a manual launch for a different PR waits only while A1 is unread
   assert.equal(other.out?.error, 'session-unknown', other.text);
   assert.equal(w.calls('claude', '--bg').length, 1);
   w.set(v => { v.agentsFail = []; });
+  ageFailedMerge(w, 120);
   const readable = w.cli('launch', '--task', '42', '--stage', 'merge');
   assert.equal(readable.out?.launched, 'er-pr51m', readable.text);
 });

@@ -627,7 +627,8 @@ function launchStage(dir, flags) {
     if (old.some((r) => r.state === 'unknown' && (r.transport === 'codex' || (stage === 'implement' && !r.account)))) {
       refuse('session-unknown', { detail: 'cannot verify the previous implement worker' });
     }
-    if (old.some((r) => r.state === 'working')) refuse('session-working', { detail: `${old.findLast((r) => r.state === 'working').name} is still working` });
+    const active = old.findLast(r => r.state === 'working' || (stage === 'merge' && r.state === 'blocked'));
+    if (active) refuse('session-working', { detail: `${active.name} is still ${active.state}` });
     // §8, §12: the loop's limits. The records this launch retires, and the row's limited sessions it stops, free their slot.
     const limited = records.filter((r) => same(r) && r.state === 'limited');
     const display = loop.coordinatorDisplay(dir, s);
@@ -709,16 +710,31 @@ function launchStage(dir, flags) {
       refuse('launch-refused', { detail: 'Codex implementation needs a current ready task awaiting its PR' });
     }
     const now = Date.now();
+    const lockRepo = repo === s.repo ? undefined : repo;
+    const beforeListing = stage === 'merge' && readJson(loop.lockFile(dir, lockRepo));
     const lists = new Map(s.accounts.map((a) => [a.alias, sessions.listAgents(cli(a))]));
     const st = readJson(join(dir, 'loop.json'), {});
-    if (stage === 'merge') for (const merge of st.failedMerges ?? []) {
-      if ((merge.repo ?? s.repo) !== repo || !lists.has(merge.account)) continue;
-      const list = lists.get(merge.account);
-      if (!Array.isArray(list)) {
-        if (!same(merge)) refuse('session-unknown', { detail: `${merge.name} may still be running on ${merge.account}` });
-      } else if (!records.some(r => r.name === merge.name) && loop.listedFailedMerge(merge, list, checkout)) {
-        refuse('session-working', { detail: `${merge.name} is still running on ${merge.account}` });
+    let expiredLock;
+    if (stage === 'merge') {
+      // A listed worker takes precedence over any earlier launch still registering.
+      let unknown;
+      for (const merge of st.failedMerges ?? []) {
+        if ((merge.repo ?? s.repo) !== repo) continue;
+        const list = lists.get(merge.account);
+        if (lists.has(merge.account) && !Array.isArray(list)) {
+          if (!same(merge)) unknown ??= `${merge.name} may still be running on ${merge.account}`;
+          continue;
+        }
+        if (records.some(r => r.name === merge.name)) continue;
+        const wait = list && loop.failedMergeWait(merge, list, checkout, now);
+        if (wait?.running) refuse('session-working', { detail: `${merge.name} is still running on ${merge.account}` });
+        if (wait) unknown ??= `${merge.name} may still be starting on ${merge.account}. Try again at ${wait.retryAt}.`;
+        else if (beforeListing?.issue === merge.issue) {
+          const holder = sameTask(s, { repo, issue: merge.issue });
+          if (!records.some(r => holder(r) && r.stage === 'merge' && loop.RUNNING.has(r.state))) expiredLock = beforeListing;
+        }
       }
+      if (unknown) refuse('session-unknown', { detail: unknown });
     }
     const retiring = old.filter((r) => loop.RUNNING.has(r.state) && !limited.includes(r));
     // Codex needs no Claude account, but a relaunch can retire an earlier Claude worker of the same stage.
@@ -747,7 +763,6 @@ function launchStage(dir, flags) {
     if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
     // The row's repository's one-merge lock (§9), claimed as the loop claims it: refused while another row or batch holds it.
-    const lockRepo = repo === s.repo ? undefined : repo;
     const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
     if (holds.length) refuse('hold-label', { detail: holds.join(', ') });
     let run = {};
@@ -766,7 +781,7 @@ function launchStage(dir, flags) {
       if (selection.waitUntil !== undefined) refuse('no-account', { detail: codex.implementationWait(s, selection.waitUntil) });
     }
     if (pickup && limited.length) claimPickup(true);
-    const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
+    const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo, expiredLock) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
     const releaseLock = () => { if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo); };
     const startedAt = new Date(now).toISOString();
     // §12, R9: stop each limited worker before its replacement can take the slot.
@@ -800,7 +815,7 @@ function launchStage(dir, flags) {
       if (pickup && !launched.notStarted) refuse('launch-failed', { detail: launched.error, session: name });
       if (stage === 'merge' && !launched.notStarted) loop.rememberFailedMerge(dir, st, rec);
       writeJson(join(dir, 'sessions.json'), records);
-      releaseLock();
+      if (launched.notStarted) releaseLock();
       refuse('launch-failed', { detail: launched.error, retryable: nonStart?.(name) });
     }
     writeJson(join(dir, 'sessions.json'), [...records.map((r) => (old.includes(r) && !ENDED.has(r.state) ? { ...r, state: 'stopped', endedAt: r.endedAt ?? startedAt } : r)),
