@@ -4626,6 +4626,24 @@ test('#302 AC-2 case 6 report a stall four hours after PR 50 took the lock', () 
   assert.deepEqual(mergeReports(w), [['stall', 41, 'er-pr50m', 'A1']]);
 });
 
+test('#302 AC-2 a limited merge keeps a ✅ row’s lock and stalls once at four hours if the stop fails', () => {
+  const w = recordedMerge();
+  closeThrough52(w);
+  w.set('er-pr50m', 'blocked');
+  w.logs[w.records[0].id] = "You've hit your session limit · resets 4pm (UTC)\n";
+  w.stopFails = true;
+  const before = lockIn(w, REPO);
+  for (const now of [T(10, 40), T(14, 34), T(14, 35), T(15)]) {
+    const result = w.tick(now);
+    assert.equal(w.status()[41], 'merged');
+    assert.equal(w.sessions()[0].state, 'limited');
+    assert.ok(result.events.some(e => e.type === 'stop-failed' && e.session === 'er-pr50m'));
+    assert.deepEqual(result.launched, []);
+    assert.deepEqual(lockIn(w, REPO), before);
+    assert.deepEqual(mergeReports(w), now < T(14, 35) ? [] : [['stall', 41, 'er-pr50m', 'A1']]);
+  }
+});
+
 for (const state of ['blocked', 'done']) {
   test(`#302 AC-2 case 7 stop a ${state} merge when PR 52 closes the issue`, () => {
     const w = recordedMerge();
@@ -4710,6 +4728,75 @@ test('#302 AC-3 case 6 a library merge does not keep the lock of the source repo
   assert.equal(lockIn(w, LIB)?.issue, 41);
 });
 
+test('#302 AC-3 stopping a finished library merge releases only its lock in the same tick', () => {
+  const w = recordedMerge({ library: true });
+  w.agent('er-pr50m', { alias: 'A2', stage: 'merge', issue: 41, pr: 50, state: 'working' });
+  writeFileSync(w.lock, JSON.stringify({ key: 'i40', issue: 41, at: mergeStart }));
+  w.unreadable.add(w.accts[1].dir);
+  for (const repo of [REPO, LIB]) closeThrough52(w, repo);
+  w.tick(T(10, 40));
+  assert.deepEqual([REPO, LIB].map(repo => lockIn(w, repo)?.issue), [41, 41]);
+  w.set('el-pr50m', 'blocked');
+  assert.deepEqual(w.tick(T(10, 45)).stopped, ['el-pr50m']);
+  assert.equal(lockIn(w, LIB), null);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.deepEqual(w.tick(T(10, 50)).launched, ['el-pr51m']);
+});
+
+function pausedLibraryRetry() {
+  const w = recordedMerge({ library: true });
+  w.agent('el-pr51m', { stage: 'merge', repo: LIB, issue: 42, pr: 51, state: 'stopped' });
+  Object.assign(w.records[1], { limited: true, endedAt: mergeStart });
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  writeFileSync(lockOf(w, LIB), JSON.stringify({ ...lockIn(w, LIB), issue: 42 }));
+  return w;
+}
+
+test('#302 AC-3 a paused batch releases the library lock for an issue absent from the source', () => {
+  const w = pausedLibraryRetry();
+  pausedTick(w, T(10, 40));
+  assert.equal(lockIn(w, LIB)?.issue, 42);
+  w.set('el-pr50m', 'done');
+  pausedTick(w, T(10, 45));
+  assert.equal(lockIn(w, LIB), null);
+});
+
+test('#302 AC-3 a deleted library row takes over a paused retry’s lock until its merge ends', () => {
+  const w = pausedLibraryRetry();
+  w.edit(l => { l.rows.shift(); });
+  assert.deepEqual(pausedTick(w, T(10, 40)).launched, []);
+  assert.equal(at2(w)['el#41'][0], 'removed');
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+  assert.equal(lockIn(w, REPO), null);
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr50m']);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+  w.set('el-pr50m', 'done');
+  assert.deepEqual(w.tick(T(10, 50)).launched, ['el-pr51m2']);
+  assert.equal(lockIn(w, LIB)?.issue, 42);
+});
+
+test('#302 AC-3 a deleted row regains a free lock only once an account lists its recorded worker', () => {
+  const w = recordedMerge();
+  w.edit(l => { l.rows.shift(); });
+  Object.assign(w.records[0], { account: null, id: null, sessionId: null, state: 'unknown' });
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  w.agents[w.accts[0].dir] = [];
+  pausedTick(w, T(10, 40));
+  assert.equal(lockIn(w, REPO), null);
+  assert.deepEqual(mergeReports(w), []);
+  w.agent('er-pr50m', { record: false, state: 'working', status: 'busy' });
+  assert.deepEqual(w.tick(T(10, 45)).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  w.issues[41].pr.merged = true;
+  w.unreadable.add(w.accts[0].dir);
+  assert.deepEqual(w.tick(T(10, 50)).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.deepEqual(mergeReports(w), [['session-unknown', 41, 'er-pr50m', 'A1']]);
+  w.unreadable.clear();
+  w.set('er-pr50m', 'done');
+  assert.deepEqual(w.tick(T(10, 55)).launched, ['er-pr51m']);
+});
+
 test('#302 AC-3 a tick leaves another batch’s lock for the same issue number alone', () => {
   const w = stoppedMerge();
   writeFileSync(join(secondBatch(w).dir, 'lease.json'), JSON.stringify({ host: 'elsewhere', pid: 1 }));
@@ -4750,6 +4837,30 @@ test('#302 AC-4 case 4 report an unreadable recorded worker when PR 52 closes th
     assert.equal(w.status()[41], 'merged');
     assert.equal(lockIn(w, REPO)?.issue, 41);
   }
+});
+
+test('#302 AC-4 interruptions before and after queuing leave one session-unknown judgment', () => {
+  const w = recordedMerge();
+  w.edit(l => { l.rows.shift(); });
+  w.unreadable.add(w.accts[0].dir);
+  w.issues[42] = {};
+  const log = join(w.dir, 'events.jsonl');
+  w.onLaunch = () => mkdirSync(log);
+  assert.throws(() => w.tick(T(10, 40)), { code: 'EISDIR' });
+  rmSync(log, { recursive: true });
+  delete w.onLaunch;
+  assert.equal(w.launches().length, 1);
+  assert.deepEqual(mergeReports(w), []);
+  const interrupt = w.reads + 2;
+  w.onRead = n => { if (n === interrupt) throw new Error('interrupted before ledger write'); };
+  assert.throws(() => w.tick(T(10, 45)), /interrupted before ledger write/);
+  const expected = [['session-unknown', 41, 'er-pr50m', 'A1']];
+  assert.deepEqual(mergeReports(w), expected);
+  for (const now of [T(10, 50), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(mergeReports(w), expected);
+  }
+  assert.deepEqual(w.loop().reportedUnknown, ['er-pr50m']);
 });
 
 test('#302 AC-4 case 6 no unreadable worker judgment for an active merge', () => {

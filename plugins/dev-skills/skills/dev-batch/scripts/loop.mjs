@@ -556,7 +556,7 @@ export function tick(ctx) {
   // A takeover record without an account may never resolve, so it cannot hold the lock for a finished row.
   const stillMerging = x => x.stage === 'merge' && x.account && LIVE.has(x.state) && !mergePrMerged(x, true);
   const finishedMerge = repo => st.failedMerges.find(x => repoOf(x) === repo && !liveRows.has(keyOf(x)))
-    ?? records.find(x => repoOf(x) === repo && !liveRows.has(keyOf(x)) && merged.has(keyOf(x)) && stillMerging(x));
+    ?? records.find(x => repoOf(x) === repo && !liveRows.has(keyOf(x)) && stillMerging(x));
   // After deletion even an unidentified merge can keep the lock. A remembered worker belongs to its own row.
   const listedHolders = (k, repo, deleted) => listedMerges(repo).filter(x => {
     if (!running(x)) return false;
@@ -898,6 +898,7 @@ export function tick(ctx) {
     if (merging.has(keyOf(d.row)) && d.actions.some(a => a.type === 'lock')) acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
   }
   // Finished rows no longer advance. Report workers still holding their lock after the normal stops.
+  const reportedUnknown = new Set(st.reportedUnknown);
   for (const repo of lockRepos) {
     const lr = lockRepo(repo);
     const holder = readLock(dir, lr);
@@ -906,18 +907,18 @@ export function tick(ctx) {
     const k = keyOf(task);
     if (liveRows.has(k)) continue;
     const mergedRow = merged.has(k);
-    const workers = records.filter(r => keyOf(r) === k && r.stage === 'merge' && (running(r) || (r.state === 'unknown' && r.account))
+    const workers = records.filter(r => keyOf(r) === k && r.stage === 'merge' && r.account && LIVE.has(r.state)
       && (!mergedRow || stillMerging(r)));
     for (const x of listedHolders(k, repo, !mergedRow)) workers.push({ ...x, account: x.alias });
     const stalled = now - Date.parse(holder.at) >= STALL_MS;
-    for (const worker of workers) {
-      const { name, account, state } = worker;
+    for (const { name, account, state } of workers) {
       if (state === 'unknown') {
-        if (!worker.reportedUnknown) {
-          ev({ type: 'session-unknown', ...tag(task), stage: 'merge', session: name, account, judgment: true,
-            detail: `Restore access to ${account} to check ${name}, which holds the merge lock for finished task ${ref(task)}.` });
-          worker.reportedUnknown = true;
-        }
+        if (reportedUnknown.has(name)) continue;
+        reportedUnknown.add(name);
+        const detail = `Restore access to ${account} to check ${name}, which holds the merge lock for finished task ${ref(task)}.`;
+        // A tick can stop between queuing the judgment and saving loop.json.
+        if (judgments.some(e => e?.type === 'session-unknown' && e.detail === detail)) continue;
+        ev({ type: 'session-unknown', ...tag(task), stage: 'merge', session: name, account, judgment: true, detail });
         continue;
       }
       if (st.reportedMergeWorkers?.includes(name)) continue;
@@ -1124,7 +1125,12 @@ export function tick(ctx) {
   for (const repo of lockRepos) {
     const lr = lockRepo(repo);
     const holder = readLock(dir, lr);
-    if (!holder || !ownLock(dir, holder, lr) || !liveRows.has(keyOf({ repo, issue: holder.issue }))) continue;
+    if (!holder || !ownLock(dir, holder, lr)) continue;
+    const k = keyOf({ repo, issue: holder.issue });
+    if (!liveRows.has(k)) {
+      if (ownFree(k, repo)) release(repo, holder);
+      continue;
+    }
     if (st.failedMerges.some(x => repoOf(x) === repo)
       || rows.some(r => repoOf(r) === repo && facts.get(keyOf(r))?.possibleMerge)
       || records.some(r => repoOf(r) === repo && r.stage === 'merge' && liveRows.has(keyOf(r)) && LIVE.has(r.state))) continue;
@@ -1254,6 +1260,7 @@ export function tick(ctx) {
     logLines.push(...st.pendingDefaultLog.filter(line => !base.log.some(entry => entry.event === line)));
   }
   flush();
+  if (reportedUnknown.size) st.reportedUnknown = [...reportedUnknown];
   report(rowProblems); // #206: the problems whose events were just written reach disk before anything later in the tick can fail or stop.
   for (const d of decided) if (d.row.recheck && d.actions.some(a => a.kind === 'owner-question' && a.judgment)) rmSync(d.row.recheck);
   const newRows = decided.map((d) => d.next);
