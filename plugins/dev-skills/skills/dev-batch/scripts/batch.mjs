@@ -735,17 +735,13 @@ function launchStage(dir, flags) {
         }
       }
       if (unknown) refuse('session-unknown', { detail: unknown });
-      if (!beforeListing || beforeListing.issue === issue || expiredLock) {
-        // Check every account before claiming a free lock, renewing ours or taking over an expired launch.
-        const matches = loop.mergeInCheckout(s, repo, v2);
-        const recorded = new Set(records.map(r => r.name));
-        for (const [alias, list] of lists) {
-          if (!Array.isArray(list)) continue;
-          const worker = list.find(x => !recorded.has(x.name) && loop.running(x) && matches(x));
-          if (!worker) continue;
-          if (expiredLock && expiredLock.issue !== issue) refuse('merge-lock-held', { lock: expiredLock });
-          refuse('session-working', { detail: `${worker.name} is ${worker.state} on ${alias}` });
-        }
+      const matches = loop.mergeInCheckout(s, repo, v2);
+      const recorded = new Set(records.map(r => r.name));
+      for (const [alias, list] of lists) {
+        const worker = Array.isArray(list) && list.find(x => !recorded.has(x.name) && loop.running(x) && matches(x));
+        if (!worker) continue;
+        if (beforeListing && beforeListing.issue !== issue) refuse('merge-lock-held', { lock: beforeListing });
+        refuse('session-working', { detail: `${worker.name} is ${worker.state} on ${alias}` });
       }
     }
     const retiring = old.filter((r) => loop.RUNNING.has(r.state) && !limited.includes(r));

@@ -145,6 +145,11 @@ if (argv[0] === 'auth') process.stdout.write(JSON.stringify({ loggedIn: !w.logge
 else if (argv[0] === 'agents' && w.agentsFail?.includes(cfg)) process.exit(1);
 else if (argv[0] === 'agents' && w.agentsHang?.includes(cfg)) setTimeout(() => process.exit(1), 60_000);
 else if (argv[0] === 'agents') {
+  if (w.releaseDuringListing) {
+    fs.rmSync(w.releaseDuringListing);
+    delete w.releaseDuringListing;
+    fs.writeFileSync(env.STUB_FIXTURE, JSON.stringify(w));
+  }
   // #202 F033: a file another command writes while takeover resolves its identity
   if (w.duringListing) { fs.mkdirSync(require('node:path').dirname(w.duringListing.path), { recursive: true }); fs.writeFileSync(w.duringListing.path, w.duringListing.text); }
   process.stdout.write(JSON.stringify(w.agents[cfg] ?? []));
@@ -2373,6 +2378,30 @@ for (const [n, name, state, account, elsewhere] of [
     }
   });
 }
+
+test('#304 AC-5 a manual library merge checks listings even if another batch releases its lock', () => {
+  const w = failedCoordinatorMerge(true);
+  const lock = join(w.env.XDG_STATE_HOME, 'dev-batch', LIB, 'merge.lock');
+  mkdirSync(dirname(lock), { recursive: true });
+  const held = { key: 'i99', issue: 41, id: 'other' };
+  saveJson(lock, held);
+  w.set(v => {
+    v.agentsFail = [];
+    v.releaseDuringListing = lock;
+    v.agents[w.accts[0].dir] = [{ id: 'c0ffee70', name: 'el-pr70m', state: 'working', cwd: w.lib }];
+  });
+  const launch = () => w.cli('launch', '--task', `${LIB}#7`, '--stage', 'merge');
+  const refused = launch();
+  assert.deepEqual([refused.code, refused.out?.error], [1, 'merge-lock-held'], refused.text);
+  assert.deepEqual(refused.out.lock, held);
+  assert.equal(existsSync(lock), false);
+  assert.equal(w.calls('claude', '--bg').length, 1);
+  saveJson(lock, held);
+  w.set(v => { v.releaseDuringListing = lock; v.agents[w.accts[0].dir] = []; });
+  const retry = launch();
+  assert.deepEqual([retry.code, retry.out?.launched], [0, 'el-pr51m'], retry.text);
+  assert.equal(json(lock).issue, 7);
+});
 
 test('#302 AC-5 a library launch checks the library checkout and session prefix', () => {
   const w = failedCoordinatorMerge(true);

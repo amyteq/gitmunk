@@ -4665,7 +4665,7 @@ test('#302 AC-2 case 8 PR 50 itself closes the issue while its worker is busy', 
 
 function stoppedMerge(options = { single: true }) {
   const w = recordedMerge(options);
-  w.set('er-pr50m', 'stopped');
+  w.set(w.records[0].name, 'stopped');
   Object.assign(w.records[0], { state: 'stopped', limited: true, endedAt: mergeStart });
   writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
   return w;
@@ -4787,6 +4787,18 @@ test('#304 AC-2 case 5 only the library waits for el-pr70m', () => {
   assert.equal(lockIn(w, REPO)?.issue, 41);
 });
 
+test('#304 AC-2 only the source waits when the library’s PR 70 has merged', () => {
+  const w = v2world([row2(1, REPO, 41), row2(2, LIB, 41)]);
+  for (const issue of [41, lib(41)]) w.issues[issue] = { pr: { number: 50, approved: true } };
+  w.agent('er-pr70m', { state: 'working', record: false });
+  w.agent('el-pr70m', { repo: LIB, state: 'working', record: false });
+  workerPr(w, 70, false);
+  workerPr(w, 70, true, LIB);
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['el-pr50m']);
+  assert.equal(lockIn(w, REPO), null);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+});
+
 for (const [name, state, cwd] of [['er-pr70m', 'done'], ['er-pr70m', 'working', '/other'], ['er-pr70', 'working']]) {
   test(`#304 AC-2 case 6 ignore ${name} ${state}${cwd ? ' elsewhere' : ''}`, () => {
     const w = unrecordedMerge(state, name, cwd);
@@ -4895,6 +4907,34 @@ for (const held of [false, true]) {
   });
 }
 
+test('#304 AC-3 a listed library merge is forgotten when its own PR merges after PR 52', () => {
+  const w = otherPrMerged(false, LIB);
+  writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records.filter(r => r.name !== 'el-pr50m')));
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ failedMerges: [{ ...rememberedMerge, repo: LIB, name: 'el-pr50m' }] }));
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr50m']);
+  w.prs[`${LIB}#50`] = null;
+  const unreadable = w.tick(T(10, 45));
+  assert.ok(!unreadable.githubDown);
+  assert.deepEqual(unreadable.launched, []);
+  assert.equal(w.loop().failedMerges[0].name, 'el-pr50m');
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+  workerPr(w, 50, true, LIB);
+  w.queries.length = 0;
+  assert.deepEqual(w.tick(T(10, 50)).launched, ['el-pr51m']);
+  assert.deepEqual(w.loop().failedMerges, []);
+  assert.equal(w.queries.filter(q => q.includes('pr_50: pullRequest') && !q.includes('repo_0: repository')).length, 1);
+  assert.equal(lockIn(w, LIB)?.issue, 42);
+});
+
+test('#304 AC-3 a deleted row’s remembered worker cannot reclaim a free lock after its PR merges', () => {
+  const w = finishedMergeWorker('remembered', 'working');
+  rmSync(w.lock);
+  workerPr(w, 50, true);
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr51m']);
+  assert.deepEqual(w.loop().failedMerges, []);
+  assert.equal(lockIn(w, REPO)?.issue, 42);
+});
+
 test('#304 AC-3 case 5 a library merge keeps its lock while the source starts its own merge', () => {
   const w = otherPrMerged(false, LIB);
   assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr50m']);
@@ -4919,6 +4959,40 @@ function competingRetry() {
   w.agent('er-pr51m', { stage: 'merge', issue: 42, pr: 51, state: 'working', status: 'busy' });
   return w;
 }
+
+test('#304 AC-3 a retry waits for row 42’s recorded merge after another PR of that row merges', () => {
+  const w = competingRetry();
+  workerPr(w, 51, false);
+  mergedMention(w, 42, 52);
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 42);
+});
+
+test('#304 AC-4 an unseen merge keeps its lock beside a recorded merge', () => {
+  const w = unseenMergeHolder();
+  w.agent('er-pr51m', { stage: 'merge', issue: 42, pr: 51, state: 'working', status: 'busy' });
+  const before = lockIn(w, REPO);
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(lockIn(w, REPO), before);
+});
+
+test('#304 AC-4 a listed merge keeps its lock beside a recorded merge while paused', () => {
+  const w = competingRetry();
+  w.agent('er-pr50m2', { state: 'working', record: false });
+  const before = lockIn(w, REPO);
+  assert.deepEqual(pausedTick(w, T(10, 40)).launched, []);
+  assert.deepEqual(lockIn(w, REPO), before);
+});
+
+test('#304 AC-4 a moved library lock keeps the source as home', () => {
+  const w = stoppedMerge({ library: true });
+  w.agent('el-pr51m', { repo: LIB, stage: 'merge', issue: 42, pr: 51, state: 'working', status: 'busy' });
+  assert.deepEqual(pausedTick(w, T(10, 40)).launched, []);
+  const lock = lockIn(w, LIB);
+  assert.equal(lock?.issue, 42);
+  assert.equal(lock.home, REPO);
+  assert.equal(lock.at, new Date(T(10, 40)).toISOString());
+});
 
 for (const scenario of ['working', 'paused', 'unreadable']) {
   test(`#304 AC-4 case 1 the lock moves from the retry to row 42 (${scenario})`, () => {
@@ -4945,6 +5019,55 @@ test('#304 AC-4 case 3 row 41 retries once PR 51 merges', () => {
   w.issues[42] = { closed: 'COMPLETED', pr: { number: 51, merged: true } };
   assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr50m2']);
   assert.equal(lockIn(w, REPO)?.issue, 41);
+});
+
+function questionAfterMerge(w, repo = REPO, number = 50) {
+  mergedMention(w, 41, number, repo);
+  const issue = w.issues[repo === LIB ? lib(41) : 41];
+  issue.mention.approved = true;
+  issue.comments = [question41()];
+  w.editedAt = new Date(T(10, 25)).toISOString();
+  w.unreadable.add(w.accts[1].dir);
+}
+
+test('#304 AC-6 a question after PR 50 merged leaves row 42 free to merge with A2 unreadable', () => {
+  const w = world({ rows: [row(1, 41), row(2, 42)], accounts: ['A1', 'A2'] });
+  questionAfterMerge(w);
+  w.issues[42] = { pr: { number: 51, approved: true } };
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr51m']);
+  assert.equal(rowOf(w, 41)[1], 'merged; waiting for the issue to close');
+  assert.equal(lockIn(w, REPO)?.issue, 42);
+});
+
+test('#304 AC-6 a held row keeps its question for open PR 50 after PR 52 merges', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold', pr: 50 }), row(2, 42)], accounts: ['A1', 'A2'] });
+  questionAfterMerge(w, REPO, 52);
+  workerPr(w, 50, false);
+  w.issues[41].comments.push(ask('Still working.', new Date(T(10, 38)).toISOString()));
+  w.issues[42] = { pr: { number: 51, approved: true } };
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr51m']);
+  assert.equal(rowOf(w, 41)[1], questionDecision(question41()));
+  assert.equal(w.ledger().rows[0].held, true);
+});
+
+test('#304 AC-6 a finished library row cannot hand its lock to an unseen merge of a merged PR', () => {
+  const w = v2world([row2(1, LIB, 41), row2(2, LIB, 42), row2(3, REPO, 41)], { accounts: ['A1', 'A2'] });
+  questionAfterMerge(w, LIB);
+  w.issues[lib(42)] = { closed: 'COMPLETED', pr: { number: 51, merged: true } };
+  w.issues[41] = { pr: { number: 50, approved: true } };
+  mkdirSync(dirname(lockOf(w, LIB)), { recursive: true });
+  writeFileSync(lockOf(w, LIB), JSON.stringify({ key: 'i40', home: REPO, issue: 42, at: mergeStart }));
+  assert.deepEqual(pausedTick(w, T(10, 40)).launched, []);
+  assert.equal(at2(w)['el#42'][0], 'merged');
+  assert.equal(lockIn(w, LIB), null);
+});
+
+test('#304 AC-6 a recorded worker for merged PR 50 releases the lock while PR 52 is open', () => {
+  const w = recordedMerge();
+  workerPr(w, 50, true);
+  w.issues[41] = { pr: { number: 52, approved: true } };
+  assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr51m']);
+  assert.equal(lockIn(w, REPO)?.issue, 42);
 });
 
 test('#304 AC-6 case 1 a merged PR 51 leaves the released lock to row 43', () => {

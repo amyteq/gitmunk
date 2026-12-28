@@ -548,7 +548,7 @@ export function tick(ctx) {
     const k = keyOf(x);
     if (records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt)) return false;
     const unknown = unreadable.includes(x.account);
-    if (!account.has(x.account) || mergePrMerged(x, unknown)) return false;
+    if (!account.has(x.account) || mergePrMerged(x, true)) return false;
     return unknown || (!recorded.has(x.name) && failedMergeWait(x, agents[x.account], home(repoOf(x)), now));
   });
   const holders = new Map();
@@ -570,7 +570,8 @@ export function tick(ctx) {
     ...st.failedMerges.filter(x => repoOf(x) === repo),
     ...records.filter(x => repoOf(x) === repo && activeMerge(x)),
   ];
-  const possibleMerge = repo => rows.find(r => repoOf(r) === repo && facts.get(keyOf(r))?.possibleMerge);
+  const mayStillMerge = f => f?.possibleMerge && !f.pr?.merged;
+  const possibleMerge = repo => rows.find(r => repoOf(r) === repo && mayStillMerge(facts.get(keyOf(r))));
   const release = (repo, holder) => {
     const lr = lockRepo(repo);
     const ours = ownLock(dir, holder, lr);
@@ -754,7 +755,7 @@ export function tick(ctx) {
     if (pr && q && (isHeld(row) || row.released) && row.next.endsWith(`(${q.url})`)
         && askers.some(x => new Date(x.startedAt) <= Date.parse(q.at) && (running(x) || !laterWorkerActive(row, x, q))))
       Object.assign(f, { heldAsker: 'merge', ownerAnswer: row.released && f.possibleMerge !== 'listed' ? f.ownerAnswer : null });
-    if (f?.possibleMerge) merging.add(keyOf(row));
+    if (mayStillMerge(f)) merging.add(keyOf(row));
   }
   // A listing without a row can delay another merge, but cannot claim a lock or be adopted.
   const unmatchedMerges = new Map();
@@ -1011,7 +1012,7 @@ export function tick(ctx) {
     const pickup = coordinatorRefines && ctx.refine === keyOf(d.row);
     if (!pickup && adopt(d, a, baseName)) { free--; continue; }
     const otherMerge = x => x !== d && repoOf(x.row) === repo && x.facts && merging.has(keyOf(x.row));
-    if (stage === 'merge' && (unmatchedMerges.get(repo).length || d.facts.possibleMerge
+    if (stage === 'merge' && (unmatchedMerges.get(repo).length || mayStillMerge(d.facts)
         || st.failedMerges.some(x => repoOf(x) === repo) || decided.some(otherMerge))) { keep(); continue; }
     const slots = slotsNeeded(s, d.facts.labels, stage); // #58: checked after the cap and adoption; the row's limited sessions free theirs
     if (fullSlot(s, [...records, ...assigned], slots, limited)) { keep(); continue; }
@@ -1175,7 +1176,7 @@ export function tick(ctx) {
       continue;
     }
     const progress = mergesInProgress(repo);
-    if (progress.some(x => keyOf(x) === k) || facts.get(k)?.possibleMerge) continue;
+    if (progress.some(x => keyOf(x) === k) || mayStillMerge(facts.get(k))) continue;
     if (progress.length) replaceLock(dir, holder, lr, newLock(dir, progress[0].issue, now, lr));
     else if (!possibleMerge(repo)) release(repo, holder);
   }
