@@ -2303,6 +2303,135 @@ function failedCoordinatorMerge(otherRepo = false, task = '41') {
   return w;
 }
 
+const earlierMerge = '2026-01-02T09:00:00.000Z';
+
+function manualMerge({ library = false, issue = 41, state = 'limited' } = {}) {
+  const w = multi({ accounts: ['A1', 'A2'] });
+  const repo = library ? LIB : REPO;
+  const name = library ? 'el-pr50m' : 'er-pr50m';
+  if (library) w.set(v => { v.kinds[`${LIB}#41`] = 'Issue'; });
+  const init = library ? w.initWith([{ ...T41, repo }]) : w.init();
+  assert.equal(init.code, 0, init.text);
+  w.set(v => {
+    const node = v.nodes[`${repo}#41`] = refinedNode(repo, 41);
+    const [pr] = node.closedByPullRequestsReferences.nodes;
+    v.prs = { [`${repo}#50`]: pr };
+    const commit = `https://github.com/${repo}/commit/`;
+    pr.comments.nodes.push(decisionComment(1500, `<!-- dev-review-pr: RUN1 round=1 phase=final-review -->\nReviewed head: [x](${commit}${pr.headRefOid})\nBase: [y](${commit}${'b'.repeat(40)})\nVerdict: approval-eligible`, repo));
+  });
+  const lock = join(w.env.XDG_STATE_HOME, 'dev-batch', repo, 'merge.lock');
+  mkdirSync(dirname(lock), { recursive: true });
+  if (issue) saveJson(lock, { key: 'i40', ...(library && { home: REPO }), issue, at: earlierMerge, id: 'prior' });
+  if (issue === 42) saveJson(w.file('loop.json'), { failedMerges: [
+    { issue, pr: 51, name: 'er-pr51m', account: 'A1', startedAt: earlierMerge },
+  ] });
+  if (state) saveJson(w.file('sessions.json'), [
+    { name, stage: 'merge', issue: 41, ...(library && { repo }), pr: 50, attempt: 1, account: 'A1', id: 'c0ffee50', startedAt: earlierMerge, state },
+  ]);
+  const launch = () => w.cli('launch', '--task', library ? `${LIB}#41` : '41', '--stage', 'merge');
+  return { w, lock, name, launch };
+}
+
+for (const [n, library, issue] of [[1, false, 41], [1, true, 41], [2, false, 42]]) {
+  test(`#308 AC-3 case ${n} preserve the ${library ? 'library' : 'source'} lock on ${issue} until the stop succeeds`, () => {
+    const { w, lock, name, launch } = manualMerge({ library, issue });
+    const before = readFileSync(lock, 'utf8');
+    w.set(v => { v.stopFails = true; });
+    assert.equal(launch().out.error, 'stop-failed');
+    assert.deepEqual(w.calls('claude', '--bg'), []);
+    assert.equal(readFileSync(lock, 'utf8'), before);
+    w.set(v => { v.stopFails = false; });
+    assert.equal(launch().out.launched, name + '2');
+    assert.equal(json(lock).issue, 41);
+    assert.equal(json(lock).at, json(w.file('sessions.json')).at(-1).startedAt);
+    assert.notEqual(json(lock).at, earlierMerge);
+  });
+}
+
+test('#308 AC-3 retain a fresh lock when the limited worker cannot be stopped', () => {
+  const { w, lock, launch } = manualMerge({ issue: null });
+  w.set(v => { v.stopFails = true; });
+  assert.equal(launch().out.error, 'stop-failed');
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  const held = json(lock);
+  assert.deepEqual([held.key, held.issue], ['i40', 41]);
+});
+
+for (const race of ['busy guard', 'different holder']) {
+  test(`#308 AC-3 case 3 refuse renewal after the stop (${race})`, () => {
+    const { w, lock, launch } = manualMerge();
+    const other = { key: 'i99', issue: 7, at: earlierMerge, id: 'other' };
+    const busy = race === 'busy guard';
+    const expected = busy ? json(lock) : other;
+    w.set(v => { v.duringStop = { path: busy ? lock + '.guard' : lock, text: busy ? '' : JSON.stringify(other) }; });
+    stubBin(join(w.root, 'bin'), 'claude', CLAUDE + "\nif (argv[0] === 'stop') fs.writeFileSync(w.duringStop.path, w.duringStop.text);");
+    const result = launch();
+    assert.deepEqual([result.code, result.out?.error], [1, 'merge-lock-held'], result.text);
+    assert.deepEqual(w.calls('claude', '--bg'), []);
+    assert.deepEqual(json(lock), expected);
+    assert.deepEqual(json(w.file('sessions.json')).map(r => [r.name, r.state]), [['er-pr50m', 'stopped']]);
+  });
+}
+
+// Leave the fake CLI available for account checks and any stop. Disable it just before launch.
+function cannotStartMerge(w, launch, limited) {
+  const bin = join(w.root, 'bin');
+  if (limited) stubBin(bin, 'claude', CLAUDE + "\nif (argv[0] === 'stop') fs.chmodSync(w.disableLauncher, 0o644);");
+  else stubBin(bin, 'gh', GH + "\nif (argv[1] === '--paginate') fs.chmodSync(w.disableLauncher, 0o644);");
+  const failed = preventSpawn(w, launch);
+  assert.deepEqual([failed.code, failed.out?.error], [1, 'launch-failed'], failed.text);
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+}
+
+for (const [state, library] of [['limited', false], ['stopped', false], ['limited', true]]) {
+  test(`#308 AC-3 case 4 restore the earlier lock time on a certain non-start (${library ? 'library, ' : ''}${state})`, () => {
+    const { w, lock, launch } = manualMerge({ library, state });
+    cannotStartMerge(w, launch, state === 'limited');
+    const restored = json(lock);
+    assert.deepEqual([restored.issue, restored.at], [41, earlierMerge]);
+    assert.ok(restored.id && restored.id !== 'prior');
+    if (library) assert.equal(existsSync(join(dirname(w.dir), 'merge.lock')), false);
+    assert.equal(json(w.file('sessions.json'))[0].state, 'stopped');
+  });
+}
+
+for (const library of [false, true]) {
+  for (const [folder, type] of [['pending', 'session-blocked'], ['delivered', 'stall']]) {
+    test(`#308 AC-3 case 5 skip the ${library ? 'library' : 'source'} name reported by ${folder}/${type}`, () => {
+      const { w, name, launch } = manualMerge({ library, issue: null, state: null });
+      queueJudgment(w.dir, { type, stage: 'merge', task: 41, ...(library && { repo: LIB }), session: name, account: 'A1' }, 1000, 'merge.json');
+      if (folder === 'delivered') {
+        mkdirSync(w.file(folder), { recursive: true });
+        fs.renameSync(w.file('pending/merge.json'), w.file('delivered/merge.json'));
+      }
+      assert.equal(launch().out.launched, name + '2');
+    });
+  }
+}
+
+test('#308 AC-3 case 6 a certain non-start releases a fresh lock', () => {
+  const { w, lock, launch } = manualMerge({ issue: null, state: null });
+  cannotStartMerge(w, launch, false);
+  assert.equal(existsSync(lock), false);
+});
+
+test('#308 AC-3 case 6 a certain non-start releases a claim taken from an expired launch', () => {
+  const { w, lock, launch } = manualMerge({ issue: 42 });
+  cannotStartMerge(w, launch, true);
+  assert.equal(existsSync(lock), false);
+});
+
+test('#308 AC-3 case 7 a possible start retains the renewed lock', () => {
+  const { w, lock, launch } = manualMerge();
+  w.set(v => { v.launchFails = true; });
+  assert.equal(launch().out.error, 'launch-failed');
+  assert.equal(json(w.file('sessions.json'))[0].state, 'stopped');
+  const [merge] = json(w.file('loop.json')).failedMerges;
+  assert.equal(merge.name, 'er-pr50m2');
+  assert.deepEqual([json(lock).issue, json(lock).at], [41, merge.startedAt]);
+  assert.notEqual(json(lock).at, earlierMerge);
+});
+
 function listedCoordinatorMerge(state, elsewhere = false) {
   const w = failedCoordinatorMerge();
   w.set(v => {

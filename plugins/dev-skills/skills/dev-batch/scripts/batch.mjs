@@ -632,7 +632,8 @@ function launchStage(dir, flags) {
     // §8, §12: the loop's limits. The records this launch retires, and the row's limited sessions it stops, free their slot.
     const limited = records.filter((r) => same(r) && r.state === 'limited');
     const display = loop.coordinatorDisplay(dir, s);
-    const assignments = refinements(base.rows, events.judgments(dir), s.repo, display);
+    const judgments = events.judgments(dir);
+    const assignments = refinements(base.rows, judgments, s.repo, display);
     const assigned = assignments.find(same);
     const running = [...records, ...assignments].filter((r) => loop.RUNNING.has(r.state) && !old.includes(r) && !limited.includes(r) && !(r === assigned && stage === 'refine'));
     if (running.length >= s.cap) refuse('at-cap', { detail: `cap ${s.cap}: ${running.map((r) => r.name).join(', ')} hold every slot` });
@@ -769,6 +770,7 @@ function launchStage(dir, flags) {
     const taken = new Set([...records.map((r) => r.name), ...(st.failedMerges ?? []).map(r => r.name), ...base.rows.map((r) => r.session).filter(Boolean),
       ...[...lists.values()].flatMap((l) => (Array.isArray(l) ? l.map((x) => x.name) : []))]);
     if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
+    if (stage === 'merge') for (const name of loop.reportedMergeNames(judgments)) taken.add(name);
     const name = nextFreeName(sessionName({ abbr: loop.abbrOf(s, repo), stage, issue, pr }), taken); // D4: the row's repository's
     // The row's repository's one-merge lock (§9), claimed as the loop claims it: refused while another row or batch holds it.
     const holds = launchHolds({ gh, repo, issue, prs: [row.pr, pr] });
@@ -789,8 +791,9 @@ function launchStage(dir, flags) {
       if (selection.waitUntil !== undefined) refuse('no-account', { detail: codex.implementationWait(s, selection.waitUntil) });
     }
     if (pickup && limited.length) claimPickup(true);
-    const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo, expiredLock) ?? refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) }));
-    const releaseLock = () => { if (claim?.fresh) loop.dropLock(dir, claim.lock, lockRepo); };
+    const lockHeld = () => refuse('merge-lock-held', { lock: readJson(loop.lockFile(dir, lockRepo), {}) });
+    const claim = stage === 'merge' && (loop.claimLock(dir, issue, now, lockRepo, expiredLock, limited.length > 0) ?? lockHeld());
+    const releaseLock = () => { if (claim) loop.undoClaim(dir, claim, lockRepo); };
     const startedAt = new Date(now).toISOString();
     // §12, R9: stop each limited worker before its replacement can take the slot.
     for (const r of limited) {
@@ -803,6 +806,7 @@ function launchStage(dir, flags) {
       r.limited ||= true;
     }
     if (limited.length) writeJson(join(dir, 'sessions.json'), records);
+    if (claim && !loop.renewLock(dir, claim, lockRepo)) lockHeld();
     let nonStart;
     try { if (pickup) nonStart = claimPickup(); }
     catch (error) { releaseLock(); throw error; }

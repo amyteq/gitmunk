@@ -5093,6 +5093,278 @@ for (const library of [false, true]) {
   });
 }
 
+function failedSkippedMerge({ library = false, retry = false } = {}) {
+  const w = library ? v2world([row2(1, LIB, 41), row2(2, REPO, 41)]) : world({ rows: [row(1, 41, retry
+    ? { status: 'merging', pr: 50, session: 'er-pr50m2' } : {})] });
+  w.issues[library ? lib(41) : 41] = { pr: { number: 50, approved: true } };
+  if (library) w.issues[41] = { pr: { number: 50, approved: true, checks: 'PENDING' } };
+  if (retry) {
+    w.agent('er-pr50m2', { stage: 'merge', issue: 41, pr: 50, state: 'stopped', attempt: 2 });
+    Object.assign(w.records[0], { limited: true, endedAt: mergeStart });
+    writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+  }
+  const session = library ? 'el-pr50m' : retry ? 'er-pr50m3' : 'er-pr50m';
+  queueJudgment(w.dir, { type: 'session-blocked', task: 41, ...(library && { repo: LIB }), stage: 'merge', session, account: 'A1' }, T(10, 35));
+  w.launchFails = true;
+  w.tick(T(10, 40));
+  w.launchFails = false;
+  assert.deepEqual(w.launches().map(nameOf), [library ? 'el-pr50m2' : retry ? 'er-pr50m4' : 'er-pr50m2']);
+  return w;
+}
+
+for (const library of [false, true]) {
+  test(`#308 AC-2 case ${library ? 2 : 1} adopt ${library ? 'el-pr50m2 beside er-pr50m' : 'er-pr50m2'} after a launch error`, () => {
+    const w = failedSkippedMerge({ library });
+    const repo = library ? LIB : REPO;
+    const name = library ? 'el-pr50m2' : 'er-pr50m2';
+    w.agent(name, { repo, record: false, state: 'working' });
+    if (library) {
+      w.issues[41].pr.checks = 'SUCCESS';
+      w.agent('er-pr50m', { state: 'working', record: false });
+    }
+    assert.deepEqual(w.tick(T(10, 41)).launched, []);
+    const expected = library ? [[LIB, name], [REPO, 'er-pr50m']] : [[REPO, name]];
+    assert.deepEqual(w.sessions().map(r => [r.repo ?? REPO, r.name, r.attempt, r.account]).sort(),
+      expected.map(([repo, name]) => [repo, name, 1, 'A1']).sort());
+    assert.deepEqual(w.ledger().rows.map(r => [r.repo ?? REPO, r.session]), expected);
+    for (const [repo] of expected) assert.equal(lockIn(w, repo)?.issue, 41);
+    w.set(name, 'done');
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.deepEqual(w.pending().filter(e => e.type === 'merge-stopped').map(e => [e.repo ?? REPO, e.task]), [[repo, 41]]);
+    assert.equal(w.launches().length, 1);
+  });
+}
+
+test('#308 AC-2 case 3 adopt er-pr50m4 as attempt 2', () => {
+  const w = failedSkippedMerge({ retry: true });
+  w.agent('er-pr50m4', { record: false, state: 'working' });
+  assert.deepEqual(w.tick(T(10, 41)).launched, []);
+  assert.deepEqual(w.sessions().map(r => [r.name, r.attempt]), [['er-pr50m2', 2], ['er-pr50m4', 2]]);
+  assert.equal(w.ledger().rows[0].session, 'er-pr50m4');
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+});
+
+test('#308 AC-2 case 4 adopt only er-pr52m when the row changes PR', () => {
+  const w = failedSkippedMerge();
+  workerPr(w, 50, false);
+  w.issues[41].pr = { number: 52, approved: true };
+  for (const name of ['er-pr50m2', 'er-pr52m']) w.agent(name, { state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10, 41)).launched, []);
+  assert.deepEqual(w.sessions().map(r => [r.pr, r.name]), [[52, 'er-pr52m']]);
+  assert.equal(w.ledger().rows[0].session, 'er-pr52m');
+});
+
+function twoFailedMerges() {
+  const w = failedMerge();
+  const st = w.loop();
+  writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ ...st, failedMerges: [...st.failedMerges,
+    { issue: 41, pr: 50, name: 'er-pr50m2', account: 'A2', startedAt: new Date(T(10, 38)).toISOString() }] }));
+  return w;
+}
+
+test('#308 AC-2 adopt the latest of two remembered launches', () => {
+  const w = twoFailedMerges();
+  w.agent('er-pr50m2', { alias: 'A2', state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.sessions().map(r => [r.name, r.account]), [['er-pr50m2', 'A2']]);
+});
+
+test('#308 AC-2 adopt the latest when both remembered workers are working and keep the lock while the earlier one runs', () => {
+  const w = twoFailedMerges();
+  w.unreadable.clear();
+  w.agent('er-pr50m', { state: 'working', record: false });
+  w.agent('er-pr50m2', { alias: 'A2', state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(w.sessions().map(r => [r.name, r.account]), [['er-pr50m2', 'A2']]);
+  assert.equal(w.ledger().rows[0].session, 'er-pr50m2');
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  w.set('er-pr50m2', 'done');
+  assert.deepEqual(w.tick(T(10, 45)).launched, []);
+  assert.deepEqual(adoptions(w), ['er-pr50m2']);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+});
+
+for (const [later, minute, setup] of [
+  ['is unreadable', 40, w => w.unreadable.add(w.accts[1].dir)],
+  ['does not list the worker yet', 39],
+  ['lists the name only in another checkout', 39, w => w.agent('er-pr50m2', { alias: 'A2', state: 'working', record: false, cwd: '/other' })],
+]) {
+  test(`#308 AC-2 adopt the earlier launch when the later account ${later}`, () => {
+    const w = twoFailedMerges();
+    w.issues[42].pr.checks = 'PENDING';
+    w.unreadable.clear();
+    setup?.(w);
+    w.agent('er-pr50m', { state: 'working', record: false });
+    assert.deepEqual(w.tick(T(10, minute)).launched, []);
+    assert.deepEqual(w.sessions().map(r => [r.name, r.account]), [['er-pr50m', 'A1']]);
+    assert.equal(w.ledger().rows[0].session, 'er-pr50m');
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    w.set('er-pr50m', 'done');
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.deepEqual(w.pending().filter(e => e.type === 'merge-stopped').map(e => e.task), [41]);
+  });
+}
+
+test('#308 AC-2 fall back to el-pr50m when only the source checkout lists el-pr50m2', () => {
+  const w = failedSkippedMerge({ library: true });
+  w.agent('el-pr50m2', { state: 'working', record: false });
+  w.agent('el-pr50m', { repo: LIB, state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10, 41)).launched, []);
+  assert.deepEqual(adoptions(w), ['el-pr50m']);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
+});
+
+test('#308 AC-2 adopt er-pr50m2 with an open owner question without reporting it as blocked', () => {
+  const w = failedSkippedMerge();
+  const question = ask(question41().body, new Date(T(10, 41)).toISOString());
+  w.editedAt = new Date(T(10, 40)).toISOString();
+  w.issues[41].comments = [question];
+  w.agent('er-pr50m2', { record: false, state: 'blocked' });
+  w.agents[w.accts[0].dir][0].startedAt = T(10, 40);
+  assert.deepEqual(w.tick(T(10, 42)).launched, []);
+  assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question), 'er-pr50m2']);
+  assert.deepEqual(adoptions(w), ['er-pr50m2']);
+  assert.equal(pendingQuestions(w).length, 1);
+  assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+});
+
+for (const [attempt, name] of [[2, 'er-pr50m'], [3, 'er-pr50m2']]) {
+  test(`#308 AC-2 adopt ${name} below attempt ${attempt} after a manual launch error`, () => {
+    const session = 'er-pr50m' + attempt;
+    const w = world({ rows: [row(1, 41, { status: 'merging', pr: 50, session })] });
+    w.issues[41] = { pr: { number: 50, approved: true } };
+    // B launch stopped the limited worker from takeover before trying the first free name.
+    w.agent(session, { stage: 'merge', issue: 41, pr: 50, state: 'stopped', attempt });
+    w.records[0].limited = true;
+    writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+    if (attempt === 3) queueJudgment(w.dir, { type: 'stall', stage: 'merge', task: 41, session: 'er-pr50m', account: 'A1' }, T(10));
+    writeFileSync(w.lock, JSON.stringify({ key: 'i40', issue: 41, at: mergeStart }));
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify({ failedMerges: [{ ...rememberedMerge, name }] }));
+    w.agent(name, { record: false, state: 'working' });
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    assert.deepEqual(w.sessions().map(r => [r.name, r.attempt]), [[session, attempt], [name, attempt]]);
+    assert.equal(w.ledger().rows[0].session, name);
+    w.set(name, 'done');
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.deepEqual(w.pending().filter(e => e.type === 'merge-stopped').map(e => e.task), [41]);
+  });
+}
+
+test('#308 AC-4 case 1 only judgments remember an unreadable then stalled worker', () => {
+  const w = recordedMerge({ single: true });
+  closeThrough52(w);
+  w.unreadable.add(w.accts[0].dir);
+  const unknown = ['session-unknown', 41, 'er-pr50m', 'A1'];
+  const snapshots = [];
+  for (const now of [T(10, 40), T(10, 45), T(14, 34), T(14, 35), T(19)]) {
+    if (now === T(14, 34)) w.unreadable.clear();
+    assert.deepEqual(w.tick(now).launched, []);
+    assert.deepEqual(mergeWaits(w), now < T(14, 35) ? [unknown] : [unknown, ['stall', 41, 'er-pr50m', 'A1']]);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    snapshots.push(w.loop());
+  }
+  for (const state of snapshots) {
+    assert.ok(!Object.hasOwn(state, 'reportedUnknown'));
+    assert.ok(!Object.hasOwn(state, 'reportedMergeWorkers'));
+  }
+});
+
+test('#308 AC-4 a remembered launch can be reported again if its judgment is removed', () => {
+  const w = failedMerge();
+  w.tick(T(10, 40));
+  const expected = [['session-unknown', 41, 'er-pr50m', 'A1']];
+  assert.deepEqual(mergeWaits(w), expected);
+  const pending = join(w.dir, 'pending');
+  const [report] = readdirSync(pending);
+  rmSync(join(pending, report));
+  w.tick(T(10, 45));
+  assert.deepEqual(mergeWaits(w), expected);
+});
+
+test('#308 AC-4 an earlier unreadable launch does not hide a later worker with the same name', () => {
+  const w = failedMerge();
+  w.tick(T(10, 40));
+  const unknown = ['session-unknown', 41, 'er-pr50m', 'A1'];
+  assert.deepEqual(mergeWaits(w), [unknown]);
+  w.unreadable.clear();
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr50m']);
+  closeThrough52(w);
+  w.unreadable.add(w.accts[0].dir);
+  for (const now of [T(10, 50), T(10, 55)]) {
+    w.tick(now);
+    assert.deepEqual(mergeWaits(w), [unknown, unknown]);
+  }
+});
+
+for (const [other, report] of [
+  ['another worker', { session: 'er-pr51m' }],
+  ['the same name on another account', { account: 'A2' }],
+  ['the same worker while it was readable', { type: 'stall' }],
+]) {
+  test(`#308 AC-4 a report of ${other} does not hide an unreadable worker`, () => {
+    const w = recordedMerge({ single: true });
+    closeThrough52(w);
+    w.unreadable.add(w.accts[0].dir);
+    queueJudgment(w.dir, { type: 'session-unknown', task: 41, stage: 'merge', session: 'er-pr50m', account: 'A1', ...report }, T(10, 38));
+    const before = mergeWaits(w);
+    for (const now of [T(10, 40), T(10, 45)]) {
+      w.tick(now);
+      assert.deepEqual(mergeWaits(w), [...before, ['session-unknown', 41, 'er-pr50m', 'A1']]);
+    }
+  });
+}
+
+test('#308 AC-5 case 1 a status-only hold leaves the worker with an open question unwatched', () => {
+  const question = question41();
+  const w = world({ rows: [row(1, 41, { status: 'owner', pr: 50, session: 'er-pr50m', next: questionDecision(question) })] });
+  w.issues[41] = { pr: { number: 50, approved: true }, comments: [question] };
+  w.agent('er-pr50m', { stage: 'merge', issue: 41, pr: 50, state: 'blocked' });
+  w.edit(l => { l.rows[0].status = 'hold'; });
+  w.tick(T(10, 40));
+  assert.equal(w.ledger().rows[0].next, questionDecision(question));
+  assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+});
+
+for (const [n, worker] of [[2, 'an unmatched listing'], [3, 'a record without an account'], [4, 'a worker whose own PR merged']]) {
+  test(`#308 AC-5 case ${n} a finished row skips ${worker}`, () => {
+    const w = recordedMerge({ single: true });
+    closeThrough52(w);
+    w.tick(T(10, 40));
+    assert.equal(w.status()[41], 'merged');
+    if (n === 2) {
+      w.agent('er-pr70m', { state: 'blocked', record: false });
+      workerPr(w, 70, false);
+    } else if (n === 3) {
+      const unassigned = { ...w.records[0], name: 'er-pr50m2', attempt: 2, account: null, id: null, sessionId: null, state: 'unknown' };
+      writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify([...w.sessions(), unassigned]));
+    } else {
+      w.agent('er-pr53m', { stage: 'merge', issue: 41, pr: 53, state: 'working' });
+      workerPr(w, 53, true);
+    }
+    w.tick(T(14, 35));
+    assert.deepEqual(mergeWaits(w), [['stall', 41, 'er-pr50m', 'A1']]);
+  });
+}
+
+test('#308 AC-5 case 5 a same-name worker on A2 does not match the remembered launch on A1', () => {
+  const w = failedMerge();
+  w.issues[41].pr = { number: 52, approved: true, checks: 'PENDING' };
+  workerPr(w, 50, false);
+  w.agent('er-pr50m', { alias: 'A2', state: 'blocked', record: false });
+  w.tick(T(10, 40));
+  assert.equal(w.ledger().rows[0].pr, 52);
+  assert.deepEqual(mergeWaits(w), [['session-unknown', 41, 'er-pr50m', 'A1']]);
+});
+
+test('#308 AC-5 case 6 a retry under its own lock waits for an unmatched worker', () => {
+  const w = stoppedMerge();
+  w.agent('er-pr70m', { record: false, state: 'blocked' });
+  workerPr(w, 70, false);
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr70m', 'A1']]);
+});
+
 test('#306 AC-3 a merge skips a name reported before an interrupted loop.json save', () => {
   const w = unrecordedMerge('blocked', 'er-pr50m');
   w.onRead = n => { if (n === 2) throw new Error('interrupted before ledger write'); };
@@ -5879,7 +6151,7 @@ test('#302 AC-4 interruptions before and after queuing leave one session-unknown
     w.tick(now);
     assert.deepEqual(mergeReports(w), expected);
   }
-  assert.deepEqual(w.loop().reportedUnknown, ['er-pr50m']);
+  assert.ok(!Object.hasOwn(w.loop(), 'reportedUnknown'));
 });
 
 test('#302 AC-4 case 6 no unreadable worker judgment for an active merge', () => {
