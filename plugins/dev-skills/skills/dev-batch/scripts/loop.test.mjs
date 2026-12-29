@@ -4807,6 +4807,339 @@ for (const [name, state, cwd] of [['er-pr70m', 'done'], ['er-pr70m', 'working', 
   });
 }
 
+// Stage judgments name the worker in the detail. Merge waits carry the stage, session and account.
+const mergeWaits = w => w.pending().filter(e => e.stage === 'merge').map(e => [e.type, e.task, e.session, e.account]);
+const blockedRetry = ['session-blocked', 41, 'er-pr50m2', 'A1'];
+// Row 41 with the recorded er-pr50m and a later recorded worker, which the row names.
+function laterWorker(name, worker, over) {
+  const w = world({ rows: [row(1, 41, { status: 'merging', pr: 50, session: name, ...over }), row(2, 42)] });
+  w.issues[41] = { pr: { number: 50, approved: true } };
+  w.issues[42] = { pr: { number: 51, approved: true } };
+  for (const [n, o] of [['er-pr50m', {}], [name, worker]]) w.agent(n, { stage: 'merge', issue: 41, pr: 50, state: 'working', status: 'busy', ...o });
+  return w;
+}
+
+test('#306 AC-2 case 1 blocked retry', () => {
+  const w = unrecordedMerge('blocked', 'er-pr50m2');
+  for (const now of [T(10, 40), T(10, 45), T(19)]) {
+    assert.deepEqual(w.tick(now).launched, []);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    assert.deepEqual(rowOf(w, 42), waitingForLock);
+    assert.deepEqual(adoptions(w), []);
+    assert.deepEqual(mergeWaits(w), [blockedRetry]);
+  }
+});
+
+test('#306 AC-2 case 1 blocked library retry', () => {
+  const w = v2world([row2(1, LIB, 41), row2(2, LIB, 42), row2(3, REPO, 41)]);
+  for (const issue of [lib(41), 41]) w.issues[issue] = { pr: { number: 50, approved: true } };
+  w.issues[lib(42)] = { pr: { number: 51, approved: true } };
+  w.agent('el-pr50m2', { repo: LIB, state: 'blocked', record: false });
+  for (const now of [T(10, 40), T(19)]) {
+    assert.deepEqual(w.tick(now).launched, now === T(10, 40) ? ['er-pr50m'] : []);
+    assert.equal(lockIn(w, LIB)?.issue, 41);
+    assert.deepEqual(rowOf(w, 42), waitingForLock);
+    assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'el-pr50m2', 'A1']]);
+    assert.equal(w.pending()[0].repo, LIB);
+  }
+});
+
+for (const reason of ['row held', 'batch paused', 'cap full', 'merge off', 'check pending']) {
+  test(`#306 AC-2 case 2 no adoption (${reason})`, () => {
+    const rows = [row(1, 41, { pr: 50 }), row(2, 42)];
+    if (reason === 'cap full') rows.push(row(3, 43, { status: 'implementing', session: 'er-i43a' }));
+    const w = world({ rows, cap: 1, accounts: ['A1', 'A2'] });
+    w.issues[41] = { pr: { number: 50, approved: true } };
+    w.issues[42] = { pr: { number: 51, approved: true } };
+    w.agent('er-pr50m', { state: 'blocked', record: false });
+    if (reason === 'row held') w.edit(l => { l.rows[0].status = 'hold'; });
+    if (reason === 'cap full') {
+      w.issues[43] = { refined: true };
+      w.agent('er-i43a', { alias: 'A2', issue: 43, stage: 'implement', state: 'working' });
+    }
+    if (reason === 'merge off') writeFileSync(join(w.dir, 'settings.json'), JSON.stringify({ ...w.ctx().settings, merge: 'off' }));
+    if (reason === 'check pending') w.issues[41].pr.checks = 'PENDING';
+    for (const now of [T(10, 40), T(19)]) {
+      if (reason === 'batch paused') pausedTick(w, now);
+      else w.tick(now);
+      assert.equal(lockIn(w, REPO)?.issue, 41);
+      assert.deepEqual(adoptions(w), []);
+      assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+    }
+  });
+}
+
+test('#306 AC-2 a merging row without a record of its worker', () => {
+  const w = world({ rows: [row(1, 41, { status: 'merging', pr: 50, session: 'er-pr50m' })] });
+  w.issues[41] = { pr: { number: 50, approved: true } };
+  w.agent('er-pr50m', { state: 'blocked', record: false });
+  for (const now of [T(10, 40), T(19)]) {
+    pausedTick(w, now);
+    assert.deepEqual(rowOf(w, 41), ['merging', '', 'er-pr50m']);
+    assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+  }
+});
+
+test('#306 AC-2 case 3 only the lock holder', () => {
+  const w = unrecordedMerge('blocked', 'er-pr50m2');
+  w.agent('er-pr51m2', { state: 'blocked', record: false });
+  for (const now of [T(10, 40), T(10, 45)]) {
+    w.tick(now);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    assert.deepEqual(mergeWaits(w), [blockedRetry]);
+  }
+  w.set('er-pr50m2', 'done');
+  for (const now of [T(10, 50), T(19)]) {
+    w.tick(now);
+    assert.equal(lockIn(w, REPO)?.issue, 42);
+    assert.deepEqual(mergeWaits(w), [blockedRetry, ['session-blocked', 42, 'er-pr51m2', 'A1']]);
+  }
+});
+
+test('#306 AC-3 case 1 four hours on the lock', () => {
+  const w = unrecordedMerge('working', 'er-pr50m2');
+  w.agents[w.accts[0].dir][0].startedAt = T(6);
+  for (const now of [T(10, 40), T(14, 35), T(14, 45), T(23)]) {
+    w.tick(now);
+    assert.equal(lockIn(w, REPO)?.at, new Date(T(10, 40)).toISOString());
+    assert.deepEqual(mergeWaits(w), now < T(14, 45) ? [] : [['stall', 41, 'er-pr50m2', 'A1']]);
+  }
+});
+
+for (const [state, later, type] of [['working', 'blocked', 'stall'], ['blocked', 'working', 'session-blocked']]) {
+  test(`#306 AC-3 case 2 ${state} then ${later}`, () => {
+    const w = unrecordedMerge(state, 'er-pr50m2');
+    w.tick(T(10, 40));
+    if (state === 'working') w.tick(T(14, 45));
+    const expected = [[type, 41, 'er-pr50m2', 'A1']];
+    assert.deepEqual(mergeWaits(w), expected);
+    w.set('er-pr50m2', later);
+    for (const now of [T(14, 50), T(23)]) {
+      w.tick(now);
+      assert.deepEqual(mergeWaits(w), expected);
+    }
+  });
+}
+
+test('#306 AC-3 case 3 interrupted before saving loop.json', () => {
+  const w = unrecordedMerge('blocked', 'er-pr50m2');
+  w.onRead = n => { if (n === 2) throw new Error('interrupted before ledger write'); };
+  assert.throws(() => w.tick(T(10, 40)), /interrupted before ledger write/);
+  assert.deepEqual(mergeWaits(w), [blockedRetry]);
+  assert.ok(!existsSync(join(w.dir, 'loop.json')) || !w.loop().reportedMergeWorkers);
+  for (const now of [T(10, 45), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(mergeWaits(w), [blockedRetry]);
+  }
+});
+
+for (const [state, type] of [['blocked', 'session-blocked'], ['working', 'stall']]) {
+  test(`#306 AC-4 case 1 held row (${state})`, () => {
+    const w = recordedMerge();
+    const lock = lockIn(w, REPO);
+    w.edit(l => { l.rows[0].held = true; });
+    w.set('er-pr50m', state);
+    for (const now of [T(10, 40), T(14, 34), T(14, 35), T(23)]) {
+      w.tick(now);
+      assert.deepEqual(lockIn(w, REPO), lock);
+      assert.deepEqual(mergeWaits(w), state === 'working' && now < T(14, 35) ? [] : [[type, 41, 'er-pr50m', 'A1']]);
+    }
+  });
+}
+
+for (const reason of ['lost approval', 'check pending']) {
+  test(`#306 AC-4 case 2 recorded worker (${reason})`, () => {
+    const w = recordedMerge();
+    w.set('er-pr50m', 'blocked');
+    if (reason === 'lost approval') w.issues[41].pr.approved = false;
+    else w.issues[41].pr.checks = 'PENDING';
+    for (const now of [T(10, 40), T(19)]) {
+      w.tick(now);
+      assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+    }
+  });
+}
+
+test('#306 AC-4 case 3 blocked retry beside the watched worker', () => {
+  const w = recordedMerge();
+  w.agent('er-pr50m2', { state: 'blocked', record: false });
+  for (const now of [T(10, 40), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(mergeWaits(w), [blockedRetry]);
+  }
+});
+
+test('#306 AC-4 a hold after an input judgment leaves the recorded worker unwatched', () => {
+  const w = recordedMerge();
+  w.set('er-pr50m', 'blocked');
+  w.tick(T(10, 40));
+  assert.deepEqual(w.pending().map(e => e.detail), ['#41: er-pr50m needs input']);
+  w.edit(l => { l.rows[0].status = 'hold'; });
+  for (const now of [T(10, 45), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+  }
+});
+
+test('#306 AC-4 a held row that shows the worker’s question does not watch it', () => {
+  const w = recordedMerge();
+  w.issues[41].comments = [question41()];
+  w.edit(l => { l.rows[0].held = true; });
+  for (const now of [T(10, 40), T(14, 34), T(14, 35), T(23)]) {
+    w.tick(now);
+    assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), 'er-pr50m']);
+    assert.deepEqual(mergeWaits(w), now < T(14, 35) ? [] : [['stall', 41, 'er-pr50m', 'A1']]);
+  }
+});
+
+for (const [name, state, status, next] of [['progressing', 'working', 'reviewing', ''],
+  ['stalled', 'working', 'blocked', 'stalled: no GitHub progress for 4 h (er-pr50)'], ['blocked', 'blocked', 'blocked', 'er-pr50 needs input'],
+  ['asking', 'blocked', 'owner']]) {
+  test(`#306 AC-4 a recorded worker beside a review (${name})`, () => {
+    const w = laterWorker('er-pr50', { stage: 'review', state }, { status: 'reviewing' });
+    w.issues[41].pr.approved = false;
+    if (name === 'progressing') w.issues[41].comments = [ask('Round 1 published.', new Date(T(14)).toISOString())];
+    if (name === 'asking') w.issues[41].comments = [question41()];
+    for (const now of [T(10, 40), T(14, 39), T(14, 40)]) {
+      w.tick(now);
+      assert.deepEqual(mergeWaits(w), now < T(14, 40) ? [] : [['stall', 41, 'er-pr50m', 'A1']]);
+    }
+    assert.deepEqual(rowOf(w, 41), [status, next ?? questionDecision(question41()), 'er-pr50']);
+  });
+}
+
+test('#306 AC-4 a row waiting for the owner’s authorization does not watch its recorded worker', () => {
+  const w = recordedMerge();
+  w.set('er-pr50m', 'blocked');
+  w.issues[41].pr.approved = false;
+  w.issues[41].comments = [ask('<!-- dev-batch:owner issue=41 -->\nWhich format?', '2026-11-19T09:00:00Z')];
+  w.edit(l => { l.authorization = null; });
+  for (const now of [T(10, 40), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(rowOf(w, 41).slice(0, 2), ['owner', 'waiting for the owner\'s authorization']);
+    assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+  }
+});
+
+test('#306 AC-4 a recorded worker whose own PR has merged is not reported under the lock of the next PR', () => {
+  const w = laterWorker('er-pr52m', { pr: 52 }, { pr: 52 });
+  w.set('er-pr50m', 'blocked');
+  workerPr(w, 50, true);
+  w.issues[41].pr = { number: 52, approved: true };
+  w.tick(T(10, 40));
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.deepEqual(rowOf(w, 41), ['merging', '', 'er-pr52m']);
+  assert.deepEqual(w.pending(), []);
+});
+
+test('#306 AC-4 an unreadable account on a held row keeps the lock without a report', () => {
+  const w = recordedMerge();
+  w.edit(l => { l.rows[0].status = 'hold'; });
+  w.unreadable.add(w.accts[0].dir);
+  for (const now of [T(10, 40), T(19)]) {
+    w.tick(now);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    assert.deepEqual(w.pending(), []);
+  }
+});
+
+test('#306 AC-2 the lock still names a remembered merge after the task switches PRs', () => {
+  const w = failedMerge();
+  w.unreadable.clear();
+  workerPr(w, 50, false);
+  w.issues[41].pr = { number: 52, approved: true };
+  w.agent('er-pr50m', { state: 'blocked', record: false });
+  for (const now of [T(10, 40), T(19)]) {
+    assert.deepEqual(w.tick(now).launched, []);
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+  }
+});
+
+test('#306 AC-4 a deferred review leaves the old merge in Session but does not watch it', () => {
+  const w = recordedMerge();
+  w.set('er-pr50m', 'blocked');
+  w.issues[41].pr.approved = false;
+  for (const now of [T(10, 40), T(19)]) {
+    pausedTick(w, now);
+    assert.deepEqual(rowOf(w, 41), ['merging', '', 'er-pr50m']);
+    assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+  }
+});
+
+test('#306 AC-5 case 1 adopted on this tick', () => {
+  const w = unrecordedMerge('blocked', 'er-pr50m');
+  w.tick(T(10, 40));
+  assert.deepEqual(adoptions(w), ['er-pr50m']);
+  assert.deepEqual(w.pending(), []);
+  for (const now of [T(10, 45), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(w.pending().map(e => [e.type, e.detail]), [['session-blocked', '#41: er-pr50m needs input']]);
+  }
+});
+
+test('#306 AC-5 the stage keeps its input judgment after a report while paused', () => {
+  const w = unrecordedMerge('blocked', 'er-pr50m');
+  pausedTick(w, T(10, 40));
+  assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+  w.tick(T(10, 45));
+  assert.deepEqual(adoptions(w), ['er-pr50m']);
+  for (const now of [T(10, 50), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(w.pending().map(e => e.type), ['session-blocked', 'session-blocked']);
+    assert.equal(w.pending()[1].detail, '#41: er-pr50m needs input');
+  }
+});
+
+test('#306 AC-5 the row shows the merge worker’s owner question even if its stop fails', () => {
+  const w = recordedMerge();
+  w.set('er-pr50m', 'blocked');
+  w.issues[41].comments = [question41()];
+  w.stopFails = true;
+  for (const now of [T(10, 40), T(19)]) {
+    w.tick(now);
+    assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question41()), 'er-pr50m']);
+    assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+  }
+});
+
+for (const name of ['er-pr50m', 'er-pr50m2']) {
+  test(`#306 AC-5 recent progress keeps the watched ${name} quiet past four hours on the lock`, () => {
+    const w = name === 'er-pr50m' ? recordedMerge() : laterWorker(name, { attempt: 2 });
+    if (name === 'er-pr50m2') w.set('er-pr50m', 'done');
+    w.tick(T(10, 40));
+    w.issues[41].comments = [ask('Still working.', new Date(T(14)).toISOString())];
+    w.tick(T(14, 40));
+    assert.deepEqual(rowOf(w, 41), ['merging', '', name]);
+    assert.deepEqual(w.pending(), []);
+    w.tick(T(18));
+    assert.deepEqual(w.pending().map(e => e.detail), [`#41: stalled: no GitHub progress for 4 h (${name})`]);
+  });
+}
+
+for (const paused of [false, true]) {
+  for (const [state, type, detail] of [['blocked', 'session-blocked', '#41: er-pr50m needs input'],
+    ['working', 'stall', '#41: stalled: no GitHub progress for 4 h (er-pr50m)']]) {
+    test(`#306 AC-5 case 2 watched worker (${state}, paused=${paused})`, () => {
+      const w = recordedMerge();
+      w.set('er-pr50m', state);
+      for (const now of [T(10, 40), T(14, 40), T(23)]) {
+        if (paused) pausedTick(w, now);
+        else w.tick(now);
+        assert.deepEqual(w.pending().map(e => [e.type, e.detail]), state === 'working' && now < T(14, 40) ? [] : [[type, detail]]);
+      }
+    });
+  }
+}
+
+for (const [name, state, cwd] of [['er-pr50m2', 'done'], ['er-pr50m2', 'blocked', '/other'], ['er-pr50', 'blocked']]) {
+  test(`#306 AC-5 case 3 ignore ${name} ${state}${cwd ? ' elsewhere' : ''}`, () => {
+    const w = unrecordedMerge(state, name, cwd);
+    assert.deepEqual(w.tick(T(10, 40)).launched, ['er-pr50m']);
+    assert.deepEqual(w.pending(), []);
+  });
+}
+
 // A merged mention counts for an open issue only after its implementation started.
 function mergedMention(w, issue, number, repo = REPO) {
   const library = repo === LIB;
@@ -5679,7 +6012,7 @@ test('#300 AC-5 a batch does not report the worker behind another batch\'s lock'
   assert.deepEqual(other.pending(), []);
 });
 
-test('#300 AC-5 a deleted row takes a free lock, reports only its own worker and releases it in the second repository', () => {
+test('#300 AC-5 both repositories report their own worker and the deleted row releases the library lock', () => {
   const w = deletedLibMerge();
   w.agent('er-pr50m', { repo: REPO, issue: 41, pr: 50, stage: 'merge', state: 'working' });
   assert.deepEqual(w.tick(T(10, 40)).launched, []);
@@ -5688,7 +6021,9 @@ test('#300 AC-5 a deleted row takes a free lock, reports only its own worker and
   const source = lockIn(w, REPO);
   assert.equal(source?.issue, 41);
   assert.deepEqual(w.tick(T(14, 40)).launched, []);
-  assert.deepEqual(w.pending().map(e => [e.type, e.repo, e.task, e.session]), [['stall', LIB, 41, 'el-pr50m']]);
+  assert.deepEqual(w.pending().map(e => [e.type, e.repo, e.task, e.session]), [
+    ['stall', REPO, 41, 'er-pr50m'], ['stall', LIB, 41, 'el-pr50m'],
+  ]);
   w.set('el-pr50m', 'done');
   assert.deepEqual(w.tick(T(14, 45)).launched, []);
   assert.equal(lockIn(w, LIB), null);
