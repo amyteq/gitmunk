@@ -5169,19 +5169,50 @@ test('#308 AC-2 adopt the latest of two remembered launches', () => {
   assert.deepEqual(w.sessions().map(r => [r.name, r.account]), [['er-pr50m2', 'A2']]);
 });
 
-test('#308 AC-2 adopt the earlier launch when the later account is unreadable', () => {
+test('#308 AC-2 adopt the latest when both remembered workers are working and keep the lock while the earlier one runs', () => {
   const w = twoFailedMerges();
-  w.issues[42].pr.checks = 'PENDING';
   w.unreadable.clear();
-  w.unreadable.add(w.accts[1].dir);
   w.agent('er-pr50m', { state: 'working', record: false });
+  w.agent('er-pr50m2', { alias: 'A2', state: 'working', record: false });
   assert.deepEqual(w.tick(T(10, 40)).launched, []);
-  assert.deepEqual(w.sessions().map(r => [r.name, r.account]), [['er-pr50m', 'A1']]);
-  assert.equal(w.ledger().rows[0].session, 'er-pr50m');
+  assert.deepEqual(w.sessions().map(r => [r.name, r.account]), [['er-pr50m2', 'A2']]);
+  assert.equal(w.ledger().rows[0].session, 'er-pr50m2');
   assert.equal(lockIn(w, REPO)?.issue, 41);
-  w.set('er-pr50m', 'done');
+  w.set('er-pr50m2', 'done');
   assert.deepEqual(w.tick(T(10, 45)).launched, []);
-  assert.deepEqual(w.pending().filter(e => e.type === 'merge-stopped').map(e => e.task), [41]);
+  assert.deepEqual(adoptions(w), ['er-pr50m2']);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+});
+
+for (const [later, minute, setup] of [
+  ['is unreadable', 40, w => w.unreadable.add(w.accts[1].dir)],
+  ['does not list the worker yet', 39],
+  ['lists the name only in another checkout', 39, w => w.agent('er-pr50m2', { alias: 'A2', state: 'working', record: false, cwd: '/other' })],
+]) {
+  test(`#308 AC-2 adopt the earlier launch when the later account ${later}`, () => {
+    const w = twoFailedMerges();
+    w.issues[42].pr.checks = 'PENDING';
+    w.unreadable.clear();
+    setup?.(w);
+    w.agent('er-pr50m', { state: 'working', record: false });
+    assert.deepEqual(w.tick(T(10, minute)).launched, []);
+    assert.deepEqual(w.sessions().map(r => [r.name, r.account]), [['er-pr50m', 'A1']]);
+    assert.equal(w.ledger().rows[0].session, 'er-pr50m');
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    w.set('er-pr50m', 'done');
+    assert.deepEqual(w.tick(T(10, 45)).launched, []);
+    assert.deepEqual(w.pending().filter(e => e.type === 'merge-stopped').map(e => e.task), [41]);
+  });
+}
+
+test('#308 AC-2 fall back to el-pr50m when only the source checkout lists el-pr50m2', () => {
+  const w = failedSkippedMerge({ library: true });
+  w.agent('el-pr50m2', { state: 'working', record: false });
+  w.agent('el-pr50m', { repo: LIB, state: 'working', record: false });
+  assert.deepEqual(w.tick(T(10, 41)).launched, []);
+  assert.deepEqual(adoptions(w), ['el-pr50m']);
+  assert.equal(lockIn(w, LIB)?.issue, 41);
 });
 
 test('#308 AC-2 adopt er-pr50m2 with an open owner question without reporting it as blocked', () => {
