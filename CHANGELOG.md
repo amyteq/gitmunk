@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.72 makes `dev-batch` report each merge worker the lock holder’s own stage does not watch, including workers the loop has yet to adopt. It reports the worker once, immediately if it needs input or after the lock has named the row for four hours (#306)
+
 - `dev-skills` 0.10.71 makes automatic and manual `dev-batch` merges wait for unrecorded merge workers in the same checkout. The lock follows the running worker’s row until that worker ends or its own PR merges. The loop reports a blocked or stalled worker once (#304)
 
 - `dev-skills` 0.10.70 keeps the `dev-batch` merge lock when another PR closes the issue and reports a finished row’s recorded worker once if its account is unreadable. The loop releases unused locks at the end of each tick. A manual merge waits for unrecorded workers before taking over a failed launch’s lock (#302)
