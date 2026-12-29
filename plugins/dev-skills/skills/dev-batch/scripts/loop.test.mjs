@@ -5035,6 +5035,9 @@ for (const library of [false, true]) {
 for (const race of ['busy guard', 'different holder']) {
   test(`#306 AC-4 a replacement waits if the lock cannot be renewed after the stop (${race})`, () => {
     const w = limitedMerge();
+    w.issues[41].pr.checks = 'PENDING';
+    w.tick(T(10, 55));
+    w.issues[41].pr.checks = 'SUCCESS';
     const other = { key: 'i99', issue: 7, at: mergeStart };
     w.onStop = () => {
       if (race === 'busy guard') writeFileSync(`${w.lock}.guard`, '');
@@ -5042,11 +5045,11 @@ for (const race of ['busy guard', 'different holder']) {
     };
     const result = w.tick(T(11));
     assert.deepEqual([result.stopped, result.launched], [['er-pr50m'], []]);
+    assert.deepEqual(rowOf(w, 41), ['reviewing', 'waiting for checks to finish', 'er-pr50m']);
     if (race === 'different holder') assert.deepEqual(lockIn(w, REPO), other);
-    else {
-      rmSync(`${w.lock}.guard`);
-      assert.deepEqual(w.tick(T(11, 5)).launched, ['er-pr50m2']);
-    }
+    else rmSync(`${w.lock}.guard`);
+    assert.deepEqual(w.tick(T(11, 5)).launched, ['er-pr50m2']);
+    assert.deepEqual(rowOf(w, 41), ['merging', '', 'er-pr50m2']);
   });
 }
 
@@ -5069,18 +5072,35 @@ test('#306 AC-4 a replacement that may have started keeps its renewed lock', () 
   assert.equal(lockIn(w, REPO).at, new Date(T(11)).toISOString());
 });
 
-test('#306 AC-4 a replacement that cannot start keeps the earlier worker’s lock time', () => {
-  const w = recordedMerge({ single: true });
-  const id = w.agent('er-pr50m2', { stage: 'merge', issue: 41, pr: 50, state: 'blocked' });
-  w.logs[id] = "You've hit your session limit · resets 4pm (UTC)\n";
-  const cli = w.claude;
-  w.claude = (cmd, args, opts) => args[0] === '--bg' ? { code: null, error: { code: 'ENOENT' } } : cli(cmd, args, opts);
-  const result = w.tick(T(14, 35));
-  assert.deepEqual(result.stopped, ['er-pr50m2']);
-  assert.ok(result.events.some(e => e.type === 'launch-failed' && e.session === 'er-pr50m3'));
-  assert.equal(lockIn(w, REPO).at, mergeStart);
-  assert.ok(lockIn(w, REPO).id);
-  assert.deepEqual(mergeWaits(w), [['stall', 41, 'er-pr50m', 'A1']]);
+for (const library of [false, true]) {
+  test(`#306 AC-4 a replacement and its retry keep the earlier worker’s lock time when neither starts (${library ? 'library' : 'source'})`, () => {
+    const w = recordedMerge({ single: true, library });
+    const { name, repo } = w.records[0];
+    const id = w.agent(name + '2', { repo, stage: 'merge', issue: 41, pr: 50, state: 'blocked' });
+    w.logs[id] = "You've hit your session limit · resets 4pm (UTC)\n";
+    const cli = w.claude;
+    w.claude = (cmd, args, opts) => args[0] === '--bg' && args.includes(name + '3') ? { code: null, error: { code: 'ENOENT' } } : cli(cmd, args, opts);
+    for (const now of [T(14, 35), T(14, 40)]) {
+      const result = w.tick(now);
+      assert.deepEqual(result.stopped, now === T(14, 35) ? [name + '2'] : []);
+      assert.ok(result.events.some(e => e.type === 'launch-failed' && e.session === name + '3'));
+      assert.deepEqual(result.launched, library && now === T(14, 35) ? ['er-pr50m'] : []);
+      const lock = lockIn(w, repo ?? REPO);
+      assert.deepEqual([lock?.issue, lock?.at], [41, mergeStart]);
+      assert.ok(lock.id);
+      assert.deepEqual(mergeWaits(w), [['stall', 41, name, 'A1']]);
+    }
+  });
+}
+
+test('#306 AC-3 a merge skips a name reported before an interrupted loop.json save', () => {
+  const w = unrecordedMerge('blocked', 'er-pr50m');
+  w.onRead = n => { if (n === 2) throw new Error('interrupted before ledger write'); };
+  assert.throws(() => pausedTick(w, T(10, 40)), /interrupted before ledger write/);
+  assert.deepEqual(mergeWaits(w), [['session-blocked', 41, 'er-pr50m', 'A1']]);
+  assert.ok(!existsSync(join(w.dir, 'loop.json')) || !w.loop().reportedMergeWorkers);
+  w.agents[w.accts[0].dir].length = 0;
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr50m2']);
 });
 
 test('#306 AC-4 a new merge skips a reported name and gets its own input judgment', () => {
@@ -5101,6 +5121,18 @@ test('#306 AC-4 a new merge skips a reported name and gets its own input judgmen
     w.tick(now);
     assert.deepEqual(mergeWaits(w), [first, blockedRetry]);
   }
+});
+
+test('#306 AC-4 a held row that discovers its implementer’s merged PR ignores an unrelated merge worker', () => {
+  const w = world({ rows: [row(1, 41, { status: 'hold', session: 'er-i41a' })] });
+  w.agent('er-pr50m', { stage: 'merge', issue: 41, pr: 50, state: 'working' });
+  w.agent('er-i41a', { stage: 'implement', issue: 41 });
+  w.issues[41] = { closed: 'COMPLETED', pr: { number: 52, merged: true }, mention: { number: 50 } };
+  w.agent('er-pr70m', { state: 'blocked', record: false });
+  w.tick(T(10, 50));
+  const { status, pr } = w.ledger().rows[0];
+  assert.deepEqual([status, pr, lockIn(w, REPO)?.issue], ['merged', 52, 41]);
+  assert.deepEqual(mergeWaits(w), []);
 });
 
 test('#306 AC-4 a hold after an input judgment leaves the recorded worker unwatched', () => {
