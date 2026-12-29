@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.74 keeps the `dev-batch` merge lock when the loop adopts an earlier worker and a later launch may still be running. The loop can find the worker that asked an open owner question even when a later merge worker is running (#310)
+
 - `dev-skills` 0.10.73 makes `dev-batch` find a merge worker by its launch name after an error. Both launch paths skip names reported in stored judgments. Manual retries renew the lock after successful stops and restore the earlier lock time if the replacement could not start (#308)
 
 - `dev-skills` 0.10.72 makes `dev-batch` report each merge worker the lock holder’s own stage does not watch, including workers the loop has yet to adopt. It reports the worker once, immediately if it needs input or after the lock has named the row for four hours (#306)
