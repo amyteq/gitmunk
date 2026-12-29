@@ -158,14 +158,15 @@ function replaceLock(dir, holder, repo, next) {
 export const dropLock = (dir, holder, repo) => replaceLock(dir, holder, repo, null);
 // A launch can renew its own claim or take over the exact lock of an expired launch from this batch.
 // A new issue gets a fresh claim. Return null when another claim or the guard prevents the launch.
-export function claimLock(dir, issue, now, repo, expiredLock) {
+export function claimLock(dir, issue, now, repo, expiredLock, pendingStop = false) {
   return guarded(dir, repo, () => {
     const held = readLock(dir, repo);
     if (held && !(ownLock(dir, held, repo) && (held.issue === issue || sameLock(held, expiredLock)))) return null;
     const lock = newLock(dir, issue, now, repo);
+    if (held && pendingStop) return { lock, previous: held, deferred: true };
     if (held) writeAtomic(lockFile(dir, repo), JSON.stringify(lock));
     else if (!createLock(dir, lock, repo)) return null;
-    return { lock, fresh: !held || held.issue !== issue };
+    return { lock, previous: held, fresh: !held || held.issue !== issue };
   });
 }
 // Another batch's lock is free once that batch's loop is gone (no lease, or its pid is gone on this host) and every
@@ -940,6 +941,11 @@ export function tick(ctx) {
   for (const d of decided) {
     if (merging.has(keyOf(d.row)) && d.actions.some(a => a.type === 'lock')) acquireLock(dir, d.row.issue, now, lockRepo(repoOf(d.row)));
   }
+  const reportedMergeWorkers = new Set(st.reportedMergeWorkers);
+  // A tick can stop between queuing a judgment and saving loop.json.
+  for (const e of judgments) {
+    if (e?.stage === 'merge' && e.session && ['session-blocked', 'stall'].includes(e.type)) reportedMergeWorkers.add(e.session);
+  }
   // #58: one cost-alert per row and batch, recorded by its judgment file in pending/ or delivered/ (none yet: raised again); it changes no row.
   const alerted = judgments.filter((e) => e?.type === 'cost-alert').map((e) => keyOf({ issue: e.task, repo: e.repo }));
   // D9: summed by repository and issue in a `v=2` batch, against the median over every row of every repository.
@@ -1072,14 +1078,13 @@ export function tick(ctx) {
       st.codexAtCap = false;
     }
     if (!onCodex && stage === 'review') st.reviewAtCap = false;
-    const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo));
+    const claim = stage === 'merge' && claimLock(dir, issue, now, lockRepo(repo), undefined, limited.length > 0);
     if (stage === 'merge' && !claim) { keep(); continue; } // another batch took it first
-    // §12, R9: stop the limited worker before launching its replacement.
-    // A failed stop is retried on the next tick; until then nothing launches for the row, and a lock it claimed stays
-    // with it, since a limited merge session may still merge.
+    // §12, R9: a limited worker may still merge. Renew its lock only after the stop succeeds.
     for (const old of limited) if (!d.finishedRefiners.includes(old)) stopSession(old, 'retried', d.next);
     if (limited.some((x) => x.state === 'limited')) { keep(); continue; }
     free += limited.length;
+    if (claim?.deferred && !replaceLock(dir, claim.previous, lockRepo(repo), claim.lock)) { keep(); continue; }
     if (coordinatorRefines) {
       try { if (pickup) ctx.claimPickup?.(); }
       catch (error) { pickupError = error; keep(); continue; }
@@ -1093,7 +1098,7 @@ export function tick(ctx) {
       continue;
     }
     if (stage === 'implement') for (const name of codex.otherManagedNames(dir, repo, issue)) taken.add(name);
-    const name = nextFreeName(baseName, taken, attempt);
+    const name = nextFreeName(baseName, stage === 'merge' ? new Set([...taken, ...reportedMergeWorkers]) : taken, attempt);
     const compaction = stageCompaction(s, onCodex);
     const opts = { name, ...stageModels(s, stage), compaction, mcp: s.mcp ?? 'none', // missing fails closed
       scope: appendedScope({ stage, issue, settings: s, authorization: s.authorization, extra: s.extra, runId: run.runId,
@@ -1110,7 +1115,7 @@ export function tick(ctx) {
     if (launched.error) {
       if (stage === 'merge' && !launched.notStarted) rememberFailedMerge(dir, st, rec);
       records.splice(records.indexOf(rec), 1);
-      if (claim?.fresh && launched.notStarted) dropLock(dir, claim.lock, lockRepo(repo));
+      if (claim && launched.notStarted) replaceLock(dir, claim.lock, lockRepo(repo), claim.previous && { ...claim.previous, id: randomUUID() });
       keep();
       st.launchFailures++;
       ev({ type: 'launch-failed', ...tag(d.row), stage, session: name, account: choice.alias, detail: launched.error }, `${ref(d.row)} ${stage}: ${name} failed to launch on ${route}`);
@@ -1151,11 +1156,6 @@ export function tick(ctx) {
 
   // Report a worker once across blocked and stalled, even if several tasks are waiting for it.
   const reportedUnknown = new Set(st.reportedUnknown);
-  const reportedMergeWorkers = new Set(st.reportedMergeWorkers);
-  // A tick can stop between queuing a judgment and saving loop.json.
-  for (const e of judgments) {
-    if (e?.stage === 'merge' && e.session && ['session-blocked', 'stall'].includes(e.type)) reportedMergeWorkers.add(e.session);
-  }
   const reportMergeWait = (task, { name, account, state }, since, reason) => {
     if (reportedMergeWorkers.has(name)) return;
     const stalled = now - since >= STALL_MS;
