@@ -907,7 +907,7 @@ export function tick(ctx) {
     if (codex.usesCodex(s, stage) || (d.adopt && stage === 'refine' && display.refineOwner === 'coordinator')) return false;
     const repo = repoOf(d.row);
     // A merge launch can skip reported names without advancing the row's attempt.
-    const prior = stage === 'merge' && st.failedMerges.findLast(m => keyOf(m) === keyOf(d.row) && m.pr === d.next.pr);
+    const prior = stage === 'merge' && st.failedMerges.findLast(m => keyOf(m) === keyOf(d.row) && m.pr === d.next.pr && taken.has(m.name));
     const first = prior ? Number(prior.name.slice(baseName.length)) || 1 : attempt;
     for (let n = first; taken.has(attemptName(baseName, n)); n++) {
       const name = attemptName(baseName, n), idle = inactive.get(name)?.agent;

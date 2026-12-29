@@ -2348,6 +2348,15 @@ for (const [n, library, issue] of [[1, false, 41], [1, true, 41], [2, false, 42]
   });
 }
 
+test('#308 AC-3 retain a fresh lock when the limited worker cannot be stopped', () => {
+  const { w, lock, launch } = manualMerge({ issue: null });
+  w.set(v => { v.stopFails = true; });
+  assert.equal(launch().out.error, 'stop-failed');
+  assert.deepEqual(w.calls('claude', '--bg'), []);
+  const held = json(lock);
+  assert.deepEqual([held.key, held.issue], ['i40', 41]);
+});
+
 for (const race of ['busy guard', 'different holder']) {
   test(`#308 AC-3 case 3 refuse renewal after the stop (${race})`, () => {
     const { w, lock, launch } = manualMerge();
@@ -2374,13 +2383,14 @@ function cannotStartMerge(w, launch, limited) {
   assert.deepEqual(w.calls('claude', '--bg'), []);
 }
 
-for (const state of ['limited', 'stopped']) {
-  test(`#308 AC-3 case 4 restore the earlier lock time on a certain non-start (${state})`, () => {
-    const { w, lock, launch } = manualMerge({ state });
+for (const [state, library] of [['limited', false], ['stopped', false], ['limited', true]]) {
+  test(`#308 AC-3 case 4 restore the earlier lock time on a certain non-start (${library ? 'library, ' : ''}${state})`, () => {
+    const { w, lock, launch } = manualMerge({ library, state });
     cannotStartMerge(w, launch, state === 'limited');
     const restored = json(lock);
     assert.deepEqual([restored.issue, restored.at], [41, earlierMerge]);
     assert.ok(restored.id && restored.id !== 'prior');
+    if (library) assert.equal(existsSync(join(dirname(w.dir), 'merge.lock')), false);
     assert.equal(json(w.file('sessions.json'))[0].state, 'stopped');
   });
 }
