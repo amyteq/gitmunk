@@ -5255,22 +5255,23 @@ test('#310 AC-2 case 3 resume when PR 50 merges despite unreadable A2', () => {
   assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr51m']);
 });
 
-function mergeQuestionAt37(w) {
+function askMergeQuestion(w, at = T(10, 37)) {
   w.unreadable.clear();
   w.editedAt = mergeStart;
-  const question = ask(question41().body, new Date(T(10, 37)).toISOString());
+  const question = ask(question41().body, new Date(at).toISOString());
   w.issues[41].comments = [question];
   return question;
 }
 
-for (const [n, scenario, state, reviewed] of [
+for (const [n, scenario, state, reviewed, questionAt] of [
   [1, 'adopt the blocked asker', 'blocked', false],
+  [1, 'adopt the asker when the question falls between the launch and start of er-pr50m2', 'blocked', false, T(10, 38) + 30_000],
   [2, 'record the merge stage after review', 'blocked', true],
   [3, 'record the ended asker’s merge stage', 'done', true],
 ]) {
   test(`#310 AC-3 case ${n} ${scenario}`, () => {
     const w = twoFailedMerges();
-    const question = mergeQuestionAt37(w);
+    const question = askMergeQuestion(w, questionAt);
     if (reviewed) {
       w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50, state: 'stopped' });
       w.records[0].endedAt = mergeStart;
@@ -5292,7 +5293,7 @@ for (const [n, scenario, state, reviewed] of [
 for (const [n, later] of [[4, true], [5, false]]) {
   test(`#310 AC-3 case ${n} adopt er-pr50m3 across a gap ${later ? 'with' : 'without'} er-pr50m4`, () => {
     const w = twoFailedMerges();
-    mergeQuestionAt37(w);
+    askMergeQuestion(w);
     const st = w.loop();
     Object.assign(st.failedMerges[0], { name: 'er-pr50m3', startedAt: new Date(T(10, 36)).toISOString() });
     if (later) st.failedMerges[1].name = 'er-pr50m4';
