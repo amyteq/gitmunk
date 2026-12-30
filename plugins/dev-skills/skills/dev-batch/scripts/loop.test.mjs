@@ -5206,6 +5206,108 @@ for (const [later, minute, setup] of [
   });
 }
 
+function listMergeWorker(w, name, state, minute, alias = 'A1') {
+  w.agent(name, { alias, state, record: false });
+  w.agents[w.accts.find(a => a.alias === alias).dir].at(-1).startedAt = T(10, minute);
+}
+
+function adoptEarlierMerge() {
+  const w = twoFailedMerges();
+  w.unreadable.clear();
+  w.unreadable.add(w.accts[1].dir);
+  listMergeWorker(w, 'er-pr50m', 'working', 36);
+  assert.deepEqual(w.tick(T(10, 40)).launched, []);
+  assert.deepEqual(adoptions(w), ['er-pr50m']);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  w.set('er-pr50m', 'done');
+  return w;
+}
+
+function waitForLaterMerge(w, now) {
+  assert.deepEqual(w.tick(now).launched, []);
+  assert.equal(lockIn(w, REPO)?.issue, 41);
+  assert.deepEqual(rowOf(w, 42), waitingForLock);
+}
+
+test('#310 AC-2 case 1 wait until the later worker ends', () => {
+  const w = adoptEarlierMerge();
+  waitForLaterMerge(w, T(10, 45));
+  waitForLaterMerge(w, T(10, 50));
+  w.unreadable.clear();
+  listMergeWorker(w, 'er-pr50m2', 'working', 39, 'A2');
+  waitForLaterMerge(w, T(10, 55));
+  waitForLaterMerge(w, T(11));
+  w.set('er-pr50m2', 'done');
+  assert.deepEqual(w.tick(T(11, 5)).launched, ['er-pr51m']);
+});
+
+test('#310 AC-2 case 2 resume when the later worker is absent', () => {
+  const w = adoptEarlierMerge();
+  waitForLaterMerge(w, T(10, 45));
+  w.unreadable.clear();
+  assert.deepEqual(w.tick(T(10, 50)).launched, ['er-pr51m']);
+});
+
+test('#310 AC-2 case 3 resume when PR 50 merges despite unreadable A2', () => {
+  const w = adoptEarlierMerge();
+  w.issues[41].pr.merged = true;
+  w.issues[41].closed = 'COMPLETED';
+  assert.deepEqual(w.tick(T(10, 45)).launched, ['er-pr51m']);
+});
+
+function askMergeQuestion(w, at = T(10, 37)) {
+  w.unreadable.clear();
+  w.editedAt = mergeStart;
+  const question = ask(question41().body, new Date(at).toISOString());
+  w.issues[41].comments = [question];
+  return question;
+}
+
+for (const [n, scenario, state, reviewed, questionAt] of [
+  [1, 'adopt the blocked asker', 'blocked', false],
+  [1, 'adopt the asker when the question falls between the launch and start of er-pr50m2', 'blocked', false, T(10, 38) + 30_000],
+  [2, 'record the merge stage after review', 'blocked', true],
+  [3, 'record the ended asker’s merge stage', 'done', true],
+]) {
+  test(`#310 AC-3 case ${n} ${scenario}`, () => {
+    const w = twoFailedMerges();
+    const question = askMergeQuestion(w, questionAt);
+    if (reviewed) {
+      w.agent('er-pr50', { stage: 'review', issue: 41, pr: 50, state: 'stopped' });
+      w.records[0].endedAt = mergeStart;
+      writeFileSync(join(w.dir, 'sessions.json'), JSON.stringify(w.records));
+    }
+    listMergeWorker(w, 'er-pr50m', state, 36);
+    listMergeWorker(w, 'er-pr50m2', 'working', 39, 'A2');
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    const receipt = readReceipts(w.ledger().decisions)[digest(question.url.toLowerCase())];
+    assert.deepEqual({ adopted: adoptions(w), stage: receipt?.stage }, { adopted: state === 'done' ? [] : ['er-pr50m'], stage: 'merge' });
+    assert.equal(lockIn(w, REPO)?.issue, 41);
+    if (state === 'blocked') {
+      assert.deepEqual(rowOf(w, 41), ['owner', questionDecision(question), 'er-pr50m']);
+      assert.deepEqual(w.pending().map(e => e.type), ['owner-question']);
+    }
+  });
+}
+
+for (const [n, later] of [[4, true], [5, false]]) {
+  test(`#310 AC-3 case ${n} adopt er-pr50m3 across a gap ${later ? 'with' : 'without'} er-pr50m4`, () => {
+    const w = twoFailedMerges();
+    askMergeQuestion(w);
+    const st = w.loop();
+    Object.assign(st.failedMerges[0], { name: 'er-pr50m3', startedAt: new Date(T(10, 36)).toISOString() });
+    if (later) st.failedMerges[1].name = 'er-pr50m4';
+    else st.failedMerges.pop();
+    writeFileSync(join(w.dir, 'loop.json'), JSON.stringify(st));
+    listMergeWorker(w, 'er-pr50m', 'done', 35);
+    queueJudgment(w.dir, { type: 'session-blocked', task: 41, stage: 'merge', session: 'er-pr50m2', account: 'A1' }, T(10, 35));
+    listMergeWorker(w, 'er-pr50m3', 'blocked', 36);
+    if (later) listMergeWorker(w, 'er-pr50m4', 'working', 39, 'A2');
+    assert.deepEqual(w.tick(T(10, 40)).launched, []);
+    assert.deepEqual(adoptions(w), ['er-pr50m3']);
+  });
+}
+
 test('#308 AC-2 fall back to el-pr50m when only the source checkout lists el-pr50m2', () => {
   const w = failedSkippedMerge({ library: true });
   w.agent('el-pr50m2', { state: 'working', record: false });

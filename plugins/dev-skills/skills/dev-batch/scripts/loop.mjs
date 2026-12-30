@@ -566,7 +566,7 @@ export function tick(ctx) {
   // Resolve failed launches before releasing locks. A deleted row has no stage decision to protect its merge.
   st.failedMerges = (st.failedMerges ?? []).filter(x => {
     const k = keyOf(x);
-    if (records.some(r => keyOf(r) === k && r.stage === 'merge' && r.startedAt > x.startedAt)) return false;
+    if (records.some(r => keyOf(r) === k && r.stage === 'merge' && questionStart(r) > x.startedAt)) return false;
     const unknown = unreadable.includes(x.account);
     if (!account.has(x.account) || mergePrMerged(x, true)) return false;
     return unknown || (!recorded.has(x.name) && failedMergeWait(x, agents[x.account], home(repoOf(x)), now));
@@ -906,19 +906,22 @@ export function tick(ctx) {
   function adopt(d, { stage, attempt, search, refiner }, baseName = refiner?.name ?? nameFor(d, stage)) {
     if (codex.usesCodex(s, stage) || (d.adopt && stage === 'refine' && display.refineOwner === 'coordinator')) return false;
     const repo = repoOf(d.row);
-    // A merge launch can skip reported names without advancing the row's attempt.
-    const prior = stage === 'merge' && st.failedMerges.findLast(m => keyOf(m) === keyOf(d.row) && m.pr === d.next.pr && inRepo(repo, adoptable.get(m.name)?.agent));
+    const possibleProgress = !search && stage !== 'merge' ? d.facts.ownerAnswer : null;
+    const startedTooLate = agent => d.adopt && new Date(agent.startedAt) > Date.parse(possibleProgress?.at ?? d.facts.ownerQuestion.at);
+    // A merge launch can skip reported names. Start the search at the latest eligible name so we don't skip the asker.
+    const prior = stage === 'merge' && st.failedMerges.findLast(m => {
+      const agent = adoptable.get(m.name)?.agent;
+      return keyOf(m) === keyOf(d.row) && m.pr === d.next.pr && inRepo(repo, agent) && !startedTooLate(agent);
+    });
     const first = prior ? Number(prior.name.slice(baseName.length)) || 1 : attempt;
     for (let n = first; taken.has(attemptName(baseName, n)); n++) {
       const name = attemptName(baseName, n), idle = inactive.get(name)?.agent;
       if (d.adopt && inRepo(repo, idle) && new Date(idle.startedAt || 0) <= Date.parse(d.facts.ownerQuestion.at)
           && !laterWorkerActive(d.row, idle, d.facts.ownerQuestion)) d.asker = d.adopt;
       const listed = refiner && running(refiner) ? { alias: refiner.alias, agent: refiner } : adoptable.get(name);
-      if (!inRepo(repo, listed?.agent)) continue;
+      if (!inRepo(repo, listed?.agent) || startedTooLate(listed.agent)) continue;
       const { alias, agent } = listed;
       if (!d.adopt && stage === 'refine' && agent.state === 'working' && agent.status === 'idle') continue;
-      const possibleProgress = !search && stage !== 'merge' ? d.facts.ownerAnswer : null;
-      if (d.adopt && new Date(agent.startedAt) > Date.parse(possibleProgress?.at ?? d.facts.ownerQuestion.at)) continue;
       adoptable.delete(agent.name);
       const rec = { name: agent.name, stage, issue: d.row.issue, ...(v2 && { repo }), pr: d.next.pr, attempt, account: alias, id: agent.id, sessionId: agent.sessionId,
         startedAt: iso(now), ...listedStart(agent), endedAt: null, state: agent.state };
