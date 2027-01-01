@@ -1829,6 +1829,8 @@ function twoRuns(ctx) {
   const f = reviewFixture(ctx);
   f.record(f.r1);
   f.record(f.r1, 'writer', { worktree: f.worktree('pr134-writer') });
+  writeFileSync(join(f.r1, 'r1.meta.json'), '{}');
+  writeFileSync(join(f.r1, 'r1.record.json.bak'), '{}');
   writeFileSync(join(f.r1, 'draft.md'), 'draft');
   mkdirSync(join(f.r1, 'snapshots'));
   writeFileSync(join(f.r1, 'snapshots', 'pr.json'), '{}');
@@ -1876,6 +1878,33 @@ test('#314 AC-1 case 2 stale includes the same two runs', (ctx) => {
   const { r1, r2, inv, plan } = twoRuns(ctx);
   inv.mode = 'stale';
   assert.deepEqual(targets(plan(), 'run-dir'), [r1, r2]);
+});
+
+test('#314 AC-1 cases 1 and 2 plan collects the run through a linked TMPDIR in own and stale', (ctx) => {
+  const { root, repo, folders, r1, record } = reviewFixture(ctx);
+  record(r1);
+  symlinkSync(folders[0], folders[1]);
+  const head = git(repo, 'rev-parse', 'HEAD');
+  writeFileSync(join(root, 'gh'), `#!/bin/sh
+case "$*" in
+  "repo view "*nameWithOwner*) echo '${REPO}' ;;
+  "repo view "*defaultBranchRef*) echo main ;;
+  "pr view 134 "*) echo '{"number":134,"state":"MERGED","headRefName":"topic","headRefOid":"${head}"}' ;;
+  "pr list "*) echo '[]' ;;
+  "api repos/${REPO}/commits/main "*) echo '${head}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const env = { ...process.env, PATH: root + ':' + process.env.PATH, TMPDIR: folders[1], DEV_SKILLS_CONFIG: join(root, 'settings.json') };
+  writeFileSync(env.DEV_SKILLS_CONFIG, '{}');
+  for (const mode of ['own', 'stale']) {
+    const out = join(root, mode);
+    const args = [APPLY, 'plan', '--pr', '134', '--mode', mode, '--out', out];
+    const result = spawnSync(process.execPath, args, { cwd: repo, env, encoding: 'utf8', timeout: 15000 });
+    assert.equal(result.status, 0, result.stderr);
+    const { remove, skip } = JSON.parse(readFileSync(join(out, 'plan.json'), 'utf8'));
+    assert.deepEqual(runResults([...remove, ...skip]).map((item) => item.target), [r1], mode);
+  }
 });
 
 test('#314 AC-1 case 3 both temporary folders resolve to one directory', (ctx) => {
@@ -1941,6 +1970,20 @@ for (const [name, setup] of [
   });
 }
 
+test('#314 AC-2 case 7 a missing dev-review-pr and a dangling entry in the other folder leave its linked run in the plan', (ctx) => {
+  const f = reviewFixture(ctx);
+  mkdirSync(f.folders[0]);
+  f.record(f.r2);
+  const broken = join(dirname(f.r2), 'broken');
+  symlinkSync('missing', broken);
+  const saved = f.plan();
+  assert.deepEqual(targets(saved, 'run-dir'), [f.r2]);
+  assert.deepEqual(runResults(saved.skip), []);
+  assert.deepEqual(runResults(f.run(saved, f.plan())).map((item) => item.exit), [0]);
+  assert.deepEqual(readdirSync(f.folders[0]), []);
+  assert.ok(lstatSync(broken).isSymbolicLink());
+});
+
 test('#314 AC-3 case 1 a run link stays and its linked target is judged separately', (ctx) => {
   const f = reviewFixture(ctx);
   f.record(f.r1);
@@ -1960,8 +2003,21 @@ test('#314 AC-3 case 2 a run owned by another user stays', (ctx) => {
   keptInPlan(f, f.r1, 'other-owner');
 });
 
+test('#314 AC-3 cases 1–3 a link takes precedence over another owner and both precede mismatched records', (ctx) => {
+  const f = reviewFixture(ctx);
+  f.record(f.r1, 'review', { run_id: 'wrong' });
+  const link = join(dirname(f.r1), 'alias');
+  symlinkSync(f.r1, link);
+  const uid = process.getuid();
+  ctx.mock.method(process, 'getuid', () => uid + 1).mock.mockImplementationOnce(() => uid);
+  const results = f.run(f.plan());
+  assertKept(results, link, 'not-a-directory');
+  assertKept(results, f.r1, 'other-owner');
+});
+
 for (const [name, change] of [
   ['another PR', (f) => f.record(f.r1, 'writer', { worktree: f.worktree('pr135-writer') })],
+  ['non-string worktree', (f) => f.record(f.r1, 'writer', { worktree: 134 })],
   ['another checkout', (f) => f.record(f.r1, 'writer', { worktree: f.repo + '2/.claude/worktrees/pr134-writer' })],
   ['wrong run ID', (f) => f.record(f.r1, 'review', { run_id: 'r2' })],
   ['missing run ID', (f) => f.record(f.r1, 'review', { run_id: undefined })],
@@ -1991,6 +2047,12 @@ test('#314 AC-3 case 4 hidden processes keep the run', (ctx) => {
   keptInPlan(f, f.r1, 'process-check-unavailable', busyPaths(f.root));
 });
 
+test('#314 AC-3 case 4 an unreadable process directory keeps the run', (ctx) => {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  keptInPlan(f, f.r1, 'process-check-unavailable', busyPaths(join(f.root, 'missing')));
+});
+
 for (const source of ['cwd', 'root', 'fd/3', 'cmdline']) {
   test('#314 AC-3 case 5 busy via ' + source + ' of a single process', (ctx) => {
     const f = reviewFixture(ctx);
@@ -2002,6 +2064,40 @@ for (const source of ['cwd', 'root', 'fd/3', 'cmdline']) {
     keptInPlan(f, f.r1, 'busy', busyPaths(dirname(pid)));
   });
 }
+
+test('#314 AC-3 case 5 a second process in a subdirectory counts despite a missing fd folder and precedes a kept worktree', (ctx) => {
+  const f = withWorktree(ctx);
+  f.inv.worktrees.at(-1).branch = 'other';
+  const proc = join(f.root, 'proc');
+  mkdirSync(join(proc, '1'), { recursive: true });
+  writeFileSync(join(proc, '1/cmdline'), '/usr/lib/systemd/systemd\0');
+  mkdirSync(join(proc, '2/fd'), { recursive: true });
+  symlinkSync(f.path, join(proc, '2/cwd'));
+  keptInPlan(f, f.r1, 'busy', busyPaths(proc));
+});
+
+test('#314 AC-3 case 5 a sibling cwd and a bare run ID on the command line leave the run idle', (ctx) => {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  mkdirSync(f.r1 + '0');
+  f.usage.cwds.push(f.r1 + '0');
+  f.usage.commands.push('review\0--run-id\0r1\0');
+  assert.deepEqual(targets(f.plan(), 'run-dir'), [f.r1]);
+});
+
+test('#314 AC-3 case 5 a command line through a linked temporary folder or relative to it keeps the run busy', (ctx) => {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  symlinkSync(f.folders[0], f.folders[1]);
+  const pid = join(f.root, 'proc', '1');
+  mkdirSync(join(pid, 'fd'), { recursive: true });
+  symlinkSync(f.folders[0], join(pid, 'cwd'));
+  for (const folder of [f.folders[1], '.']) {
+    const prompt = join(folder, 'dev-review-pr/r1/prompt.md');
+    writeFileSync(join(pid, 'cmdline'), '/sbin/init\0--prompt\0' + prompt + '\0');
+    keptInPlan(f, f.r1, 'busy', busyPaths(dirname(pid)));
+  }
+});
 
 test('#314 AC-3 case 6 own keeps a run containing a worktree outside its removal scope', (ctx) => {
   const f = withWorktree(ctx);
@@ -2059,6 +2155,10 @@ for (const [name, reason, change] of [
   ['parent replaced by a symbolic link', 'replanned-away', (f) => {
     renameSync(dirname(f.r1), join(f.root, 'parent'));
     symlinkSync(join(f.root, 'parent'), dirname(f.r1));
+  }],
+  ['temporary folder above dev-review-pr replaced by a symbolic link', 'replanned-away', (f) => {
+    renameSync(f.folders[0], join(f.root, 'moved'));
+    symlinkSync(join(f.root, 'moved'), f.folders[0]);
   }],
   ['last linking record lost', 'replanned-away', (f) => {
     rmSync(join(f.r1, 'review.record.json'));
@@ -2119,6 +2219,21 @@ test('#314 AC-6 case 1 EACCES leaves an owner command and does not stop the next
   const text = renderCloseout(closeoutInput({ cleanup: results }));
   assert.ok(text.includes('| `' + r1 + '` | ⛔ failed (exit EACCES) |'));
   assert.ok(text.includes('```bash\n' + command + '\n```'));
+});
+
+test('#314 AC-6 case 1 a failed child removal leaves every record for a new plan and a successful retry', (ctx) => {
+  const { r1, plan, run } = twoRuns(ctx);
+  const saved = plan();
+  const results = run(saved, saved, { remove(path, options) {
+    if (path === join(r1, 'snapshots')) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    rmSync(path, options);
+  } });
+  assert.equal(runResults(results)[0].exit, 'EACCES');
+  for (const name of ['review', 'writer']) assert.ok(existsSync(join(r1, name + '.record.json')));
+  const retry = plan();
+  assert.deepEqual(targets(retry, 'run-dir'), [r1]);
+  assert.equal(runResults(run(retry, plan()))[0].exit, 0);
+  assert.ok(!existsSync(r1));
 });
 
 test('#314 AC-6 case 2 refused apply reports both runs denied with only the apply --plan command', (ctx) => {

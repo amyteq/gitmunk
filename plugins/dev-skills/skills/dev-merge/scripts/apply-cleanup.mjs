@@ -217,12 +217,14 @@ function reviewRun(path, inv, used) {
     if (!namesPr || record.run_id !== basename(path)) mismatch = true;
   }
   if (!linked) return null;
+  // A command can name the run through a different link to the temporary folder.
+  const runPath = join('dev-review-pr', basename(path));
   const reason = !stat.isDirectory() ? 'not-a-directory'
     : stat.uid !== process.getuid() ? 'other-owner'
     : mismatch ? 'records-mismatch'
     : !used ? 'process-check-unavailable'
     : used.cwds.some((p) => inside(p, path)) || used.paths.some((p) => inside(p, path)) ||
-      used.commands.some((cmd) => cmd.includes(path)) ? 'busy'
+      used.commands.some((cmd) => cmd.includes(runPath)) ? 'busy'
     : null;
   return { path, reason };
 }
@@ -334,9 +336,13 @@ export function execute(item, inv, sh = run, rename = renameSync, { inspect = bu
       const trees = list.status === 0 && !list.error ? parseWorktrees(list.stdout) : [];
       if (trees[0]?.path !== inv.mainCheckout || trees.some((wt) => !wt.path)) return { ...record, exit: null, reason: 'state-unknown' };
       if (trees.some((wt) => inside(wt.path, item.target))) return { ...record, exit: null, reason: 'holds-kept-worktree' };
-      // rmSync unlinks children that are links, including dangling ones.
-      try { remove(item.target, { recursive: true }); }
-      catch (error) { return { ...record, exit: error.code ?? 'error', detail: error.message }; }
+      // Keep the records for the next plan if removing another entry fails.
+      try {
+        for (const name of readdirSync(item.target)) {
+          if (!name.endsWith('.record.json')) remove(join(item.target, name), { recursive: true });
+        }
+        remove(item.target, { recursive: true });
+      } catch (error) { return { ...record, exit: error.code ?? 'error', detail: error.message }; }
       return { ...record, exit: 0 };
     }
     if (item.kind === 'scratch') {
