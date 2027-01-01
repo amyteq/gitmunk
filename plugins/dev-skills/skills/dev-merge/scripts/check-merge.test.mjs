@@ -1874,6 +1874,14 @@ test('#314 AC-1 case 1 own removes both runs with drafts and subdirectories and 
   }
 });
 
+test('#314 AC-1 case 1 own removes a run containing a file with an invalid UTF-8 name', (ctx) => {
+  const { r1, record, plan, run } = reviewFixture(ctx);
+  record(r1);
+  writeFileSync(Buffer.concat([Buffer.from(r1 + '/'), Buffer.from([0xff])]), 'draft');
+  assert.equal(run(plan()).find((item) => item.target === r1).exit, 0);
+  assert.ok(!existsSync(r1));
+});
+
 test('#314 AC-1 case 2 stale includes the same two runs', (ctx) => {
   const { r1, r2, inv, plan } = twoRuns(ctx);
   inv.mode = 'stale';
@@ -2053,17 +2061,40 @@ test('#314 AC-3 case 4 an unreadable process directory keeps the run', (ctx) => 
   keptInPlan(f, f.r1, 'process-check-unavailable', busyPaths(join(f.root, 'missing')));
 });
 
+function singleProcess(ctx) {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  const pid = join(f.root, 'proc', '1');
+  mkdirSync(join(pid, 'fd'), { recursive: true });
+  return { f, pid };
+}
+
 for (const source of ['cwd', 'root', 'fd/3', 'cmdline']) {
   test('#314 AC-3 case 5 busy via ' + source + ' of a single process', (ctx) => {
-    const f = reviewFixture(ctx);
-    f.record(f.r1);
-    const pid = join(f.root, 'proc', '1');
-    mkdirSync(join(pid, 'fd'), { recursive: true });
+    const { f, pid } = singleProcess(ctx);
     writeFileSync(join(pid, 'cmdline'), '/sbin/init\0' + (source === 'cmdline' ? '--record=' + f.r1 + '/next.record.json\0' : ''));
     if (source !== 'cmdline') symlinkSync(source === 'fd/3' ? join(f.r1, 'review.record.json') : f.r1, join(pid, source));
     keptInPlan(f, f.r1, 'busy', busyPaths(dirname(pid)));
   });
 }
+
+test('#314 AC-3 case 5 a run directory as the last or an earlier argument keeps the run busy', (ctx) => {
+  const { f, pid } = singleProcess(ctx);
+  for (const suffix of ['', '--verbose\0']) {
+    writeFileSync(join(pid, 'cmdline'), '/sbin/init\0--add-dir\0' + f.r1 + '\0' + suffix);
+    keptInPlan(f, f.r1, 'busy', busyPaths(dirname(pid)));
+  }
+});
+
+test('#314 AC-3 case 5 an open file in a subdirectory keeps the run busy', (ctx) => {
+  const { f, pid } = singleProcess(ctx);
+  const file = join(f.r1, 'snapshots', 'pr.json');
+  mkdirSync(dirname(file));
+  writeFileSync(file, '{}');
+  writeFileSync(join(pid, 'cmdline'), '/sbin/init\0');
+  symlinkSync(file, join(pid, 'fd/3'));
+  keptInPlan(f, f.r1, 'busy', busyPaths(dirname(pid)));
+});
 
 test('#314 AC-3 case 5 a second process in a subdirectory counts despite a missing fd folder and precedes a kept worktree', (ctx) => {
   const f = withWorktree(ctx);
@@ -2076,12 +2107,13 @@ test('#314 AC-3 case 5 a second process in a subdirectory counts despite a missi
   keptInPlan(f, f.r1, 'busy', busyPaths(proc));
 });
 
-test('#314 AC-3 case 5 a sibling cwd and a bare run ID on the command line leave the run idle', (ctx) => {
+test('#314 AC-3 case 5 a sibling cwd, a bare run ID and another run\'s record path leave the run idle', (ctx) => {
   const f = reviewFixture(ctx);
   f.record(f.r1);
   mkdirSync(f.r1 + '0');
   f.usage.cwds.push(f.r1 + '0');
   f.usage.commands.push('review\0--run-id\0r1\0');
+  f.usage.commands.push('review\0--record\0' + join(f.r2, 'review.record.json') + '\0');
   assert.deepEqual(targets(f.plan(), 'run-dir'), [f.r1]);
 });
 

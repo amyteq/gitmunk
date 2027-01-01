@@ -339,7 +339,7 @@ export function execute(item, inv, sh = run, rename = renameSync, { inspect = bu
       // Keep the records for the next plan if removing another entry fails.
       try {
         for (const name of readdirSync(item.target)) {
-          if (!name.endsWith('.record.json')) remove(join(item.target, name), { recursive: true });
+          if (!name.endsWith('.record.json')) remove(join(item.target, name), { recursive: true, force: true });
         }
         remove(item.target, { recursive: true });
       } catch (error) { return { ...record, exit: error.code ?? 'error', detail: error.message }; }
