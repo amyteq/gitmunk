@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- `dev-skills` 0.10.75 makes `dev-merge` remove idle `dev-review-pr` run directories after a merge under `own` or `stale`. It rechecks the phase records, ownership, processes and worktrees before each removal and reports why it kept a linked directory (#314)
+- `dev-skills` 0.10.76 makes `dev-merge` remove idle `dev-review-pr` run directories after a merge under `own` or `stale`. It rechecks the phase records, ownership, processes and worktrees before each removal and reports why it kept a linked directory (#314)
+
+- `dev-skills` 0.10.75 makes `dev-clean` keep copies and worktrees moved by hand as `registered at another path`. This prevents repeated removal failures on daily sweeps (#313)
 
 - `dev-skills` 0.10.74 keeps the `dev-batch` merge lock when the loop adopts an earlier worker and a later launch may still be running. The loop can find the worker that asked an open owner question even when a later merge worker is running (#310)
 

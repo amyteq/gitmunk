@@ -651,6 +651,184 @@ class WorktreeTest(unittest.TestCase):
                                                   ("git", "-C", self.repo2, "worktree", "remove", deep_wt),
                                                   ("git", "-C", self.repo, "worktree", "remove", wt)]))
 
+    def copy_worktree(self, wt, dest=None):
+        dest = dest or os.path.join(self.scratch, "run1", "copy")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        subprocess.run(["cp", "-a", wt, dest], check=True)
+        return dest
+
+    def assert_kept_worktree(self, path, reason, count=1):
+        self.assertIn(f"kept worktree {path}: {reason}", self.out)
+        self.assertIn(f"{count} {reason}", self.out.splitlines()[-1])
+        self.assertNotIn(f"would remove merged worktree {path}", self.out)
+        self.assertTrue(os.path.isdir(path))
+
+    def test_copy_of_locked_worktree_skips_pr_lookup(self):  # Issue #313 AC-2 (1)
+        wt = self.add(os.path.join(self.repo, ".claude", "worktrees", "pr7-review"))
+        git("worktree", "lock", wt, cwd=self.repo)
+        copy = self.copy_worktree(wt)
+        with mock.patch.object(dev_clean, "out", wraps=dev_clean.out) as out:
+            for dry_run in (True, False):
+                self.assertEqual(self.sweep(dry_run), 0, self.out)
+                self.assert_kept_worktree(copy, "registered at another path")
+                self.assert_kept_worktree(wt, "locked or not clean")
+            self.assertFalse(any(call.args[0] == "gh" for call in out.call_args_list))
+
+    def test_copy_survives_removal_of_original_and_next_sweep(self):  # Issue #313 AC-2 (2)
+        wt = self.add(os.path.join(self.repo, ".claude", "worktrees", "pr7-review"))
+        copy = self.copy_worktree(wt)
+        self.assertEqual(self.sweep(dry_run=True), 0, self.out)
+        self.assertIn(f"would remove merged worktree {wt}", self.out)
+        self.assert_kept_worktree(copy, "registered at another path")
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertFalse(os.path.exists(wt))
+        self.assert_kept_worktree(copy, "registered at another path")
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assert_kept_worktree(copy, "git metadata unreadable")
+
+    def test_copy_keeps_shared_scratch_dir(self):  # Issue #313 AC-2 (3)
+        run_dir = os.path.join(self.scratch, "run1")
+        wt = self.add(os.path.join(run_dir, "wt"))
+        copy = self.copy_worktree(wt)
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertFalse(os.path.exists(wt))
+        self.assert_kept_worktree(copy, "registered at another path")
+        self.assertTrue(os.path.isdir(run_dir))
+
+    def test_moved_worktree_stays_until_repaired(self):  # Issue #313 AC-2 (4)
+        wt = self.add(os.path.join(self.scratch, "run1", "wt"))
+        moved = os.path.join(self.scratch, "run1", "moved")
+        os.rename(wt, moved)
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assert_kept_worktree(moved, "registered at another path")
+        git("worktree", "repair", moved, cwd=self.repo)
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertIn(f"removed merged worktree {moved}", self.out)
+        self.assertFalse(os.path.exists(moved))
+
+    def test_copy_registration_checked_before_idle_time(self):  # Issue #313 AC-2 (5)
+        wt = self.add(os.path.join(self.repo, ".claude", "worktrees", "pr7-review"))
+        copy = self.copy_worktree(wt)
+        self.assertEqual(self.sweep(cutoff=OLD), 0, self.out)
+        self.assert_kept_worktree(copy, "registered at another path")
+        self.assert_kept_worktree(wt, "active recently")
+
+    def test_copies_require_the_full_registered_path(self):  # Issue #313 AC-2 F001
+        parent = os.path.join(self.repo, ".claude", "worktrees")
+        wt = self.add(os.path.join(parent, "pr7-review-2"))
+        mirror = os.path.join(self.home, "mirror")
+        subprocess.run(["cp", "-a", self.repo, mirror], check=True)
+        same_name = os.path.join(mirror, ".claude", "worktrees", "pr7-review-2")
+        prefix = self.copy_worktree(wt, os.path.join(parent, "pr7-review"))
+        suffix = self.copy_worktree(wt, wt + "-copy")
+        linked = os.path.join(self.scratch, "linked")
+        subprocess.run(["cp", "-al", wt, linked], check=True)
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertFalse(os.path.exists(wt))
+        for copy in (same_name, prefix, suffix, linked):
+            with self.subTest(copy=copy):
+                self.assert_kept_worktree(copy, "registered at another path", count=4)
+
+    def test_relative_registration_keeps_only_copy(self):  # Issue #313 AC-3 (1)
+        version = subprocess.check_output(["git", "--version"], text=True).split()[2]
+        if tuple(map(int, version.split(".")[:2])) < (2, 48):
+            self.skipTest("worktree.useRelativePaths requires Git 2.48 or newer")
+        parent = os.path.join(self.repo, ".claude", "worktrees")
+        wt = os.path.join(parent, "pr7-review")
+        git("-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "--detach", wt, cwd=self.repo)
+        copy = self.copy_worktree(wt, os.path.join(parent, "pr7-copy"))
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertFalse(os.path.exists(wt))
+        self.assert_kept_worktree(copy, "registered at another path")
+
+    def test_registration_through_symlink_matches_worktree(self):  # Issue #313 AC-3 (2)
+        wt = self.add(os.path.join(self.scratch, "run1", "wt"))
+        alias = os.path.join(self.base, "scratch-alias")
+        os.symlink(self.scratch, alias)
+        gitdir = subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=wt, text=True).strip()
+        write(os.path.join(gitdir, "gitdir"), os.path.join(alias, "run1", "wt", ".git") + "\n")
+        self.assertEqual(self.sweep(dry_run=True), 0, self.out)
+        self.assertIn(f"would remove merged worktree {wt}", self.out)
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertFalse(os.path.exists(wt))
+
+    def test_registered_worktree_removal_failure_counts(self):  # Issue #313 AC-3 (3)
+        wt = self.add(os.path.join(self.scratch, "run1", "wt"))
+        real_run = dev_clean.run
+
+        def run(*cmd):
+            if cmd[3:6] == ("worktree", "remove", wt):
+                git("worktree", "lock", wt, cwd=self.repo)  # after the sweep's final check
+                result = real_run(*cmd)
+                self.assertEqual(result.returncode, 128)
+                return result
+            return real_run(*cmd)
+
+        with mock.patch.object(dev_clean, "run", run):
+            self.assertEqual(self.sweep(), 1, self.out)
+        self.assertIn("1 failed", self.out.splitlines()[-1])
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_submodule_without_gitdir_is_kept(self):  # Issue #313 AC-3 (4)
+        clone = self.init(os.path.join(self.scratch, "run1", "clone"))
+        git("-c", "protocol.file.allow=always", "submodule", "add", "-q", self.repo, "sub", cwd=clone)
+        sub = os.path.join(clone, "sub")
+        git("remote", "set-url", "origin", "https://github.com/example-org/example-repo.git", cwd=sub)
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assert_kept_worktree(sub, "git metadata unreadable")
+
+    def test_relative_registration_in_scratch_root(self):  # Issue #313 AC-3 F001
+        version = subprocess.check_output(["git", "--version"], text=True).split()[2]
+        if tuple(map(int, version.split(".")[:2])) < (2, 48):
+            self.skipTest("worktree.useRelativePaths requires Git 2.48 or newer")
+        wt = os.path.join(self.scratch, "wt")
+        git("-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "--detach", wt, cwd=self.repo)
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertIn(f"removed merged worktree {wt}", self.out)
+        self.assertFalse(os.path.exists(wt))
+
+    def test_unreadable_registrations_do_not_stop_sweep(self):  # Issue #313 AC-3 F001
+        parent = os.path.join(self.repo, ".claude", "worktrees")
+        entries = {
+            "empty": b"", "blank": b"\r\n", "directory": None,
+            "nul": b"bad\0dir/.git\n",
+            "tail": os.fsencode(os.path.join(parent, "tail", ".git")) + b"\0\n",
+            "bytes": os.fsencode(os.path.join(parent, "bytes", ".git")) + b"\xff\n",
+            "wrong": os.fsencode(os.path.join(parent, "wrong", "other")) + b"\n",
+        }
+        for name, data in entries.items():
+            wt = self.add(os.path.join(parent, name))
+            gitdir = subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], cwd=wt, text=True).strip()
+            entry = os.path.join(gitdir, "gitdir")
+            if data is None:
+                os.unlink(entry)
+                os.mkdir(entry)
+            else:
+                write(entry, data)
+        other = self.add(os.path.join(self.scratch, "other"), self.repo2)
+        self.assertEqual(self.sweep(), 0, self.out)
+        for name in entries:
+            with self.subTest(name=name):
+                self.assert_kept_worktree(os.path.join(parent, name), "git metadata unreadable", count=len(entries))
+        self.assertIn(f"removed merged worktree {other}", self.out)
+        self.assertFalse(os.path.exists(other))
+
+    def test_registered_worktree_with_symlinked_git_file(self):  # Issue #313 AC-3 F002
+        wt = self.add(os.path.join(self.scratch, "run1", "wt"))
+        gitfile = os.path.join(wt, ".git")
+        target = os.path.join(self.base, "gitfile")
+        os.rename(gitfile, target)
+        os.symlink(target, gitfile)
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertIn(f"removed merged worktree {wt}", self.out)
+        self.assertFalse(os.path.exists(wt))
+
+    def test_registered_worktree_under_non_utf8_directory(self):  # Issue #313 AC-3 F002
+        wt = self.add(os.path.join(self.scratch, os.fsdecode(b"run-\xff"), "wt"))
+        self.assertEqual(self.sweep(), 0, self.out)
+        self.assertIn(f"removed merged worktree {wt}", self.out)
+        self.assertFalse(os.path.exists(wt))
+
     def test_worktrees_reached_through_an_ancestor_symlink_are_skipped(self):  # AC-3 (h)
         claude_wt = self.add(os.path.join(self.repo, ".claude", "worktrees", "issue-1"))
         scratch_wt = self.add(os.path.join(self.scratch, "run1", "wt"))
