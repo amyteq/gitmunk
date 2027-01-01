@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import {
   applyEdits, cleanupOutcome, collectPlugins, lintSquashMessage, closeoutTarget, detectLang, discoverTargets, gate, lintSquashBody, parseArgs, planCleanup,
   renderCi, renderCloseout, renderReport, resolvePr, reviewEvidence, t, verifyMerge, warningText,
 } from './check-merge.mjs';
 import {
-  PROTECTED, REBUILDABLE, SCRATCH, apply, commandFor, deniedResults, dirtyOf, execute, ignoredEntries, ignoredOf, listsFrom, matches, mergeResults, parseWorktrees,
+  PROTECTED, REBUILDABLE, SCRATCH, apply, busyPaths, cleanupCli, commandFor, deniedResults, dirtyOf, execute, ignoredEntries, ignoredOf, listsFrom,
+  matches, mergeResults, parseWorktrees, reviewRuns,
 } from './apply-cleanup.mjs';
 import { IGNORED_FIXTURES, clear, git, populate, tempRepo } from './ignored-fixtures.mjs';
 import { spawnSync } from 'node:child_process';
@@ -1798,4 +1799,356 @@ test('#123 AC-4 case 3 keeps the writer with the reason for each guard', () => {
     assert.equal(reasons(plan)[writerPath], reason, label);
     assert.ok(!targets(plan, 'worktree').includes(writerPath), label);
   }
+});
+
+// ---------- #314: review run directories of the merged PR ----------
+
+function reviewFixture(ctx) {
+  const { root, repo } = tempRepo('dev-merge-run-');
+  ctx.after(() => rmSync(root, { recursive: true, force: true }));
+  const folders = [join(root, 'tmp'), join(root, 'other')];
+  const [r1, r2] = folders.map((folder, i) => join(folder, 'dev-review-pr', 'r' + (i + 1)));
+  const inv = inventory({ mode: 'own', mainCheckout: repo, commonDir: join(repo, '.git'), sessionWorktree: null,
+    worktrees: [detachedWorktree(repo)], branches: [], scratch: [], remoteHead: null });
+  const worktree = (name) => join(repo, '.claude/worktrees', name);
+  const record = (path, name = 'review', fields = {}) => {
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, name + '.record.json'), JSON.stringify({ worktree: worktree('pr134-review'), run_id: basename(path), ...fields }));
+  };
+  const usage = { cwds: [], paths: [], commands: [] };
+  const gather = (used = usage) => ({ ...inv, runDirs: reviewRuns(inv, used, folders) });
+  const plan = (used) => planCleanup(gather(used));
+  const sh = (cmd, args) => spawnSync(cmd, args, { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+  // Pass the same plan twice to exercise the last check even when a change escaped the fresh inventory.
+  const run = (saved, fresh = saved, options = {}) => apply(saved, fresh, inv,
+    (item) => execute(item, inv, sh, renameSync, { inspect: () => usage, ...options }));
+  return { root, repo, folders, r1, r2, inv, worktree, record, usage, gather, plan, run };
+}
+
+function twoRuns(ctx) {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  f.record(f.r1, 'writer', { worktree: f.worktree('pr134-writer') });
+  writeFileSync(join(f.r1, 'draft.md'), 'draft');
+  mkdirSync(join(f.r1, 'snapshots'));
+  writeFileSync(join(f.r1, 'snapshots', 'pr.json'), '{}');
+  f.record(f.r2, 'review', { worktree: f.worktree('pr134-review-2') });
+  return f;
+}
+
+const runResults = (items) => items.filter((item) => item.kind === 'run-dir');
+
+function assertKept(items, path, reason) {
+  const matches = runResults(items).filter((item) => item.target === path);
+  assert.deepEqual(matches.map((item) => [item.exit, item.reason]), [[null, reason]]);
+  assert.ok(lstatSync(path));
+  for (const lang of ['en', 'zh']) {
+    const text = renderCloseout(closeoutInput({ lang, cleanup: items }));
+    const words = LOCALES[lang]['reason.' + reason];
+    assert.ok(words && LOCALES[lang]['kind.run-dir']);
+    assert.ok(text.includes('| 🧹 ' + LOCALES[lang]['kind.run-dir'] + ' | `' + path + '` | ' + t(lang, 'outcome.skipped', { reason: words }) + ' |'));
+  }
+}
+
+function keptInPlan(f, path, reason, used) {
+  const plan = f.plan(used);
+  assert.equal(reasons(plan)[path], reason);
+  assert.ok(!targets(plan, 'run-dir').includes(path));
+  assertKept(f.run(plan), path, reason);
+}
+
+test('#314 AC-1 case 1 own removes both runs with drafts and subdirectories and reports each once', (ctx) => {
+  const { r1, r2, plan, run } = twoRuns(ctx);
+  const saved = plan();
+  assert.deepEqual(targets(saved, 'run-dir'), [r1, r2]);
+  const results = run(saved, plan());
+  assert.deepEqual(runResults(results).map((item) => [item.target, item.exit]), [[r1, 0], [r2, 0]]);
+  for (const path of [r1, r2]) assert.ok(!existsSync(path));
+  for (const lang of ['en', 'zh']) {
+    const text = renderCloseout(closeoutInput({ lang, cleanup: results }));
+    const kind = lang === 'en' ? 'review run directory' : ZH['kind.run-dir'];
+    const rows = text.split('\n').filter((line) => line.includes('| 🧹 ' + kind + ' |'));
+    assert.deepEqual(rows, [r1, r2].map((path) => '| 🧹 ' + kind + ' | `' + path + '` | ' + LOCALES[lang]['outcome.done'] + ' |'));
+  }
+});
+
+test('#314 AC-1 case 2 stale includes the same two runs', (ctx) => {
+  const { r1, r2, inv, plan } = twoRuns(ctx);
+  inv.mode = 'stale';
+  assert.deepEqual(targets(plan(), 'run-dir'), [r1, r2]);
+});
+
+test('#314 AC-1 case 3 both temporary folders resolve to one directory', (ctx) => {
+  const { r1, folders, record, plan } = reviewFixture(ctx);
+  record(r1);
+  symlinkSync(folders[0], folders[1]);
+  assert.deepEqual(targets(plan(), 'run-dir'), [r1]);
+});
+
+function withWorktree(ctx) {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  const path = join(f.r1, 'check');
+  git(f.repo, 'worktree', 'add', '-q', '-b', 'pr134-w1', path, 'HEAD');
+  f.inv.worktrees.push(detachedWorktree(path, { branch: 'pr134-w1' }));
+  return { ...f, path };
+}
+
+test('#314 AC-1 case 4 the registered worktree goes before its run directory', (ctx) => {
+  const { r1, path, plan, run, repo } = withWorktree(ctx);
+  const saved = plan();
+  assert.deepEqual(saved.remove.map((item) => item.target), [path, r1]);
+  const results = run(saved);
+  assert.deepEqual(results.slice(0, 2).map((item) => [item.kind, item.exit]), [['worktree', 0], ['run-dir', 0]]);
+  assert.ok(!existsSync(r1));
+  assert.ok(!git(repo, 'worktree', 'list').includes(path));
+});
+
+for (const [name, setup] of [
+  ['1 longer PR number', (f) => f.record(f.r1, 'phase', { worktree: f.worktree('pr1345-review') })],
+  ['1 invalid worktree path', (f) => f.record(f.r1, 'phase', { worktree: f.worktree('pr134\0') })],
+  ['2 another checkout', (f) => f.record(f.r1, 'phase', { worktree: f.repo + '2/.claude/worktrees/pr134-review' })],
+  ['3 drafts without a phase record', (f) => writeFileSync(join(f.r1, 'draft.md'), 'draft')],
+  ['4 only malformed JSON', (f) => writeFileSync(join(f.r1, 'r1.record.json'), '{')],
+  ['5 nested or misplaced worktrees', (f) => {
+    f.record(f.r1, 'nested', { worktree: f.worktree('pr134/check') });
+    f.record(f.r1, 'elsewhere', { worktree: join(f.r1, 'review-wt') });
+  }],
+  ['6 regular file', (f) => {
+    rmSync(f.r1, { recursive: true });
+    writeFileSync(f.r1, 'file');
+  }],
+  ['7 missing parent or a parent link to a linked run', (f) => {
+    const other = join(f.root, 'outside');
+    renameSync(dirname(f.r1), other);
+    symlinkSync(other, dirname(f.r1));
+    f.record(join(other, 'r1'));
+  }],
+  ['only record is a link', (f) => {
+    f.record(f.r1);
+    renameSync(join(f.r1, 'review.record.json'), join(f.root, 'phase'));
+    symlinkSync(join(f.root, 'phase'), join(f.r1, 'review.record.json'));
+  }],
+]) {
+  test('#314 AC-2 case ' + name + ' stays unmentioned and on disk', (ctx) => {
+    const f = reviewFixture(ctx);
+    mkdirSync(f.r1, { recursive: true });
+    setup(f);
+    const saved = f.plan();
+    assert.deepEqual(runResults([...saved.remove, ...saved.skip]), []);
+    assert.deepEqual(runResults(f.run(saved, f.plan())), []);
+    assert.ok(existsSync(f.r1));
+  });
+}
+
+test('#314 AC-3 case 1 a run link stays and its linked target is judged separately', (ctx) => {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  const link = join(dirname(f.r1), 'alias');
+  symlinkSync(f.r1, link);
+  keptInPlan(f, link, 'not-a-directory');
+  assert.ok(lstatSync(link).isSymbolicLink());
+  assert.ok(!existsSync(f.r1));
+});
+
+test('#314 AC-3 case 2 a run owned by another user stays', (ctx) => {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  const uid = process.getuid();
+  // The parent is ours, the child belongs to a different uid.
+  ctx.mock.method(process, 'getuid', () => uid + 1).mock.mockImplementationOnce(() => uid);
+  keptInPlan(f, f.r1, 'other-owner');
+});
+
+for (const [name, change] of [
+  ['another PR', (f) => f.record(f.r1, 'writer', { worktree: f.worktree('pr135-writer') })],
+  ['another checkout', (f) => f.record(f.r1, 'writer', { worktree: f.repo + '2/.claude/worktrees/pr134-writer' })],
+  ['wrong run ID', (f) => f.record(f.r1, 'review', { run_id: 'r2' })],
+  ['missing run ID', (f) => f.record(f.r1, 'review', { run_id: undefined })],
+  ['malformed JSON', (f) => writeFileSync(join(f.r1, 'bad.record.json'), '{')],
+  ['invalid UTF-8', (f) => {
+    const json = JSON.stringify({ run_id: 'r1', worktree: f.worktree('pr134-review'), phase: 'review' });
+    const bytes = Buffer.from(json);
+    bytes[bytes.lastIndexOf('review')] = 0xff;
+    writeFileSync(join(f.r1, 'bad.record.json'), bytes);
+  }],
+  ['record link', (f) => symlinkSync('review.record.json', join(f.r1, 'link.record.json'))],
+  ['directory as record', (f) => mkdirSync(join(f.r1, 'dir.record.json'))],
+]) {
+  test('#314 AC-3 case 3 records disagree before process checks: ' + name, (ctx) => {
+    const f = reviewFixture(ctx);
+    f.record(f.r1);
+    change(f);
+    keptInPlan(f, f.r1, 'records-mismatch', null);
+  });
+}
+
+test('#314 AC-3 case 4 hidden processes keep the run', (ctx) => {
+  const f = reviewFixture(ctx);
+  f.record(f.r1);
+  mkdirSync(join(f.root, '1'));
+  writeFileSync(join(f.root, '1/cmdline'), 'sandbox\0');
+  keptInPlan(f, f.r1, 'process-check-unavailable', busyPaths(f.root));
+});
+
+for (const source of ['cwd', 'root', 'fd/3', 'cmdline']) {
+  test('#314 AC-3 case 5 busy via ' + source + ' of a single process', (ctx) => {
+    const f = reviewFixture(ctx);
+    f.record(f.r1);
+    const pid = join(f.root, 'proc', '1');
+    mkdirSync(join(pid, 'fd'), { recursive: true });
+    writeFileSync(join(pid, 'cmdline'), '/sbin/init\0' + (source === 'cmdline' ? '--record=' + f.r1 + '/next.record.json\0' : ''));
+    if (source !== 'cmdline') symlinkSync(source === 'fd/3' ? join(f.r1, 'review.record.json') : f.r1, join(pid, source));
+    keptInPlan(f, f.r1, 'busy', busyPaths(dirname(pid)));
+  });
+}
+
+test('#314 AC-3 case 6 own keeps a run containing a worktree outside its removal scope', (ctx) => {
+  const f = withWorktree(ctx);
+  f.inv.worktrees.at(-1).branch = 'other';
+  keptInPlan(f, f.r1, 'holds-kept-worktree');
+  assert.ok(existsSync(f.path));
+});
+
+test('#314 AC-3 case 6 a failed worktree removal keeps the run', (ctx) => {
+  const f = withWorktree(ctx);
+  const saved = f.plan();
+  writeFileSync(join(f.path, 'dirty'), 'local work');
+  const results = f.run(saved);
+  assert.ok(byKind(results, 'worktree').exit);
+  assertKept(results, f.r1, 'holds-kept-worktree');
+  assert.equal(readFileSync(join(f.path, 'dirty'), 'utf8'), 'local work');
+});
+
+test('#314 AC-4 case 1 dry-run lists both runs and apply refuses the plan', (ctx) => {
+  const { root, repo, r1, r2, gather } = twoRuns(ctx);
+  ctx.mock.method(console, 'log', () => {});
+  cleanupCli(['plan', '--pr', '134', '--mode', 'own', '--out', root, '--dry-run'], () => gather());
+  const file = join(root, 'plan.json');
+  const dry = JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(targets(dry, 'run-dir'), [r1, r2]);
+  assert.ok(existsSync(r1) && existsSync(r2));
+  const error = join(root, 'stderr');
+  const fd = openSync(error, 'w');
+  try {
+    const result = spawnSync(process.execPath, [APPLY, 'apply', '--plan', file], { cwd: repo, stdio: ['ignore', 'ignore', fd] });
+    assert.equal(result.status, 2);
+    assert.match(readFileSync(error, 'utf8'), /a dry-run plan is never applied/);
+  } finally { closeSync(fd); }
+  assert.ok(existsSync(r1) && existsSync(r2));
+});
+
+test('#314 AC-4 case 2 none leaves only cleanup-not-requested and keeps both runs', (ctx) => {
+  const { inv, r1, r2, plan, run } = twoRuns(ctx);
+  inv.mode = 'none';
+  const saved = plan();
+  assert.deepEqual(saved.remove, []);
+  assert.deepEqual(saved.skip.map((item) => item.reason), ['cleanup-not-requested']);
+  assert.deepEqual(run(saved).map((item) => item.reason), ['cleanup-not-requested']);
+  assert.ok(existsSync(r1) && existsSync(r2));
+});
+
+for (const [name, reason, change] of [
+  ['1 process starts using the run', 'busy', (f) => f.usage.paths.push(join(f.r1, 'draft.md'))],
+  ['2 record of another PR appears', 'records-mismatch', (f) => f.record(f.r1, 'late', { worktree: f.worktree('pr135') })],
+  ['3 run replaced by a symbolic link', 'not-a-directory', (f) => {
+    renameSync(f.r1, join(f.root, 'original'));
+    symlinkSync(join(f.root, 'original'), f.r1);
+  }],
+  ['4 new registered worktree', 'holds-kept-worktree', (f) => git(f.repo, 'worktree', 'add', '-q', '--detach', join(f.r1, 'late'), 'HEAD')],
+  ['parent replaced by a symbolic link', 'replanned-away', (f) => {
+    renameSync(dirname(f.r1), join(f.root, 'parent'));
+    symlinkSync(join(f.root, 'parent'), dirname(f.r1));
+  }],
+  ['last linking record lost', 'replanned-away', (f) => {
+    rmSync(join(f.r1, 'review.record.json'));
+    rmSync(join(f.r1, 'writer.record.json'));
+  }],
+]) {
+  test('#314 AC-5 case ' + name + ' after the fresh plan', (ctx) => {
+    const f = twoRuns(ctx);
+    const saved = f.plan();
+    assert.deepEqual(targets(saved, 'run-dir'), [f.r1, f.r2]);
+    change(f);
+    const results = f.run(saved);
+    assertKept(results, f.r1, reason);
+    assert.equal(readFileSync(join(f.r1, 'draft.md'), 'utf8'), 'draft');
+    assert.equal(readFileSync(join(f.r1, 'snapshots/pr.json'), 'utf8'), '{}');
+    assert.ok(!existsSync(f.r2));
+  });
+}
+
+test('#314 AC-5 case 1 use that starts before re-planning also gets the specific busy reason', (ctx) => {
+  const f = twoRuns(ctx);
+  const saved = f.plan();
+  f.usage.cwds.push(f.r1);
+  assertKept(f.run(saved, f.plan()), f.r1, 'busy');
+});
+
+test('#314 AC-5 case 5 a vanished run is replanned-away', (ctx) => {
+  const { r1, plan, run } = twoRuns(ctx);
+  const saved = plan();
+  rmSync(r1, { recursive: true });
+  const result = run(saved).find((item) => item.target === r1);
+  assert.deepEqual([result.exit, result.reason], [null, 'replanned-away']);
+});
+
+test('#314 AC-5 case 6 recursive removal unlinks external and dangling links without touching their targets', (ctx) => {
+  const { root, r1, plan, run } = twoRuns(ctx);
+  const outside = join(root, 'outside');
+  mkdirSync(outside);
+  writeFileSync(join(outside, 'keep'), 'safe');
+  symlinkSync(outside, join(r1, 'external'));
+  symlinkSync(join(root, 'missing'), join(r1, 'dangling'));
+  assert.equal(run(plan()).find((item) => item.target === r1).exit, 0);
+  assert.ok(!existsSync(r1));
+  assert.equal(readFileSync(join(outside, 'keep'), 'utf8'), 'safe');
+});
+
+test('#314 AC-6 case 1 EACCES leaves an owner command and does not stop the next run', (ctx) => {
+  const { r1, r2, plan, run } = twoRuns(ctx);
+  const saved = plan();
+  const results = run(saved, saved, { remove(path, options) {
+    if (path === r1) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    rmSync(path, options);
+  } });
+  const command = 'rm -rf ' + r1;
+  const [failed, done] = runResults(results);
+  assert.deepEqual([failed.exit, failed.command, done.exit], ['EACCES', command, 0]);
+  assert.ok(existsSync(r1) && !existsSync(r2));
+  const text = renderCloseout(closeoutInput({ cleanup: results }));
+  assert.ok(text.includes('| `' + r1 + '` | ⛔ failed (exit EACCES) |'));
+  assert.ok(text.includes('```bash\n' + command + '\n```'));
+});
+
+test('#314 AC-6 case 2 refused apply reports both runs denied with only the apply --plan command', (ctx) => {
+  const { root, r1, r2, plan } = twoRuns(ctx);
+  const file = join(root, 'plan.json');
+  const denied = deniedResults(plan(), file);
+  assert.deepEqual(runResults(denied).map((item) => [item.target, item.exit]), [[r1, 'denied'], [r2, 'denied']]);
+  assert.deepEqual(denied.filter((item) => item.command).map((item) => item.command), ['node ' + APPLY + ' apply --plan ' + file]);
+  assert.ok(existsSync(r1) && existsSync(r2));
+});
+
+test('#314 AC-3 case 4 a run that becomes idle after planning stays with a single skip reason', (ctx) => {
+  const f = twoRuns(ctx);
+  const saved = f.plan(null);
+  const results = f.run(saved, f.plan());
+  assertKept(results, f.r1, 'process-check-unavailable');
+  assertKept(results, f.r2, 'process-check-unavailable');
+});
+
+test('#314 AC-5 case 1 losing process visibility between two removals keeps the second run', (ctx) => {
+  const f = twoRuns(ctx);
+  const plan = f.plan();
+  const results = f.run(plan, plan, { inspect: () => existsSync(f.r1) ? f.usage : null });
+  assert.ok(!existsSync(f.r1));
+  assertKept(results, f.r2, 'process-check-unavailable');
+});
+
+test('#314 AC-5 case 4 a failed Git recheck keeps the run', (ctx) => {
+  const f = twoRuns(ctx);
+  const plan = f.plan();
+  renameSync(join(f.repo, '.git'), join(f.root, 'storage'));
+  assertKept(f.run(plan), f.r1, 'state-unknown');
 });
