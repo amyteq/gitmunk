@@ -363,14 +363,14 @@ def worktree_state(path, cutoff):
         return None, "git metadata unreadable"
     # A copy shares the original's Git directory. Its gitdir file points back to the registered .git file.
     try:
-        with open(os.path.join(gitdir, "gitdir")) as f:
-            registered = f.read().rstrip("\r\n")
-        if not registered:
+        with open(os.path.join(gitdir, "gitdir"), "rb") as f:
+            folder, gitfile = os.path.split(f.read().rstrip(b"\r\n"))
+        if gitfile != b".git":
             return None, "git metadata unreadable"
-        gitfile = os.path.realpath(os.path.join(gitdir, registered))
+        registered_dir = os.path.realpath(os.path.join(gitdir, os.fsdecode(folder)))
     except (OSError, ValueError):
         return None, "git metadata unreadable"
-    if os.path.dirname(gitfile) != path:
+    if registered_dir != path:
         return None, "registered at another path"
     if not idle(path, gitdir, cutoff):
         return None, "active recently"
