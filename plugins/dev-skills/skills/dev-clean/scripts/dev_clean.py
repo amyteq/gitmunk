@@ -361,6 +361,17 @@ def worktree_state(path, cutoff):
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     if not (head and gitdir and common):
         return None, "git metadata unreadable"
+    # A copy shares the original's Git directory. Its gitdir file points back to the registered .git file.
+    try:
+        with open(os.path.join(gitdir, "gitdir")) as f:
+            registered = f.read().rstrip("\r\n")
+        if not registered:
+            return None, "git metadata unreadable"
+        gitfile = os.path.realpath(os.path.join(gitdir, registered))
+    except (OSError, ValueError):
+        return None, "git metadata unreadable"
+    if os.path.dirname(gitfile) != path:
+        return None, "registered at another path"
     if not idle(path, gitdir, cutoff):
         return None, "active recently"
     # Stricter than `git worktree remove` without --force, which takes a change git settings hide.
