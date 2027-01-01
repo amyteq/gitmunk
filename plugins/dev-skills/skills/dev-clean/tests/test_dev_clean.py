@@ -720,13 +720,14 @@ class WorktreeTest(unittest.TestCase):
         subprocess.run(["cp", "-a", self.repo, mirror], check=True)
         same_name = os.path.join(mirror, ".claude", "worktrees", "pr7-review-2")
         prefix = self.copy_worktree(wt, os.path.join(parent, "pr7-review"))
+        suffix = self.copy_worktree(wt, wt + "-copy")
         linked = os.path.join(self.scratch, "linked")
         subprocess.run(["cp", "-al", wt, linked], check=True)
         self.assertEqual(self.sweep(), 0, self.out)
         self.assertFalse(os.path.exists(wt))
-        for copy in (same_name, prefix, linked):
+        for copy in (same_name, prefix, suffix, linked):
             with self.subTest(copy=copy):
-                self.assert_kept_worktree(copy, "registered at another path", count=3)
+                self.assert_kept_worktree(copy, "registered at another path", count=4)
 
     def test_relative_registration_keeps_only_copy(self):  # Issue #313 AC-3 (1)
         version = subprocess.check_output(["git", "--version"], text=True).split()[2]
