@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `dev-skills` 0.10.75 makes `dev-clean` keep copies and worktrees moved by hand as `registered at another path`. This prevents repeated removal failures on daily sweeps (#313)
+
 - `dev-skills` 0.10.74 keeps the `dev-batch` merge lock when the loop adopts an earlier worker and a later launch may still be running. The loop can find the worker that asked an open owner question even when a later merge worker is running (#310)
 
 - `dev-skills` 0.10.73 makes `dev-batch` find a merge worker by its launch name after an error. Both launch paths skip names reported in stored judgments. Manual retries renew the lock after successful stops and restore the earlier lock time if the replacement could not start (#308)
