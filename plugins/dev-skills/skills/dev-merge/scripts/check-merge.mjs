@@ -349,12 +349,12 @@ export function verifyMerge({ parents = [], tree, expectedParent, expectedTree }
 
 // ---------- AC-5: cleanup plan ----------
 
-const inside = (path, root) => path === root || path.startsWith(`${root.replace(/\/$/, '')}/`);
+export const inside = (path, root) => path === root || path.startsWith(`${root.replace(/\/$/, '')}/`);
 const finished = (state) => state === 'MERGED' || state === 'CLOSED';
 
 /**
  * AC-5: turn a collected inventory into removals and skips. Removal kinds run in this order:
- * move (scratch out of a worktree that goes), worktree, local-branch, remote-branch, scratch. The session worktree is reported as
+ * move (scratch out of a worktree that goes), worktree, local-branch, remote-branch, scratch, run-dir. The session worktree is reported as
  * exit-worktree for the agent's ExitWorktree call, never run by a script.
  */
 export function planCleanup(inv) {
@@ -432,7 +432,15 @@ export function planCleanup(inv) {
     if (why) { skip.push({ kind: 'scratch', target: dir.path, reason: why }); continue; }
     remove.push({ kind: 'scratch', target: dir.path });
   }
-  const order = ['move', 'worktree', 'local-branch', 'remote-branch', 'scratch', 'exit-worktree'];
+  for (const dir of inv.runDirs ?? []) {
+    // Even an unlisted worktree outside "own" or the session awaiting ExitWorktree keeps its directory.
+    const keptInside = inv.worktrees.some((wt) => inside(wt.path, dir.path) && (!goes.has(wt.path) || wt.path === inv.sessionWorktree));
+    const reason = dir.reason ?? (inv.processCheck !== 'ok' ? 'process-check-unavailable' : keptInside ? 'holds-kept-worktree' : null);
+    const item = { kind: 'run-dir', target: dir.path };
+    if (reason) skip.push({ ...item, reason });
+    else remove.push(item);
+  }
+  const order = ['move', 'worktree', 'local-branch', 'remote-branch', 'scratch', 'run-dir', 'exit-worktree'];
   remove.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
   return { ...bound, remove, skip };
 }

@@ -1,16 +1,18 @@
 // Collect, plan and apply /dev-merge cleanup (AC-5). Project settings may allow-list only this script
 // for deletions, so it re-validates: `apply` collects and plans again and runs only the
-// removals present in both the saved plan and the fresh plan. Every command is one child process
-// without a shell, and its exit code is recorded. Exit 0 done, 1 stopped, 2 did not run.
+// removals present in both the saved plan and the fresh plan. Commands run in-process or in one
+// child process without a shell. Exit 0 done, 1 stopped, 2 did not run.
 //
 //   node "${CLAUDE_SKILL_DIR}/scripts/apply-cleanup.mjs" plan  --pr N --mode stale|own|none --out DIR
 //   node "${CLAUDE_SKILL_DIR}/scripts/apply-cleanup.mjs" apply --plan DIR/plan.json
 import { readSettings } from '../../../scripts/settings.mjs';
+import { prWorktreeRoot, underPrDirectory } from '../../../scripts/worktree-layout.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { planCleanup } from './check-merge.mjs';
+import { inside, planCleanup } from './check-merge.mjs';
 
 // Ignored output that is deleted with its worktree, and scratch that is moved out first. SKILL.md step 5 names every entry.
 // Any other ignored file (temp/, outputs/, private/, .env …) keeps its worktree.
@@ -160,18 +162,87 @@ export function ignoredOf(path, git = run, lists = repositoryLists()) {
 }
 
 const isAncestor = (sha, main) => Boolean(sha) && run('git', ['merge-base', '--is-ancestor', sha, main]).status === 0;
-// Inside the sandbox's PID namespace other sessions' processes are invisible, so busy is unknowable.
-const processCheck = () => (/(^|\/)(systemd|init)$/.test(readFileSync('/proc/1/cmdline', 'utf8').split('\0')[0]) ? 'ok' : 'unavailable');
 
 /** The immediate entries of a directory, or null when it cannot be read. */
 const entriesOf = (path) => { try { return readdirSync(path).map((name) => join(path, name)); } catch { return null; } };
 
-function busyPaths() {
-  const cwds = [];
-  for (const pid of readdirSync('/proc').filter((name) => /^\d+$/.test(name))) {
-    try { cwds.push(realpathSync(`/proc/${pid}/cwd`)); } catch { /* exited or not ours */ }
+/** Only cwds count for worktrees. Review phases can name a run solely in their arguments.
+ * Never write process paths or command lines to the inventory. */
+export function busyPaths(proc = '/proc') {
+  const cwds = [], paths = [], commands = [];
+  let pids;
+  try {
+    // Inside the sandbox's PID namespace other sessions' processes are invisible.
+    if (!/(^|\/)(systemd|init)$/.test(readFileSync(join(proc, '1/cmdline'), 'utf8').split('\0')[0])) return null;
+    pids = readdirSync(proc);
+  } catch { return null; }
+  for (const pid of pids.filter((name) => /^\d+$/.test(name))) {
+    const dir = join(proc, pid);
+    try { cwds.push(readlinkSync(join(dir, 'cwd'))); } catch { /* exited or not ours */ }
+    for (const link of [join(dir, 'root'), ...(entriesOf(join(dir, 'fd')) ?? [])]) {
+      try { paths.push(readlinkSync(link)); } catch { /* closed or not ours */ }
+    }
+    try { commands.push(readFileSync(join(dir, 'cmdline'), 'utf8')); } catch { /* exited or not ours */ }
   }
-  return cwds;
+  return { cwds, paths, commands };
+}
+
+// The temporary folder is already canonical. A replacement link anywhere above a run disqualifies it.
+function reviewParent(path) {
+  try {
+    const stat = lstatSync(path);
+    return stat.isDirectory() && stat.uid === process.getuid() && realpathSync(path) === path;
+  } catch { return false; }
+}
+
+const recordText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** One regular record must link this run to the PR. Only unanimous records authorize removal. */
+function reviewRun(path, inv, used) {
+  let stat;
+  try { stat = lstatSync(path); } catch { return null; }
+  if (!stat.isDirectory() && !stat.isSymbolicLink()) return null;
+  const root = prWorktreeRoot(inv.mainCheckout);
+  let linked = false, mismatch = false;
+  // Read through a run link only to decide whether to report it. A record link never counts.
+  for (const file of entriesOf(path) ?? []) {
+    if (!file.endsWith('.record.json')) continue;
+    let record;
+    try {
+      if (lstatSync(file).isFile()) record = JSON.parse(recordText.decode(readFileSync(file)));
+    } catch { /* unreadable or malformed */ }
+    const wt = record?.worktree;
+    const namesPr = typeof wt === 'string' && !wt.includes('\0') && wt === join(root, basename(wt)) && underPrDirectory(wt, root, inv.pr.number);
+    if (namesPr) linked = true;
+    if (!namesPr || record.run_id !== basename(path)) mismatch = true;
+  }
+  if (!linked) return null;
+  // A command can name the run through a different link to the temporary folder.
+  const runPath = join('dev-review-pr', basename(path));
+  const reason = !stat.isDirectory() ? 'not-a-directory'
+    : stat.uid !== process.getuid() ? 'other-owner'
+    : mismatch ? 'records-mismatch'
+    : !used ? 'process-check-unavailable'
+    : used.cwds.some((p) => inside(p, path)) || used.paths.some((p) => inside(p, path)) ||
+      used.commands.some((cmd) => cmd.includes(runPath)) ? 'busy'
+    : null;
+  return { path, reason };
+}
+
+export function reviewRuns(inv, used, folders = [tmpdir(), '/tmp']) {
+  const parents = new Set();
+  for (const folder of folders) {
+    try { parents.add(join(realpathSync(folder), 'dev-review-pr')); } catch { /* absent */ }
+  }
+  const runs = [];
+  for (const parent of parents) {
+    if (!reviewParent(parent)) continue;
+    for (const path of entriesOf(parent) ?? []) {
+      const run = reviewRun(path, inv, used);
+      if (run) runs.push(run);
+    }
+  }
+  return runs;
 }
 
 export function collect({ pr, mode }) {
@@ -191,8 +262,8 @@ export function collect({ pr, mode }) {
   const mainCheckout = worktrees[0].path;
   const top = run('git', ['rev-parse', '--show-toplevel']).stdout.trim();
   const sessionWorktree = top && top !== mainCheckout ? top : null;
-  const check = processCheck();
-  const cwds = check === 'ok' ? busyPaths() : [];
+  const used = busyPaths();
+  const check = used ? 'ok' : 'unavailable';
   const scratchRoot = (process.env.TMPDIR ?? '/tmp').replace(/\/$/, '');
   // The name alone never decides: the plan also needs to see whether the entry is a directory and what it holds.
   const scratch = readdirSync(scratchRoot, { withFileTypes: true }).filter((entry) => new RegExp(`^pr${pr}(?![0-9])`).test(entry.name))
@@ -210,15 +281,16 @@ export function collect({ pr, mode }) {
       dirty: existsSync(wt.path) ? dirtyOf(wt.path) : null,
       hasIgnored: ignored[wt.path] && ignored[wt.path].keep,
       scratchEntries: ignored[wt.path]?.scratch ?? [],
-      busy: cwds.some((cwd) => cwd === wt.path || cwd.startsWith(`${wt.path}/`)),
+      busy: used?.cwds.some((cwd) => inside(cwd, wt.path)) ?? false,
       ancestorOfMain: isAncestor(wt.head, main),
       containedInPr: isAncestor(wt.head, info.headRefOid), // needs pull/<n>/head fetched; false when absent
     })),
     scratch: scratch.map((dir) => ({ ...dir, entries: dir.directory ? entriesOf(dir.path) : null })),
+    runDirs: mode === 'none' ? [] : reviewRuns({ mainCheckout, pr: info }, used),
   };
 }
 
-/** The exact command each removal runs; scratch and move run in-process. */
+/** The owner command for each removal. Scratch, run directories and moves run in-process. */
 export function commandFor(item, inv) {
   switch (item.kind) {
     case 'move': return ['mv', item.target, item.destination];
@@ -228,6 +300,7 @@ export function commandFor(item, inv) {
     case 'remote-branch': return ['git', '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', 'push', `--force-with-lease=refs/heads/${item.target}:${item.head}`, `https://github.com/${inv.repo}.git`, '--delete', item.target];
     // rmdir refuses a directory that is not empty, so nothing inside it is ever deleted along with it.
     case 'scratch': return ['rmdir', item.target];
+    case 'run-dir': return ['rm', '-rf', item.target];
     default: return null;
   }
 }
@@ -240,7 +313,7 @@ export function ownerCommand(item, inv) {
 // Anything but a definite ENOENT, a dangling link included, counts as taken.
 const taken = (path) => { try { lstatSync(path); return true; } catch (error) { return error.code !== 'ENOENT'; } };
 
-export function execute(item, inv, sh = run, rename = renameSync) {
+export function execute(item, inv, sh = run, rename = renameSync, { inspect = busyPaths, remove = rmSync } = {}) {
   const argv = commandFor(item, inv);
   const record = { kind: item.kind, target: item.target, command: ownerCommand(item, inv) };
   if (item.kind === 'move') {
@@ -253,6 +326,25 @@ export function execute(item, inv, sh = run, rename = renameSync) {
     return { ...moved, exit: 0 };
   }
   try {
+    if (item.kind === 'run-dir') {
+      // Git and /proc can take time. Check the parent, entry and records after those reads.
+      const used = inspect();
+      const list = sh('git', ['worktree', 'list', '--porcelain']);
+      const dir = reviewParent(dirname(item.target)) && reviewRun(item.target, inv, used);
+      if (!dir) return { ...record, exit: null, reason: 'replanned-away' };
+      if (dir.reason) return { ...record, exit: null, reason: dir.reason };
+      const trees = list.status === 0 && !list.error ? parseWorktrees(list.stdout) : [];
+      if (trees[0]?.path !== inv.mainCheckout || trees.some((wt) => !wt.path)) return { ...record, exit: null, reason: 'state-unknown' };
+      if (trees.some((wt) => inside(wt.path, item.target))) return { ...record, exit: null, reason: 'holds-kept-worktree' };
+      // Keep the records for the next plan if removing another entry fails.
+      try {
+        for (const name of readdirSync(item.target)) {
+          if (!name.endsWith('.record.json')) remove(join(item.target, name), { recursive: true, force: true });
+        }
+        remove(item.target, { recursive: true });
+      } catch (error) { return { ...record, exit: error.code ?? 'error', detail: error.message }; }
+      return { ...record, exit: 0 };
+    }
     if (item.kind === 'scratch') {
       // Never recursive: a file created after the inventory keeps the directory instead of being deleted with it.
       try { rmdirSync(item.target); } catch (error) {
@@ -297,18 +389,23 @@ export function apply(saved, fresh, inv, exec = execute) {
     .map((move) => results.find((done) => done.kind === 'move' && done.target === move.target) ?? { exit: null }).find((done) => done.exit !== 0);
   for (const item of fresh.remove) {
     if (!planned.has(key(item)) || (item.kind === 'move' && !removing(item.worktree))) {
+      // A run that became idle has its original skip reason below.
+      if (item.kind === 'run-dir' && saved.skip.some((skip) => key(skip) === key(item))) continue;
       results.push(unrun(item, { exit: null, reason: 'not-in-saved-plan' }));
       continue;
     }
     const kept = item.kind === 'worktree' || item.kind === 'exit-worktree' ? unmoved(item.target) : null;
     if (kept) { results.push({ kind: item.kind, target: item.target, exit: null, reason: kept.reason ?? 'scratch-move-failed' }); continue; }
     if (item.kind === 'exit-worktree') { results.push({ kind: item.kind, target: item.target, exit: null, reason: 'exit-worktree' }); continue; }
-    // A scratch directory goes only when every worktree inside it, the session one included, was removed in this run.
-    const keptInside = inv.worktrees.some((wt) => (wt.path === item.target || wt.path.startsWith(`${item.target.replace(/\/$/, '')}/`)) && !removed(wt.path));
-    if (item.kind === 'scratch' && keptInside) { results.push({ kind: item.kind, target: item.target, exit: null, reason: 'holds-kept-worktree' }); continue; }
+    // A directory goes only when every worktree inside it, the session one included, was removed in this run.
+    const keptInside = inv.worktrees.some((wt) => inside(wt.path, item.target) && !removed(wt.path));
+    if ((item.kind === 'scratch' || item.kind === 'run-dir') && keptInside) { results.push({ kind: item.kind, target: item.target, exit: null, reason: 'holds-kept-worktree' }); continue; }
     results.push(exec(item, inv));
   }
-  for (const item of saved.remove) if (!now.has(key(item))) results.push(unrun(item, { exit: null, reason: 'replanned-away' }));
+  for (const item of saved.remove) if (!now.has(key(item))) {
+    const changed = item.kind === 'run-dir' && fresh.skip.find((skip) => key(skip) === key(item));
+    results.push(unrun(item, { exit: null, reason: changed?.reason ?? 'replanned-away' }));
+  }
   return [...results, ...saved.skip.map((item) => ({ ...item, exit: null }))];
 }
 
@@ -330,15 +427,14 @@ const invoked = () => {
   try { return realpathSync(process.argv[1] ?? '') === realpathSync(fileURLToPath(import.meta.url)); }
   catch { return false; }
 };
-if (invoked()) {
-  const [command, ...rest] = process.argv.slice(2);
+export function cleanupCli([command, ...rest], gather = collect) {
   const flags = Object.fromEntries(rest.flatMap((value, index) => (value.startsWith('--') ? [[value.slice(2), rest[index + 1]]] : [])));
   try {
     repositoryLists();
     if (command === 'plan' && /^[1-9]\d*$/.test(flags.pr ?? '') && ['stale', 'own', 'none'].includes(flags.mode) && flags.out) {
       const dryRun = rest.includes('--dry-run');
       // Scratch moves into the plan directory, so plan and apply derive the same destinations.
-      const inv = { ...collect({ pr: Number(flags.pr), mode: flags.mode }), moveRoot: join(resolve(flags.out), 'moved') };
+      const inv = { ...gather({ pr: Number(flags.pr), mode: flags.mode }), moveRoot: join(resolve(flags.out), 'moved') };
       if (inv.pr.state !== 'MERGED' && !dryRun) { console.error(`PR #${flags.pr} is ${inv.pr.state}; cleanup runs only after the merge`); process.exitCode = 1; }
       else {
         const plan = planCleanup(inv);
@@ -355,7 +451,7 @@ if (invoked()) {
       }
       const prior = flags.previous ? JSON.parse(readFileSync(flags.previous, 'utf8')) : null; // read before anything is removed
       if (prior && !Array.isArray(prior)) throw new Error('--previous is not a results file');
-      const inv = { ...collect({ pr: saved.pr, mode: saved.mode }), moveRoot: join(dirname(resolve(flags.plan)), 'moved') };
+      const inv = { ...gather({ pr: saved.pr, mode: saved.mode }), moveRoot: join(dirname(resolve(flags.plan)), 'moved') };
       if (inv.pr.state !== 'MERGED') throw new Error(`PR #${saved.pr} is ${inv.pr.state}`);
       const latest = apply(saved, planCleanup(inv), inv);
       const results = prior ? mergeResults(prior, latest, inv) : latest;
@@ -373,3 +469,5 @@ if (invoked()) {
     process.exitCode = 2;
   }
 }
+
+if (invoked()) cleanupCli(process.argv.slice(2));
